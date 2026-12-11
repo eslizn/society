@@ -76,6 +76,7 @@ export default function BotSettings({ panel, bot }: Props) {
                         <Form
                             action={`${prefix}/bots/${bot.id}/token`}
                             method="post"
+                            resetOnSuccess
                             options={{ preserveScroll: true, only: ['bot'] }}
                         >
                             {({ processing, errors }) => (

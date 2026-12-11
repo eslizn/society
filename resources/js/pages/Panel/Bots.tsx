@@ -46,7 +46,7 @@ export default function Bots({ panel, bots }: Props) {
                             title="Register a bot"
                             description="Paste the token from @BotFather. The bot is registered to your account only, and its webhook is configured automatically."
                         >
-                            <Form action={`${prefix}/bots`} method="post">
+                            <Form action={`${prefix}/bots`} method="post" resetOnSuccess>
                                 {({ processing, errors }) => (
                                     <div className="grid gap-3">
                                         <Field label="Bot token" required error={errors.token}>

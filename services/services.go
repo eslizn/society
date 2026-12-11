@@ -2,6 +2,7 @@ package services
 
 import (
 	"context"
+	"strings"
 
 	laravel "go.laravel.com"
 	"go.laravel.com/config"
@@ -14,7 +15,12 @@ type Services struct {
 }
 
 func New(env *config.Env, app *laravel.App) Services {
-	return Services{Telegram: telegram.New()}
+	client := telegram.New()
+	if base := strings.TrimSpace(env.String("TELEGRAM_API_BASE_URL", "")); base != "" {
+		client.BaseURL = base
+	}
+
+	return Services{Telegram: client}
 }
 
 func From(ctx context.Context) *Services {

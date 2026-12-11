@@ -1131,7 +1131,7 @@ export function Section({
 }) {
     return (
         <section className="fi-section">
-            {title || actions ? (
+            {title || description || actions ? (
                 <header className="fi-section-header">
                     <div className="fi-section-header-text-ctn">
                         {title ? <h3 className="fi-section-header-heading">{title}</h3> : null}

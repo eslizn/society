@@ -239,10 +239,14 @@ func botOverviewPage(p *panel.Panel, r *web.Request) *web.Response {
 	}
 
 	summaries := make([]moduleSummaryView, 0, len(modules.All()))
+	enabledModules := 0
 	for _, definition := range modules.All() {
 		row, _, err := moduleRow(r, bot.ID, definition.Key)
 		if err != nil {
 			return web.Fail(err)
+		}
+		if row.Enabled {
+			enabledModules++
 		}
 		summaries = append(summaries, moduleSummaryView{
 			Key:         definition.Key,
@@ -258,6 +262,7 @@ func botOverviewPage(p *panel.Panel, r *web.Request) *web.Response {
 		"stats": []panel.Stat{
 			{Label: "Authorized users", Value: strconv.Itoa(members), Hint: "Telegram users allowed to use this bot"},
 			{Label: "Pending deliveries", Value: strconv.Itoa(pending), Hint: "Waiting in the inbox"},
+			{Label: "Modules enabled", Value: strconv.Itoa(enabledModules), Hint: "Of " + strconv.Itoa(len(summaries)) + " registered modules"},
 		},
 		"modules": summaries,
 	})

@@ -15,6 +15,7 @@ dockerfile = 'Dockerfile'
 [env]
 APP_DEBUG = 'false'
 APP_ENV = 'production'
+APP_NAME = 'Telegram Bots'
 APP_URL = 'https://botgram.fly.dev'
 CACHE_STORE = 'memory'
 DATABASE_URL = 'sqlite:///data/database.sqlite'

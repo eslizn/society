@@ -69,6 +69,7 @@ export default function BotMembers({ panel, bot, members }: Props) {
                         <Form
                             action={`${prefix}/bots/${bot.id}/members`}
                             method="post"
+                            resetOnSuccess
                             options={{ preserveScroll: true, only: ['members', 'bot'] }}
                         >
                             {({ processing, errors }) => (

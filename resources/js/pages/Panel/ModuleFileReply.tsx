@@ -65,6 +65,8 @@ function ModuleForm({
                                 <label key={kind} className="flex items-center gap-1">
                                     <input
                                         type="checkbox"
+                                        name="kinds[]"
+                                        value={kind}
                                         checked={kinds.includes(kind)}
                                         onChange={(event) => toggleKind(kind, event.target.checked)}
                                     />
@@ -98,7 +100,7 @@ export default function ModuleFileReply({ panel, bot, module, media_kinds: media
     return (
         <Shell>
             <Page title={module.label}>
-                <Section title={module.label} description={module.description}>
+                <Section description={module.description}>
                     <ModuleForm
                         key={`${bot.id}-${module.key}-${module.updated_at}`}
                         bot={bot}
