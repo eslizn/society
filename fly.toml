@@ -1,49 +1,48 @@
-# Fly.io configuration. Change the app name and APP_URL to your own Fly app
-# before the first deploy; Fly app names are globally unique.
+# fly.toml app configuration file generated for botgram on 2026-12-11T07:00:59Z
 #
 # See https://docs.fly.io/reference/configuration for information about how to use this file.
 #
 
-app = 'telegram-bots'
+app = 'botgram'
 primary_region = 'sin'
 kill_signal = 'SIGTERM'
 kill_timeout = '30s'
 
 [build]
-dockerfile = 'Dockerfile'
+  dockerfile = 'Dockerfile'
 
 [env]
-APP_DEBUG = 'false'
-APP_ENV = 'production'
-APP_URL = 'https://telegram-bots.fly.dev'
-CACHE_STORE = 'memory'
-DATABASE_URL = 'sqlite:///data/database.sqlite'
-LOG_CHANNEL = 'stderr'
-LOG_LEVEL = 'info'
-QUEUE_CONNECTION = 'database'
-SERVER_HOST = '0.0.0.0'
-SERVER_PORT = '8080'
-SESSION_DRIVER = 'database'
-TZ = 'Asia/Shanghai'
+  APP_DEBUG = 'false'
+  APP_ENV = 'production'
+  APP_URL = 'https://telegram-bots.fly.dev'
+  CACHE_STORE = 'memory'
+  DATABASE_URL = 'sqlite:///data/database.sqlite'
+  LOG_CHANNEL = 'stderr'
+  LOG_LEVEL = 'info'
+  QUEUE_CONNECTION = 'database'
+  SERVER_HOST = '0.0.0.0'
+  SERVER_PORT = '8080'
+  SESSION_DRIVER = 'database'
+  TZ = 'Asia/Shanghai'
 
 [[mounts]]
-source = 'data'
-destination = '/data'
-initial_size = '1gb'
+  source = 'data'
+  destination = '/data'
+  initial_size = '1gb'
 
 [http_service]
-internal_port = 8080
-force_https = true
-auto_stop_machines = 'off'
-auto_start_machines = true
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = 'off'
+  auto_start_machines = true
 
-[[http_service.checks]]
-interval = '30s'
-timeout = '5s'
-grace_period = '15s'
-method = 'GET'
-path = '/up'
+  [[http_service.checks]]
+    interval = '30s'
+    timeout = '5s'
+    grace_period = '15s'
+    method = 'GET'
+    path = '/up'
 
 [[vm]]
-size = 'shared-cpu-1x'
-memory = '512mb'
+  size = 'shared-cpu-1x'
+  memory = '512mb'
