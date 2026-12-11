@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 
 	laravel "go.laravel.com"
@@ -69,13 +70,14 @@ type Panel struct {
 	// Brand is the name in the sidebar.
 	Brand string
 
-	resolve   func(context.Context) *Account
-	resources []Resource
-	pages     []page
-	stats     func(context.Context) ([]Stat, error)
-	search    func(context.Context, string) ([]SearchHit, error)
-	gets      []extraRoute
-	posts     []extraRoute
+	resolve     func(context.Context) *Account
+	resources   []Resource
+	pages       []page
+	stats       func(context.Context) ([]Stat, error)
+	search      func(context.Context, string) ([]SearchHit, error)
+	gets        []extraRoute
+	posts       []extraRoute
+	botSwitcher func(context.Context) *BotSwitcherData
 }
 
 type extraRoute struct {
@@ -90,14 +92,45 @@ type SearchHit struct {
 	Href   string `json:"href"`
 }
 
+// Notification is a Filament-style flash toast. Status is one of
+// "success", "danger", "warning" or "info".
+type Notification struct {
+	Status string `json:"status"`
+	Title  string `json:"title"`
+	Body   string `json:"body,omitempty"`
+}
+
+// FlashNotification queues a toast for the next page render.
+func FlashNotification(r *web.Request, notification Notification) {
+	inertia.Flash(r, "notification", notification)
+}
+
+// BotOption is one selectable bot shown in the sidebar switcher.
+type BotOption struct {
+	ID       int64  `json:"id"`
+	Username string `json:"username"`
+	Enabled  bool   `json:"enabled"`
+}
+
+// BotSwitcherData supplies the sidebar bot switcher. CurrentID is the
+// selected bot's internal ID (0 when none is selected), CurrentName its
+// username used as the navigation group label; it is not sent to the client.
+type BotSwitcherData struct {
+	Bots        []BotOption
+	CurrentID   int64
+	CurrentName string
+}
+
 // page is a dashboard reached from the sidebar, such as Shop or HR.
 type page struct {
-	key    string
-	label  string
-	icon   string
-	sort   int
-	stats  func(context.Context) ([]Stat, error)
-	render func(*web.Request) (string, inertia.Props, error)
+	key       string
+	label     string
+	icon      string
+	sort      int
+	botScoped bool
+	handle    func(*web.Request) *web.Response
+	stats     func(context.Context) ([]Stat, error)
+	render    func(*web.Request) (string, inertia.Props, error)
 }
 
 // Stat is one number on the dashboard.
@@ -118,6 +151,11 @@ func (p *Panel) Stats(load func(context.Context) ([]Stat, error)) {
 // ResolveUser supplies the account shown in the sidebar.
 func (p *Panel) ResolveUser(resolve func(context.Context) *Account) {
 	p.resolve = resolve
+}
+
+// BotSwitcher supplies the sidebar bot switcher choices and selection.
+func (p *Panel) BotSwitcher(load func(context.Context) *BotSwitcherData) {
+	p.botSwitcher = load
 }
 
 // Resource adds a model to the panel.
@@ -150,6 +188,13 @@ func (p *Panel) Post(path string, handle func(*web.Request) *web.Response) {
 // load returns the component name and props. The panel shell is added automatically.
 func (p *Panel) View(key, label, icon string, sort int, load func(*web.Request) (string, inertia.Props, error)) {
 	p.pages = append(p.pages, page{key: key, label: label, icon: icon, sort: sort, render: load})
+}
+
+// ViewPage adds a dashboard handled directly by handle, which renders with
+// Render and may redirect or abort. A bot-scoped page only appears in the
+// navigation while a bot is selected in the switcher, under the bot's name.
+func (p *Panel) ViewPage(key, label, icon string, sort int, botScoped bool, handle func(*web.Request) *web.Response) {
+	p.pages = append(p.pages, page{key: key, label: label, icon: icon, sort: sort, botScoped: botScoped, handle: handle})
 }
 
 func (p *Panel) normalize() {
@@ -233,11 +278,13 @@ func (p *Panel) routes(route *routing.Router, _ *config.Config) {
 }
 
 type shell struct {
-	Brand      string     `json:"brand"`
-	Path       string     `json:"path"`
-	User       *Account   `json:"user"`
-	Navigation []navGroup `json:"navigation"`
-	Logout     string     `json:"logout"`
+	Brand        string      `json:"brand"`
+	Path         string      `json:"path"`
+	User         *Account    `json:"user"`
+	Navigation   []navGroup  `json:"navigation"`
+	Logout       string      `json:"logout"`
+	Bots         []BotOption `json:"bots"`
+	CurrentBotID int64       `json:"current_bot_id"`
 }
 
 type navGroup struct {
@@ -262,6 +309,17 @@ func (p *Panel) shell(r *web.Request) (shell, error) {
 		user = p.resolve(r)
 	}
 
+	var botOptions []BotOption
+	var currentBotID int64
+	var currentBotName string
+	if p.botSwitcher != nil {
+		if data := p.botSwitcher(r); data != nil {
+			botOptions = data.Bots
+			currentBotID = data.CurrentID
+			currentBotName = data.CurrentName
+		}
+	}
+
 	items := []navItem{{
 		Key:   "welcome",
 		Label: "Welcome",
@@ -272,12 +330,21 @@ func (p *Panel) shell(r *web.Request) (shell, error) {
 		sort:  -2,
 	}}
 	for _, page := range p.pages {
+		group := ""
+		href := p.URL(page.key)
+		if page.botScoped {
+			if currentBotID == 0 {
+				continue
+			}
+			group = currentBotName
+			href += "?bot=" + strconv.FormatInt(currentBotID, 10)
+		}
 		items = append(items, navItem{
 			Key:   page.key,
 			Label: page.label,
-			Href:  p.URL(page.key),
+			Href:  href,
 			Icon:  page.icon,
-			group: "",
+			group: group,
 			sort:  page.sort,
 		})
 	}
@@ -327,12 +394,20 @@ func (p *Panel) shell(r *web.Request) (shell, error) {
 	}
 
 	return shell{
-		Brand:      p.Brand,
-		Path:       p.Path,
-		User:       user,
-		Navigation: navigation,
-		Logout:     p.URL("logout"),
+		Brand:        p.Brand,
+		Path:         p.Path,
+		User:         user,
+		Navigation:   navigation,
+		Logout:       p.URL("logout"),
+		Bots:         botOptions,
+		CurrentBotID: currentBotID,
 	}, nil
+}
+
+// Render renders a page component with the panel shell, for handlers
+// registered with ViewPage.
+func (p *Panel) Render(r *web.Request, component, title string, props inertia.Props) *web.Response {
+	return p.render(r, component, title, props)
 }
 
 func (p *Panel) render(r *web.Request, component, title string, props inertia.Props) *web.Response {
@@ -413,7 +488,7 @@ func (p *Panel) login(r *web.Request) *web.Response {
 		return web.Fail(err)
 	}
 
-	inertia.Flash(r, "toast", "Signed in.")
+	FlashNotification(r, Notification{Status: "success", Title: "Signed in."})
 
 	return auth.RedirectIntendedRoute("dashboard")
 }
@@ -459,6 +534,9 @@ func (p *Panel) dashboard(r *web.Request) *web.Response {
 
 func (p *Panel) overview(page page) func(*web.Request) *web.Response {
 	return func(r *web.Request) *web.Response {
+		if page.handle != nil {
+			return page.handle(r)
+		}
 		if page.render != nil {
 			component, props, err := page.render(r)
 			if err != nil {

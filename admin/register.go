@@ -4,15 +4,33 @@ import (
 	"context"
 
 	"github.com/eslizn/telegram/panel"
+	"go.laravel.com/web"
 
 	"app/models"
+	"app/modules"
 )
 
 func Register(p *panel.Panel) {
 	p.ResolveUser(account)
 	p.Stats(overview)
 	p.Search(searchBots)
+	p.BotSwitcher(botSwitcherData)
 	p.View("bots", "Bots", "bell", 0, botsProps)
+	p.ViewPage("bot_overview", "Overview", "home", 0, true, func(r *web.Request) *web.Response {
+		return botOverviewPage(p, r)
+	})
+	p.ViewPage("bot_members", "Members", "users", 1, true, func(r *web.Request) *web.Response {
+		return botMembersPage(p, r)
+	})
+	for i, definition := range modules.All() {
+		definition := definition
+		p.ViewPage(modulePageKey(definition.Key), definition.Label, "document", 10+i, true, func(r *web.Request) *web.Response {
+			return botModulePage(p, r, definition.Key)
+		})
+	}
+	p.ViewPage("bot_settings", "Settings", "computer", 90, true, func(r *web.Request) *web.Response {
+		return botSettingsPage(p, r)
+	})
 	p.Post("/bots", createBot)
 	p.Post("/bots/{bot}/token", updateBotToken)
 	p.Post("/bots/{bot}/enabled", setBotEnabled)

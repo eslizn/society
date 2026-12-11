@@ -245,7 +245,7 @@ func TestWorkerSkipsSendAfterMemberRevoked(t *testing.T) {
 	botID := strconv.FormatInt(bot.ID, 10)
 	client.ActingAs(&owner).Post("/bots/"+botID+"/members/remove", url.Values{
 		"telegram_user_id": {"4242"},
-	}).AssertRedirect("/bots")
+	}).AssertRedirect("/bot_members?bot=" + botID)
 
 	if _, err := actions.ProcessNext(client.Context()); err != nil {
 		t.Fatal(err)

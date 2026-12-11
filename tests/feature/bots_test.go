@@ -20,9 +20,9 @@ func TestUserRegistersBotWithEncryptedToken(t *testing.T) {
 	fake.install(client)
 
 	user := client.Create(factories.User)
-	client.ActingAs(&user).Post("/bots", url.Values{
+	response := client.ActingAs(&user).Post("/bots", url.Values{
 		"token": {"123456:secret-token"},
-	}).AssertRedirect("/bots")
+	})
 
 	if got := len(fake.callsFor("getMe")); got != 1 {
 		t.Fatalf("getMe calls = %d, want 1", got)
@@ -46,6 +46,8 @@ func TestUserRegistersBotWithEncryptedToken(t *testing.T) {
 		t.Fatalf("bots = %d, want 1", len(bots))
 	}
 	bot := bots[0]
+	response.AssertRedirect("/bot_overview?bot=" + strconv.FormatInt(bot.ID, 10))
+
 	if bot.OwnerUserID != user.ID {
 		t.Fatalf("owner = %d, want %d", bot.OwnerUserID, user.ID)
 	}
@@ -75,7 +77,7 @@ func TestBotsAreIsolatedBetweenUsers(t *testing.T) {
 	owner := client.Create(factories.User)
 	client.ActingAs(&owner).Post("/bots", url.Values{
 		"token": {"123456:secret-token"},
-	}).AssertRedirect("/bots")
+	})
 
 	bots, err := model.Query[models.Bot]().Get(client.Context())
 	if err != nil {
@@ -96,6 +98,7 @@ func TestBotsAreIsolatedBetweenUsers(t *testing.T) {
 	client.ActingAs(&stranger).Get("/bots").AssertOK().
 		AssertInertia("Panel/Bots").
 		AssertPropMissing("bots.0.username")
+	client.ActingAs(&stranger).Get("/bot_overview?bot=" + botID).AssertNotFound()
 
 	client.AssertDatabaseMissing("bot_members", db.Values{"bot_id": bots[0].ID})
 }
@@ -108,7 +111,7 @@ func TestOwnerConfiguresMembersAndModules(t *testing.T) {
 	owner := client.Create(factories.User)
 	client.ActingAs(&owner).Post("/bots", url.Values{
 		"token": {"123456:secret-token"},
-	}).AssertRedirect("/bots")
+	})
 
 	bots, err := model.Query[models.Bot]().Get(client.Context())
 	if err != nil {
@@ -119,17 +122,20 @@ func TestOwnerConfiguresMembersAndModules(t *testing.T) {
 	}
 	bot := bots[0]
 	botID := strconv.FormatInt(bot.ID, 10)
+	overviewURL := "/bot_overview?bot=" + botID
+	membersURL := "/bot_members?bot=" + botID
+	moduleURL := "/module_file_reply?bot=" + botID
 
-	client.ActingAs(&owner).Post("/bots/"+botID+"/enabled", url.Values{
+	client.ActingAs(&owner).From(overviewURL).Post("/bots/"+botID+"/enabled", url.Values{
 		"enabled": {"true"},
-	}).AssertRedirect("/bots")
+	}).AssertRedirect(overviewURL)
 
-	client.ActingAs(&owner).Post("/bots/"+botID+"/members", url.Values{
+	client.ActingAs(&owner).From(membersURL).Post("/bots/"+botID+"/members", url.Values{
 		"telegram_user_id": {"4242"},
-	}).AssertRedirect("/bots")
-	client.ActingAs(&owner).Post("/bots/"+botID+"/members", url.Values{
+	}).AssertRedirect(membersURL)
+	client.ActingAs(&owner).From(membersURL).Post("/bots/"+botID+"/members", url.Values{
 		"telegram_user_id": {"4242"},
-	}).AssertRedirect("/bots")
+	}).AssertRedirect(membersURL)
 
 	members, err := model.Query[models.BotMember]().WhereEq("bot_id", bot.ID).Get(client.Context())
 	if err != nil {
@@ -139,12 +145,15 @@ func TestOwnerConfiguresMembersAndModules(t *testing.T) {
 		t.Fatalf("members = %+v, want exactly telegram user 4242", members)
 	}
 
-	client.ActingAs(&owner).Post("/bots/"+botID+"/modules", url.Values{
+	client.ActingAs(&owner).From(moduleURL).Post("/bots/"+botID+"/modules", url.Values{
 		"module_key": {"file_reply"},
 		"enabled":    {"true"},
 		"kinds[]":    {"document", "photo"},
 		"silent":     {"false"},
-	}).AssertRedirect("/bots")
+	}).AssertRedirect(moduleURL).
+		AssertFlash("notification.status", "success").
+		AssertFlash("notification.title", "Module settings saved").
+		AssertProp("module.enabled", true)
 
 	modules, err := model.Query[models.BotModule]().WhereEq("bot_id", bot.ID).Get(client.Context())
 	if err != nil {
@@ -157,12 +166,14 @@ func TestOwnerConfiguresMembersAndModules(t *testing.T) {
 		t.Fatalf("config = %s, want document kind only from the submitted set", modules[0].ConfigJSON)
 	}
 
-	client.ActingAs(&owner).Post("/bots/"+botID+"/modules", url.Values{
+	client.ActingAs(&owner).From(moduleURL).Post("/bots/"+botID+"/modules", url.Values{
 		"module_key": {"file_reply"},
 		"enabled":    {"true"},
 		"kinds[]":    {"exe"},
 		"silent":     {"false"},
-	}).AssertRedirect("/bots")
+	}).AssertRedirect(moduleURL).
+		AssertFlash("notification.status", "danger").
+		AssertProp("module.enabled", true)
 
 	modules, err = model.Query[models.BotModule]().WhereEq("bot_id", bot.ID).Get(client.Context())
 	if err != nil {

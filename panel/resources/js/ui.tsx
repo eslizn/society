@@ -6,7 +6,7 @@ import type { ButtonHTMLAttributes, InputHTMLAttributes, ReactNode, TextareaHTML
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 
 import { Icon, icons } from './icons';
-import type { PanelShell, Stat } from './types';
+import type { Notification, PanelShell, Stat } from './types';
 
 export function panelURL(base: string, suffix = '') {
     const root = base === '/' ? '' : base.replace(/\/$/, '');
@@ -468,10 +468,183 @@ export function LoginCard({ panel }: { panel: PanelShell }) {
     );
 }
 
+const notificationMeta: Record<string, { icon: string; color: string }> = {
+    success: { icon: icons.checkCircle, color: '#16a34a' },
+    danger: { icon: icons.xCircle, color: '#dc2626' },
+    warning: { icon: icons.exclamationTriangle, color: '#d97706' },
+    info: { icon: icons.informationCircle, color: '#2563eb' },
+};
+
+function NotificationCard({ notification }: { notification: Notification }) {
+    const [visible, setVisible] = useState(true);
+
+    useEffect(() => {
+        if (notification.status === 'danger') {
+            return;
+        }
+        const timer = setTimeout(() => setVisible(false), 6000);
+
+        return () => clearTimeout(timer);
+    }, [notification]);
+
+    if (!visible) {
+        return null;
+    }
+
+    const meta = notificationMeta[notification.status] ?? notificationMeta.info;
+
+    return (
+        <div className="fi-no-notification" style={{ visibility: 'visible' }}>
+            <div className="fi-section" style={{ width: '20rem' }}>
+                <div className="fi-section-content-ctn">
+                    <div className="fi-section-content">
+                        <div style={{ display: 'flex', gap: '0.75rem', alignItems: 'flex-start' }}>
+                            <span style={{ color: meta.color, flexShrink: 0, marginTop: '0.125rem' }}>
+                                <Icon d={meta.icon} />
+                            </span>
+                            <div style={{ flex: 1, minWidth: 0 }}>
+                                <p style={{ fontWeight: 600 }}>{notification.title}</p>
+                                {notification.body ? (
+                                    <p style={{ fontSize: '0.875rem', opacity: 0.75 }}>{notification.body}</p>
+                                ) : null}
+                            </div>
+                            <button
+                                type="button"
+                                className="fi-icon-btn"
+                                aria-label="Dismiss notification"
+                                onClick={() => setVisible(false)}
+                            >
+                                <Icon d={icons.x} />
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    );
+}
+
+function BotSwitcher({ panel, url }: { panel: PanelShell; url: string }) {
+    const [open, setOpen] = useState(false);
+    const bots = panel.bots ?? [];
+    const current = bots.find((bot) => bot.id === panel.current_bot_id) ?? bots[0];
+
+    if (!current) {
+        return null;
+    }
+
+    const base = panel.path === '/' ? '' : panel.path;
+    const segment = base && url.startsWith(base + '/') ? url.slice(base.length + 1) : url.replace(/^\//, '');
+    const scopedPages = ['bot_overview', 'bot_members', 'bot_settings'];
+    const target = scopedPages.includes(segment) || segment.startsWith('module_') ? segment : 'bot_overview';
+    const botURL = (id: number) => `${base}/${target}?bot=${id}`;
+    const dot = (enabled: boolean) => (
+        <span
+            style={{
+                width: '0.5rem',
+                height: '0.5rem',
+                borderRadius: '9999px',
+                backgroundColor: enabled ? '#16a34a' : '#9ca3af',
+                flexShrink: 0,
+                display: 'inline-block',
+            }}
+        />
+    );
+
+    return (
+        <div style={{ position: 'relative', padding: '0 1rem 0.5rem' }}>
+            <button
+                type="button"
+                className="fi-btn fi-size-md"
+                style={{ width: '100%', justifyContent: 'space-between' }}
+                aria-haspopup="listbox"
+                aria-expanded={open}
+                onClick={() => setOpen((value) => !value)}
+            >
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', overflow: 'hidden' }}>
+                    {dot(current.enabled)}
+                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        @{current.username}
+                    </span>
+                </span>
+                <Icon d={icons.chevronDown} />
+            </button>
+            {open ? (
+                <>
+                    <button
+                        type="button"
+                        aria-label="Close bot switcher"
+                        style={{ position: 'fixed', inset: 0, zIndex: 40, cursor: 'default' }}
+                        onClick={() => setOpen(false)}
+                    />
+                    <div
+                        className="fi-dropdown-panel"
+                        role="listbox"
+                        style={{
+                            position: 'absolute',
+                            zIndex: 50,
+                            insetInlineStart: '1rem',
+                            insetInlineEnd: '1rem',
+                            top: 'calc(100% + 0.25rem)',
+                        }}
+                    >
+                        <ul className="fi-dropdown-list">
+                            {bots.map((bot) => (
+                                <li key={bot.id}>
+                                    <Link
+                                        href={botURL(bot.id)}
+                                        className="fi-dropdown-list-item"
+                                        onClick={() => setOpen(false)}
+                                    >
+                                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
+                                            {dot(bot.enabled)}@{bot.username}
+                                            {bot.id === current.id ? <Icon d={icons.check} /> : null}
+                                        </span>
+                                    </Link>
+                                </li>
+                            ))}
+                            <li>
+                                <Link
+                                    href={panelURL(panel.path, 'bots')}
+                                    className="fi-dropdown-list-item"
+                                    onClick={() => setOpen(false)}
+                                >
+                                    All bots
+                                </Link>
+                            </li>
+                            <li>
+                                <Link
+                                    href={`${panelURL(panel.path, 'bots')}#register`}
+                                    className="fi-dropdown-list-item"
+                                    onClick={() => setOpen(false)}
+                                >
+                                    Register a bot
+                                </Link>
+                            </li>
+                        </ul>
+                    </div>
+                </>
+            ) : null}
+        </div>
+    );
+}
+
 export function Shell({ children }: { children: ReactNode }) {
     const page = usePage<{ panel: PanelShell }>();
     const panel = page.props.panel;
-    const toast = typeof page.flash.toast === 'string' ? page.flash.toast : '';
+    const flashNotification: Notification | null = (() => {
+        const raw = page.flash.notification as Partial<Notification> | undefined;
+        if (raw && typeof raw.title === 'string') {
+            return {
+                status: typeof raw.status === 'string' ? raw.status : 'info',
+                title: raw.title,
+                body: typeof raw.body === 'string' ? raw.body : undefined,
+            };
+        }
+        const toast = page.flash.toast;
+
+        return typeof toast === 'string' && toast !== '' ? { status: 'success', title: toast } : null;
+    })();
     const [open, setOpen] = useState(true);
     const [collapsed, setCollapsed] = useState<string[]>([]);
     const { mode, setMode } = useTheme();
@@ -535,6 +708,7 @@ export function Shell({ children }: { children: ReactNode }) {
                             <div className="fi-global-search-ctn">
                                 <GlobalSearch path={panel.path} />
                             </div>
+                            {panel.bots && panel.bots.length > 0 ? <BotSwitcher panel={panel} url={url} /> : null}
                         </div>
                     </div>
                     <nav className="fi-sidebar-nav" aria-label="Navigation">
@@ -606,15 +780,12 @@ export function Shell({ children }: { children: ReactNode }) {
                     </main>
                 </div>
             </div>
-            {toast ? (
+            {flashNotification ? (
                 <div className="fi-no fi-align-end fi-vertical-align-start">
-                    <div className="fi-no-notification" style={{ visibility: 'visible' }}>
-                        <div className="fi-section" style={{ width: '20rem' }}>
-                            <div className="fi-section-content-ctn">
-                                <div className="fi-section-content">{toast}</div>
-                            </div>
-                        </div>
-                    </div>
+                    <NotificationCard
+                        key={`${flashNotification.status}:${flashNotification.title}:${flashNotification.body ?? ''}`}
+                        notification={flashNotification}
+                    />
                 </div>
             ) : null}
         </div>
@@ -945,6 +1116,35 @@ function useTheme() {
     }
 
     return { mode, setMode };
+}
+
+export function Section({
+    title,
+    description,
+    actions,
+    children,
+}: {
+    title?: string;
+    description?: string;
+    actions?: ReactNode;
+    children: ReactNode;
+}) {
+    return (
+        <section className="fi-section">
+            {title || actions ? (
+                <header className="fi-section-header">
+                    <div className="fi-section-header-text-ctn">
+                        {title ? <h3 className="fi-section-header-heading">{title}</h3> : null}
+                        {description ? <p className="fi-section-header-description">{description}</p> : null}
+                    </div>
+                    {actions}
+                </header>
+            ) : null}
+            <div className="fi-section-content-ctn">
+                <div className="fi-section-content">{children}</div>
+            </div>
+        </section>
+    );
 }
 
 export function Page({

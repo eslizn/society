@@ -26,12 +26,26 @@ export interface NavGroup {
     items: NavItem[];
 }
 
+export interface BotOption {
+    id: number;
+    username: string;
+    enabled: boolean;
+}
+
+export interface Notification {
+    status: string;
+    title: string;
+    body?: string;
+}
+
 export interface PanelShell {
     brand: string;
     path: string;
     user: Account | null;
     navigation: NavGroup[];
     logout: string;
+    bots?: BotOption[];
+    current_bot_id?: number;
 }
 
 export interface Option {
