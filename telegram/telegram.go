@@ -15,7 +15,10 @@ import (
 	"time"
 )
 
-const DefaultBaseURL = "https://api.telegram.org"
+const (
+	DefaultBaseURL               = "https://api.telegram.org"
+	CurrentWebhookUpdatesVersion = 2
+)
 
 // Client calls the Bot API. The zero value is usable via New.
 type Client struct {
@@ -73,9 +76,11 @@ func RetryAfter(err error) time.Duration {
 }
 
 type BotInfo struct {
-	ID        int64  `json:"id"`
-	Username  string `json:"username"`
-	FirstName string `json:"first_name"`
+	ID                      int64  `json:"id"`
+	Username                string `json:"username"`
+	FirstName               string `json:"first_name"`
+	CanJoinGroups           bool   `json:"can_join_groups"`
+	CanReadAllGroupMessages bool   `json:"can_read_all_group_messages"`
 }
 
 type Chat struct {
@@ -92,7 +97,44 @@ type File struct {
 }
 
 type User struct {
-	ID int64 `json:"id"`
+	ID        int64  `json:"id"`
+	IsBot     bool   `json:"is_bot"`
+	FirstName string `json:"first_name"`
+	LastName  string `json:"last_name"`
+	Username  string `json:"username"`
+}
+
+func (u User) DisplayName() string {
+	full := strings.TrimSpace(u.FirstName + " " + u.LastName)
+	if full != "" {
+		return full
+	}
+	if u.Username != "" {
+		return "@" + u.Username
+	}
+
+	return fmt.Sprintf("User %d", u.ID)
+}
+
+type ChatMember struct {
+	Status             string `json:"status"`
+	User               User   `json:"user"`
+	CanPostMessages    bool   `json:"can_post_messages"`
+	CanDeleteMessages  bool   `json:"can_delete_messages"`
+	CanRestrictMembers bool   `json:"can_restrict_members"`
+	CanPinMessages     bool   `json:"can_pin_messages"`
+	CanSendMessages    *bool  `json:"can_send_messages"`
+	CanSendDocuments   *bool  `json:"can_send_documents"`
+	CanSendPhotos      *bool  `json:"can_send_photos"`
+	CanSendVideos      *bool  `json:"can_send_videos"`
+	CanSendAudios      *bool  `json:"can_send_audios"`
+}
+
+type ChatMemberUpdated struct {
+	Chat          Chat       `json:"chat"`
+	From          User       `json:"from"`
+	OldChatMember ChatMember `json:"old_chat_member"`
+	NewChatMember ChatMember `json:"new_chat_member"`
 }
 
 // MessageOrigin is the subset of Telegram's MessageOriginChannel we use to
@@ -107,6 +149,8 @@ type Message struct {
 	MessageID           int64          `json:"message_id"`
 	From                *User          `json:"from"`
 	Chat                Chat           `json:"chat"`
+	Text                string         `json:"text"`
+	Caption             string         `json:"caption"`
 	Document            *File          `json:"document"`
 	Photo               []File         `json:"photo"`
 	Video               *File          `json:"video"`
@@ -114,11 +158,16 @@ type Message struct {
 	MediaGroupID        string         `json:"media_group_id"`
 	HasProtectedContent bool           `json:"has_protected_content"`
 	ForwardOrigin       *MessageOrigin `json:"forward_origin"`
+	NewChatMembers      []User         `json:"new_chat_members"`
+	ReplyToMessage      *Message       `json:"reply_to_message"`
 }
 
 type Update struct {
-	UpdateID int64    `json:"update_id"`
-	Message  *Message `json:"message"`
+	UpdateID     int64              `json:"update_id"`
+	Message      *Message           `json:"message"`
+	ChannelPost  *Message           `json:"channel_post"`
+	MyChatMember *ChatMemberUpdated `json:"my_chat_member"`
+	ChatMember   *ChatMemberUpdated `json:"chat_member"`
 }
 
 type envelope struct {
@@ -129,6 +178,10 @@ type envelope struct {
 	Parameters  *struct {
 		RetryAfter int `json:"retry_after"`
 	} `json:"parameters"`
+}
+
+type messageIDResult struct {
+	MessageID int64 `json:"message_id"`
 }
 
 func (c *Client) baseURL() string {
@@ -220,7 +273,7 @@ func (c *Client) SetWebhook(ctx context.Context, token, url, secretToken string)
 	return c.call(ctx, token, "setWebhook", map[string]any{
 		"url":             url,
 		"secret_token":    secretToken,
-		"allowed_updates": []string{"message"},
+		"allowed_updates": []string{"message", "channel_post", "my_chat_member", "chat_member"},
 	}, nil)
 }
 
@@ -231,10 +284,24 @@ func (c *Client) DeleteWebhook(ctx context.Context, token string) error {
 }
 
 func (c *Client) GetChat(ctx context.Context, token string, chatID int64) (Chat, error) {
+	return c.GetChatByRef(ctx, token, chatID)
+}
+
+func (c *Client) GetChatByRef(ctx context.Context, token string, chatRef any) (Chat, error) {
 	var chat Chat
-	err := c.call(ctx, token, "getChat", map[string]any{"chat_id": chatID}, &chat)
+	err := c.call(ctx, token, "getChat", map[string]any{"chat_id": chatRef}, &chat)
 
 	return chat, err
+}
+
+func (c *Client) GetChatMember(ctx context.Context, token string, chatID, userID int64) (ChatMember, error) {
+	var member ChatMember
+	err := c.call(ctx, token, "getChatMember", map[string]any{
+		"chat_id": chatID,
+		"user_id": userID,
+	}, &member)
+
+	return member, err
 }
 
 var sendMethods = map[string][2]string{
@@ -272,10 +339,64 @@ func (c *Client) SendByFileID(ctx context.Context, token, kind string, chatID in
 }
 
 func (c *Client) SendMessage(ctx context.Context, token string, chatID int64, text string, replyTo int64, silent bool) error {
+	_, err := c.SendMessageWithID(ctx, token, chatID, text, replyTo, silent)
+
+	return err
+}
+
+func (c *Client) SendMessageWithID(ctx context.Context, token string, chatID int64, text string, replyTo int64, silent bool) (int64, error) {
 	payload := replyPayload(map[string]any{
 		"chat_id": chatID,
 		"text":    text,
 	}, replyTo, silent)
 
-	return c.call(ctx, token, "sendMessage", payload, nil)
+	var res messageIDResult
+	if err := c.call(ctx, token, "sendMessage", payload, &res); err != nil {
+		return 0, err
+	}
+
+	return res.MessageID, nil
+}
+
+func (c *Client) CopyMessage(ctx context.Context, token string, destChatID, fromChatID, messageID int64, silent bool) (int64, error) {
+	payload := map[string]any{
+		"chat_id":      destChatID,
+		"from_chat_id": fromChatID,
+		"message_id":   messageID,
+	}
+	if silent {
+		payload["disable_notification"] = true
+	}
+
+	var res messageIDResult
+	if err := c.call(ctx, token, "copyMessage", payload, &res); err != nil {
+		return 0, err
+	}
+
+	return res.MessageID, nil
+}
+
+func (c *Client) ForwardMessage(ctx context.Context, token string, destChatID, fromChatID, messageID int64, silent bool) (int64, error) {
+	payload := map[string]any{
+		"chat_id":      destChatID,
+		"from_chat_id": fromChatID,
+		"message_id":   messageID,
+	}
+	if silent {
+		payload["disable_notification"] = true
+	}
+
+	var res messageIDResult
+	if err := c.call(ctx, token, "forwardMessage", payload, &res); err != nil {
+		return 0, err
+	}
+
+	return res.MessageID, nil
+}
+
+func (c *Client) DeleteMessage(ctx context.Context, token string, chatID, messageID int64) error {
+	return c.call(ctx, token, "deleteMessage", map[string]any{
+		"chat_id":    chatID,
+		"message_id": messageID,
+	}, nil)
 }

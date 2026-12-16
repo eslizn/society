@@ -1,0 +1,938 @@
+package admin
+
+import (
+	"context"
+	"errors"
+	"net/url"
+	"strconv"
+	"strings"
+
+	"github.com/eslizn/telegram/panel"
+	"go.laravel.com/config"
+	"go.laravel.com/db"
+	"go.laravel.com/inertia"
+	"go.laravel.com/model"
+	"go.laravel.com/validation"
+	"go.laravel.com/validation/rule"
+	"go.laravel.com/web"
+
+	"app/actions"
+	"app/capabilities"
+	"app/models"
+	"app/plugins"
+	"app/telegram"
+)
+
+type memberView struct {
+	TelegramUserID string `json:"telegram_user_id"`
+	JoinedAt       string `json:"joined_at"`
+}
+
+type pluginSummaryView struct {
+	Key         string                `json:"key"`
+	Label       string                `json:"label"`
+	Description string                `json:"description"`
+	Icon        string                `json:"icon"`
+	Scopes      []plugins.Scope       `json:"scopes"`
+	Enabled     bool                  `json:"enabled"`
+	ActiveCount int                   `json:"active_count"`
+	Support     plugins.SupportReport `json:"support"`
+	PageKey     string                `json:"page_key"`
+}
+
+type accountSummaryView struct {
+	ID           int64   `json:"id"`
+	Kind         string  `json:"kind"`
+	Username     string  `json:"username"`
+	DisplayName  string  `json:"display_name"`
+	TelegramID   string  `json:"telegram_id"`
+	Enabled      bool    `json:"enabled"`
+	WriteEnabled bool    `json:"write_enabled"`
+	Status       string  `json:"status"`
+	StatusError  *string `json:"status_error"`
+	MemberCount  int     `json:"member_count"`
+	TargetCount  int     `json:"target_count"`
+	ManagedCount int     `json:"managed_count"`
+}
+
+type accountContextView struct {
+	ID                      int64                      `json:"id"`
+	Kind                    string                     `json:"kind"`
+	Username                string                     `json:"username"`
+	DisplayName             string                     `json:"display_name"`
+	Label                   string                     `json:"label"`
+	TelegramID              string                     `json:"telegram_id"`
+	Enabled                 bool                       `json:"enabled"`
+	WriteEnabled            bool                       `json:"write_enabled"`
+	Status                  string                     `json:"status"`
+	StatusError             *string                    `json:"status_error"`
+	WebhookURL              string                     `json:"webhook_url,omitempty"`
+	WebhookOutdated         bool                       `json:"webhook_outdated"`
+	CanReadAllGroupMessages bool                       `json:"can_read_all_group_messages"`
+	Capabilities            []capabilities.SummaryChip `json:"capabilities"`
+}
+
+func webhookBaseOf(r *web.Request) string {
+	return strings.TrimRight(config.From(r).App.URL, "/")
+}
+
+func accountPageURL(key string, accountID int64) string {
+	return "/" + key + "?account=" + strconv.FormatInt(accountID, 10)
+}
+
+func pluginPageKey(pluginKey string) string {
+	return "plugin_" + pluginKey
+}
+
+func requestedAccountID(r *web.Request) (int64, bool) {
+	raw := strings.TrimSpace(r.URL.Query().Get("account"))
+	if raw == "" {
+		raw = strings.TrimSpace(r.URL.Query().Get("bot"))
+	}
+	if raw == "" {
+		return 0, false
+	}
+	id, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || id <= 0 {
+		return 0, false
+	}
+
+	return id, true
+}
+
+func lookupOwnedAccount(ctx context.Context, userID, accountID int64) (*models.Account, error) {
+	rows, err := model.Query[models.Account]().
+		WhereEq("id", accountID).
+		WhereEq("owner_user_id", userID).
+		Get(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return nil, nil
+	}
+
+	return &rows[0], nil
+}
+
+func accountSwitcherData(ctx context.Context) *panel.AccountSwitcherData {
+	user := models.CurrentUser(ctx)
+	if user == nil {
+		return nil
+	}
+
+	accounts, err := model.Query[models.Account]().
+		WhereEq("owner_user_id", user.ID).
+		OrderBy("id").
+		Get(ctx)
+	if err != nil {
+		return nil
+	}
+
+	data := &panel.AccountSwitcherData{}
+	for _, acc := range accounts {
+		data.Accounts = append(data.Accounts, panel.AccountOption{
+			ID:           acc.ID,
+			Kind:         acc.Kind,
+			Username:     acc.Username,
+			DisplayName:  acc.DisplayName,
+			Enabled:      acc.Enabled,
+			WriteEnabled: acc.WriteEnabled,
+			Status:       acc.Status,
+		})
+	}
+
+	if req, ok := ctx.(*web.Request); ok {
+		if id, ok := requestedAccountID(req); ok {
+			for _, acc := range accounts {
+				if acc.ID == id {
+					data.CurrentID = id
+					data.CurrentName = acc.Label()
+				}
+			}
+		}
+	}
+
+	return data
+}
+
+func isBotAccountRequest(r *web.Request) bool {
+	user := models.CurrentUser(r)
+	if user == nil {
+		return false
+	}
+	id, ok := requestedAccountID(r)
+	if !ok {
+		return false
+	}
+	acc, err := lookupOwnedAccount(r, user.ID, id)
+
+	return err == nil && acc != nil && acc.IsBot()
+}
+
+func settingsNavBadge(r *web.Request) string {
+	user := models.CurrentUser(r)
+	if user == nil {
+		return ""
+	}
+	id, ok := requestedAccountID(r)
+	if !ok {
+		return ""
+	}
+	acc, err := lookupOwnedAccount(r, user.ID, id)
+	if err != nil || acc == nil {
+		return ""
+	}
+	if acc.IsBot() && (acc.Status == models.AccountStatusFailed ||
+		(acc.Status == models.AccountStatusOK && acc.Meta().WebhookUpdatesVersion < telegram.CurrentWebhookUpdatesVersion)) {
+		return "!"
+	}
+
+	return ""
+}
+
+func currentAccount(r *web.Request) (*models.Account, *web.Response) {
+	user := models.CurrentUser(r)
+	if user == nil {
+		return nil, web.Abort(404)
+	}
+
+	raw := strings.TrimSpace(r.URL.Query().Get("account"))
+	if raw == "" {
+		raw = strings.TrimSpace(r.URL.Query().Get("bot"))
+	}
+	if raw == "" {
+		accounts, err := model.Query[models.Account]().
+			WhereEq("owner_user_id", user.ID).
+			OrderBy("id").
+			Limit(1).
+			Get(r)
+		if err != nil {
+			return nil, web.Fail(err)
+		}
+		if len(accounts) == 0 {
+			return nil, web.Redirect("/accounts")
+		}
+
+		return nil, web.Redirect(accountPageURL("account_overview", accounts[0].ID))
+	}
+
+	id, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || id <= 0 {
+		return nil, web.Abort(404)
+	}
+
+	acc, err := lookupOwnedAccount(r, user.ID, id)
+	if err != nil {
+		return nil, web.Fail(err)
+	}
+	if acc == nil {
+		return nil, web.Abort(404)
+	}
+
+	return acc, nil
+}
+
+func ownedAccount(r *web.Request) (*models.Account, *web.Response) {
+	user := models.CurrentUser(r)
+	if user == nil {
+		return nil, web.Abort(404)
+	}
+
+	id, err := strconv.ParseInt(r.PathValue("account"), 10, 64)
+	if err != nil || id <= 0 {
+		return nil, web.Abort(404)
+	}
+
+	acc, err := lookupOwnedAccount(r, user.ID, id)
+	if err != nil {
+		return nil, web.Fail(err)
+	}
+	if acc == nil {
+		return nil, web.Abort(404)
+	}
+
+	return acc, nil
+}
+
+func accountContextOf(acc models.Account, base string, capCtx capabilities.Context) accountContextView {
+	meta := acc.Meta()
+	view := accountContextView{
+		ID:                      acc.ID,
+		Kind:                    acc.Kind,
+		Username:                acc.Username,
+		DisplayName:             acc.DisplayName,
+		Label:                   acc.Label(),
+		TelegramID:              strconv.FormatInt(acc.TelegramID, 10),
+		Enabled:                 acc.Enabled,
+		WriteEnabled:            acc.WriteEnabled,
+		Status:                  acc.Status,
+		StatusError:             acc.StatusError,
+		CanReadAllGroupMessages: meta.CanReadAllGroupMessages,
+		Capabilities:            capCtx.Summary(),
+	}
+	if acc.IsBot() && acc.PublicIDValue() != "" {
+		view.WebhookURL = actions.WebhookURL(base, acc.PublicIDValue())
+		view.WebhookOutdated = acc.Status == models.AccountStatusOK &&
+			meta.WebhookUpdatesVersion < telegram.CurrentWebhookUpdatesVersion
+	}
+
+	return view
+}
+
+func accountsProps(r *web.Request) (string, inertia.Props, error) {
+	user := models.CurrentUser(r)
+	if user == nil {
+		return "", nil, errors.New("unauthenticated")
+	}
+
+	accounts, err := model.Query[models.Account]().
+		WhereEq("owner_user_id", user.ID).
+		OrderBy("id").
+		Get(r)
+	if err != nil {
+		return "", nil, err
+	}
+
+	memberCounts := map[int64]int{}
+	targetCounts := map[int64]int{}
+	managedCounts := map[int64]int{}
+
+	if len(accounts) > 0 {
+		ids := make([]int64, 0, len(accounts))
+		for _, acc := range accounts {
+			ids = append(ids, acc.ID)
+		}
+
+		type countRow struct {
+			AccountID int64
+			Total     int
+		}
+		mRows, err := db.Table("account_members").
+			Select("account_id").
+			SelectRaw("count(*) as total").
+			WhereIn("account_id", ids).
+			GroupBy("account_id").
+			Get[countRow](r)
+		if err != nil {
+			return "", nil, err
+		}
+		for _, row := range mRows {
+			memberCounts[row.AccountID] = row.Total
+		}
+
+		tRows, err := db.Table("account_targets").
+			Select("account_id").
+			SelectRaw("count(*) as total").
+			WhereIn("account_id", ids).
+			GroupBy("account_id").
+			Get[countRow](r)
+		if err != nil {
+			return "", nil, err
+		}
+		for _, row := range tRows {
+			targetCounts[row.AccountID] = row.Total
+		}
+
+		mgRows, err := db.Table("account_targets").
+			Select("account_id").
+			SelectRaw("count(*) as total").
+			WhereIn("account_id", ids).
+			WhereEq("managed", true).
+			GroupBy("account_id").
+			Get[countRow](r)
+		if err != nil {
+			return "", nil, err
+		}
+		for _, row := range mgRows {
+			managedCounts[row.AccountID] = row.Total
+		}
+	}
+
+	views := make([]accountSummaryView, 0, len(accounts))
+	for _, acc := range accounts {
+		views = append(views, accountSummaryView{
+			ID:           acc.ID,
+			Kind:         acc.Kind,
+			Username:     acc.Username,
+			DisplayName:  acc.DisplayName,
+			TelegramID:   strconv.FormatInt(acc.TelegramID, 10),
+			Enabled:      acc.Enabled,
+			WriteEnabled: acc.WriteEnabled,
+			Status:       acc.Status,
+			StatusError:  acc.StatusError,
+			MemberCount:  memberCounts[acc.ID],
+			TargetCount:  targetCounts[acc.ID],
+			ManagedCount: managedCounts[acc.ID],
+		})
+	}
+
+	return "Panel/Accounts", inertia.Props{"accounts": views}, nil
+}
+
+func accountOverviewPage(p *panel.Panel, r *web.Request) *web.Response {
+	acc, denied := currentAccount(r)
+	if denied != nil {
+		return denied
+	}
+
+	capCtx, err := capabilities.LoadContext(r, *acc, nil)
+	if err != nil {
+		return web.Fail(err)
+	}
+
+	members, err := model.Query[models.AccountMember]().WhereEq("account_id", acc.ID).Count(r)
+	if err != nil {
+		return web.Fail(err)
+	}
+	managedTargets, err := model.Query[models.AccountTarget]().
+		WhereEq("account_id", acc.ID).
+		WhereEq("managed", true).
+		Count(r)
+	if err != nil {
+		return web.Fail(err)
+	}
+	totalTargets, err := model.Query[models.AccountTarget]().
+		WhereEq("account_id", acc.ID).
+		Count(r)
+	if err != nil {
+		return web.Fail(err)
+	}
+	pending, err := model.Query[models.DeliveryTask]().
+		WhereEq("account_id", acc.ID).
+		WhereEq("status", models.TaskPending).
+		Count(r)
+	if err != nil {
+		return web.Fail(err)
+	}
+
+	bindings, err := model.Query[models.PluginBinding]().
+		WhereEq("account_id", acc.ID).
+		Get(r)
+	if err != nil {
+		return web.Fail(err)
+	}
+
+	accountBindings := map[string]models.PluginBinding{}
+	activeTargetCounts := map[string]int{}
+	for _, b := range bindings {
+		if b.TargetKey == 0 {
+			accountBindings[b.PluginKey] = b
+		} else if b.Enabled && b.Mode == models.BindingModeOverride {
+			activeTargetCounts[b.PluginKey]++
+		}
+	}
+
+	summaries := make([]pluginSummaryView, 0, len(plugins.All()))
+	activePlugins := 0
+	for _, plugin := range plugins.All() {
+		accRow := accountBindings[plugin.Key()]
+		targetActive := activeTargetCounts[plugin.Key()]
+		enabled := accRow.Enabled || targetActive > 0
+		if enabled {
+			activePlugins++
+		}
+		summaries = append(summaries, pluginSummaryView{
+			Key:         plugin.Key(),
+			Label:       plugin.Label(),
+			Description: plugin.Description(),
+			Icon:        plugin.Icon(),
+			Scopes:      plugin.SupportedScopes(),
+			Enabled:     enabled,
+			ActiveCount: targetActive,
+			Support:     plugin.Evaluate(capCtx),
+			PageKey:     pluginPageKey(plugin.Key()),
+		})
+	}
+
+	pendingColor := ""
+	if pending > 0 {
+		pendingColor = "warning"
+	}
+	pluginsColor := ""
+	if activePlugins > 0 {
+		pluginsColor = "success"
+	}
+
+	stats := []panel.Stat{
+		{
+			Label: "Managed targets",
+			Value: strconv.Itoa(managedTargets),
+			Hint:  strconv.Itoa(totalTargets) + " discovered chats & channels",
+			Icon:  "megaphone",
+		},
+		{
+			Label: "Pending deliveries",
+			Value: strconv.Itoa(pending),
+			Hint:  "Waiting in the queue",
+			Icon:  "clock",
+			Color: pendingColor,
+		},
+		{
+			Label: "Active plugins",
+			Value: strconv.Itoa(activePlugins),
+			Hint:  "Of " + strconv.Itoa(len(summaries)) + " registered",
+			Icon:  "paperClip",
+			Color: pluginsColor,
+		},
+	}
+	if acc.IsBot() {
+		stats = append([]panel.Stat{
+			{Label: "Authorized users", Value: strconv.Itoa(members), Hint: "Allowed in private chats", Icon: "users"},
+		}, stats...)
+	}
+
+	return p.Render(r, "Panel/AccountOverview", "Overview", inertia.Props{
+		"account": accountContextOf(*acc, webhookBaseOf(r), capCtx),
+		"stats":   stats,
+		"plugins": summaries,
+	})
+}
+
+func accountMembersPage(p *panel.Panel, r *web.Request) *web.Response {
+	acc, denied := currentAccount(r)
+	if denied != nil {
+		return denied
+	}
+	if !acc.IsBot() {
+		return web.Redirect(accountPageURL("account_overview", acc.ID))
+	}
+
+	capCtx, err := capabilities.LoadContext(r, *acc, nil)
+	if err != nil {
+		return web.Fail(err)
+	}
+
+	members, err := model.Query[models.AccountMember]().
+		WhereEq("account_id", acc.ID).
+		OrderBy("id").
+		Get(r)
+	if err != nil {
+		return web.Fail(err)
+	}
+
+	views := make([]memberView, 0, len(members))
+	for _, member := range members {
+		views = append(views, memberView{
+			TelegramUserID: strconv.FormatInt(member.TelegramUserID, 10),
+			JoinedAt:       member.CreatedAt.Format("2006-01-02"),
+		})
+	}
+
+	return p.Render(r, "Panel/AccountMembers", "Members", inertia.Props{
+		"account": accountContextOf(*acc, webhookBaseOf(r), capCtx),
+		"members": views,
+	})
+}
+
+func accountSettingsPage(p *panel.Panel, r *web.Request) *web.Response {
+	acc, denied := currentAccount(r)
+	if denied != nil {
+		return denied
+	}
+	capCtx, err := capabilities.LoadContext(r, *acc, nil)
+	if err != nil {
+		return web.Fail(err)
+	}
+
+	return p.Render(r, "Panel/AccountSettings", "Settings", inertia.Props{
+		"account": accountContextOf(*acc, webhookBaseOf(r), capCtx),
+	})
+}
+
+func overview(ctx context.Context) ([]panel.Stat, error) {
+	user := models.CurrentUser(ctx)
+	if user == nil {
+		return nil, nil
+	}
+
+	accounts, err := model.Query[models.Account]().WhereEq("owner_user_id", user.ID).Get(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	enabled := 0
+	ids := make([]int64, 0, len(accounts))
+	for _, acc := range accounts {
+		if acc.Enabled {
+			enabled++
+		}
+		ids = append(ids, acc.ID)
+	}
+
+	targets, pending := 0, 0
+	if len(ids) > 0 {
+		targets, err = model.Query[models.AccountTarget]().
+			WhereIn("account_id", ids).
+			WhereEq("managed", true).
+			Count(ctx)
+		if err != nil {
+			return nil, err
+		}
+		pending, err = model.Query[models.DeliveryTask]().
+			WhereIn("account_id", ids).
+			WhereEq("status", models.TaskPending).
+			Count(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	enabledColor := ""
+	if enabled > 0 {
+		enabledColor = "success"
+	}
+	pendingColor := ""
+	if pending > 0 {
+		pendingColor = "warning"
+	}
+
+	return []panel.Stat{
+		{Label: "Accounts", Value: strconv.Itoa(len(accounts)), Hint: "Connected bots & personal accounts", Icon: "paperAirplane"},
+		{Label: "Enabled", Value: strconv.Itoa(enabled), Hint: "Accepting live updates", Icon: "checkCircle", Color: enabledColor},
+		{Label: "Managed targets", Value: strconv.Itoa(targets), Hint: "Active groups, channels & chats", Icon: "megaphone"},
+		{Label: "Pending deliveries", Value: strconv.Itoa(pending), Hint: "Waiting in the queue", Icon: "clock", Color: pendingColor},
+	}, nil
+}
+
+func searchAccounts(ctx context.Context, query string) ([]panel.SearchHit, error) {
+	user := models.CurrentUser(ctx)
+	if user == nil {
+		return nil, nil
+	}
+
+	cleaned := strings.TrimPrefix(strings.TrimSpace(query), "@")
+	if cleaned == "" {
+		return []panel.SearchHit{}, nil
+	}
+	pattern := "%" + cleaned + "%"
+
+	accounts, err := model.Query[models.Account]().
+		WhereEq("owner_user_id", user.ID).
+		WhereGroup(func(q *model.Builder[models.Account]) *model.Builder[models.Account] {
+			return q.WhereLike("username", pattern, false).OrWhereLike("display_name", pattern, false)
+		}).
+		OrderBy("id").
+		Get(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	hits := make([]panel.SearchHit, 0, len(accounts))
+	for _, acc := range accounts {
+		state := "Disabled"
+		if acc.Enabled {
+			state = "Enabled"
+		}
+		detail := strings.ToUpper(acc.Kind[:1]) + acc.Kind[1:] + " · " + state
+		if acc.DisplayName != "" {
+			detail = acc.DisplayName + " · " + detail
+		}
+		hits = append(hits, panel.SearchHit{
+			Title:  acc.Label(),
+			Detail: detail,
+			Href:   accountPageURL("account_overview", acc.ID),
+		})
+	}
+
+	return hits, nil
+}
+
+func backOr(r *web.Request, fallback string) *web.Response {
+	if referer := strings.TrimSpace(r.Header.Get("Referer")); referer != "" {
+		if target, ok := sameOriginTarget(r, referer); ok {
+			return web.Redirect(target)
+		}
+	}
+
+	return web.Redirect(fallback)
+}
+
+func sameOriginTarget(r *web.Request, referer string) (string, bool) {
+	parsed, err := url.Parse(referer)
+	if err != nil {
+		return "", false
+	}
+	if parsed.Scheme == "" && parsed.Host == "" {
+		if !strings.HasPrefix(parsed.Path, "/") || strings.HasPrefix(parsed.Path, "//") {
+			return "", false
+		}
+
+		return parsed.RequestURI(), true
+	}
+	if parsed.Host != "" && strings.EqualFold(parsed.Host, r.Host) {
+		return parsed.RequestURI(), true
+	}
+
+	return "", false
+}
+
+func backWith(r *web.Request, fallback, title string) *web.Response {
+	panel.FlashNotification(r, panel.Notification{Status: "success", Title: title})
+
+	return backOr(r, fallback)
+}
+
+func backError(r *web.Request, fallback, title, body string) *web.Response {
+	panel.FlashNotification(r, panel.Notification{Status: "danger", Title: title, Body: body})
+
+	return backOr(r, fallback)
+}
+
+func backWarning(r *web.Request, fallback, title, body string) *web.Response {
+	panel.FlashNotification(r, panel.Notification{Status: "warning", Title: title, Body: body})
+
+	return backOr(r, fallback)
+}
+
+type botTokenForm struct {
+	Token string `json:"token"`
+}
+
+func (f *botTokenForm) Rules() validation.Rules {
+	return validation.For(f, rule.Field(&f.Token, rule.Required))
+}
+
+func createBot(r *web.Request) *web.Response {
+	form, err := r.Validate[botTokenForm]()
+	if err != nil {
+		return web.Fail(err)
+	}
+
+	user := models.CurrentUser(r)
+	acc, err := actions.RegisterBot(r, user.ID, strings.TrimSpace(form.Token), webhookBaseOf(r))
+	if errors.Is(err, actions.ErrAccountAlreadyRegistered) {
+		return backError(r, "/accounts", "Bot already registered", "This bot is already managed by an account.")
+	}
+	if err != nil {
+		return backError(r, "/accounts", "Could not register bot", "Telegram rejected this token: "+err.Error())
+	}
+
+	if acc.Status == models.AccountStatusFailed {
+		panel.FlashNotification(r, panel.Notification{
+			Status: "warning",
+			Title:  "Bot registered, but webhook failed",
+			Body:   "Check the webhook error below and retry before enabling the bot.",
+		})
+	} else {
+		panel.FlashNotification(r, panel.Notification{
+			Status: "success",
+			Title:  "Bot registered",
+			Body:   "Confirm the webhook status, then enable the bot.",
+		})
+	}
+
+	return web.Redirect(accountPageURL("account_overview", acc.ID))
+}
+
+func updateBotToken(r *web.Request) *web.Response {
+	acc, denied := ownedAccount(r)
+	if denied != nil {
+		return denied
+	}
+	if !acc.IsBot() {
+		return web.Abort(404)
+	}
+	fallback := accountPageURL("account_settings", acc.ID)
+
+	form, err := r.Validate[botTokenForm]()
+	if err != nil {
+		return web.Fail(err)
+	}
+
+	err = actions.UpdateBotToken(r, acc, strings.TrimSpace(form.Token), webhookBaseOf(r))
+	if errors.Is(err, actions.ErrAccountIdentityMismatch) {
+		return backError(r, fallback, "Token not updated", "That token belongs to a different bot.")
+	}
+	if errors.Is(err, actions.ErrWebhookSyncFailed) {
+		return backWarning(r, fallback, "Token updated, but webhook failed", "The new token was saved. Check the webhook error below and retry.")
+	}
+	if err != nil {
+		return backError(r, fallback, "Token not updated", "Could not update the token: "+err.Error())
+	}
+
+	return backWith(r, fallback, "Token updated")
+}
+
+type enabledForm struct {
+	Enabled bool `json:"enabled"`
+}
+
+func setAccountEnabled(r *web.Request) *web.Response {
+	acc, denied := ownedAccount(r)
+	if denied != nil {
+		return denied
+	}
+	fallback := accountPageURL("account_overview", acc.ID)
+
+	form, err := r.Bind[enabledForm]()
+	if err != nil {
+		return web.Fail(err)
+	}
+
+	if err := actions.SetAccountEnabled(r, acc, form.Enabled, webhookBaseOf(r)); err != nil {
+		return backError(r, fallback, "Account state unchanged", "Could not change the account state: "+err.Error())
+	}
+
+	if form.Enabled {
+		return backWith(r, fallback, "Account enabled")
+	}
+	if acc.IsBot() && acc.Status == models.AccountStatusFailed {
+		return backWarning(r, fallback, "Account disabled, but webhook removal failed", "New updates are ignored locally, though Telegram still has the old webhook URL.")
+	}
+
+	return backWith(r, fallback, "Account disabled")
+}
+
+type writeEnabledForm struct {
+	WriteEnabled bool `json:"write_enabled"`
+}
+
+func setAccountWriteEnabled(r *web.Request) *web.Response {
+	acc, denied := ownedAccount(r)
+	if denied != nil {
+		return denied
+	}
+	fallback := accountPageURL("account_settings", acc.ID)
+
+	form, err := r.Bind[writeEnabledForm]()
+	if err != nil {
+		return web.Fail(err)
+	}
+	if err := actions.SetAccountWriteEnabled(r, acc, form.WriteEnabled); err != nil {
+		return backError(r, fallback, "Write guardrail unchanged", err.Error())
+	}
+	if form.WriteEnabled {
+		return backWith(r, fallback, "Active sending enabled")
+	}
+
+	return backWith(r, fallback, "Read-only safe mode enabled")
+}
+
+func syncAccountWebhook(r *web.Request) *web.Response {
+	acc, denied := ownedAccount(r)
+	if denied != nil {
+		return denied
+	}
+	if !acc.IsBot() {
+		return web.Abort(404)
+	}
+
+	if err := actions.SyncAccountWebhook(r, acc, webhookBaseOf(r)); err != nil {
+		return backError(r, accountPageURL("account_settings", acc.ID), "Webhook not registered",
+			"Could not register the webhook: "+err.Error())
+	}
+
+	return backWith(r, accountPageURL("account_settings", acc.ID), "Webhook registered")
+}
+
+func deleteAccount(r *web.Request) *web.Response {
+	acc, denied := ownedAccount(r)
+	if denied != nil {
+		return denied
+	}
+
+	err := actions.DeleteAccount(r, acc)
+	if errors.Is(err, actions.ErrWebhookDeleteFailed) {
+		panel.FlashNotification(r, panel.Notification{
+			Status: "warning",
+			Title:  "Account deleted, but webhook removal failed",
+			Body:   acc.Label() + " and its local data were removed, though Telegram could not clear the old webhook.",
+		})
+
+		return web.Redirect("/accounts")
+	}
+	if err != nil {
+		return backError(r, accountPageURL("account_settings", acc.ID), "Account not deleted", "Could not delete the account: "+err.Error())
+	}
+
+	panel.FlashNotification(r, panel.Notification{
+		Status: "success",
+		Title:  "Account deleted",
+		Body:   acc.Label() + " and its local data were removed.",
+	})
+
+	return web.Redirect("/accounts")
+}
+
+type memberForm struct {
+	TelegramUserID string `json:"telegram_user_id"`
+}
+
+func (f *memberForm) Rules() validation.Rules {
+	return validation.For(f, rule.Field(&f.TelegramUserID, rule.Required))
+}
+
+func parseTelegramUserID(raw string) (int64, bool) {
+	id, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+
+	return id, err == nil && id > 0
+}
+
+func addMember(r *web.Request) *web.Response {
+	acc, denied := ownedAccount(r)
+	if denied != nil {
+		return denied
+	}
+	if !acc.IsBot() {
+		return web.Abort(404)
+	}
+	fallback := accountPageURL("account_members", acc.ID)
+
+	form, err := r.Validate[memberForm]()
+	if err != nil {
+		return web.Fail(err)
+	}
+
+	telegramUserID, ok := parseTelegramUserID(form.TelegramUserID)
+	if !ok {
+		return backError(r, fallback, "User not authorized", "Enter a positive numeric Telegram user ID.")
+	}
+
+	member := models.AccountMember{AccountID: acc.ID, TelegramUserID: telegramUserID}
+	if err := model.Create(r, &member); err != nil {
+		if db.IsUniqueViolation(err) {
+			return backError(r, fallback, "User not authorized", "That user is already authorized.")
+		}
+
+		return web.Fail(err)
+	}
+
+	return backWith(r, fallback, "User authorized")
+}
+
+func removeMember(r *web.Request) *web.Response {
+	acc, denied := ownedAccount(r)
+	if denied != nil {
+		return denied
+	}
+	if !acc.IsBot() {
+		return web.Abort(404)
+	}
+	fallback := accountPageURL("account_members", acc.ID)
+
+	form, err := r.Bind[memberForm]()
+	if err != nil {
+		return web.Fail(err)
+	}
+
+	telegramUserID, ok := parseTelegramUserID(form.TelegramUserID)
+	if !ok {
+		return backError(r, fallback, "User not removed", "Enter a positive numeric Telegram user ID.")
+	}
+
+	if err := db.Transaction(r, func(ctx context.Context) error {
+		if _, err := model.Query[models.AccountMember]().
+			WhereEq("account_id", acc.ID).
+			WhereEq("telegram_user_id", telegramUserID).
+			Delete(ctx); err != nil {
+			return err
+		}
+
+		return actions.CancelPendingForMember(ctx, acc.ID, telegramUserID)
+	}); err != nil {
+		return web.Fail(err)
+	}
+
+	return backWith(r, fallback, "User removed")
+}

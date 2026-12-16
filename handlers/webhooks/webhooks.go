@@ -16,20 +16,23 @@ import (
 
 const maxWebhookBodyBytes = 1 << 20
 
-// Telegram stores one verified message update in the durable inbox and
-// acknowledges it; delivery happens in the background worker.
+// Telegram stores one verified webhook update in the durable delivery queue
+// and acknowledges it; delivery happens in the background worker.
 func Telegram(r *web.Request) *web.Response {
-	bots, err := model.Query[models.Bot]().WhereEq("public_id", r.PathValue("bot")).Get(r)
+	accounts, err := model.Query[models.Account]().
+		WhereEq("kind", models.AccountKindBot).
+		WhereEq("public_id", r.PathValue("bot")).
+		Get(r)
 	if err != nil {
 		return web.Fail(err)
 	}
-	if len(bots) == 0 {
+	if len(accounts) == 0 {
 		return web.Abort(http.StatusNotFound)
 	}
-	bot := bots[0]
+	account := accounts[0]
 
 	secret := r.Header.Get("X-Telegram-Bot-Api-Secret-Token")
-	if subtle.ConstantTimeCompare([]byte(secret), []byte(bot.WebhookSecretValue())) != 1 {
+	if subtle.ConstantTimeCompare([]byte(secret), []byte(account.WebhookSecretValue())) != 1 {
 		return web.Abort(http.StatusNotFound)
 	}
 
@@ -48,10 +51,10 @@ func Telegram(r *web.Request) *web.Response {
 	if err := json.Unmarshal(raw, &update); err != nil {
 		return web.Abort(http.StatusBadRequest)
 	}
-	if !bot.Enabled {
+	if !account.Enabled {
 		return web.JSON(map[string]bool{"ok": true})
 	}
-	if err := actions.Ingest(r, &bot, update); err != nil {
+	if err := actions.IngestBotUpdate(r, &account, update); err != nil {
 		return web.Abort(http.StatusInternalServerError)
 	}
 

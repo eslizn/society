@@ -7,6 +7,7 @@ import (
 	"time"
 
 	laravel "go.laravel.com"
+	"go.laravel.com/config"
 	"go.laravel.com/console"
 	"go.laravel.com/db"
 	"go.laravel.com/hash"
@@ -21,16 +22,16 @@ import (
 type TelegramWork struct{}
 
 func (*TelegramWork) Name() string        { return "telegram:work" }
-func (*TelegramWork) Description() string { return "Deliver pending Telegram updates" }
+func (*TelegramWork) Description() string { return "Deliver pending Telegram tasks" }
 
 func (*TelegramWork) Run(ctx context.Context, c *console.Console) error {
 	if err := actions.SweepStuckSending(ctx); err != nil {
 		return err
 	}
 
-	c.Line("Processing Telegram updates...")
+	c.Line("Processing Telegram tasks...")
 
-	pacer := actions.NewPacer(actions.DefaultChatCooldown)
+	pacer := actions.NewPacer(actions.DefaultPrivateCooldown)
 
 	for {
 		processed, wait, err := actions.ProcessNextWithPacer(ctx, pacer)
@@ -53,18 +54,59 @@ func (*TelegramWork) Run(ctx context.Context, c *console.Console) error {
 	}
 }
 
-// TelegramPrune expires stale inbox rows.
+// TelegramPrune expires stale delivery tasks and relay fingerprints.
 type TelegramPrune struct{}
 
 func (*TelegramPrune) Name() string        { return "telegram:prune" }
-func (*TelegramPrune) Description() string { return "Prune expired Telegram updates" }
+func (*TelegramPrune) Description() string { return "Prune expired Telegram tasks and fingerprints" }
 
 func (*TelegramPrune) Run(ctx context.Context, c *console.Console) error {
 	if err := actions.Prune(ctx); err != nil {
 		return err
 	}
 
-	c.Line("Pruned expired Telegram updates.")
+	c.Line("Pruned expired Telegram tasks.")
+
+	return nil
+}
+
+// TelegramSchedulesDispatch enqueues due recurring plugin announcements.
+type TelegramSchedulesDispatch struct{}
+
+func (*TelegramSchedulesDispatch) Name() string { return "telegram:schedules:dispatch" }
+func (*TelegramSchedulesDispatch) Description() string {
+	return "Enqueue due scheduled plugin posts"
+}
+
+func (*TelegramSchedulesDispatch) Run(ctx context.Context, c *console.Console) error {
+	count, err := actions.DispatchDueSchedules(ctx)
+	if err != nil {
+		return err
+	}
+	if count > 0 {
+		c.Line(fmt.Sprintf("Dispatched %d scheduled posts.", count))
+	}
+
+	return nil
+}
+
+// TelegramWebhooksSync refreshes webhooks for enabled bots whose allowed_updates
+// subscription is behind the current version.
+type TelegramWebhooksSync struct{}
+
+func (*TelegramWebhooksSync) Name() string { return "telegram:webhooks:sync" }
+func (*TelegramWebhooksSync) Description() string {
+	return "Re-register outdated Bot webhooks with current allowed_updates"
+}
+
+func (*TelegramWebhooksSync) Run(ctx context.Context, c *console.Console) error {
+	base := strings.TrimRight(config.From(ctx).App.URL, "/")
+	synced, failed, err := actions.SyncAllOutdatedWebhooks(ctx, base)
+	if err != nil {
+		return err
+	}
+
+	c.Line(fmt.Sprintf("Synced %d webhook(s), %d failed.", synced, failed))
 
 	return nil
 }

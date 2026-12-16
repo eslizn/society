@@ -328,10 +328,12 @@ export function Toggle({
     checked,
     onChange,
     label,
+    disabled = false,
 }: {
     checked: boolean;
     onChange: (checked: boolean) => void;
     label: string;
+    disabled?: boolean;
 }) {
     return (
         <button
@@ -339,12 +341,17 @@ export function Toggle({
             role="switch"
             aria-checked={checked}
             aria-label={label}
-            onClick={() => onChange(!checked)}
-            className={
+            disabled={disabled}
+            onClick={() => {
+                if (!disabled) {
+                    onChange(!checked);
+                }
+            }}
+            className={`${
                 checked
                     ? 'fi-toggle fi-toggle-on fi-color fi-color-primary fi-bg-color-500 fi-text-color-500 dark:fi-bg-color-400'
                     : 'fi-toggle fi-toggle-off'
-            }
+            }${disabled ? ' cursor-not-allowed opacity-50' : ''}`}
         >
             <span />
         </button>
@@ -758,12 +765,12 @@ function NotificationCard({ notification, onDismiss }: { notification: Notificat
     );
 }
 
-function BotSwitcher({ panel, url, onNavigate }: { panel: PanelShell; url: string; onNavigate: () => void }) {
+function AccountSwitcher({ panel, url, onNavigate }: { panel: PanelShell; url: string; onNavigate: () => void }) {
     const [open, setOpen] = useState(false);
     const root = useRef<HTMLDivElement>(null);
-    const bots = panel.bots ?? [];
-    const selectedId = panel.current_bot_id ?? 0;
-    const current = selectedId ? bots.find((bot) => bot.id === selectedId) : undefined;
+    const accounts = panel.accounts ?? [];
+    const selectedId = panel.current_account_id ?? 0;
+    const current = selectedId ? accounts.find((account) => account.id === selectedId) : undefined;
 
     useEffect(() => {
         if (!open) {
@@ -787,15 +794,25 @@ function BotSwitcher({ panel, url, onNavigate }: { panel: PanelShell; url: strin
         };
     }, [open]);
 
-    if (bots.length === 0) {
+    if (accounts.length === 0) {
         return null;
     }
 
     const base = panel.path === '/' ? '' : panel.path;
     const segment = base && url.startsWith(base + '/') ? url.slice(base.length + 1) : url.replace(/^\//, '');
-    const scopedPages = ['bot_overview', 'bot_members', 'bot_settings'];
-    const target = scopedPages.includes(segment) || segment.startsWith('module_') ? segment : 'bot_overview';
-    const botURL = (id: number) => `${base}/${target}?bot=${id}`;
+    const scopedPages = ['account_overview', 'account_targets', 'account_members', 'account_settings'];
+    const targetSegment = (kind: string) => {
+        if (segment === 'account_members' && kind !== 'bot') {
+            return 'account_overview';
+        }
+        if (scopedPages.includes(segment) || segment.startsWith('plugin_')) {
+            return segment;
+        }
+        return 'account_overview';
+    };
+    const accountURL = (id: number, kind: string) => `${base}/${targetSegment(kind)}?account=${id}`;
+    const displayLabel = (acc: { username: string; display_name?: string; kind: string }) =>
+        acc.username ? `@${acc.username}` : acc.display_name || acc.kind;
 
     const choose = () => {
         setOpen(false);
@@ -818,35 +835,42 @@ function BotSwitcher({ panel, url, onNavigate }: { panel: PanelShell; url: strin
                                 className={`fi-status-dot${current.enabled ? ' fi-status-dot-success' : ''}`}
                                 aria-hidden
                             />
-                            <span className="truncate font-medium">@{current.username}</span>
+                            <span className="truncate font-medium">{displayLabel(current)}</span>
                         </>
                     ) : (
                         <>
                             <Icon d={icons.paperAirplane} className="fi-size-sm shrink-0 opacity-60" />
-                            <span className="truncate text-gray-500 dark:text-gray-400">Switch bot…</span>
+                            <span className="truncate text-gray-500 dark:text-gray-400">Switch account…</span>
                         </>
                     )}
                 </span>
                 <Icon d={open ? icons.chevronUp : icons.chevronDown} className="fi-size-sm shrink-0 opacity-70" />
             </button>
             {open ? (
-                <div className="fi-dropdown-panel fi-bot-switcher-panel" role="listbox" aria-label="Bots">
+                <div className="fi-dropdown-panel fi-bot-switcher-panel" role="listbox" aria-label="Accounts">
                     <ul className="fi-dropdown-list">
-                        {bots.map((bot) => {
-                            const active = bot.id === selectedId;
+                        {accounts.map((account) => {
+                            const active = account.id === selectedId;
                             return (
-                                <li key={bot.id} role="option" aria-selected={active}>
+                                <li key={account.id} role="option" aria-selected={active}>
                                     <Link
-                                        href={botURL(bot.id)}
+                                        href={accountURL(account.id, account.kind)}
                                         className={`fi-dropdown-list-item${active ? ' fi-selected' : ''}`}
                                         onClick={choose}
                                     >
                                         <span
-                                            className={`fi-status-dot${bot.enabled ? ' fi-status-dot-success' : ''}`}
+                                            className={`fi-status-dot${account.enabled ? ' fi-status-dot-success' : ''}`}
                                             aria-hidden
                                         />
                                         <span className="fi-dropdown-list-item-label min-w-0 flex-1 truncate">
-                                            @{bot.username}
+                                            {displayLabel(account)}
+                                        </span>
+                                        <span className="text-[11px] font-medium uppercase tracking-wide text-gray-400 dark:text-gray-500">
+                                            {account.kind === 'personal'
+                                                ? account.write_enabled
+                                                    ? 'Personal'
+                                                    : 'Read-only'
+                                                : 'Bot'}
                                         </span>
                                         {active ? (
                                             <Icon
@@ -862,17 +886,17 @@ function BotSwitcher({ panel, url, onNavigate }: { panel: PanelShell; url: strin
                     <ul className="fi-dropdown-list">
                         <li>
                             <Link
-                                href={panelURL(panel.path, 'bots')}
+                                href={panelURL(panel.path, 'accounts')}
                                 className="fi-dropdown-list-item"
                                 onClick={choose}
                             >
                                 <Icon d={icons.squares2x2} className="fi-size-sm" />
-                                <span className="fi-dropdown-list-item-label">All bots</span>
+                                <span className="fi-dropdown-list-item-label">All accounts</span>
                             </Link>
                         </li>
                         <li>
                             <Link
-                                href={`${panelURL(panel.path, 'bots')}#register`}
+                                href={`${panelURL(panel.path, 'accounts')}#register`}
                                 className="fi-dropdown-list-item"
                                 onClick={choose}
                             >
@@ -989,8 +1013,8 @@ export function Shell({ children }: { children: ReactNode }) {
                             <div className="fi-global-search-ctn">
                                 <GlobalSearch path={panel.path} onNavigate={() => closeOnMobile(setOpen)} />
                             </div>
-                            {panel.bots && panel.bots.length > 0 ? (
-                                <BotSwitcher panel={panel} url={url} onNavigate={() => closeOnMobile(setOpen)} />
+                            {panel.accounts && panel.accounts.length > 0 ? (
+                                <AccountSwitcher panel={panel} url={url} onNavigate={() => closeOnMobile(setOpen)} />
                             ) : null}
                         </div>
                     </div>

@@ -15,11 +15,7 @@ import {
     Shell,
     TextInput,
 } from '../../../../panel/resources/js/ui';
-
-interface Bot {
-    id: number;
-    username: string;
-}
+import type { AccountContext } from '../../components/panelHelpers';
 
 interface Member {
     telegram_user_id: string;
@@ -28,11 +24,11 @@ interface Member {
 
 interface Props {
     panel: PanelShell;
-    bot: Bot;
+    account: AccountContext;
     members: Member[];
 }
 
-export default function BotMembers({ panel, bot, members }: Props) {
+export default function AccountMembers({ panel, account, members }: Props) {
     const prefix = panel.path === '/' ? '' : panel.path;
     const [removing, setRemoving] = useState<string | null>(null);
 
@@ -41,9 +37,9 @@ export default function BotMembers({ panel, bot, members }: Props) {
 
     function submitAdd(event: FormEvent<HTMLFormElement>) {
         event.preventDefault();
-        addForm.post(`${prefix}/bots/${bot.id}/members`, {
+        addForm.post(`${prefix}/accounts/${account.id}/members`, {
             preserveScroll: true,
-            only: ['members', 'bot'],
+            only: ['members', 'account'],
             onSuccess: (page) => {
                 const notice = page.flash?.notification as { status?: string } | undefined;
                 if (notice?.status !== 'danger') {
@@ -60,9 +56,9 @@ export default function BotMembers({ panel, bot, members }: Props) {
         }
         const target = removing;
         removeForm.transform(() => ({ telegram_user_id: target }));
-        removeForm.post(`${prefix}/bots/${bot.id}/members/remove`, {
+        removeForm.post(`${prefix}/accounts/${account.id}/members/remove`, {
             preserveScroll: true,
-            only: ['members', 'bot'],
+            only: ['members', 'account'],
             onFinish: () => setRemoving(null),
         });
     }
@@ -71,7 +67,7 @@ export default function BotMembers({ panel, bot, members }: Props) {
         <Shell>
             <Page
                 title="Members"
-                subheading={`@${bot.username}`}
+                subheading={account.label}
                 badge={
                     <Badge color="gray">
                         {members.length} authorized user{members.length === 1 ? '' : 's'}
@@ -82,7 +78,7 @@ export default function BotMembers({ panel, bot, members }: Props) {
                     <Section
                         icon="userPlus"
                         title="Authorize a user"
-                        description="Allow a Telegram account to interact with this bot in private chats."
+                        description="Allow a Telegram user to interact with this bot in private chats (and trigger group plugins when configured for authorized members)."
                     >
                         <form onSubmit={submitAdd} className="max-w-xl">
                             <Field
@@ -118,7 +114,7 @@ export default function BotMembers({ panel, bot, members }: Props) {
                     <Section
                         icon="users"
                         title="Authorized users"
-                        description={`Only these Telegram users can use @${bot.username} in private chats.`}
+                        description={`Only these Telegram users can use ${account.label} in private chats.`}
                         flush
                     >
                         {members.length === 0 ? (
@@ -192,7 +188,7 @@ export default function BotMembers({ panel, bot, members }: Props) {
                         icon="exclamationTriangle"
                         color="danger"
                         title="Remove authorized user?"
-                        description={`User ${removing} will no longer be able to use @${bot.username}, and any pending replies will be cancelled.`}
+                        description={`User ${removing} will no longer be able to use ${account.label}, and any pending replies will be cancelled.`}
                         onClose={() => {
                             if (!removeForm.processing) {
                                 setRemoving(null);

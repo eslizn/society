@@ -26,12 +26,14 @@ export interface NavGroup {
     items: NavItem[];
 }
 
-export interface BotOption {
+export interface AccountOption {
     id: number;
+    kind: 'bot' | 'personal';
     username: string;
     display_name?: string;
     enabled: boolean;
-    webhook_status?: string;
+    write_enabled: boolean;
+    status?: string;
 }
 
 export interface Notification {
@@ -46,8 +48,8 @@ export interface PanelShell {
     user: Account | null;
     navigation: NavGroup[];
     logout: string;
-    bots?: BotOption[];
-    current_bot_id?: number;
+    accounts?: AccountOption[];
+    current_account_id?: number;
 }
 
 export interface Option {

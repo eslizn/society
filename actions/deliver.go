@@ -2,6 +2,7 @@ package actions
 
 import (
 	"context"
+	"encoding/json"
 	"strconv"
 	"strings"
 	"time"
@@ -11,7 +12,7 @@ import (
 	"go.laravel.com/model"
 
 	"app/models"
-	"app/modules"
+	"app/plugins"
 	"app/services"
 	"app/telegram"
 )
@@ -19,26 +20,45 @@ import (
 const (
 	maxAttempts = 5
 
-	DefaultChatCooldown = time.Second
+	DefaultPrivateCooldown  = time.Second
+	DefaultGroupCooldown    = 3 * time.Second
+	DefaultPersonalCooldown = 2 * time.Second
+	DefaultChatCooldown     = DefaultPrivateCooldown
+	DefaultPersonalPerMin   = 15
+
 	UndeliverableNotice = "Unable to deliver this file, and no public source link is available."
 )
 
 type chatKey struct {
-	botID  int64
-	chatID int64
+	accountID int64
+	chatID    int64
 }
 
-// Pacer tracks per-(bot, chat) cooldown windows so sequential delivery respects
-// Telegram's per-chat rate budget without blocking other ready chats.
+// Pacer enforces chat-type-aware cooldown windows (1s Bot private, 3s Bot
+// group/channel, 2s Personal) and optional per-account minute budgets for
+// Personal accounts without head-of-line blocking other ready chats.
 type Pacer struct {
-	cooldown time.Duration
-	until    map[chatKey]time.Time
+	privateCooldown  time.Duration
+	groupCooldown    time.Duration
+	personalCooldown time.Duration
+	personalPerMin   int
+	until            map[chatKey]time.Time
+	personalWindow   map[int64][]time.Time
 }
 
-func NewPacer(cooldown time.Duration) *Pacer {
+func NewPacer(privateCooldown time.Duration) *Pacer {
+	groupCooldown := DefaultGroupCooldown
+	if privateCooldown > groupCooldown {
+		groupCooldown = privateCooldown
+	}
+
 	return &Pacer{
-		cooldown: cooldown,
-		until:    map[chatKey]time.Time{},
+		privateCooldown:  privateCooldown,
+		groupCooldown:    groupCooldown,
+		personalCooldown: DefaultPersonalCooldown,
+		personalPerMin:   DefaultPersonalPerMin,
+		until:            map[chatKey]time.Time{},
+		personalWindow:   map[int64][]time.Time{},
 	}
 }
 
@@ -48,13 +68,66 @@ func (p *Pacer) prune(now time.Time) {
 			delete(p.until, key)
 		}
 	}
+	cutoff := now.Add(-time.Minute)
+	for accID, stamps := range p.personalWindow {
+		kept := stamps[:0]
+		for _, ts := range stamps {
+			if ts.After(cutoff) {
+				kept = append(kept, ts)
+			}
+		}
+		if len(kept) == 0 {
+			delete(p.personalWindow, accID)
+		} else {
+			p.personalWindow[accID] = kept
+		}
+	}
 }
 
-func (p *Pacer) Record(botID, chatID int64, now time.Time) {
-	if p == nil || p.cooldown <= 0 {
+// CooldownFor returns the proactive cooldown interval for one delivery target.
+func (p *Pacer) CooldownFor(accountKind, chatType string) time.Duration {
+	if p == nil {
+		return 0
+	}
+	if accountKind == models.AccountKindPersonal {
+		return p.personalCooldown
+	}
+	if chatType == models.ChatTypeGroup || chatType == models.ChatTypeSupergroup || chatType == models.ChatTypeChannel {
+		return p.groupCooldown
+	}
+
+	return p.privateCooldown
+}
+
+func (p *Pacer) Record(accountID, chatID int64, now time.Time) {
+	p.RecordFor(accountID, models.AccountKindBot, chatID, models.ChatTypePrivate, now)
+}
+
+func (p *Pacer) RecordFor(accountID int64, accountKind string, chatID int64, chatType string, now time.Time) {
+	if p == nil {
 		return
 	}
-	p.until[chatKey{botID: botID, chatID: chatID}] = now.Add(p.cooldown)
+	cd := p.CooldownFor(accountKind, chatType)
+	if cd > 0 {
+		p.until[chatKey{accountID: accountID, chatID: chatID}] = now.Add(cd)
+	}
+	if accountKind == models.AccountKindPersonal && p.personalPerMin > 0 {
+		p.personalWindow[accountID] = append(p.personalWindow[accountID], now)
+	}
+}
+
+func (p *Pacer) throttledPersonalAccounts() []int64 {
+	if p == nil || p.personalPerMin <= 0 {
+		return nil
+	}
+	var ids []int64
+	for accID, stamps := range p.personalWindow {
+		if len(stamps) >= p.personalPerMin {
+			ids = append(ids, accID)
+		}
+	}
+
+	return ids
 }
 
 func (p *Pacer) nextWait(now time.Time) time.Duration {
@@ -71,19 +144,24 @@ func (p *Pacer) nextWait(now time.Time) time.Duration {
 			earliest = remaining
 		}
 	}
+	for _, stamps := range p.personalWindow {
+		if len(stamps) >= p.personalPerMin {
+			remaining := stamps[0].Add(time.Minute).Sub(now)
+			if remaining > 0 && (earliest == 0 || remaining < earliest) {
+				earliest = remaining
+			}
+		}
+	}
 
 	return earliest
 }
 
 func terminalValues(status, code string) db.Values {
 	return db.Values{
-		"status":            status,
-		"result_code":       code,
-		"next_attempt_at":   nil,
-		"file_id":           "",
-		"source_chat_id":    nil,
-		"source_username":   nil,
-		"source_message_id": nil,
+		"status":          status,
+		"result_code":     code,
+		"next_attempt_at": nil,
+		"payload_json":    "{}",
 	}
 }
 
@@ -91,81 +169,110 @@ func persistContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 }
 
-func finish(ctx context.Context, update *models.TelegramUpdate, status, code string) error {
+func finishTask(ctx context.Context, task *models.DeliveryTask, status, code string) error {
 	pctx, cancel := persistContext(ctx)
 	defer cancel()
 
-	update.Status = status
-	update.ResultCode = new(code)
-	update.NextAttemptAt = nil
-	update.ClearPayload()
+	task.Status = status
+	task.ResultCode = new(code)
+	task.NextAttemptAt = nil
+	task.ClearPayload()
 
-	return model.Save(pctx, update)
+	return model.Save(pctx, task)
 }
 
-func deferUpdate(ctx context.Context, update *models.TelegramUpdate, retryAfter time.Duration) error {
-	if update.Attempts >= maxAttempts {
-		return finish(ctx, update, models.UpdateFailed, "rate_limited")
+func deferTask(ctx context.Context, task *models.DeliveryTask, retryAfter time.Duration) error {
+	if task.Attempts >= maxAttempts {
+		return finishTask(ctx, task, models.TaskFailed, "rate_limited")
 	}
 
 	pctx, cancel := persistContext(ctx)
 	defer cancel()
 
 	next := date.Now(pctx).Add(retryAfter)
-	update.Status = models.UpdatePending
-	update.NextAttemptAt = &next
+	task.Status = models.TaskPending
+	task.NextAttemptAt = &next
 
-	return model.Save(pctx, update)
+	return model.Save(pctx, task)
 }
 
-func cancelPending(ctx context.Context, scope func(*model.Builder[models.TelegramUpdate]) *model.Builder[models.TelegramUpdate], code string) error {
-	q := scope(model.Query[models.TelegramUpdate]()).WhereEq("status", models.UpdatePending)
-	_, err := q.Update(ctx, terminalValues(models.UpdateCancelled, code))
+func cancelPending(ctx context.Context, scope func(*model.Builder[models.DeliveryTask]) *model.Builder[models.DeliveryTask], code string) error {
+	q := scope(model.Query[models.DeliveryTask]()).WhereEq("status", models.TaskPending)
+	_, err := q.Update(ctx, terminalValues(models.TaskCancelled, code))
 
 	return err
 }
 
-func CancelPendingForBot(ctx context.Context, botID int64) error {
-	return cancelPending(ctx, func(q *model.Builder[models.TelegramUpdate]) *model.Builder[models.TelegramUpdate] {
-		return q.WhereEq("bot_id", botID)
-	}, "bot_disabled")
+func CancelPendingForAccount(ctx context.Context, accountID int64) error {
+	if err := cancelPending(ctx, func(q *model.Builder[models.DeliveryTask]) *model.Builder[models.DeliveryTask] {
+		return q.WhereEq("account_id", accountID)
+	}, "account_disabled"); err != nil {
+		return err
+	}
+
+	return cancelPending(ctx, func(q *model.Builder[models.DeliveryTask]) *model.Builder[models.DeliveryTask] {
+		return q.WhereEq("executor_account_id", accountID)
+	}, "executor_disabled")
 }
 
-func CancelPendingForMember(ctx context.Context, botID, telegramUserID int64) error {
-	return cancelPending(ctx, func(q *model.Builder[models.TelegramUpdate]) *model.Builder[models.TelegramUpdate] {
-		return q.WhereEq("bot_id", botID).WhereEq("telegram_user_id", telegramUserID)
+func CancelPendingExecutedByAccount(ctx context.Context, executorID int64, code string) error {
+	return cancelPending(ctx, func(q *model.Builder[models.DeliveryTask]) *model.Builder[models.DeliveryTask] {
+		return q.WhereEq("executor_account_id", executorID)
+	}, code)
+}
+
+// CancelPendingForBot is kept as a concise alias for CancelPendingForAccount.
+func CancelPendingForBot(ctx context.Context, accountID int64) error {
+	return CancelPendingForAccount(ctx, accountID)
+}
+
+func CancelPendingForMember(ctx context.Context, accountID, telegramUserID int64) error {
+	return cancelPending(ctx, func(q *model.Builder[models.DeliveryTask]) *model.Builder[models.DeliveryTask] {
+		return q.WhereEq("account_id", accountID).WhereEq("telegram_user_id", telegramUserID)
 	}, "member_revoked")
 }
 
-func CancelPendingForModule(ctx context.Context, botID int64, moduleKey string) error {
-	return cancelPending(ctx, func(q *model.Builder[models.TelegramUpdate]) *model.Builder[models.TelegramUpdate] {
-		return q.WhereEq("bot_id", botID).WhereEq("module_key", moduleKey)
-	}, "module_disabled")
+func CancelPendingForTarget(ctx context.Context, targetID int64, code string) error {
+	return cancelPending(ctx, func(q *model.Builder[models.DeliveryTask]) *model.Builder[models.DeliveryTask] {
+		return q.WhereEq("target_id", targetID)
+	}, code)
 }
 
-// ProcessNext claims the oldest due pending update, if any. It reports
-// whether an update was processed.
+func CancelPendingForPlugin(ctx context.Context, accountID int64, targetID *int64, pluginKey string) error {
+	return cancelPending(ctx, func(q *model.Builder[models.DeliveryTask]) *model.Builder[models.DeliveryTask] {
+		q = q.WhereEq("account_id", accountID).WhereEq("plugin_key", pluginKey)
+		if targetID != nil {
+			q = q.WhereEq("target_id", *targetID)
+		}
+
+		return q
+	}, "plugin_disabled")
+}
+
+// ProcessNext claims the oldest due pending delivery task, if any.
 func ProcessNext(ctx context.Context) (bool, error) {
 	processed, _, err := ProcessNextWithPacer(ctx, nil)
 
 	return processed, err
 }
 
-// ProcessNextWithPacer claims the oldest due pending update whose (bot, chat)
-// is not currently cooling down. When no ready update exists, wait reports
-// when the earliest cooling-down chat becomes eligible again.
+// ProcessNextWithPacer claims the oldest due pending task whose executor chat
+// is not currently cooling down.
 func ProcessNextWithPacer(ctx context.Context, pacer *Pacer) (bool, time.Duration, error) {
 	now := date.Now(ctx)
-	q := model.Query[models.TelegramUpdate]().
-		WhereEq("status", models.UpdatePending).
-		WhereGroup(func(q *model.Builder[models.TelegramUpdate]) *model.Builder[models.TelegramUpdate] {
+	q := model.Query[models.DeliveryTask]().
+		WhereEq("status", models.TaskPending).
+		WhereGroup(func(q *model.Builder[models.DeliveryTask]) *model.Builder[models.DeliveryTask] {
 			return q.WhereNull("next_attempt_at").OrWhere("next_attempt_at", "<=", now)
 		})
 
 	if pacer != nil {
 		pacer.prune(now)
 		for key := range pacer.until {
-			q = q.WhereRaw("NOT (bot_id = ? AND chat_id = ?)", key.botID, key.chatID)
+			q = q.WhereRaw("NOT (executor_account_id = ? AND dest_chat_id = ?)", key.accountID, key.chatID)
+		}
+		if throttled := pacer.throttledPersonalAccounts(); len(throttled) > 0 {
+			q = q.WhereNotIn("executor_account_id", throttled)
 		}
 	}
 
@@ -177,9 +284,9 @@ func ProcessNextWithPacer(ctx context.Context, pacer *Pacer) (bool, time.Duratio
 		return false, pacer.nextWait(now), nil
 	}
 
-	contacted, err := processUpdate(ctx, rows[0])
+	contacted, executorKind, err := processTask(ctx, rows[0])
 	if contacted {
-		pacer.Record(rows[0].BotID, rows[0].ChatID, date.Now(ctx))
+		pacer.RecordFor(rows[0].ExecutorAccountID, executorKind, rows[0].DestChatID, rows[0].DestChatType, date.Now(ctx))
 	}
 	if err != nil {
 		return true, 0, err
@@ -188,195 +295,337 @@ func ProcessNextWithPacer(ctx context.Context, pacer *Pacer) (bool, time.Duratio
 	return true, 0, nil
 }
 
-// ProcessUpdate delivers one inbox row. Sending state is claimed atomically
-// before the Bot API call; an outcome Telegram never confirmed stays
-// delivery_unknown and is never resent automatically.
-func ProcessUpdate(ctx context.Context, claimed models.TelegramUpdate) error {
-	_, err := processUpdate(ctx, claimed)
+// ProcessTask delivers one delivery_tasks row atomically.
+func ProcessTask(ctx context.Context, claimed models.DeliveryTask) error {
+	_, _, err := processTask(ctx, claimed)
 
 	return err
 }
 
-func processUpdate(ctx context.Context, claimed models.TelegramUpdate) (bool, error) {
-	update, err := model.Find[models.TelegramUpdate](ctx, claimed.ID)
+func processTask(ctx context.Context, claimed models.DeliveryTask) (bool, string, error) {
+	task, err := model.Find[models.DeliveryTask](ctx, claimed.ID)
 	if err != nil {
-		return false, err
+		return false, "", err
 	}
-	if update.Status != models.UpdatePending {
-		return false, nil
+	if task.Status != models.TaskPending {
+		return false, "", nil
 	}
 
-	bot, err := model.Find[models.Bot](ctx, update.BotID)
+	sourceAccount, err := model.Find[models.Account](ctx, task.AccountID)
 	if err != nil {
-		return false, finish(ctx, &update, models.UpdateCancelled, "bot_missing")
+		return false, "", finishTask(ctx, &task, models.TaskCancelled, "account_missing")
 	}
-	if !bot.Enabled {
-		return false, finish(ctx, &update, models.UpdateCancelled, "bot_disabled")
+	if !sourceAccount.Enabled {
+		return false, "", finishTask(ctx, &task, models.TaskCancelled, "account_disabled")
 	}
 
-	module, enabled, err := enabledModule(ctx, bot.ID, update.ModuleKey)
-	if err != nil {
-		return false, err
+	executor := sourceAccount
+	if task.ExecutorAccountID != sourceAccount.ID {
+		executor, err = model.Find[models.Account](ctx, task.ExecutorAccountID)
+		if err != nil {
+			return false, "", finishTask(ctx, &task, models.TaskCancelled, "executor_missing")
+		}
+		if !executor.Enabled {
+			return false, "", finishTask(ctx, &task, models.TaskCancelled, "executor_disabled")
+		}
 	}
-	if !enabled {
-		return false, finish(ctx, &update, models.UpdateCancelled, "module_disabled")
-	}
-	config := modules.DecodeFileReplyConfig(module.ConfigJSON)
-	if !config.Allows(update.MediaKind) {
-		return false, finish(ctx, &update, models.UpdateCancelled, "module_disabled")
-	}
-
-	member, err := memberExists(ctx, bot.ID, update.TelegramUserID)
-	if err != nil {
-		return false, err
-	}
-	if !member {
-		return false, finish(ctx, &update, models.UpdateCancelled, "member_revoked")
+	if !executor.WriteEnabled {
+		return false, executor.Kind, finishTask(ctx, &task, models.TaskCancelled, "write_disabled")
 	}
 
-	affected, err := model.Query[models.TelegramUpdate]().
-		WhereEq("id", update.ID).
-		WhereEq("status", models.UpdatePending).
+	var target *models.AccountTarget
+	if task.TargetID != nil {
+		found, err := model.Find[models.AccountTarget](ctx, *task.TargetID)
+		if err != nil {
+			return false, executor.Kind, finishTask(ctx, &task, models.TaskCancelled, "target_missing")
+		}
+		if !found.Managed || !found.IsActiveMembership() {
+			return false, executor.Kind, finishTask(ctx, &task, models.TaskCancelled, "target_unmanaged")
+		}
+		target = &found
+	}
+
+	plugin, ok := plugins.Lookup(task.PluginKey)
+	if !ok {
+		return false, executor.Kind, finishTask(ctx, &task, models.TaskCancelled, "plugin_missing")
+	}
+	binding, enabled, err := ResolveEffectiveBinding(ctx, sourceAccount.ID, target, plugin)
+	if err != nil {
+		return false, executor.Kind, err
+	}
+	if !enabled || binding == nil {
+		return false, executor.Kind, finishTask(ctx, &task, models.TaskCancelled, "plugin_disabled")
+	}
+
+	payload := task.Payload()
+
+	// Re-check file_reply allowlist & media-kind config right before sending so
+	// revocations or config edits take effect immediately for queued items.
+	if task.PluginKey == plugins.FileReplyKey {
+		cfg := plugins.DecodeFileReplyConfig(json.RawMessage(binding.ConfigJSON))
+		if task.ActionType == models.TaskActionSendAttachment && payload.MediaKind != "" {
+			allowed := false
+			for _, kind := range cfg.Kinds {
+				if kind == payload.MediaKind {
+					allowed = true
+					break
+				}
+			}
+			if !allowed {
+				return false, executor.Kind, finishTask(ctx, &task, models.TaskCancelled, "plugin_disabled")
+			}
+		}
+		payload.Silent = cfg.Silent
+
+		if task.DestChatType == models.ChatTypePrivate && task.TelegramUserID != 0 {
+			member, err := memberExists(ctx, sourceAccount.ID, task.TelegramUserID)
+			if err != nil {
+				return false, executor.Kind, err
+			}
+			if !member {
+				return false, executor.Kind, finishTask(ctx, &task, models.TaskCancelled, "member_revoked")
+			}
+		}
+	}
+
+	affected, err := model.Query[models.DeliveryTask]().
+		WhereEq("id", task.ID).
+		WhereEq("status", models.TaskPending).
 		Update(ctx, db.Values{
-			"status":   models.UpdateSending,
-			"attempts": update.Attempts + 1,
+			"status":   models.TaskSending,
+			"attempts": task.Attempts + 1,
 		})
 	if err != nil {
-		return false, err
+		return false, executor.Kind, err
 	}
 	if affected == 0 {
-		return false, nil
+		return false, executor.Kind, nil
 	}
-	update.Attempts++
-	update.Status = models.UpdateSending
+	task.Attempts++
+	task.Status = models.TaskSending
 
-	token := bot.TokenValue()
+	if !executor.IsBot() {
+		return false, executor.Kind, finishTask(ctx, &task, models.TaskFailed, "mtproto_unavailable")
+	}
+
+	token := executor.TokenValue()
 	client := services.From(ctx).Telegram
 
-	switch update.Action {
-	case models.ActionSendSourceLink:
-		return true, sendSourceLink(ctx, client, token, &update, config.Silent)
-	default:
-		err := client.SendByFileID(ctx, token, update.MediaKind, update.ChatID, update.FileID, update.MessageID, config.Silent)
+	switch task.ActionType {
+	case models.TaskActionSendAttachment:
+		err := client.SendByFileID(ctx, token, payload.MediaKind, task.DestChatID, payload.FileID, payload.ReplyToID, payload.Silent)
 		if err == nil {
-			return true, finish(ctx, &update, models.UpdateDone, "delivered")
+			return true, executor.Kind, finishTask(ctx, &task, models.TaskDone, "delivered")
 		}
 		if telegram.IsRateLimit(err) {
-			return true, deferUpdate(ctx, &update, telegram.RetryAfter(err))
+			return true, executor.Kind, deferTask(ctx, &task, telegram.RetryAfter(err))
 		}
 		if telegram.IsExplicit(err) {
-			// Transition action before entering fallback so any subsequent
-			// rate-limit or getChat retry resumes directly at source-link.
-			update.Action = models.ActionSendSourceLink
-			update.FileID = ""
+			// Transition to send_source_link before fallback so any 429 or
+			// inconclusive getChat retry resumes directly at source-link.
+			task.ActionType = models.TaskActionSendSourceLink
+			payload.FileID = ""
+			task.SetPayload(payload)
 
-			return true, sendSourceLink(ctx, client, token, &update, config.Silent)
+			return true, executor.Kind, sendSourceLink(ctx, client, token, &task, payload)
 		}
 
-		return true, finish(ctx, &update, models.UpdateDeliveryUnknown, "delivery_unknown")
+		return true, executor.Kind, finishTask(ctx, &task, models.TaskDeliveryUnknown, "delivery_unknown")
+
+	case models.TaskActionSendSourceLink:
+		return true, executor.Kind, sendSourceLink(ctx, client, token, &task, payload)
+
+	case models.TaskActionSendText:
+		sentID, err := client.SendMessageWithID(ctx, token, task.DestChatID, payload.Text, payload.ReplyToID, payload.Silent)
+		if err == nil {
+			if payload.RecordRelayLoop && sentID > 0 {
+				recordRelayFingerprint(ctx, executor.ID, task.DestChatID, sentID)
+			}
+
+			return true, executor.Kind, finishTask(ctx, &task, models.TaskDone, "sent_text")
+		}
+		if telegram.IsRateLimit(err) {
+			return true, executor.Kind, deferTask(ctx, &task, telegram.RetryAfter(err))
+		}
+		if telegram.IsExplicit(err) {
+			return true, executor.Kind, finishTask(ctx, &task, models.TaskFailed, "rejected")
+		}
+
+		return true, executor.Kind, finishTask(ctx, &task, models.TaskDeliveryUnknown, "delivery_unknown")
+
+	case models.TaskActionCopyMessage:
+		sentID, err := client.CopyMessage(ctx, token, task.DestChatID, payload.FromChatID, payload.MessageID, payload.Silent)
+		if err == nil {
+			if payload.RecordRelayLoop && sentID > 0 {
+				recordRelayFingerprint(ctx, executor.ID, task.DestChatID, sentID)
+			}
+
+			return true, executor.Kind, finishTask(ctx, &task, models.TaskDone, "copied")
+		}
+		if telegram.IsRateLimit(err) {
+			return true, executor.Kind, deferTask(ctx, &task, telegram.RetryAfter(err))
+		}
+		if telegram.IsExplicit(err) {
+			return true, executor.Kind, finishTask(ctx, &task, models.TaskFailed, "copy_rejected")
+		}
+
+		return true, executor.Kind, finishTask(ctx, &task, models.TaskDeliveryUnknown, "delivery_unknown")
+
+	case models.TaskActionForwardMessage:
+		sentID, err := client.ForwardMessage(ctx, token, task.DestChatID, payload.FromChatID, payload.MessageID, payload.Silent)
+		if err == nil {
+			if payload.RecordRelayLoop && sentID > 0 {
+				recordRelayFingerprint(ctx, executor.ID, task.DestChatID, sentID)
+			}
+
+			return true, executor.Kind, finishTask(ctx, &task, models.TaskDone, "forwarded")
+		}
+		if telegram.IsRateLimit(err) {
+			return true, executor.Kind, deferTask(ctx, &task, telegram.RetryAfter(err))
+		}
+		if telegram.IsExplicit(err) {
+			return true, executor.Kind, finishTask(ctx, &task, models.TaskFailed, "forward_rejected")
+		}
+
+		return true, executor.Kind, finishTask(ctx, &task, models.TaskDeliveryUnknown, "delivery_unknown")
+
+	case models.TaskActionDeleteMessage:
+		err := client.DeleteMessage(ctx, token, task.DestChatID, payload.MessageID)
+		if err == nil {
+			return true, executor.Kind, finishTask(ctx, &task, models.TaskDone, "deleted")
+		}
+		if telegram.IsRateLimit(err) {
+			return true, executor.Kind, deferTask(ctx, &task, telegram.RetryAfter(err))
+		}
+		if telegram.IsExplicit(err) {
+			return true, executor.Kind, finishTask(ctx, &task, models.TaskFailed, "delete_rejected")
+		}
+
+		return true, executor.Kind, finishTask(ctx, &task, models.TaskDeliveryUnknown, "delivery_unknown")
+
+	case models.TaskActionReuploadMedia:
+		return false, executor.Kind, finishTask(ctx, &task, models.TaskFailed, "mtproto_unavailable")
+
+	default:
+		return false, executor.Kind, finishTask(ctx, &task, models.TaskFailed, "unknown_action")
 	}
 }
 
-func notifyUndeliverable(ctx context.Context, client *telegram.Client, token string, update *models.TelegramUpdate, silent bool) {
-	// Best-effort notice per R5: a failure here must not retry or alter the
-	// terminal failure status of the original attachment delivery.
-	_ = client.SendMessage(ctx, token, update.ChatID, UndeliverableNotice, update.MessageID, silent)
+func recordRelayFingerprint(ctx context.Context, accountID, chatID, messageID int64) {
+	pctx, cancel := persistContext(ctx)
+	defer cancel()
+
+	row := models.RelayFingerprint{
+		AccountID: accountID,
+		ChatID:    chatID,
+		MessageID: messageID,
+		ExpiresAt: date.Now(pctx).Add(24 * time.Hour),
+	}
+	_ = model.Create(pctx, &row)
 }
 
-func sendSourceLink(ctx context.Context, client *telegram.Client, token string, update *models.TelegramUpdate, silent bool) error {
-	if update.SourceChatID == nil || update.SourceUsername == nil || update.SourceMessageID == nil {
-		notifyUndeliverable(ctx, client, token, update, silent)
+func notifyUndeliverable(ctx context.Context, client *telegram.Client, token string, task *models.DeliveryTask, payload models.TaskPayload) {
+	_ = client.SendMessage(ctx, token, task.DestChatID, UndeliverableNotice, payload.ReplyToID, payload.Silent)
+}
 
-		return finish(ctx, update, models.UpdateFailed, "undeliverable")
+func sendSourceLink(ctx context.Context, client *telegram.Client, token string, task *models.DeliveryTask, payload models.TaskPayload) error {
+	if payload.SourceChatID == nil || payload.SourceUsername == nil || payload.SourceMessageID == nil {
+		notifyUndeliverable(ctx, client, token, task, payload)
+
+		return finishTask(ctx, task, models.TaskFailed, "undeliverable")
 	}
 
-	chat, err := client.GetChat(ctx, token, *update.SourceChatID)
+	chat, err := client.GetChat(ctx, token, *payload.SourceChatID)
 	if err != nil {
 		if telegram.IsRateLimit(err) {
-			return deferUpdate(ctx, update, telegram.RetryAfter(err))
+			return deferTask(ctx, task, telegram.RetryAfter(err))
 		}
 		if telegram.IsExplicit(err) {
-			notifyUndeliverable(ctx, client, token, update, silent)
+			notifyUndeliverable(ctx, client, token, task, payload)
 
-			return finish(ctx, update, models.UpdateFailed, "source_unavailable")
+			return finishTask(ctx, task, models.TaskFailed, "source_unavailable")
 		}
-		// getChat has no side effects, so an inconclusive read may simply
-		// be retried later instead of being marked unknown.
-		if update.Attempts >= maxAttempts {
-			notifyUndeliverable(ctx, client, token, update, silent)
+		if task.Attempts >= maxAttempts {
+			notifyUndeliverable(ctx, client, token, task, payload)
 
-			return finish(ctx, update, models.UpdateFailed, "source_unavailable")
+			return finishTask(ctx, task, models.TaskFailed, "source_unavailable")
 		}
 
 		pctx, cancel := persistContext(ctx)
 		defer cancel()
 
 		next := date.Now(pctx).Add(30 * time.Second)
-		update.Status = models.UpdatePending
-		update.NextAttemptAt = &next
+		task.Status = models.TaskPending
+		task.NextAttemptAt = &next
 
-		return model.Save(pctx, update)
+		return model.Save(pctx, task)
 	}
 
-	if chat.ID != *update.SourceChatID || chat.Type != "channel" || chat.Username == "" ||
-		chat.HasProtectedContent || !strings.EqualFold(chat.Username, *update.SourceUsername) {
-		notifyUndeliverable(ctx, client, token, update, silent)
+	if chat.ID != *payload.SourceChatID || chat.Type != "channel" || chat.Username == "" ||
+		chat.HasProtectedContent || !strings.EqualFold(chat.Username, *payload.SourceUsername) {
+		notifyUndeliverable(ctx, client, token, task, payload)
 
-		return finish(ctx, update, models.UpdateFailed, "source_unavailable")
+		return finishTask(ctx, task, models.TaskFailed, "source_unavailable")
 	}
 
-	link := "https://t.me/" + chat.Username + "/" + strconv.FormatInt(*update.SourceMessageID, 10)
-	err = client.SendMessage(ctx, token, update.ChatID, link, update.MessageID, silent)
+	link := "https://t.me/" + chat.Username + "/" + strconv.FormatInt(*payload.SourceMessageID, 10)
+	err = client.SendMessage(ctx, token, task.DestChatID, link, payload.ReplyToID, payload.Silent)
 	if err == nil {
-		return finish(ctx, update, models.UpdateDone, "source_link")
+		return finishTask(ctx, task, models.TaskDone, "source_link")
 	}
 	if telegram.IsRateLimit(err) {
-		return deferUpdate(ctx, update, telegram.RetryAfter(err))
+		return deferTask(ctx, task, telegram.RetryAfter(err))
 	}
 	if telegram.IsExplicit(err) {
-		return finish(ctx, update, models.UpdateFailed, "source_link_rejected")
+		return finishTask(ctx, task, models.TaskFailed, "source_link_rejected")
 	}
 
-	return finish(ctx, update, models.UpdateDeliveryUnknown, "delivery_unknown")
+	return finishTask(ctx, task, models.TaskDeliveryUnknown, "delivery_unknown")
 }
 
-// SweepStuckSending marks rows left in sending state by a previous worker
-// as delivery_unknown; their sends were never confirmed.
+// SweepStuckSending marks tasks left in sending state by a previous worker as
+// delivery_unknown; their sends were never confirmed.
 func SweepStuckSending(ctx context.Context) error {
-	_, err := model.Query[models.TelegramUpdate]().
-		WhereEq("status", models.UpdateSending).
-		Update(ctx, terminalValues(models.UpdateDeliveryUnknown, "interrupted"))
+	_, err := model.Query[models.DeliveryTask]().
+		WhereEq("status", models.TaskSending).
+		Update(ctx, terminalValues(models.TaskDeliveryUnknown, "interrupted"))
 
 	return err
 }
 
-// Prune expires unfinished work after 24 hours and deletes terminal rows
-// after 48 hours, bounding inbox growth and any retained payload.
+// Prune expires unfinished work after 24 hours, deletes terminal tasks after
+// 48 hours, and purges expired relay loop fingerprints.
 func Prune(ctx context.Context) error {
 	now := date.Now(ctx)
 
-	if _, err := model.Query[models.TelegramUpdate]().
-		WhereEq("status", models.UpdatePending).
+	if _, err := model.Query[models.DeliveryTask]().
+		WhereEq("status", models.TaskPending).
 		Where("created_at", "<", now.Add(-24*time.Hour)).
-		Update(ctx, terminalValues(models.UpdateCancelled, "expired")); err != nil {
+		Update(ctx, terminalValues(models.TaskCancelled, "expired")); err != nil {
 		return err
 	}
 
-	if _, err := model.Query[models.TelegramUpdate]().
-		WhereEq("status", models.UpdateSending).
+	if _, err := model.Query[models.DeliveryTask]().
+		WhereEq("status", models.TaskSending).
 		Where("created_at", "<", now.Add(-24*time.Hour)).
-		Update(ctx, terminalValues(models.UpdateDeliveryUnknown, "interrupted")); err != nil {
+		Update(ctx, terminalValues(models.TaskDeliveryUnknown, "interrupted")); err != nil {
 		return err
 	}
 
-	_, err := model.Query[models.TelegramUpdate]().
+	if _, err := model.Query[models.DeliveryTask]().
 		WhereIn("status", []any{
-			models.UpdateDone,
-			models.UpdateCancelled,
-			models.UpdateFailed,
-			models.UpdateDeliveryUnknown,
+			models.TaskDone,
+			models.TaskCancelled,
+			models.TaskFailed,
+			models.TaskDeliveryUnknown,
 		}).
 		Where("created_at", "<", now.Add(-48*time.Hour)).
+		Delete(ctx); err != nil {
+		return err
+	}
+
+	_, err := model.Query[models.RelayFingerprint]().
+		Where("expires_at", "<=", now).
 		Delete(ctx)
 
 	return err

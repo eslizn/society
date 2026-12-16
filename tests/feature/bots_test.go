@@ -2,6 +2,7 @@ package feature_test
 
 import (
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -11,6 +12,8 @@ import (
 
 	"app/database/factories"
 	"app/models"
+	"app/plugins"
+	"app/telegram"
 	"app/tests"
 )
 
@@ -20,7 +23,7 @@ func TestUserRegistersBotWithEncryptedToken(t *testing.T) {
 	fake.install(client)
 
 	user := client.Create(factories.User)
-	response := client.ActingAs(&user).Post("/bots", url.Values{
+	response := client.ActingAs(&user).Post("/accounts/bots", url.Values{
 		"token": {"123456:secret-token"},
 	})
 
@@ -31,113 +34,129 @@ func TestUserRegistersBotWithEncryptedToken(t *testing.T) {
 	if len(webhooks) != 1 {
 		t.Fatalf("setWebhook calls = %d, want 1", len(webhooks))
 	}
-	if url, _ := webhooks[0].Body["url"].(string); !strings.Contains(url, "/api/hooks/telegram/") {
-		t.Fatalf("webhook url = %q, want Telegram hooks path", url)
+	if hookURL, _ := webhooks[0].Body["url"].(string); !strings.Contains(hookURL, "/api/hooks/telegram/") {
+		t.Fatalf("webhook url = %q, want Telegram hooks path", hookURL)
 	}
 	if secret, _ := webhooks[0].Body["secret_token"].(string); secret == "" || secret == "123456:secret-token" {
 		t.Fatalf("webhook secret_token missing or reuses the bot token")
 	}
+	rawAllowed, _ := webhooks[0].Body["allowed_updates"].([]any)
+	allowed := make([]string, 0, len(rawAllowed))
+	for _, item := range rawAllowed {
+		if s, ok := item.(string); ok {
+			allowed = append(allowed, s)
+		}
+	}
+	for _, want := range []string{"message", "channel_post", "my_chat_member", "chat_member"} {
+		if !slices.Contains(allowed, want) {
+			t.Fatalf("allowed_updates = %v, missing %q", allowed, want)
+		}
+	}
 
-	bots, err := model.Query[models.Bot]().Get(client.Context())
+	accounts, err := model.Query[models.Account]().Get(client.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(bots) != 1 {
-		t.Fatalf("bots = %d, want 1", len(bots))
+	if len(accounts) != 1 {
+		t.Fatalf("accounts = %d, want 1", len(accounts))
 	}
-	bot := bots[0]
-	response.AssertRedirect("/bot_overview?bot=" + strconv.FormatInt(bot.ID, 10))
+	acc := accounts[0]
+	response.AssertRedirect("/account_overview?account=" + strconv.FormatInt(acc.ID, 10))
 
-	if bot.OwnerUserID != user.ID {
-		t.Fatalf("owner = %d, want %d", bot.OwnerUserID, user.ID)
+	if acc.OwnerUserID != user.ID {
+		t.Fatalf("owner = %d, want %d", acc.OwnerUserID, user.ID)
 	}
-	if bot.TelegramBotID != fake.botID || bot.Username != "my_test_bot" {
-		t.Fatalf("identity = %d/@%s, want %d/@my_test_bot", bot.TelegramBotID, bot.Username, fake.botID)
+	if acc.TelegramID != fake.botID || acc.Username != "my_test_bot" {
+		t.Fatalf("identity = %d/@%s, want %d/@my_test_bot", acc.TelegramID, acc.Username, fake.botID)
 	}
-	if bot.TokenValue() != "123456:secret-token" {
-		t.Fatalf("decrypted token = %q, want the submitted token", bot.TokenValue())
+	if acc.TokenValue() != "123456:secret-token" {
+		t.Fatalf("decrypted token = %q, want the submitted token", acc.TokenValue())
 	}
-	if bot.WebhookStatus != models.WebhookOK {
-		t.Fatalf("webhook status = %q, want ok", bot.WebhookStatus)
+	if acc.Status != models.AccountStatusOK {
+		t.Fatalf("status = %q, want ok", acc.Status)
+	}
+	if acc.Meta().WebhookUpdatesVersion != telegram.CurrentWebhookUpdatesVersion {
+		t.Fatalf("webhook_updates_version = %d, want %d", acc.Meta().WebhookUpdatesVersion, telegram.CurrentWebhookUpdatesVersion)
 	}
 
-	client.AssertDatabaseMissing("bots", db.Values{"token_encrypted": "123456:secret-token"})
-	client.AssertDatabaseHas("bot_modules", db.Values{
-		"bot_id":     bot.ID,
-		"module_key": "file_reply",
+	client.AssertDatabaseMissing("accounts", db.Values{"token_encrypted": "123456:secret-token"})
+	client.AssertDatabaseHas("plugin_bindings", db.Values{
+		"account_id": acc.ID,
+		"target_key": 0,
+		"plugin_key": plugins.FileReplyKey,
 		"enabled":    false,
 	})
 }
 
-func TestBotsAreIsolatedBetweenUsers(t *testing.T) {
+func TestAccountsAreIsolatedBetweenUsers(t *testing.T) {
 	client := tests.New(t)
 	fake := newTelegramFake(t)
 	fake.install(client)
 
 	owner := client.Create(factories.User)
-	client.ActingAs(&owner).Post("/bots", url.Values{
+	client.ActingAs(&owner).Post("/accounts/bots", url.Values{
 		"token": {"123456:secret-token"},
 	})
 
-	bots, err := model.Query[models.Bot]().Get(client.Context())
+	accounts, err := model.Query[models.Account]().Get(client.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(bots) != 1 {
-		t.Fatalf("bots = %d, want 1 registered bot", len(bots))
+	if len(accounts) != 1 {
+		t.Fatalf("accounts = %d, want 1 registered bot", len(accounts))
 	}
-	botID := strconv.FormatInt(bots[0].ID, 10)
+	accountID := strconv.FormatInt(accounts[0].ID, 10)
 
 	stranger := client.Create(factories.User)
-	client.ActingAs(&stranger).Post("/bots/"+botID+"/members", url.Values{
+	client.ActingAs(&stranger).Post("/accounts/"+accountID+"/members", url.Values{
 		"telegram_user_id": {"4242"},
 	}).AssertNotFound()
-	client.ActingAs(&stranger).Post("/bots/"+botID+"/enabled", url.Values{
+	client.ActingAs(&stranger).Post("/accounts/"+accountID+"/enabled", url.Values{
 		"enabled": {"true"},
 	}).AssertNotFound()
-	client.ActingAs(&stranger).Get("/bots").AssertOK().
-		AssertInertia("Panel/Bots").
-		AssertPropMissing("bots.0.username")
-	client.ActingAs(&stranger).Get("/bot_overview?bot=" + botID).AssertNotFound()
+	client.ActingAs(&stranger).Get("/accounts").AssertOK().
+		AssertInertia("Panel/Accounts").
+		AssertPropMissing("accounts.0.username")
+	client.ActingAs(&stranger).Get("/account_overview?account=" + accountID).AssertNotFound()
 
-	client.AssertDatabaseMissing("bot_members", db.Values{"bot_id": bots[0].ID})
+	client.AssertDatabaseMissing("account_members", db.Values{"account_id": accounts[0].ID})
 }
 
-func TestOwnerConfiguresMembersAndModules(t *testing.T) {
+func TestOwnerConfiguresMembersAndPlugins(t *testing.T) {
 	client := tests.New(t)
 	fake := newTelegramFake(t)
 	fake.install(client)
 
 	owner := client.Create(factories.User)
-	client.ActingAs(&owner).Post("/bots", url.Values{
+	client.ActingAs(&owner).Post("/accounts/bots", url.Values{
 		"token": {"123456:secret-token"},
 	})
 
-	bots, err := model.Query[models.Bot]().Get(client.Context())
+	accounts, err := model.Query[models.Account]().Get(client.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(bots) != 1 {
-		t.Fatalf("bots = %d, want 1 registered bot", len(bots))
+	if len(accounts) != 1 {
+		t.Fatalf("accounts = %d, want 1 registered bot", len(accounts))
 	}
-	bot := bots[0]
-	botID := strconv.FormatInt(bot.ID, 10)
-	overviewURL := "/bot_overview?bot=" + botID
-	membersURL := "/bot_members?bot=" + botID
-	moduleURL := "/module_file_reply?bot=" + botID
+	acc := accounts[0]
+	accountID := strconv.FormatInt(acc.ID, 10)
+	overviewURL := "/account_overview?account=" + accountID
+	membersURL := "/account_members?account=" + accountID
+	pluginURL := "/plugin_file_reply?account=" + accountID
 
-	client.ActingAs(&owner).From(overviewURL).Post("/bots/"+botID+"/enabled", url.Values{
+	client.ActingAs(&owner).From(overviewURL).Post("/accounts/"+accountID+"/enabled", url.Values{
 		"enabled": {"true"},
 	}).AssertRedirect(overviewURL)
 
-	client.ActingAs(&owner).From(membersURL).Post("/bots/"+botID+"/members", url.Values{
+	client.ActingAs(&owner).From(membersURL).Post("/accounts/"+accountID+"/members", url.Values{
 		"telegram_user_id": {"4242"},
 	}).AssertRedirect(membersURL)
-	client.ActingAs(&owner).From(membersURL).Post("/bots/"+botID+"/members", url.Values{
+	client.ActingAs(&owner).From(membersURL).Post("/accounts/"+accountID+"/members", url.Values{
 		"telegram_user_id": {"4242"},
 	}).AssertRedirect(membersURL)
 
-	members, err := model.Query[models.BotMember]().WhereEq("bot_id", bot.ID).Get(client.Context())
+	members, err := model.Query[models.AccountMember]().WhereEq("account_id", acc.ID).Get(client.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,42 +164,58 @@ func TestOwnerConfiguresMembersAndModules(t *testing.T) {
 		t.Fatalf("members = %+v, want exactly telegram user 4242", members)
 	}
 
-	client.ActingAs(&owner).From(moduleURL).Post("/bots/"+botID+"/modules", url.Values{
-		"module_key": {"file_reply"},
-		"enabled":    {"true"},
-		"kinds[]":    {"document", "photo"},
-		"silent":     {"false"},
-	}).AssertRedirect(moduleURL).
+	client.ActingAs(&owner).From(pluginURL).PostJSON("/accounts/"+accountID+"/plugins", map[string]any{
+		"plugin_key": plugins.FileReplyKey,
+		"mode":       models.BindingModeOverride,
+		"enabled":    true,
+		"config": map[string]any{
+			"kinds":         []string{"document", "photo"},
+			"silent":        false,
+			"group_trigger": "authorized_members",
+		},
+	}).AssertRedirect(pluginURL).
 		AssertFlash("notification.status", "success").
-		AssertFlash("notification.title", "Module settings saved").
-		AssertProp("module.enabled", true)
+		AssertFlash("notification.title", "Plugin settings saved").
+		AssertProp("plugin.enabled", true)
 
-	modules, err := model.Query[models.BotModule]().WhereEq("bot_id", bot.ID).Get(client.Context())
+	bindings, err := model.Query[models.PluginBinding]().
+		WhereEq("account_id", acc.ID).
+		WhereEq("target_key", 0).
+		WhereEq("plugin_key", plugins.FileReplyKey).
+		Get(client.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(modules) != 1 || !modules[0].Enabled {
-		t.Fatalf("modules = %+v, want one enabled file_reply row", modules)
+	if len(bindings) != 1 || !bindings[0].Enabled {
+		t.Fatalf("bindings = %+v, want one enabled file_reply row", bindings)
 	}
-	if !strings.Contains(modules[0].ConfigJSON, `"document"`) || strings.Contains(modules[0].ConfigJSON, "exe") {
-		t.Fatalf("config = %s, want document kind only from the submitted set", modules[0].ConfigJSON)
+	if !strings.Contains(bindings[0].ConfigJSON, `"document"`) || strings.Contains(bindings[0].ConfigJSON, "exe") {
+		t.Fatalf("config = %s, want document kind only from the submitted set", bindings[0].ConfigJSON)
 	}
 
-	client.ActingAs(&owner).From(moduleURL).Post("/bots/"+botID+"/modules", url.Values{
-		"module_key": {"file_reply"},
-		"enabled":    {"true"},
-		"kinds[]":    {"exe"},
-		"silent":     {"false"},
-	}).AssertRedirect(moduleURL).
+	client.ActingAs(&owner).From(pluginURL).PostJSON("/accounts/"+accountID+"/plugins", map[string]any{
+		"plugin_key": plugins.FileReplyKey,
+		"mode":       models.BindingModeOverride,
+		"enabled":    true,
+		"config": map[string]any{
+			"kinds":         []string{"exe"},
+			"silent":        false,
+			"group_trigger": "authorized_members",
+		},
+	}).AssertRedirect(pluginURL).
 		AssertFlash("notification.status", "danger").
-		AssertProp("module.enabled", true)
+		AssertProp("plugin.enabled", true)
 
-	modules, err = model.Query[models.BotModule]().WhereEq("bot_id", bot.ID).Get(client.Context())
+	bindings, err = model.Query[models.PluginBinding]().
+		WhereEq("account_id", acc.ID).
+		WhereEq("target_key", 0).
+		WhereEq("plugin_key", plugins.FileReplyKey).
+		Get(client.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(modules[0].ConfigJSON, "exe") {
-		t.Fatalf("invalid config was stored: %s", modules[0].ConfigJSON)
+	if strings.Contains(bindings[0].ConfigJSON, "exe") {
+		t.Fatalf("invalid config was stored: %s", bindings[0].ConfigJSON)
 	}
 }
 
@@ -191,43 +226,43 @@ func TestWebhookFailureFlashesWarningOnRegisterDisableAndTokenUpdate(t *testing.
 	fake.failSetWebhook = true
 
 	owner := client.Create(factories.User)
-	response := client.ActingAs(&owner).Post("/bots", url.Values{
+	response := client.ActingAs(&owner).Post("/accounts/bots", url.Values{
 		"token": {"123456:initial-token"},
 	})
 
-	bots, err := model.Query[models.Bot]().Get(client.Context())
+	accounts, err := model.Query[models.Account]().Get(client.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(bots) != 1 {
-		t.Fatalf("bots = %d, want 1", len(bots))
+	if len(accounts) != 1 {
+		t.Fatalf("accounts = %d, want 1", len(accounts))
 	}
-	bot := bots[0]
-	botID := strconv.FormatInt(bot.ID, 10)
-	overviewURL := "/bot_overview?bot=" + botID
-	settingsURL := "/bot_settings?bot=" + botID
+	acc := accounts[0]
+	accountID := strconv.FormatInt(acc.ID, 10)
+	overviewURL := "/account_overview?account=" + accountID
+	settingsURL := "/account_settings?account=" + accountID
 
 	response.AssertRedirect(overviewURL).
 		AssertFlash("notification.status", "warning").
 		AssertFlash("notification.title", "Bot registered, but webhook failed")
-	if bot.WebhookStatus != models.WebhookFailed {
-		t.Fatalf("webhook status = %q, want failed", bot.WebhookStatus)
+	if acc.Status != models.AccountStatusFailed {
+		t.Fatalf("status = %q, want failed", acc.Status)
 	}
 
 	fake.failSetWebhook = false
-	client.ActingAs(&owner).From(overviewURL).Post("/bots/"+botID+"/enabled", url.Values{
+	client.ActingAs(&owner).From(overviewURL).Post("/accounts/"+accountID+"/enabled", url.Values{
 		"enabled": {"true"},
 	}).AssertRedirect(overviewURL).
 		AssertFlash("notification.status", "success")
 
 	fake.failSetWebhook = true
-	client.ActingAs(&owner).From(settingsURL).Post("/bots/"+botID+"/token", url.Values{
+	client.ActingAs(&owner).From(settingsURL).Post("/accounts/"+accountID+"/token", url.Values{
 		"token": {"123456:rotated-token"},
 	}).AssertRedirect(settingsURL).
 		AssertFlash("notification.status", "warning").
 		AssertFlash("notification.title", "Token updated, but webhook failed")
 
-	updated, err := model.Find[models.Bot](client.Context(), bot.ID)
+	updated, err := model.Find[models.Account](client.Context(), acc.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -236,51 +271,58 @@ func TestWebhookFailureFlashesWarningOnRegisterDisableAndTokenUpdate(t *testing.
 	}
 
 	fake.failDeleteWebhook = true
-	client.ActingAs(&owner).From(overviewURL).Post("/bots/"+botID+"/enabled", url.Values{
+	client.ActingAs(&owner).From(overviewURL).Post("/accounts/"+accountID+"/enabled", url.Values{
 		"enabled": {"false"},
 	}).AssertRedirect(overviewURL).
 		AssertFlash("notification.status", "warning").
-		AssertFlash("notification.title", "Bot disabled, but webhook removal failed")
+		AssertFlash("notification.title", "Account disabled, but webhook removal failed")
 
-	disabled, err := model.Find[models.Bot](client.Context(), bot.ID)
+	disabled, err := model.Find[models.Account](client.Context(), acc.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if disabled.Enabled || disabled.WebhookStatus != models.WebhookFailed {
-		t.Fatalf("disabled bot = enabled:%t status:%q, want enabled:false status:failed", disabled.Enabled, disabled.WebhookStatus)
+	if disabled.Enabled || disabled.Status != models.AccountStatusFailed {
+		t.Fatalf("disabled account = enabled:%t status:%q, want enabled:false status:failed", disabled.Enabled, disabled.Status)
 	}
 }
 
-func TestBotsListBatchesMemberCountsAccurately(t *testing.T) {
+func TestAccountsListBatchesMemberAndTargetCountsAccurately(t *testing.T) {
 	client := tests.New(t)
 	owner := client.Create(factories.User)
 
-	first := client.Create(factories.Bot, func(bot *models.Bot) {
-		bot.OwnerUserID = owner.ID
-		bot.Username = "first_bot"
+	first := client.Create(factories.Account, func(acc *models.Account) {
+		acc.OwnerUserID = owner.ID
+		acc.Username = "first_bot"
 	})
-	client.Create(factories.Bot, func(bot *models.Bot) {
-		bot.OwnerUserID = owner.ID
-		bot.Username = "second_bot"
+	client.Create(factories.Account, func(acc *models.Account) {
+		acc.OwnerUserID = owner.ID
+		acc.Username = "second_bot"
 	})
-	client.Create(factories.BotMember, func(member *models.BotMember) {
-		member.BotID = first.ID
+	client.Create(factories.AccountMember, func(member *models.AccountMember) {
+		member.AccountID = first.ID
 		member.TelegramUserID = 1001
 	})
-	client.Create(factories.BotMember, func(member *models.BotMember) {
-		member.BotID = first.ID
+	client.Create(factories.AccountMember, func(member *models.AccountMember) {
+		member.AccountID = first.ID
 		member.TelegramUserID = 1002
 	})
+	client.Create(factories.AccountTarget, func(target *models.AccountTarget) {
+		target.AccountID = first.ID
+		target.TelegramChatID = -100999
+		target.Managed = true
+	})
 
-	client.ActingAs(&owner).Get("/bots").AssertOK().
-		AssertInertia("Panel/Bots").
-		AssertProp("bots.0.username", "first_bot").
-		AssertProp("bots.0.member_count", 2).
-		AssertProp("bots.1.username", "second_bot").
-		AssertProp("bots.1.member_count", 0)
+	client.ActingAs(&owner).Get("/accounts").AssertOK().
+		AssertInertia("Panel/Accounts").
+		AssertProp("accounts.0.username", "first_bot").
+		AssertProp("accounts.0.member_count", 2).
+		AssertProp("accounts.0.target_count", 1).
+		AssertProp("accounts.0.managed_count", 1).
+		AssertProp("accounts.1.username", "second_bot").
+		AssertProp("accounts.1.member_count", 0)
 }
 
-func TestOwnerCanDeleteBotAndCascadesData(t *testing.T) {
+func TestOwnerCanDeleteAccountAndCascadesData(t *testing.T) {
 	client := tests.New(t)
 	fake := newTelegramFake(t)
 	fake.install(client)
@@ -288,82 +330,96 @@ func TestOwnerCanDeleteBotAndCascadesData(t *testing.T) {
 	owner := client.Create(factories.User)
 	stranger := client.Create(factories.User)
 
-	client.ActingAs(&owner).Post("/bots", url.Values{
+	client.ActingAs(&owner).Post("/accounts/bots", url.Values{
 		"token": {"123456:delete-me"},
 	})
-	bots, err := model.Query[models.Bot]().Get(client.Context())
-	if err != nil || len(bots) != 1 {
-		t.Fatalf("bots = %d, err = %v", len(bots), err)
+	accounts, err := model.Query[models.Account]().Get(client.Context())
+	if err != nil || len(accounts) != 1 {
+		t.Fatalf("accounts = %d, err = %v", len(accounts), err)
 	}
-	bot := bots[0]
-	botID := strconv.FormatInt(bot.ID, 10)
+	acc := accounts[0]
+	accountID := strconv.FormatInt(acc.ID, 10)
 
-	client.Create(factories.BotMember, func(member *models.BotMember) {
-		member.BotID = bot.ID
+	client.Create(factories.AccountMember, func(member *models.AccountMember) {
+		member.AccountID = acc.ID
 		member.TelegramUserID = 4242
 	})
-	pending := models.TelegramUpdate{
-		BotID:          bot.ID,
-		UpdateID:       2001,
-		ModuleKey:      "file_reply",
-		TelegramUserID: 4242,
-		ChatID:         4242,
-		MessageID:      10,
-		MediaKind:      "document",
-		FileID:         "FILE_DEL",
-		Action:         models.ActionSendAttachment,
-		Status:         models.UpdatePending,
+	pending := models.DeliveryTask{
+		AccountID:         acc.ID,
+		ExecutorAccountID: acc.ID,
+		PluginKey:         plugins.FileReplyKey,
+		DedupeKey:         "delete-test-task",
+		DestChatID:        4242,
+		DestChatType:      models.ChatTypePrivate,
+		ActionType:        models.TaskActionSendAttachment,
+		Status:            models.TaskPending,
 	}
+	pending.SetPayload(models.TaskPayload{MediaKind: "document", FileID: "FILE_DEL"})
 	if err := model.Create(client.Context(), &pending); err != nil {
 		t.Fatal(err)
 	}
 
-	client.ActingAs(&stranger).Post("/bots/"+botID+"/delete", url.Values{}).AssertNotFound()
+	client.ActingAs(&stranger).Post("/accounts/"+accountID+"/delete", url.Values{}).AssertNotFound()
 
-	client.ActingAs(&owner).Post("/bots/"+botID+"/delete", url.Values{}).
-		AssertRedirect("/bots").
+	client.ActingAs(&owner).Post("/accounts/"+accountID+"/delete", url.Values{}).
+		AssertRedirect("/accounts").
 		AssertFlash("notification.status", "success").
-		AssertFlash("notification.title", "Bot deleted")
+		AssertFlash("notification.title", "Account deleted")
 
 	if got := len(fake.callsFor("deleteWebhook")); got != 1 {
 		t.Fatalf("deleteWebhook calls = %d, want 1", got)
 	}
-	client.AssertDatabaseMissing("bots", db.Values{"id": bot.ID})
-	client.AssertDatabaseMissing("bot_members", db.Values{"bot_id": bot.ID})
-	client.AssertDatabaseMissing("bot_modules", db.Values{"bot_id": bot.ID})
-	client.AssertDatabaseMissing("telegram_updates", db.Values{"bot_id": bot.ID})
+	client.AssertDatabaseMissing("accounts", db.Values{"id": acc.ID})
+	client.AssertDatabaseMissing("account_members", db.Values{"account_id": acc.ID})
+	client.AssertDatabaseMissing("plugin_bindings", db.Values{"account_id": acc.ID})
+	client.AssertDatabaseMissing("delivery_tasks", db.Values{"account_id": acc.ID})
 
 	// Re-registering the same Telegram bot works after deletion, and a
-	// deleteWebhook failure still removes the bot locally with a warning toast.
+	// deleteWebhook failure still removes the account locally with a warning toast.
 	client.ActingAs(&owner).Post("/bots", url.Values{
 		"token": {"123456:re-registered"},
 	})
-	bots, err = model.Query[models.Bot]().Get(client.Context())
-	if err != nil || len(bots) != 1 {
-		t.Fatalf("re-registered bots = %d, err = %v", len(bots), err)
+	accounts, err = model.Query[models.Account]().Get(client.Context())
+	if err != nil || len(accounts) != 1 {
+		t.Fatalf("re-registered accounts = %d, err = %v", len(accounts), err)
 	}
-	secondID := strconv.FormatInt(bots[0].ID, 10)
+	secondID := strconv.FormatInt(accounts[0].ID, 10)
 
 	fake.failDeleteWebhook = true
-	client.ActingAs(&owner).Post("/bots/"+secondID+"/delete", url.Values{}).
-		AssertRedirect("/bots").
+	client.ActingAs(&owner).Post("/accounts/"+secondID+"/delete", url.Values{}).
+		AssertRedirect("/accounts").
 		AssertFlash("notification.status", "warning").
-		AssertFlash("notification.title", "Bot deleted, but webhook removal failed")
-	client.AssertDatabaseMissing("bots", db.Values{"id": bots[0].ID})
+		AssertFlash("notification.title", "Account deleted, but webhook removal failed")
+	client.AssertDatabaseMissing("accounts", db.Values{"id": accounts[0].ID})
 }
 
-func TestUnknownModuleKeyIsRejectedSafely(t *testing.T) {
+func TestUnknownPluginKeyIsRejectedSafely(t *testing.T) {
 	client := tests.New(t)
 	owner := client.Create(factories.User)
-	bot := client.Create(factories.Bot, func(bot *models.Bot) {
-		bot.OwnerUserID = owner.ID
+	acc := client.Create(factories.Account, func(acc *models.Account) {
+		acc.OwnerUserID = owner.ID
 	})
-	botID := strconv.FormatInt(bot.ID, 10)
+	accountID := strconv.FormatInt(acc.ID, 10)
 
-	client.ActingAs(&owner).Post("/bots/"+botID+"/modules", url.Values{
-		"module_key": {"nonexistent"},
-		"enabled":    {"true"},
-	}).AssertRedirect("/bot_overview?bot="+botID).
+	client.ActingAs(&owner).PostJSON("/accounts/"+accountID+"/plugins", map[string]any{
+		"plugin_key": "nonexistent",
+		"enabled":    true,
+	}).AssertRedirect("/account_overview?account="+accountID).
 		AssertFlash("notification.status", "danger").
-		AssertFlash("notification.title", "Module not found")
+		AssertFlash("notification.title", "Plugin not found")
+}
+
+func TestLegacyBotRoutesRedirectToAccountRoutes(t *testing.T) {
+	client := tests.New(t)
+	owner := client.Create(factories.User)
+	acc := client.Create(factories.Account, func(acc *models.Account) {
+		acc.OwnerUserID = owner.ID
+	})
+	id := strconv.FormatInt(acc.ID, 10)
+
+	client.ActingAs(&owner).Get("/bots").AssertRedirect("/accounts")
+	client.ActingAs(&owner).Get("/bot_overview?bot=" + id).AssertRedirect("/account_overview?account=" + id)
+	client.ActingAs(&owner).Get("/bot_members?bot=" + id).AssertRedirect("/account_members?account=" + id)
+	client.ActingAs(&owner).Get("/bot_settings?bot=" + id).AssertRedirect("/account_settings?account=" + id)
+	client.ActingAs(&owner).Get("/module_file_reply?bot=" + id).AssertRedirect("/plugin_file_reply?account=" + id)
 }

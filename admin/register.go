@@ -2,50 +2,111 @@ package admin
 
 import (
 	"context"
+	"strconv"
 
 	"github.com/eslizn/telegram/panel"
 	"go.laravel.com/web"
 
 	"app/models"
-	"app/modules"
+	"app/plugins"
 )
 
 func Register(p *panel.Panel) {
-	p.ResolveUser(account)
+	p.ResolveUser(accountUser)
 	p.Stats(overview)
-	p.Search(searchBots)
-	p.BotSwitcher(botSwitcherData)
-	p.View("bots", "Bots", "paperAirplane", 0, botsProps)
-	p.ViewPage("bot_overview", "Overview", "squares2x2", 0, true, func(r *web.Request) *web.Response {
-		return botOverviewPage(p, r)
+	p.Search(searchAccounts)
+	p.AccountSwitcher(accountSwitcherData)
+
+	p.View("accounts", "Accounts", "paperAirplane", 0, accountsProps)
+
+	p.ViewPageWithOptions("account_overview", "Overview", "squares2x2", 0, panel.PageOptions{
+		Scoped: true,
+	}, func(r *web.Request) *web.Response {
+		return accountOverviewPage(p, r)
 	})
-	p.ViewPage("bot_members", "Members", "users", 1, true, func(r *web.Request) *web.Response {
-		return botMembersPage(p, r)
+
+	p.ViewPageWithOptions("account_targets", "Targets", "megaphone", 1, panel.PageOptions{
+		Scoped: true,
+		Badge:  targetsNavBadge,
+	}, func(r *web.Request) *web.Response {
+		return accountTargetsPage(p, r)
 	})
-	for i, definition := range modules.All() {
-		definition := definition
-		icon := definition.Icon
+
+	p.ViewPageWithOptions("account_members", "Members", "users", 2, panel.PageOptions{
+		Scoped:  true,
+		Visible: isBotAccountRequest,
+	}, func(r *web.Request) *web.Response {
+		return accountMembersPage(p, r)
+	})
+
+	for i, plugin := range plugins.All() {
+		plugin := plugin
+		icon := plugin.Icon()
 		if icon == "" {
 			icon = "paperClip"
 		}
-		p.ViewPage(modulePageKey(definition.Key), definition.Label, icon, 10+i, true, func(r *web.Request) *web.Response {
-			return botModulePage(p, r, definition.Key)
+		p.ViewPageWithOptions(pluginPageKey(plugin.Key()), plugin.Label(), icon, 10+i, panel.PageOptions{
+			Scoped: true,
+			Badge:  pluginNavBadge(plugin),
+		}, func(r *web.Request) *web.Response {
+			return accountPluginPage(p, r, plugin.Key())
 		})
 	}
-	p.ViewPage("bot_settings", "Settings", "cog", 90, true, func(r *web.Request) *web.Response {
-		return botSettingsPage(p, r)
+
+	p.ViewPageWithOptions("target_plugin", "Plugin", "cog", 50, panel.PageOptions{
+		Scoped: true,
+		Hidden: true,
+	}, func(r *web.Request) *web.Response {
+		return targetPluginPage(p, r)
 	})
+
+	p.ViewPageWithOptions("account_settings", "Settings", "cog", 90, panel.PageOptions{
+		Scoped: true,
+		Badge:  settingsNavBadge,
+	}, func(r *web.Request) *web.Response {
+		return accountSettingsPage(p, r)
+	})
+
+	// Legacy /bots and ?bot= compatibility redirects.
+	p.Get("/bots", func(*web.Request) *web.Response {
+		return web.Redirect("/accounts")
+	})
+	p.Get("/bot_overview", redirectLegacyScoped("account_overview"))
+	p.Get("/bot_members", redirectLegacyScoped("account_members"))
+	p.Get("/bot_settings", redirectLegacyScoped("account_settings"))
+	p.Get("/module_file_reply", redirectLegacyScoped("plugin_file_reply"))
+
+	// Write actions (including legacy /bots POST aliases where appropriate).
+	p.Post("/accounts/bots", createBot)
 	p.Post("/bots", createBot)
-	p.Post("/bots/{bot}/token", updateBotToken)
-	p.Post("/bots/{bot}/enabled", setBotEnabled)
-	p.Post("/bots/{bot}/webhook", syncBotWebhook)
-	p.Post("/bots/{bot}/delete", deleteBot)
-	p.Post("/bots/{bot}/members", addMember)
-	p.Post("/bots/{bot}/members/remove", removeMember)
-	p.Post("/bots/{bot}/modules", saveModule)
+	p.Post("/accounts/{account}/token", updateBotToken)
+	p.Post("/accounts/{account}/enabled", setAccountEnabled)
+	p.Post("/accounts/{account}/write-enabled", setAccountWriteEnabled)
+	p.Post("/accounts/{account}/webhook", syncAccountWebhook)
+	p.Post("/accounts/{account}/delete", deleteAccount)
+	p.Post("/accounts/{account}/members", addMember)
+	p.Post("/accounts/{account}/members/remove", removeMember)
+	p.Post("/accounts/{account}/targets/sync", syncTarget)
+	p.Post("/accounts/{account}/targets/{target}/refresh", refreshTarget)
+	p.Post("/accounts/{account}/targets/{target}/managed", setTargetManaged)
+	p.Post("/accounts/{account}/plugins", savePluginBinding)
 }
 
-func account(ctx context.Context) *panel.Account {
+func redirectLegacyScoped(targetPage string) func(*web.Request) *web.Response {
+	return func(r *web.Request) *web.Response {
+		raw := r.URL.Query().Get("account")
+		if raw == "" {
+			raw = r.URL.Query().Get("bot")
+		}
+		if id, err := strconv.ParseInt(raw, 10, 64); err == nil && id > 0 {
+			return web.Redirect(accountPageURL(targetPage, id))
+		}
+
+		return web.Redirect("/" + targetPage)
+	}
+}
+
+func accountUser(ctx context.Context) *panel.Account {
 	user := models.CurrentUser(ctx)
 	if user == nil {
 		return nil

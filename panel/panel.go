@@ -70,14 +70,14 @@ type Panel struct {
 	// Brand is the name in the sidebar.
 	Brand string
 
-	resolve     func(context.Context) *Account
-	resources   []Resource
-	pages       []page
-	stats       func(context.Context) ([]Stat, error)
-	search      func(context.Context, string) ([]SearchHit, error)
-	gets        []extraRoute
-	posts       []extraRoute
-	botSwitcher func(context.Context) *BotSwitcherData
+	resolve         func(context.Context) *Account
+	resources       []Resource
+	pages           []page
+	stats           func(context.Context) ([]Stat, error)
+	search          func(context.Context, string) ([]SearchHit, error)
+	gets            []extraRoute
+	posts           []extraRoute
+	accountSwitcher func(context.Context) *AccountSwitcherData
 }
 
 type extraRoute struct {
@@ -105,34 +105,47 @@ func FlashNotification(r *web.Request, notification Notification) {
 	inertia.Flash(r, "notification", notification)
 }
 
-// BotOption is one selectable bot shown in the sidebar switcher.
-type BotOption struct {
-	ID            int64  `json:"id"`
-	Username      string `json:"username"`
-	DisplayName   string `json:"display_name,omitempty"`
-	Enabled       bool   `json:"enabled"`
-	WebhookStatus string `json:"webhook_status,omitempty"`
+// AccountOption is one selectable Telegram account shown in the sidebar switcher.
+type AccountOption struct {
+	ID           int64  `json:"id"`
+	Kind         string `json:"kind"`
+	Username     string `json:"username"`
+	DisplayName  string `json:"display_name,omitempty"`
+	Enabled      bool   `json:"enabled"`
+	WriteEnabled bool   `json:"write_enabled"`
+	Status       string `json:"status,omitempty"`
 }
 
-// BotSwitcherData supplies the sidebar bot switcher. CurrentID is the
-// selected bot's internal ID (0 when none is selected), CurrentName its
-// username used as the navigation group label; it is not sent to the client.
-type BotSwitcherData struct {
-	Bots        []BotOption
+// AccountSwitcherData supplies the sidebar account switcher. CurrentID is the
+// selected account's internal ID (0 when none is selected), CurrentName its
+// label used as the navigation group heading.
+type AccountSwitcherData struct {
+	Accounts    []AccountOption
 	CurrentID   int64
 	CurrentName string
 }
 
-// page is a dashboard reached from the sidebar, such as Shop or HR.
+// PageOptions controls sidebar visibility, scoping, and dynamic badges for a page.
+type PageOptions struct {
+	Scoped  bool
+	Hidden  bool
+	Visible func(*web.Request) bool
+	Badge   func(*web.Request) string
+}
+
+// page is a dashboard reached from the sidebar.
 type page struct {
-	key       string
-	label     string
-	icon      string
-	sort      int
-	botScoped bool
-	handle    func(*web.Request) *web.Response
-	stats     func(context.Context) ([]Stat, error)
-	render    func(*web.Request) (string, inertia.Props, error)
+	key     string
+	label   string
+	icon    string
+	sort    int
+	scoped  bool
+	hidden  bool
+	visible func(*web.Request) bool
+	badge   func(*web.Request) string
+	handle  func(*web.Request) *web.Response
+	stats   func(context.Context) ([]Stat, error)
+	render  func(*web.Request) (string, inertia.Props, error)
 }
 
 // Stat is one number on the dashboard.
@@ -155,9 +168,9 @@ func (p *Panel) ResolveUser(resolve func(context.Context) *Account) {
 	p.resolve = resolve
 }
 
-// BotSwitcher supplies the sidebar bot switcher choices and selection.
-func (p *Panel) BotSwitcher(load func(context.Context) *BotSwitcherData) {
-	p.botSwitcher = load
+// AccountSwitcher supplies the sidebar account switcher choices and selection.
+func (p *Panel) AccountSwitcher(load func(context.Context) *AccountSwitcherData) {
+	p.accountSwitcher = load
 }
 
 // Resource adds a model to the panel.
@@ -193,10 +206,24 @@ func (p *Panel) View(key, label, icon string, sort int, load func(*web.Request) 
 }
 
 // ViewPage adds a dashboard handled directly by handle, which renders with
-// Render and may redirect or abort. A bot-scoped page only appears in the
-// navigation while a bot is selected in the switcher, under the bot's name.
-func (p *Panel) ViewPage(key, label, icon string, sort int, botScoped bool, handle func(*web.Request) *web.Response) {
-	p.pages = append(p.pages, page{key: key, label: label, icon: icon, sort: sort, botScoped: botScoped, handle: handle})
+// Render and may redirect or abort.
+func (p *Panel) ViewPage(key, label, icon string, sort int, scoped bool, handle func(*web.Request) *web.Response) {
+	p.ViewPageWithOptions(key, label, icon, sort, PageOptions{Scoped: scoped}, handle)
+}
+
+// ViewPageWithOptions adds a page with custom scoping, visibility, and badge callbacks.
+func (p *Panel) ViewPageWithOptions(key, label, icon string, sort int, opts PageOptions, handle func(*web.Request) *web.Response) {
+	p.pages = append(p.pages, page{
+		key:     key,
+		label:   label,
+		icon:    icon,
+		sort:    sort,
+		scoped:  opts.Scoped,
+		hidden:  opts.Hidden,
+		visible: opts.Visible,
+		badge:   opts.Badge,
+		handle:  handle,
+	})
 }
 
 func (p *Panel) normalize() {
@@ -282,13 +309,13 @@ func (p *Panel) routes(route *routing.Router, _ *config.Config) {
 }
 
 type shell struct {
-	Brand        string      `json:"brand"`
-	Path         string      `json:"path"`
-	User         *Account    `json:"user"`
-	Navigation   []navGroup  `json:"navigation"`
-	Logout       string      `json:"logout"`
-	Bots         []BotOption `json:"bots"`
-	CurrentBotID int64       `json:"current_bot_id"`
+	Brand            string          `json:"brand"`
+	Path             string          `json:"path"`
+	User             *Account        `json:"user"`
+	Navigation       []navGroup      `json:"navigation"`
+	Logout           string          `json:"logout"`
+	Accounts         []AccountOption `json:"accounts"`
+	CurrentAccountID int64           `json:"current_account_id"`
 }
 
 type navGroup struct {
@@ -313,14 +340,14 @@ func (p *Panel) shell(r *web.Request) (shell, error) {
 		user = p.resolve(r)
 	}
 
-	var botOptions []BotOption
-	var currentBotID int64
-	var currentBotName string
-	if p.botSwitcher != nil {
-		if data := p.botSwitcher(r); data != nil {
-			botOptions = data.Bots
-			currentBotID = data.CurrentID
-			currentBotName = data.CurrentName
+	var accountOptions []AccountOption
+	var currentAccountID int64
+	var currentAccountName string
+	if p.accountSwitcher != nil {
+		if data := p.accountSwitcher(r); data != nil {
+			accountOptions = data.Accounts
+			currentAccountID = data.CurrentID
+			currentAccountName = data.CurrentName
 		}
 	}
 
@@ -334,20 +361,31 @@ func (p *Panel) shell(r *web.Request) (shell, error) {
 		sort:  -2,
 	}}
 	for _, page := range p.pages {
+		if page.hidden {
+			continue
+		}
 		group := ""
 		href := p.URL(page.key)
-		if page.botScoped {
-			if currentBotID == 0 {
+		if page.scoped {
+			if currentAccountID == 0 {
 				continue
 			}
-			group = currentBotName
-			href += "?bot=" + strconv.FormatInt(currentBotID, 10)
+			group = currentAccountName
+			href += "?account=" + strconv.FormatInt(currentAccountID, 10)
+		}
+		if page.visible != nil && !page.visible(r) {
+			continue
+		}
+		badge := ""
+		if page.badge != nil {
+			badge = page.badge(r)
 		}
 		items = append(items, navItem{
 			Key:   page.key,
 			Label: page.label,
 			Href:  href,
 			Icon:  page.icon,
+			Badge: badge,
 			group: group,
 			sort:  page.sort,
 		})
@@ -398,13 +436,13 @@ func (p *Panel) shell(r *web.Request) (shell, error) {
 	}
 
 	return shell{
-		Brand:        p.Brand,
-		Path:         p.Path,
-		User:         user,
-		Navigation:   navigation,
-		Logout:       p.URL("logout"),
-		Bots:         botOptions,
-		CurrentBotID: currentBotID,
+		Brand:            p.Brand,
+		Path:             p.Path,
+		User:             user,
+		Navigation:       navigation,
+		Logout:           p.URL("logout"),
+		Accounts:         accountOptions,
+		CurrentAccountID: currentAccountID,
 	}, nil
 }
 

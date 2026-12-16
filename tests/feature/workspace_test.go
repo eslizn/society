@@ -7,110 +7,133 @@ import (
 
 	"app/database/factories"
 	"app/models"
+	"app/plugins"
 	"app/tests"
 )
 
-func TestBotWorkspaceSelectionAndNavigation(t *testing.T) {
+func TestAccountWorkspaceSelectionAndNavigation(t *testing.T) {
 	client := tests.New(t)
 
 	owner := client.Create(factories.User)
-	bot := client.Create(factories.Bot, func(bot *models.Bot) {
-		bot.OwnerUserID = owner.ID
-		bot.Username = "my_test_bot"
-		bot.Enabled = true
-		bot.WebhookStatus = models.WebhookOK
+	acc := client.Create(factories.Account, func(acc *models.Account) {
+		acc.OwnerUserID = owner.ID
+		acc.Username = "my_test_bot"
+		acc.Enabled = true
+		acc.Status = models.AccountStatusOK
 	})
-	botID := strconv.FormatInt(bot.ID, 10)
+	accountID := strconv.FormatInt(acc.ID, 10)
 
-	// Missing selection falls back to the first owned bot's overview.
-	client.ActingAs(&owner).Get("/bot_overview").
-		AssertRedirect("/bot_overview?bot=" + botID)
+	// Missing selection falls back to the first owned account's overview.
+	client.ActingAs(&owner).Get("/account_overview").
+		AssertRedirect("/account_overview?account=" + accountID)
 
 	// Unknown selection is a 404.
-	client.ActingAs(&owner).Get("/bot_overview?bot=999999").AssertNotFound()
+	client.ActingAs(&owner).Get("/account_overview?account=999999").AssertNotFound()
 
-	page := client.ActingAs(&owner).Get("/bot_overview?bot="+botID).
+	client.ActingAs(&owner).Get("/account_overview?account="+accountID).
 		AssertOK().
-		AssertInertia("Panel/BotOverview").
-		AssertProp("panel.current_bot_id", bot.ID).
-		AssertProp("panel.bots.0.username", "my_test_bot").
-		AssertProp("panel.bots.0.enabled", true).
-		AssertProp("bot.username", "my_test_bot").
+		AssertInertia("Panel/AccountOverview").
+		AssertProp("panel.current_account_id", acc.ID).
+		AssertProp("panel.accounts.0.username", "my_test_bot").
+		AssertProp("panel.accounts.0.enabled", true).
+		AssertProp("account.username", "my_test_bot").
 		AssertProp("panel.navigation.1.group", "@my_test_bot").
 		AssertProp("panel.navigation.1.items.0.label", "Overview").
-		AssertProp("panel.navigation.1.items.1.label", "Members").
-		AssertProp("panel.navigation.1.items.2.label", "File reply").
-		AssertProp("panel.navigation.1.items.3.label", "Settings")
+		AssertProp("panel.navigation.1.items.1.label", "Targets").
+		AssertProp("panel.navigation.1.items.2.label", "Members").
+		AssertProp("panel.navigation.1.items.3.label", "File reply").
+		AssertProp("panel.navigation.1.items.4.label", "Message relay").
+		AssertProp("panel.navigation.1.items.5.label", "Chat guard").
+		AssertProp("panel.navigation.1.items.6.label", "Settings")
 
-	_ = page
+	// Personal account hides Members from sidebar navigation.
+	personal := client.Create(factories.Account, func(p *models.Account) {
+		p.OwnerUserID = owner.ID
+		p.Kind = models.AccountKindPersonal
+		p.Username = "alice_personal"
+		p.DisplayName = "Alice"
+		p.PublicID = nil
+		p.WriteEnabled = false
+		p.Status = models.AccountStatusConnected
+	})
+	personalID := strconv.FormatInt(personal.ID, 10)
+	client.ActingAs(&owner).Get("/account_overview?account="+personalID).
+		AssertOK().
+		AssertInertia("Panel/AccountOverview").
+		AssertProp("panel.navigation.1.items.0.label", "Overview").
+		AssertProp("panel.navigation.1.items.1.label", "Targets").
+		AssertProp("panel.navigation.1.items.2.label", "File reply")
+	client.ActingAs(&owner).Get("/account_members?account=" + personalID).
+		AssertRedirect("/account_overview?account=" + personalID)
 
-	// Another user neither sees the bot in the switcher nor can open it.
+	// Another user neither sees the account in the switcher nor can open it.
 	stranger := client.Create(factories.User)
-	client.ActingAs(&stranger).Get("/bot_overview?bot=" + botID).AssertNotFound()
-	client.ActingAs(&stranger).Get("/bots").AssertOK().
-		AssertInertia("Panel/Bots").
-		AssertPropMissing("panel.bots.0.username")
+	client.ActingAs(&stranger).Get("/account_overview?account=" + accountID).AssertNotFound()
+	client.ActingAs(&stranger).Get("/accounts").AssertOK().
+		AssertInertia("Panel/Accounts").
+		AssertPropMissing("panel.accounts.0.username")
 }
 
-func TestBotMembersPartialReload(t *testing.T) {
+func TestAccountMembersPartialReload(t *testing.T) {
 	client := tests.New(t)
 
 	owner := client.Create(factories.User)
-	bot := client.Create(factories.Bot, func(bot *models.Bot) {
-		bot.OwnerUserID = owner.ID
-		bot.Enabled = true
-		bot.WebhookStatus = models.WebhookOK
+	acc := client.Create(factories.Account, func(acc *models.Account) {
+		acc.OwnerUserID = owner.ID
+		acc.Enabled = true
+		acc.Status = models.AccountStatusOK
 	})
-	client.Create(factories.BotMember, func(member *models.BotMember) {
-		member.BotID = bot.ID
+	client.Create(factories.AccountMember, func(member *models.AccountMember) {
+		member.AccountID = acc.ID
 		member.TelegramUserID = 4242
 	})
 
-	botID := strconv.FormatInt(bot.ID, 10)
-	page := client.ActingAs(&owner).Get("/bot_members?bot="+botID).
+	accountID := strconv.FormatInt(acc.ID, 10)
+	page := client.ActingAs(&owner).Get("/account_members?account="+accountID).
 		AssertOK().
-		AssertInertia("Panel/BotMembers").
+		AssertInertia("Panel/AccountMembers").
 		AssertProp("members.0.telegram_user_id", "4242").
-		AssertProp("bot.username", bot.Username)
+		AssertProp("account.username", acc.Username)
 
 	page.ReloadOnly("members").
 		AssertProp("members.0.telegram_user_id", "4242").
-		AssertPropMissing("bot")
+		AssertPropMissing("account")
 }
 
-func TestBotWorkspaceWithoutBotsRedirectsToList(t *testing.T) {
+func TestAccountWorkspaceWithoutAccountsRedirectsToList(t *testing.T) {
 	client := tests.New(t)
 	user := client.Create(factories.User)
 
-	client.ActingAs(&user).Get("/bot_overview").AssertRedirect("/bots")
-	client.ActingAs(&user).Get("/bot_members").AssertRedirect("/bots")
+	client.ActingAs(&user).Get("/account_overview").AssertRedirect("/accounts")
+	client.ActingAs(&user).Get("/account_targets").AssertRedirect("/accounts")
+	client.ActingAs(&user).Get("/account_members").AssertRedirect("/accounts")
 }
 
 func TestGlobalSearchMatchesUsernameWithAtPrefixAndDisplayName(t *testing.T) {
 	client := tests.New(t)
 
 	owner := client.Create(factories.User)
-	bot := client.Create(factories.Bot, func(bot *models.Bot) {
-		bot.OwnerUserID = owner.ID
-		bot.Username = "file_echo_bot"
-		bot.DisplayName = "Archive Helper"
-		bot.Enabled = true
-		bot.WebhookStatus = models.WebhookOK
+	acc := client.Create(factories.Account, func(acc *models.Account) {
+		acc.OwnerUserID = owner.ID
+		acc.Username = "file_echo_bot"
+		acc.DisplayName = "Archive Helper"
+		acc.Enabled = true
+		acc.Status = models.AccountStatusOK
 	})
 	other := client.Create(factories.User)
-	client.Create(factories.Bot, func(bot *models.Bot) {
-		bot.OwnerUserID = other.ID
-		bot.Username = "file_echo_other"
-		bot.DisplayName = "Archive Other"
+	client.Create(factories.Account, func(acc *models.Account) {
+		acc.OwnerUserID = other.ID
+		acc.Username = "file_echo_other"
+		acc.DisplayName = "Archive Other"
 	})
 
-	wantHref := "/bot_overview?bot=" + strconv.FormatInt(bot.ID, 10)
+	wantHref := "/account_overview?account=" + strconv.FormatInt(acc.ID, 10)
 
 	client.ActingAs(&owner).GetJSON("/search?q=@file_echo").
 		AssertOK().
 		AssertJSONCount("", 1).
 		AssertJSONPath("0.title", "@file_echo_bot").
-		AssertJSONPath("0.detail", "Archive Helper · Enabled").
+		AssertJSONPath("0.detail", "Archive Helper · Bot · Enabled").
 		AssertJSONPath("0.href", wantHref)
 
 	client.ActingAs(&owner).GetJSON("/search?q=Archive").
@@ -120,47 +143,52 @@ func TestGlobalSearchMatchesUsernameWithAtPrefixAndDisplayName(t *testing.T) {
 		AssertJSONPath("0.href", wantHref)
 }
 
-func TestBotActionsIgnoreExternalRefererHeader(t *testing.T) {
+func TestAccountActionsIgnoreExternalRefererHeader(t *testing.T) {
 	client := tests.New(t)
 	fake := newTelegramFake(t)
 	fake.install(client)
 
 	owner := client.Create(factories.User)
-	bot := client.Create(factories.Bot, func(bot *models.Bot) {
-		bot.OwnerUserID = owner.ID
-		bot.Enabled = false
-		bot.WebhookStatus = models.WebhookOK
+	acc := client.Create(factories.Account, func(acc *models.Account) {
+		acc.OwnerUserID = owner.ID
+		acc.Enabled = false
+		acc.Status = models.AccountStatusOK
 	})
-	botID := strconv.FormatInt(bot.ID, 10)
+	accountID := strconv.FormatInt(acc.ID, 10)
 
 	client.ActingAs(&owner).
 		From("https://evil.example/phish").
-		Post("/bots/"+botID+"/members", url.Values{"telegram_user_id": {"4242"}}).
-		AssertRedirect("/bot_members?bot=" + botID)
+		Post("/accounts/"+accountID+"/members", url.Values{"telegram_user_id": {"4242"}}).
+		AssertRedirect("/account_members?account=" + accountID)
 }
 
-func TestModuleSaveAcceptsJSONPayloadFromInertiaUseForm(t *testing.T) {
+func TestPluginSaveAcceptsJSONPayloadFromInertia(t *testing.T) {
 	client := tests.New(t)
 
 	owner := client.Create(factories.User)
-	bot := client.Create(factories.Bot, func(bot *models.Bot) {
-		bot.OwnerUserID = owner.ID
-		bot.Enabled = true
-		bot.WebhookStatus = models.WebhookOK
+	acc := client.Create(factories.Account, func(acc *models.Account) {
+		acc.OwnerUserID = owner.ID
+		acc.Enabled = true
+		acc.Status = models.AccountStatusOK
 	})
-	botID := strconv.FormatInt(bot.ID, 10)
-	moduleURL := "/module_file_reply?bot=" + botID
+	accountID := strconv.FormatInt(acc.ID, 10)
+	pluginURL := "/plugin_file_reply?account=" + accountID
 
 	client.ActingAs(&owner).
-		From(moduleURL).
-		PostJSON("/bots/"+botID+"/modules", map[string]any{
-			"module_key": "file_reply",
+		From(pluginURL).
+		PostJSON("/accounts/"+accountID+"/plugins", map[string]any{
+			"plugin_key": plugins.FileReplyKey,
+			"mode":       models.BindingModeOverride,
 			"enabled":    true,
-			"kinds":      []string{"document", "video"},
-			"silent":     true,
+			"config": map[string]any{
+				"kinds":         []string{"document", "video"},
+				"silent":        true,
+				"group_trigger": "admins",
+			},
 		}).
-		AssertRedirect(moduleURL).
+		AssertRedirect(pluginURL).
 		AssertFlash("notification.status", "success").
-		AssertProp("module.enabled", true).
-		AssertProp("module.silent", true)
+		AssertProp("plugin.enabled", true).
+		AssertProp("values.silent", true).
+		AssertProp("values.group_trigger", "admins")
 }

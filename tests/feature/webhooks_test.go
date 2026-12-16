@@ -15,6 +15,7 @@ import (
 	"app/actions"
 	"app/database/factories"
 	"app/models"
+	"app/plugins"
 	"app/telegram"
 	"app/tests"
 )
@@ -45,24 +46,26 @@ func TestWebhookStoresAuthorizedAttachmentOnceAndWorkerEchoesIt(t *testing.T) {
 	fake.install(client)
 
 	owner := client.Create(factories.User)
-	bot := client.Create(factories.Bot, func(bot *models.Bot) {
-		bot.OwnerUserID = owner.ID
-		bot.PublicID = "public-test-bot"
-		bot.Enabled = true
-		bot.WebhookStatus = models.WebhookOK
+	acc := client.Create(factories.Account, func(acc *models.Account) {
+		acc.OwnerUserID = owner.ID
+		acc.PublicID = new("public-test-bot")
+		acc.Enabled = true
+		acc.Status = models.AccountStatusOK
 	})
-	client.Create(factories.BotMember, func(member *models.BotMember) {
-		member.BotID = bot.ID
+	client.Create(factories.AccountMember, func(member *models.AccountMember) {
+		member.AccountID = acc.ID
 		member.TelegramUserID = 4242
 	})
-	moduleRow := models.BotModule{
-		BotID:         bot.ID,
-		ModuleKey:     "file_reply",
-		SchemaVersion: 1,
+	binding := models.PluginBinding{
+		AccountID:     acc.ID,
+		TargetKey:     0,
+		PluginKey:     plugins.FileReplyKey,
+		Mode:          models.BindingModeOverride,
+		SchemaVersion: 2,
 		Enabled:       true,
-		ConfigJSON:    `{"kinds":["document","photo","video","audio"],"silent":false}`,
+		ConfigJSON:    `{"kinds":["document","photo","video","audio"],"silent":false,"group_trigger":"authorized_members"}`,
 	}
-	if err := model.Create(client.Context(), &moduleRow); err != nil {
+	if err := model.Create(client.Context(), &binding); err != nil {
 		t.Fatal(err)
 	}
 
@@ -73,15 +76,15 @@ func TestWebhookStoresAuthorizedAttachmentOnceAndWorkerEchoesIt(t *testing.T) {
 	client.WithHeader("X-Telegram-Bot-Api-Secret-Token", webhookSecret).
 		PostJSON(hook, payload).AssertOK()
 
-	client.AssertDatabaseHas("telegram_updates", db.Values{
-		"bot_id": bot.ID, "update_id": 501, "status": models.UpdatePending, "file_id": "FILE123",
-	})
-	rows, err := model.Query[models.TelegramUpdate]().WhereEq("bot_id", bot.ID).Get(client.Context())
+	rows, err := model.Query[models.DeliveryTask]().WhereEq("account_id", acc.ID).Get(client.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(rows) != 1 {
-		t.Fatalf("inbox rows = %d, want exactly 1 after redelivery", len(rows))
+		t.Fatalf("task rows = %d, want exactly 1 after redelivery", len(rows))
+	}
+	if rows[0].Status != models.TaskPending || rows[0].Payload().FileID != "FILE123" {
+		t.Fatalf("stored task = %+v, want pending with FILE123", rows[0])
 	}
 
 	processed, err := actions.ProcessNext(client.Context())
@@ -89,7 +92,7 @@ func TestWebhookStoresAuthorizedAttachmentOnceAndWorkerEchoesIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !processed {
-		t.Fatal("ProcessNext processed nothing, want the stored update")
+		t.Fatal("ProcessNext processed nothing, want the stored task")
 	}
 
 	sends := fake.callsFor("sendDocument")
@@ -110,12 +113,12 @@ func TestWebhookStoresAuthorizedAttachmentOnceAndWorkerEchoesIt(t *testing.T) {
 		t.Fatalf("getFile calls = %d, want 0: file bodies must not be downloaded", got)
 	}
 
-	stored, err := model.Find[models.TelegramUpdate](client.Context(), rows[0].ID)
+	stored, err := model.Find[models.DeliveryTask](client.Context(), rows[0].ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stored.Status != models.UpdateDone || stored.FileID != "" {
-		t.Fatalf("stored row = status %q file_id %q, want done with payload cleared", stored.Status, stored.FileID)
+	if stored.Status != models.TaskDone || stored.Payload().FileID != "" {
+		t.Fatalf("stored row = status %q payload %s, want done with payload cleared", stored.Status, stored.PayloadJSON)
 	}
 }
 
@@ -125,20 +128,22 @@ func TestWebhookRejectsBadSecretAndStrangers(t *testing.T) {
 	fake.install(client)
 
 	owner := client.Create(factories.User)
-	bot := client.Create(factories.Bot, func(bot *models.Bot) {
-		bot.OwnerUserID = owner.ID
-		bot.PublicID = "public-test-bot"
-		bot.Enabled = true
-		bot.WebhookStatus = models.WebhookOK
+	acc := client.Create(factories.Account, func(acc *models.Account) {
+		acc.OwnerUserID = owner.ID
+		acc.PublicID = new("public-test-bot")
+		acc.Enabled = true
+		acc.Status = models.AccountStatusOK
 	})
-	moduleRow := models.BotModule{
-		BotID:         bot.ID,
-		ModuleKey:     "file_reply",
-		SchemaVersion: 1,
+	binding := models.PluginBinding{
+		AccountID:     acc.ID,
+		TargetKey:     0,
+		PluginKey:     plugins.FileReplyKey,
+		Mode:          models.BindingModeOverride,
+		SchemaVersion: 2,
 		Enabled:       true,
-		ConfigJSON:    `{"kinds":["document"],"silent":false}`,
+		ConfigJSON:    `{"kinds":["document"],"silent":false,"group_trigger":"authorized_members"}`,
 	}
-	if err := model.Create(client.Context(), &moduleRow); err != nil {
+	if err := model.Create(client.Context(), &binding); err != nil {
 		t.Fatal(err)
 	}
 
@@ -149,12 +154,12 @@ func TestWebhookRejectsBadSecretAndStrangers(t *testing.T) {
 	client.WithHeader("X-Telegram-Bot-Api-Secret-Token", webhookSecret).
 		PostJSON(hook, documentPayload(602, 9999, false)).AssertOK()
 
-	rows, err := model.Query[models.TelegramUpdate]().WhereEq("bot_id", bot.ID).Get(client.Context())
+	rows, err := model.Query[models.DeliveryTask]().WhereEq("account_id", acc.ID).Get(client.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(rows) != 0 {
-		t.Fatalf("inbox rows = %d, want 0 for bad secret and non-member", len(rows))
+		t.Fatalf("task rows = %d, want 0 for bad secret and non-member", len(rows))
 	}
 }
 
@@ -165,24 +170,26 @@ func TestWorkerFallsBackToVerifiedSourceLink(t *testing.T) {
 	fake.failAttachments = true
 
 	owner := client.Create(factories.User)
-	bot := client.Create(factories.Bot, func(bot *models.Bot) {
-		bot.OwnerUserID = owner.ID
-		bot.PublicID = "public-test-bot"
-		bot.Enabled = true
-		bot.WebhookStatus = models.WebhookOK
+	acc := client.Create(factories.Account, func(acc *models.Account) {
+		acc.OwnerUserID = owner.ID
+		acc.PublicID = new("public-test-bot")
+		acc.Enabled = true
+		acc.Status = models.AccountStatusOK
 	})
-	client.Create(factories.BotMember, func(member *models.BotMember) {
-		member.BotID = bot.ID
+	client.Create(factories.AccountMember, func(member *models.AccountMember) {
+		member.AccountID = acc.ID
 		member.TelegramUserID = 4242
 	})
-	moduleRow := models.BotModule{
-		BotID:         bot.ID,
-		ModuleKey:     "file_reply",
-		SchemaVersion: 1,
+	binding := models.PluginBinding{
+		AccountID:     acc.ID,
+		TargetKey:     0,
+		PluginKey:     plugins.FileReplyKey,
+		Mode:          models.BindingModeOverride,
+		SchemaVersion: 2,
 		Enabled:       true,
-		ConfigJSON:    `{"kinds":["document"],"silent":false}`,
+		ConfigJSON:    `{"kinds":["document"],"silent":false,"group_trigger":"authorized_members"}`,
 	}
-	if err := model.Create(client.Context(), &moduleRow); err != nil {
+	if err := model.Create(client.Context(), &binding); err != nil {
 		t.Fatal(err)
 	}
 
@@ -207,11 +214,11 @@ func TestWorkerFallsBackToVerifiedSourceLink(t *testing.T) {
 		t.Fatalf("fallback text = %v, want the public source link", messages[0].Body["text"])
 	}
 
-	rows, err := model.Query[models.TelegramUpdate]().WhereEq("bot_id", bot.ID).Get(client.Context())
+	rows, err := model.Query[models.DeliveryTask]().WhereEq("account_id", acc.ID).Get(client.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rows) != 1 || rows[0].Status != models.UpdateDone || rows[0].ResultCode == nil || *rows[0].ResultCode != "source_link" {
+	if len(rows) != 1 || rows[0].Status != models.TaskDone || rows[0].ResultCode == nil || *rows[0].ResultCode != "source_link" {
 		t.Fatalf("row = %+v, want done/source_link", rows)
 	}
 }
@@ -222,34 +229,36 @@ func TestWorkerSkipsSendAfterMemberRevoked(t *testing.T) {
 	fake.install(client)
 
 	owner := client.Create(factories.User)
-	bot := client.Create(factories.Bot, func(bot *models.Bot) {
-		bot.OwnerUserID = owner.ID
-		bot.PublicID = "public-test-bot"
-		bot.Enabled = true
-		bot.WebhookStatus = models.WebhookOK
+	acc := client.Create(factories.Account, func(acc *models.Account) {
+		acc.OwnerUserID = owner.ID
+		acc.PublicID = new("public-test-bot")
+		acc.Enabled = true
+		acc.Status = models.AccountStatusOK
 	})
-	client.Create(factories.BotMember, func(member *models.BotMember) {
-		member.BotID = bot.ID
+	client.Create(factories.AccountMember, func(member *models.AccountMember) {
+		member.AccountID = acc.ID
 		member.TelegramUserID = 4242
 	})
-	moduleRow := models.BotModule{
-		BotID:         bot.ID,
-		ModuleKey:     "file_reply",
-		SchemaVersion: 1,
+	binding := models.PluginBinding{
+		AccountID:     acc.ID,
+		TargetKey:     0,
+		PluginKey:     plugins.FileReplyKey,
+		Mode:          models.BindingModeOverride,
+		SchemaVersion: 2,
 		Enabled:       true,
-		ConfigJSON:    `{"kinds":["document"],"silent":false}`,
+		ConfigJSON:    `{"kinds":["document"],"silent":false,"group_trigger":"authorized_members"}`,
 	}
-	if err := model.Create(client.Context(), &moduleRow); err != nil {
+	if err := model.Create(client.Context(), &binding); err != nil {
 		t.Fatal(err)
 	}
 
 	client.WithHeader("X-Telegram-Bot-Api-Secret-Token", webhookSecret).
 		PostJSON("/api/hooks/telegram/public-test-bot", documentPayload(801, 4242, false)).AssertOK()
 
-	botID := strconv.FormatInt(bot.ID, 10)
-	client.ActingAs(&owner).Post("/bots/"+botID+"/members/remove", url.Values{
+	accountID := strconv.FormatInt(acc.ID, 10)
+	client.ActingAs(&owner).Post("/accounts/"+accountID+"/members/remove", url.Values{
 		"telegram_user_id": {"4242"},
-	}).AssertRedirect("/bot_members?bot=" + botID)
+	}).AssertRedirect("/account_members?account=" + accountID)
 
 	if _, err := actions.ProcessNext(client.Context()); err != nil {
 		t.Fatal(err)
@@ -258,11 +267,11 @@ func TestWorkerSkipsSendAfterMemberRevoked(t *testing.T) {
 		t.Fatalf("sendDocument calls = %d, want 0 after revocation", got)
 	}
 
-	rows, err := model.Query[models.TelegramUpdate]().WhereEq("bot_id", bot.ID).Get(client.Context())
+	rows, err := model.Query[models.DeliveryTask]().WhereEq("account_id", acc.ID).Get(client.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rows) != 1 || rows[0].Status != models.UpdateCancelled {
+	if len(rows) != 1 || rows[0].Status != models.TaskCancelled {
 		t.Fatalf("row = %+v, want cancelled", rows)
 	}
 }
@@ -274,24 +283,26 @@ func TestWorkerMarksUnconfirmedSendUnknownAndNeverResends(t *testing.T) {
 	fake.dropSends = true
 
 	owner := client.Create(factories.User)
-	bot := client.Create(factories.Bot, func(bot *models.Bot) {
-		bot.OwnerUserID = owner.ID
-		bot.PublicID = "public-test-bot"
-		bot.Enabled = true
-		bot.WebhookStatus = models.WebhookOK
+	acc := client.Create(factories.Account, func(acc *models.Account) {
+		acc.OwnerUserID = owner.ID
+		acc.PublicID = new("public-test-bot")
+		acc.Enabled = true
+		acc.Status = models.AccountStatusOK
 	})
-	client.Create(factories.BotMember, func(member *models.BotMember) {
-		member.BotID = bot.ID
+	client.Create(factories.AccountMember, func(member *models.AccountMember) {
+		member.AccountID = acc.ID
 		member.TelegramUserID = 4242
 	})
-	moduleRow := models.BotModule{
-		BotID:         bot.ID,
-		ModuleKey:     "file_reply",
-		SchemaVersion: 1,
+	binding := models.PluginBinding{
+		AccountID:     acc.ID,
+		TargetKey:     0,
+		PluginKey:     plugins.FileReplyKey,
+		Mode:          models.BindingModeOverride,
+		SchemaVersion: 2,
 		Enabled:       true,
-		ConfigJSON:    `{"kinds":["document"],"silent":false}`,
+		ConfigJSON:    `{"kinds":["document"],"silent":false,"group_trigger":"authorized_members"}`,
 	}
-	if err := model.Create(client.Context(), &moduleRow); err != nil {
+	if err := model.Create(client.Context(), &binding); err != nil {
 		t.Fatal(err)
 	}
 
@@ -302,11 +313,11 @@ func TestWorkerMarksUnconfirmedSendUnknownAndNeverResends(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rows, err := model.Query[models.TelegramUpdate]().WhereEq("bot_id", bot.ID).Get(client.Context())
+	rows, err := model.Query[models.DeliveryTask]().WhereEq("account_id", acc.ID).Get(client.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rows) != 1 || rows[0].Status != models.UpdateDeliveryUnknown {
+	if len(rows) != 1 || rows[0].Status != models.TaskDeliveryUnknown {
 		t.Fatalf("row = %+v, want delivery_unknown", rows)
 	}
 
@@ -329,24 +340,26 @@ func TestWorkerDefersOnRateLimit(t *testing.T) {
 	fake.rateLimitSends = true
 
 	owner := client.Create(factories.User)
-	bot := client.Create(factories.Bot, func(bot *models.Bot) {
-		bot.OwnerUserID = owner.ID
-		bot.PublicID = "public-test-bot"
-		bot.Enabled = true
-		bot.WebhookStatus = models.WebhookOK
+	acc := client.Create(factories.Account, func(acc *models.Account) {
+		acc.OwnerUserID = owner.ID
+		acc.PublicID = new("public-test-bot")
+		acc.Enabled = true
+		acc.Status = models.AccountStatusOK
 	})
-	client.Create(factories.BotMember, func(member *models.BotMember) {
-		member.BotID = bot.ID
+	client.Create(factories.AccountMember, func(member *models.AccountMember) {
+		member.AccountID = acc.ID
 		member.TelegramUserID = 4242
 	})
-	moduleRow := models.BotModule{
-		BotID:         bot.ID,
-		ModuleKey:     "file_reply",
-		SchemaVersion: 1,
+	binding := models.PluginBinding{
+		AccountID:     acc.ID,
+		TargetKey:     0,
+		PluginKey:     plugins.FileReplyKey,
+		Mode:          models.BindingModeOverride,
+		SchemaVersion: 2,
 		Enabled:       true,
-		ConfigJSON:    `{"kinds":["document"],"silent":false}`,
+		ConfigJSON:    `{"kinds":["document"],"silent":false,"group_trigger":"authorized_members"}`,
 	}
-	if err := model.Create(client.Context(), &moduleRow); err != nil {
+	if err := model.Create(client.Context(), &binding); err != nil {
 		t.Fatal(err)
 	}
 
@@ -357,11 +370,11 @@ func TestWorkerDefersOnRateLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rows, err := model.Query[models.TelegramUpdate]().WhereEq("bot_id", bot.ID).Get(client.Context())
+	rows, err := model.Query[models.DeliveryTask]().WhereEq("account_id", acc.ID).Get(client.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rows) != 1 || rows[0].Status != models.UpdatePending || rows[0].NextAttemptAt == nil {
+	if len(rows) != 1 || rows[0].Status != models.TaskPending || rows[0].NextAttemptAt == nil {
 		t.Fatalf("row = %+v, want pending with a deferred next attempt", rows)
 	}
 
@@ -379,11 +392,11 @@ func TestWorkerDefersOnRateLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	stored, err := model.Find[models.TelegramUpdate](client.Context(), rows[0].ID)
+	stored, err := model.Find[models.DeliveryTask](client.Context(), rows[0].ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stored.Status != models.UpdateDone {
+	if stored.Status != models.TaskDone {
 		t.Fatalf("stored status = %q, want done after retry delay", stored.Status)
 	}
 }
@@ -396,24 +409,26 @@ func TestWorkerRefusesProtectedChannelSourceLink(t *testing.T) {
 	fake.chatProtected = true
 
 	owner := client.Create(factories.User)
-	bot := client.Create(factories.Bot, func(bot *models.Bot) {
-		bot.OwnerUserID = owner.ID
-		bot.PublicID = "public-test-bot"
-		bot.Enabled = true
-		bot.WebhookStatus = models.WebhookOK
+	acc := client.Create(factories.Account, func(acc *models.Account) {
+		acc.OwnerUserID = owner.ID
+		acc.PublicID = new("public-test-bot")
+		acc.Enabled = true
+		acc.Status = models.AccountStatusOK
 	})
-	client.Create(factories.BotMember, func(member *models.BotMember) {
-		member.BotID = bot.ID
+	client.Create(factories.AccountMember, func(member *models.AccountMember) {
+		member.AccountID = acc.ID
 		member.TelegramUserID = 4242
 	})
-	moduleRow := models.BotModule{
-		BotID:         bot.ID,
-		ModuleKey:     "file_reply",
-		SchemaVersion: 1,
+	binding := models.PluginBinding{
+		AccountID:     acc.ID,
+		TargetKey:     0,
+		PluginKey:     plugins.FileReplyKey,
+		Mode:          models.BindingModeOverride,
+		SchemaVersion: 2,
 		Enabled:       true,
-		ConfigJSON:    `{"kinds":["document"],"silent":false}`,
+		ConfigJSON:    `{"kinds":["document"],"silent":false,"group_trigger":"authorized_members"}`,
 	}
-	if err := model.Create(client.Context(), &moduleRow); err != nil {
+	if err := model.Create(client.Context(), &binding); err != nil {
 		t.Fatal(err)
 	}
 
@@ -436,11 +451,11 @@ func TestWorkerRefusesProtectedChannelSourceLink(t *testing.T) {
 		t.Fatalf("fallback message = %q, want undeliverable notice without t.me link", text)
 	}
 
-	rows, err := model.Query[models.TelegramUpdate]().WhereEq("bot_id", bot.ID).Get(client.Context())
+	rows, err := model.Query[models.DeliveryTask]().WhereEq("account_id", acc.ID).Get(client.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rows) != 1 || rows[0].Status != models.UpdateFailed || rows[0].ResultCode == nil || *rows[0].ResultCode != "source_unavailable" {
+	if len(rows) != 1 || rows[0].Status != models.TaskFailed || rows[0].ResultCode == nil || *rows[0].ResultCode != "source_unavailable" {
 		t.Fatalf("row = %+v, want failed/source_unavailable", rows)
 	}
 }
@@ -452,24 +467,26 @@ func TestWorkerSendsUndeliverableNoticeWithoutSourceLink(t *testing.T) {
 	fake.failAttachments = true
 
 	owner := client.Create(factories.User)
-	bot := client.Create(factories.Bot, func(bot *models.Bot) {
-		bot.OwnerUserID = owner.ID
-		bot.PublicID = "public-test-bot"
-		bot.Enabled = true
-		bot.WebhookStatus = models.WebhookOK
+	acc := client.Create(factories.Account, func(acc *models.Account) {
+		acc.OwnerUserID = owner.ID
+		acc.PublicID = new("public-test-bot")
+		acc.Enabled = true
+		acc.Status = models.AccountStatusOK
 	})
-	client.Create(factories.BotMember, func(member *models.BotMember) {
-		member.BotID = bot.ID
+	client.Create(factories.AccountMember, func(member *models.AccountMember) {
+		member.AccountID = acc.ID
 		member.TelegramUserID = 4242
 	})
-	moduleRow := models.BotModule{
-		BotID:         bot.ID,
-		ModuleKey:     "file_reply",
-		SchemaVersion: 1,
+	binding := models.PluginBinding{
+		AccountID:     acc.ID,
+		TargetKey:     0,
+		PluginKey:     plugins.FileReplyKey,
+		Mode:          models.BindingModeOverride,
+		SchemaVersion: 2,
 		Enabled:       true,
-		ConfigJSON:    `{"kinds":["document"],"silent":false}`,
+		ConfigJSON:    `{"kinds":["document"],"silent":false,"group_trigger":"authorized_members"}`,
 	}
-	if err := model.Create(client.Context(), &moduleRow); err != nil {
+	if err := model.Create(client.Context(), &binding); err != nil {
 		t.Fatal(err)
 	}
 
@@ -485,40 +502,42 @@ func TestWorkerSendsUndeliverableNoticeWithoutSourceLink(t *testing.T) {
 		t.Fatalf("sendMessage calls = %+v, want 1 undeliverable notice", messages)
 	}
 
-	rows, err := model.Query[models.TelegramUpdate]().WhereEq("bot_id", bot.ID).Get(client.Context())
+	rows, err := model.Query[models.DeliveryTask]().WhereEq("account_id", acc.ID).Get(client.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rows) != 1 || rows[0].Status != models.UpdateFailed || rows[0].ResultCode == nil || *rows[0].ResultCode != "undeliverable" {
+	if len(rows) != 1 || rows[0].Status != models.TaskFailed || rows[0].ResultCode == nil || *rows[0].ResultCode != "undeliverable" {
 		t.Fatalf("row = %+v, want failed/undeliverable", rows)
 	}
 }
 
-func TestIngestEnforcesPerBotPendingCap(t *testing.T) {
+func TestIngestEnforcesPerAccountPendingCap(t *testing.T) {
 	previousCap := actions.MaxPendingPerBot
 	actions.MaxPendingPerBot = 2
 	t.Cleanup(func() { actions.MaxPendingPerBot = previousCap })
 
 	client := tests.New(t)
 	owner := client.Create(factories.User)
-	bot := client.Create(factories.Bot, func(bot *models.Bot) {
-		bot.OwnerUserID = owner.ID
-		bot.PublicID = "public-test-bot"
-		bot.Enabled = true
-		bot.WebhookStatus = models.WebhookOK
+	acc := client.Create(factories.Account, func(acc *models.Account) {
+		acc.OwnerUserID = owner.ID
+		acc.PublicID = new("public-test-bot")
+		acc.Enabled = true
+		acc.Status = models.AccountStatusOK
 	})
-	client.Create(factories.BotMember, func(member *models.BotMember) {
-		member.BotID = bot.ID
+	client.Create(factories.AccountMember, func(member *models.AccountMember) {
+		member.AccountID = acc.ID
 		member.TelegramUserID = 4242
 	})
-	moduleRow := models.BotModule{
-		BotID:         bot.ID,
-		ModuleKey:     "file_reply",
-		SchemaVersion: 1,
+	binding := models.PluginBinding{
+		AccountID:     acc.ID,
+		TargetKey:     0,
+		PluginKey:     plugins.FileReplyKey,
+		Mode:          models.BindingModeOverride,
+		SchemaVersion: 2,
 		Enabled:       true,
-		ConfigJSON:    `{"kinds":["document"],"silent":false}`,
+		ConfigJSON:    `{"kinds":["document"],"silent":false,"group_trigger":"authorized_members"}`,
 	}
-	if err := model.Create(client.Context(), &moduleRow); err != nil {
+	if err := model.Create(client.Context(), &binding); err != nil {
 		t.Fatal(err)
 	}
 
@@ -527,7 +546,7 @@ func TestIngestEnforcesPerBotPendingCap(t *testing.T) {
 			PostJSON("/api/hooks/telegram/public-test-bot", documentPayload(updateID, 4242, false)).AssertOK()
 	}
 
-	count, err := model.Query[models.TelegramUpdate]().WhereEq("bot_id", bot.ID).Count(client.Context())
+	count, err := model.Query[models.DeliveryTask]().WhereEq("account_id", acc.ID).Count(client.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -542,26 +561,28 @@ func TestWorkerPacerSpacesSameChatWithoutBlockingOtherChats(t *testing.T) {
 	fake.install(client)
 
 	owner := client.Create(factories.User)
-	bot := client.Create(factories.Bot, func(bot *models.Bot) {
-		bot.OwnerUserID = owner.ID
-		bot.PublicID = "public-test-bot"
-		bot.Enabled = true
-		bot.WebhookStatus = models.WebhookOK
+	acc := client.Create(factories.Account, func(acc *models.Account) {
+		acc.OwnerUserID = owner.ID
+		acc.PublicID = new("public-test-bot")
+		acc.Enabled = true
+		acc.Status = models.AccountStatusOK
 	})
 	for _, userID := range []int64{4242, 5555} {
-		client.Create(factories.BotMember, func(member *models.BotMember) {
-			member.BotID = bot.ID
+		client.Create(factories.AccountMember, func(member *models.AccountMember) {
+			member.AccountID = acc.ID
 			member.TelegramUserID = userID
 		})
 	}
-	moduleRow := models.BotModule{
-		BotID:         bot.ID,
-		ModuleKey:     "file_reply",
-		SchemaVersion: 1,
+	binding := models.PluginBinding{
+		AccountID:     acc.ID,
+		TargetKey:     0,
+		PluginKey:     plugins.FileReplyKey,
+		Mode:          models.BindingModeOverride,
+		SchemaVersion: 2,
 		Enabled:       true,
-		ConfigJSON:    `{"kinds":["document"],"silent":false}`,
+		ConfigJSON:    `{"kinds":["document"],"silent":false,"group_trigger":"authorized_members"}`,
 	}
-	if err := model.Create(client.Context(), &moduleRow); err != nil {
+	if err := model.Create(client.Context(), &binding); err != nil {
 		t.Fatal(err)
 	}
 
@@ -616,24 +637,26 @@ func TestWorkerSourceLinkRateLimitResumesWithoutResendingAttachment(t *testing.T
 	fake.rateLimitSendMessage = true
 
 	owner := client.Create(factories.User)
-	bot := client.Create(factories.Bot, func(bot *models.Bot) {
-		bot.OwnerUserID = owner.ID
-		bot.PublicID = "public-test-bot"
-		bot.Enabled = true
-		bot.WebhookStatus = models.WebhookOK
+	acc := client.Create(factories.Account, func(acc *models.Account) {
+		acc.OwnerUserID = owner.ID
+		acc.PublicID = new("public-test-bot")
+		acc.Enabled = true
+		acc.Status = models.AccountStatusOK
 	})
-	client.Create(factories.BotMember, func(member *models.BotMember) {
-		member.BotID = bot.ID
+	client.Create(factories.AccountMember, func(member *models.AccountMember) {
+		member.AccountID = acc.ID
 		member.TelegramUserID = 4242
 	})
-	moduleRow := models.BotModule{
-		BotID:         bot.ID,
-		ModuleKey:     "file_reply",
-		SchemaVersion: 1,
+	binding := models.PluginBinding{
+		AccountID:     acc.ID,
+		TargetKey:     0,
+		PluginKey:     plugins.FileReplyKey,
+		Mode:          models.BindingModeOverride,
+		SchemaVersion: 2,
 		Enabled:       true,
-		ConfigJSON:    `{"kinds":["document"],"silent":false}`,
+		ConfigJSON:    `{"kinds":["document"],"silent":false,"group_trigger":"authorized_members"}`,
 	}
-	if err := model.Create(client.Context(), &moduleRow); err != nil {
+	if err := model.Create(client.Context(), &binding); err != nil {
 		t.Fatal(err)
 	}
 
@@ -644,11 +667,11 @@ func TestWorkerSourceLinkRateLimitResumesWithoutResendingAttachment(t *testing.T
 		t.Fatal(err)
 	}
 
-	rows, err := model.Query[models.TelegramUpdate]().WhereEq("bot_id", bot.ID).Get(client.Context())
+	rows, err := model.Query[models.DeliveryTask]().WhereEq("account_id", acc.ID).Get(client.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rows) != 1 || rows[0].Status != models.UpdatePending || rows[0].Action != models.ActionSendSourceLink || rows[0].FileID != "" {
+	if len(rows) != 1 || rows[0].Status != models.TaskPending || rows[0].ActionType != models.TaskActionSendSourceLink || rows[0].Payload().FileID != "" {
 		t.Fatalf("row = %+v, want pending send_source_link with cleared file_id", rows)
 	}
 
@@ -665,11 +688,11 @@ func TestWorkerSourceLinkRateLimitResumesWithoutResendingAttachment(t *testing.T
 		t.Fatalf("sendMessage calls = %d, want 2", got)
 	}
 
-	stored, err := model.Find[models.TelegramUpdate](client.Context(), rows[0].ID)
+	stored, err := model.Find[models.DeliveryTask](client.Context(), rows[0].ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stored.Status != models.UpdateDone || stored.ResultCode == nil || *stored.ResultCode != "source_link" {
+	if stored.Status != models.TaskDone || stored.ResultCode == nil || *stored.ResultCode != "source_link" {
 		t.Fatalf("stored = %+v, want done/source_link", stored)
 	}
 }
@@ -677,11 +700,11 @@ func TestWorkerSourceLinkRateLimitResumesWithoutResendingAttachment(t *testing.T
 func TestWebhookRejectsOversizedPayload(t *testing.T) {
 	client := tests.New(t)
 	owner := client.Create(factories.User)
-	bot := client.Create(factories.Bot, func(bot *models.Bot) {
-		bot.OwnerUserID = owner.ID
-		bot.PublicID = "public-test-bot"
-		bot.Enabled = true
-		bot.WebhookStatus = models.WebhookOK
+	acc := client.Create(factories.Account, func(acc *models.Account) {
+		acc.OwnerUserID = owner.ID
+		acc.PublicID = new("public-test-bot")
+		acc.Enabled = true
+		acc.Status = models.AccountStatusOK
 	})
 
 	oversized := map[string]any{
@@ -692,7 +715,7 @@ func TestWebhookRejectsOversizedPayload(t *testing.T) {
 		PostJSON("/api/hooks/telegram/public-test-bot", oversized).
 		AssertStatus(http.StatusRequestEntityTooLarge)
 
-	client.AssertDatabaseMissing("telegram_updates", db.Values{"bot_id": bot.ID})
+	client.AssertDatabaseMissing("delivery_tasks", db.Values{"account_id": acc.ID})
 }
 
 func TestTelegramClientDoesNotFollowRedirects(t *testing.T) {
@@ -717,40 +740,37 @@ func TestTelegramClientDoesNotFollowRedirects(t *testing.T) {
 	}
 }
 
-func TestCancelPendingLeavesTerminalUpdatesUntouched(t *testing.T) {
+func TestCancelPendingLeavesTerminalTasksUntouched(t *testing.T) {
 	client := tests.New(t)
 	owner := client.Create(factories.User)
-	bot := client.Create(factories.Bot, func(bot *models.Bot) {
-		bot.OwnerUserID = owner.ID
-		bot.Enabled = true
-		bot.WebhookStatus = models.WebhookOK
+	acc := client.Create(factories.Account, func(acc *models.Account) {
+		acc.OwnerUserID = owner.ID
+		acc.Enabled = true
+		acc.Status = models.AccountStatusOK
 	})
 
-	doneRow := models.TelegramUpdate{
-		BotID:          bot.ID,
-		UpdateID:       1401,
-		ModuleKey:      "file_reply",
-		TelegramUserID: 4242,
-		ChatID:         4242,
-		MessageID:      1,
-		MediaKind:      "document",
-		FileID:         "",
-		Action:         models.ActionSendAttachment,
-		Status:         models.UpdateDone,
-		ResultCode:     new("delivered"),
+	doneRow := models.DeliveryTask{
+		AccountID:         acc.ID,
+		ExecutorAccountID: acc.ID,
+		PluginKey:         plugins.FileReplyKey,
+		DedupeKey:         "cancel-test-done",
+		DestChatID:        4242,
+		DestChatType:      models.ChatTypePrivate,
+		ActionType:        models.TaskActionSendAttachment,
+		Status:            models.TaskDone,
+		ResultCode:        new("delivered"),
 	}
-	pendingRow := models.TelegramUpdate{
-		BotID:          bot.ID,
-		UpdateID:       1402,
-		ModuleKey:      "file_reply",
-		TelegramUserID: 4242,
-		ChatID:         4242,
-		MessageID:      2,
-		MediaKind:      "document",
-		FileID:         "PENDING_FILE",
-		Action:         models.ActionSendAttachment,
-		Status:         models.UpdatePending,
+	pendingRow := models.DeliveryTask{
+		AccountID:         acc.ID,
+		ExecutorAccountID: acc.ID,
+		PluginKey:         plugins.FileReplyKey,
+		DedupeKey:         "cancel-test-pending",
+		DestChatID:        4242,
+		DestChatType:      models.ChatTypePrivate,
+		ActionType:        models.TaskActionSendAttachment,
+		Status:            models.TaskPending,
 	}
+	pendingRow.SetPayload(models.TaskPayload{MediaKind: "document", FileID: "PENDING_FILE"})
 	if err := model.Create(client.Context(), &doneRow); err != nil {
 		t.Fatal(err)
 	}
@@ -758,23 +778,23 @@ func TestCancelPendingLeavesTerminalUpdatesUntouched(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := actions.CancelPendingForBot(client.Context(), bot.ID); err != nil {
+	if err := actions.CancelPendingForAccount(client.Context(), acc.ID); err != nil {
 		t.Fatal(err)
 	}
 
-	gotDone, err := model.Find[models.TelegramUpdate](client.Context(), doneRow.ID)
+	gotDone, err := model.Find[models.DeliveryTask](client.Context(), doneRow.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if gotDone.Status != models.UpdateDone || gotDone.ResultCode == nil || *gotDone.ResultCode != "delivered" {
+	if gotDone.Status != models.TaskDone || gotDone.ResultCode == nil || *gotDone.ResultCode != "delivered" {
 		t.Fatalf("done row changed to %+v, want unchanged done/delivered", gotDone)
 	}
 
-	gotPending, err := model.Find[models.TelegramUpdate](client.Context(), pendingRow.ID)
+	gotPending, err := model.Find[models.DeliveryTask](client.Context(), pendingRow.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if gotPending.Status != models.UpdateCancelled || gotPending.FileID != "" || gotPending.ResultCode == nil || *gotPending.ResultCode != "bot_disabled" {
-		t.Fatalf("pending row = %+v, want cancelled/bot_disabled with empty file_id", gotPending)
+	if gotPending.Status != models.TaskCancelled || gotPending.Payload().FileID != "" || gotPending.ResultCode == nil || *gotPending.ResultCode != "account_disabled" {
+		t.Fatalf("pending row = %+v, want cancelled/account_disabled with empty payload", gotPending)
 	}
 }
