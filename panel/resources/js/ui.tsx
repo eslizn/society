@@ -21,13 +21,17 @@ const assets = [
         href: 'https://fonts.bunny.net/css?family=albert-sans:400,500,600,700&display=swap',
     },
     { id: 'filament-stock', href: '/vendor/panel/filament.css' },
-    { id: 'filament-theme', href: '/vendor/panel/theme.css?v=13' },
+    { id: 'filament-theme', href: '/vendor/panel/theme.css?v=15' },
 ];
 
 function mountFilamentAssets() {
     document.documentElement.classList.add('fi');
     for (const asset of assets) {
-        if (document.getElementById(asset.id)) {
+        const existing = document.getElementById(asset.id) as HTMLLinkElement | null;
+        if (existing) {
+            if (existing.getAttribute('href') !== asset.href) {
+                existing.href = asset.href;
+            }
             continue;
         }
         const link = document.createElement('link');
@@ -442,6 +446,24 @@ export function WebhookBadge({ status }: { status: string }) {
                     OK
                 </Badge>
             );
+        case 'connected':
+            return (
+                <Badge color="success" icon="checkCircle">
+                    Connected
+                </Badge>
+            );
+        case 'ready':
+            return (
+                <Badge color="info" icon="clock">
+                    Ready
+                </Badge>
+            );
+        case 'connecting':
+            return (
+                <Badge color="warning" icon="clock">
+                    Connecting
+                </Badge>
+            );
         case 'pending':
             return (
                 <Badge color="warning" icon="clock">
@@ -454,6 +476,16 @@ export function WebhookBadge({ status }: { status: string }) {
                     Failed
                 </Badge>
             );
+        case 'revoked':
+        case 'reauth_required':
+        case 'auth_required':
+            return (
+                <Badge color="danger" icon="exclamationTriangle">
+                    Re-auth required
+                </Badge>
+            );
+        case 'disconnected':
+            return <Badge color="gray">Disconnected</Badge>;
         case 'removed':
             return <Badge color="gray">Removed</Badge>;
         default:
@@ -1253,7 +1285,7 @@ function GlobalSearch({ path, onNavigate }: { path: string; onNavigate: () => vo
                             setOpen(true);
                         }}
                         className="fi-input"
-                        placeholder="Search bots"
+                        placeholder="Search accounts"
                         aria-label="Global search"
                     />
                 </div>

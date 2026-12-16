@@ -133,7 +133,7 @@ export default function Accounts({ panel, accounts, personal_auth_configured: pe
             }
             actions={
                 accounts.length > 0 ? (
-                    <div className="inline-flex flex-wrap items-center gap-1 rounded-lg bg-gray-100 p-1 dark:bg-white/5">
+                    <div className="fi-segmented-tabs">
                         {filterTabs.map((tab) => {
                             const active = filter === tab.key;
                             return (
@@ -141,11 +141,7 @@ export default function Accounts({ panel, accounts, personal_auth_configured: pe
                                     key={tab.key}
                                     type="button"
                                     onClick={() => setFilter(tab.key)}
-                                    className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition ${
-                                        active
-                                            ? 'bg-white text-gray-950 shadow-xs dark:bg-gray-800 dark:text-white'
-                                            : 'text-gray-600 hover:text-gray-950 dark:text-gray-400 dark:hover:text-white'
-                                    }`}
+                                    className={`fi-segmented-tab${active ? ' fi-segmented-tab-active' : ''}`}
                                 >
                                     <span>{tab.label}</span>
                                     <Badge color={active ? 'primary' : 'gray'}>{tab.count}</Badge>

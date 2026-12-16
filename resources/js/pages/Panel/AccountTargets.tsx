@@ -235,7 +235,7 @@ export default function AccountTargets({ panel, account, targets }: Props) {
                         title="Discovered chats, groups & channels"
                         description="Enable management on targets you want plugins to act on, then configure plugins per target."
                         actions={
-                            <div className="inline-flex flex-wrap items-center gap-1 rounded-lg bg-gray-100 p-1 dark:bg-white/5">
+                            <div className="fi-segmented-tabs">
                                 {tabs.map((tab) => {
                                     const active = filter === tab.key;
                                     return (
@@ -243,11 +243,7 @@ export default function AccountTargets({ panel, account, targets }: Props) {
                                             key={tab.key}
                                             type="button"
                                             onClick={() => setFilter(tab.key)}
-                                            className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition ${
-                                                active
-                                                    ? 'bg-white text-gray-950 shadow-xs dark:bg-gray-800 dark:text-white'
-                                                    : 'text-gray-600 hover:text-gray-950 dark:text-gray-400 dark:hover:text-white'
-                                            }`}
+                                            className={`fi-segmented-tab${active ? ' fi-segmented-tab-active' : ''}`}
                                         >
                                             <span>{tab.label}</span>
                                             <Badge color={active ? 'primary' : 'gray'}>{tab.count}</Badge>
@@ -316,15 +312,19 @@ export default function AccountTargets({ panel, account, targets }: Props) {
                                                                         <Badge color="warning">Protected</Badge>
                                                                     ) : null}
                                                                 </span>
-                                                                <span className="fi-ta-text-description inline-flex flex-wrap items-center gap-1.5">
-                                                                    {target.username ? `@${target.username} · ` : ''}
-                                                                    <span className="fi-mono">
-                                                                        {target.telegram_chat_id}
+                                                                <span className="fi-ta-text-description flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                                                                    {target.username ? (
+                                                                        <span>@{target.username}</span>
+                                                                    ) : null}
+                                                                    <span className="inline-flex items-center gap-1">
+                                                                        <span className="fi-mono">
+                                                                            {target.telegram_chat_id}
+                                                                        </span>
+                                                                        <CopyButton
+                                                                            value={target.telegram_chat_id}
+                                                                            label={`Copy chat ID ${target.telegram_chat_id}`}
+                                                                        />
                                                                     </span>
-                                                                    <CopyButton
-                                                                        value={target.telegram_chat_id}
-                                                                        label={`Copy chat ID ${target.telegram_chat_id}`}
-                                                                    />
                                                                 </span>
                                                             </div>
                                                         </div>
@@ -355,7 +355,7 @@ export default function AccountTargets({ panel, account, targets }: Props) {
                                                                     <Link
                                                                         key={pl.key}
                                                                         href={panelURL(panel.path, pl.href)}
-                                                                        className="inline-flex items-center gap-1.5 rounded-md border border-gray-200 bg-white px-2 py-1 text-xs font-medium text-gray-700 transition hover:border-primary-500 hover:text-primary-700 dark:border-white/10 dark:bg-white/5 dark:text-gray-200 dark:hover:border-primary-400"
+                                                                        className="fi-plugin-chip"
                                                                         title={`${pl.label}: ${pl.support} (${pl.enabled ? 'enabled' : 'disabled'})`}
                                                                     >
                                                                         <span

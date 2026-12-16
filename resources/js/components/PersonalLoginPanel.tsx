@@ -234,18 +234,14 @@ export function PersonalLoginPanel({
                     description="New Personal accounts connect read-only by default. You can sync channels/groups and relay via an enabled Bot immediately, or unlock active write later in Settings."
                 />
 
-                <div className="inline-flex w-fit items-center gap-1 rounded-lg bg-gray-100 p-1 dark:bg-white/5">
+                <div className="fi-segmented-tabs w-fit">
                     <button
                         type="button"
                         onClick={() => {
                             setMethod('qr');
                             setError(null);
                         }}
-                        className={`rounded-md px-3 py-1.5 text-xs font-medium transition ${
-                            method === 'qr'
-                                ? 'bg-white text-gray-950 shadow-xs dark:bg-gray-800 dark:text-white'
-                                : 'text-gray-600 hover:text-gray-950 dark:text-gray-400 dark:hover:text-white'
-                        }`}
+                        className={`fi-segmented-tab${method === 'qr' ? ' fi-segmented-tab-active' : ''}`}
                     >
                         QR code (Recommended)
                     </button>
@@ -255,11 +251,7 @@ export function PersonalLoginPanel({
                             setMethod('phone');
                             setError(null);
                         }}
-                        className={`rounded-md px-3 py-1.5 text-xs font-medium transition ${
-                            method === 'phone'
-                                ? 'bg-white text-gray-950 shadow-xs dark:bg-gray-800 dark:text-white'
-                                : 'text-gray-600 hover:text-gray-950 dark:text-gray-400 dark:hover:text-white'
-                        }`}
+                        className={`fi-segmented-tab${method === 'phone' ? ' fi-segmented-tab-active' : ''}`}
                     >
                         Phone number
                     </button>

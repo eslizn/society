@@ -208,6 +208,7 @@ export default function AccountSettings({ panel, account, personal_auth_configur
                                             size="sm"
                                             type="button"
                                             icon="shieldCheck"
+                                            className="shrink-0 whitespace-nowrap"
                                             loading={writeForm.processing}
                                             onClick={() => setWriteEnabled(false)}
                                         >
@@ -220,6 +221,7 @@ export default function AccountSettings({ panel, account, personal_auth_configur
                                             size="sm"
                                             type="button"
                                             icon="exclamationTriangle"
+                                            className="shrink-0 whitespace-nowrap"
                                             loading={writeForm.processing}
                                             onClick={() => setConfirmingActiveWrite(true)}
                                         >

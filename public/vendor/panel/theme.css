@@ -516,3 +516,115 @@ html.fi {
     padding-inline: calc(var(--spacing) * 6);
 }
 
+.fi-segmented-tabs {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: nowrap;
+    gap: 0.25rem;
+    padding: 0.25rem;
+    border-radius: var(--radius-lg);
+    background-color: var(--gray-100);
+    max-width: 100%;
+    overflow-x: auto;
+}
+
+.fi-segmented-tabs:where(.dark, .dark *) {
+    background-color: color-mix(in oklab, var(--color-white) 6%, transparent);
+}
+
+.fi-segmented-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.375rem;
+    padding: 0.3125rem 0.625rem;
+    border-radius: var(--radius-md);
+    border: 0;
+    background-color: transparent;
+    color: var(--gray-600);
+    font-size: var(--text-xs);
+    font-weight: var(--font-weight-medium);
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.fi-segmented-tab:hover {
+    color: var(--gray-950);
+}
+
+.fi-segmented-tab:where(.dark, .dark *) {
+    color: var(--gray-400);
+}
+
+.fi-segmented-tab:where(.dark, .dark *):hover {
+    color: var(--color-white);
+}
+
+.fi-segmented-tab.fi-segmented-tab-active {
+    background-color: var(--color-white);
+    color: var(--gray-950);
+    box-shadow: 0 1px 2px 0 rgba(0, 0, 0, 0.06);
+}
+
+.fi-segmented-tab.fi-segmented-tab-active:where(.dark, .dark *) {
+    background-color: var(--gray-800);
+    color: var(--color-white);
+    box-shadow: 0 0 0 1px color-mix(in oklab, var(--color-white) 12%, transparent);
+}
+
+.fi-plugin-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.375rem;
+    padding: 0.25rem 0.5rem;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--gray-200);
+    background-color: var(--color-white);
+    color: var(--gray-700);
+    font-size: var(--text-xs);
+    font-weight: var(--font-weight-medium);
+    white-space: nowrap;
+    transition: border-color 0.15s ease, background-color 0.15s ease, color 0.15s ease;
+}
+
+.fi-plugin-chip:hover {
+    border-color: var(--primary-500);
+    color: var(--primary-700);
+}
+
+.fi-plugin-chip:where(.dark, .dark *) {
+    border-color: color-mix(in oklab, var(--color-white) 14%, transparent);
+    background-color: color-mix(in oklab, var(--color-white) 6%, transparent);
+    color: var(--gray-200);
+}
+
+.fi-plugin-chip:where(.dark, .dark *):hover {
+    border-color: var(--primary-400);
+    background-color: color-mix(in oklab, var(--primary-500) 14%, transparent);
+    color: var(--color-white);
+}
+
+.fi-section > .fi-section-header {
+    flex-wrap: wrap;
+}
+
+.fi-section > .fi-section-header > .fi-section-header-text-ctn {
+    min-width: 0;
+    flex: 1 1 16rem;
+}
+
+.fi-section > .fi-section-header > .fi-section-header-after-ctn {
+    flex-shrink: 0;
+    align-self: center;
+    max-width: 100%;
+}
+
+.fi-wi-stats-overview-stat .fi-wi-stats-overview-stat-description.fi-color {
+    color: var(--gray-500);
+}
+
+.fi-wi-stats-overview-stat .fi-wi-stats-overview-stat-description.fi-color:where(.dark, .dark *) {
+    color: var(--gray-400);
+}
+
+
