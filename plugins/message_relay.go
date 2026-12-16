@@ -61,6 +61,7 @@ func (messageRelayPlugin) Label() string {
 func (messageRelayPlugin) Description() string {
 	return "Route and forward matching channel, group, or private messages to destination targets with loop protection."
 }
+func (messageRelayPlugin) Category() Category       { return CategoryRelay }
 func (messageRelayPlugin) Icon() string             { return "paperAirplane" }
 func (messageRelayPlugin) SchemaVersion() int       { return 1 }
 func (messageRelayPlugin) SupportedScopes() []Scope { return []Scope{ScopeTarget} }

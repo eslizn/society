@@ -7,9 +7,24 @@ export interface CapabilityChip {
     color: string;
 }
 
+export interface PlatformCatalogItem {
+    key: string;
+    label: string;
+    description: string;
+    icon: string;
+    tier: 'official_api' | 'remote_rpa';
+    category: string;
+    integrated: boolean;
+}
+
 export interface AccountSummary {
     id: number;
-    kind: 'bot' | 'personal';
+    platform?: string;
+    platform_label?: string;
+    kind: string;
+    account_type?: string;
+    auth_type?: string;
+    external_id?: string;
     username: string;
     display_name: string;
     telegram_id: string;
@@ -24,7 +39,12 @@ export interface AccountSummary {
 
 export interface AccountContext {
     id: number;
-    kind: 'bot' | 'personal';
+    platform?: string;
+    platform_label?: string;
+    kind: string;
+    account_type?: string;
+    auth_type?: string;
+    external_id?: string;
     username: string;
     display_name: string;
     label: string;
@@ -134,13 +154,74 @@ export function badgeColor(color?: string): BadgeColor {
     }
 }
 
+export function PlatformBadge({ platform, label }: { platform?: string; label?: string }) {
+    const color: BadgeColor =
+        platform === 'telegram'
+            ? 'info'
+            : platform === 'wechat_oa' || platform === 'wechat_channels'
+              ? 'success'
+              : platform === 'instagram' || platform === 'xiaohongshu'
+                ? 'danger'
+                : 'gray';
+    return <Badge color={color}>{label || platform || 'Telegram'}</Badge>;
+}
+
+export function PluginCategoryBadge({ category }: { category?: string }) {
+    const t = useT();
+    switch (category) {
+        case 'im':
+            return <Badge color="info">{t('badge.cat_im')}</Badge>;
+        case 'relay':
+            return <Badge color="primary">{t('badge.cat_relay')}</Badge>;
+        case 'publishing':
+            return <Badge color="success">{t('badge.cat_publishing')}</Badge>;
+        case 'engagement':
+            return <Badge color="warning">{t('badge.cat_engagement')}</Badge>;
+        case 'analytics':
+            return <Badge color="gray">{t('badge.cat_analytics')}</Badge>;
+        default:
+            return null;
+    }
+}
+
 export function AccountKindBadge({ kind, writeEnabled }: { kind: string; writeEnabled: boolean }) {
     const t = useT();
+    let label = kind;
+    let color: BadgeColor = 'primary';
+    switch (kind) {
+        case 'bot':
+            label = t('badge.bot');
+            color = 'info';
+            break;
+        case 'personal':
+            label = t('badge.personal');
+            color = 'primary';
+            break;
+        case 'service_account':
+            label = t('badge.type_service');
+            color = 'success';
+            break;
+        case 'subscription':
+            label = t('badge.type_subscription');
+            color = 'info';
+            break;
+        case 'business':
+            label = t('badge.type_business');
+            color = 'primary';
+            break;
+        case 'creator':
+            label = t('badge.type_creator');
+            color = 'warning';
+            break;
+        case 'standard':
+            label = t('badge.type_standard');
+            color = 'gray';
+            break;
+    }
+
     return (
         <span className="inline-flex flex-wrap items-center gap-1.5">
-            <Badge color={kind === 'bot' ? 'info' : 'primary'}>
-                {kind === 'bot' ? t('badge.bot') : t('badge.personal')}
-            </Badge>
+            <Badge color={color}>{label}</Badge>
             {kind === 'personal' ? (
                 <Badge color={writeEnabled ? 'success' : 'warning'}>
                     {writeEnabled ? t('badge.active_write') : t('badge.read_only')}
@@ -152,6 +233,13 @@ export function AccountKindBadge({ kind, writeEnabled }: { kind: string; writeEn
 
 export function AccountConnectionBadge({ kind, status }: { kind: string; status: string }) {
     const t = useT();
+    if (status === 'cooldown') {
+        return (
+            <Badge color="warning" icon="clock">
+                {t('badge.cooldown')}
+            </Badge>
+        );
+    }
     if (kind === 'bot') {
         return <WebhookBadge status={status} />;
     }

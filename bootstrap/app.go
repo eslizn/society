@@ -14,6 +14,7 @@ import (
 
 	"app/admin"
 	"app/commands"
+	_ "app/connectors/telegram"
 	"app/database/migrations"
 	"app/database/schema"
 	"app/database/seeders"

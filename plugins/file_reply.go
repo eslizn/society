@@ -55,6 +55,7 @@ func (fileReplyPlugin) Label() string { return "File reply" }
 func (fileReplyPlugin) Description() string {
 	return "Echo attachments back as native Telegram files using file_id without downloading file bodies."
 }
+func (fileReplyPlugin) Category() Category { return CategoryIM }
 func (fileReplyPlugin) Icon() string       { return "paperClip" }
 func (fileReplyPlugin) SchemaVersion() int { return 2 }
 func (fileReplyPlugin) SupportedScopes() []Scope {

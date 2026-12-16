@@ -1,9 +1,11 @@
-// Package capabilities resolves the live protocol, account, and chat
-// permissions available for a given (Account, Target) context.
+// Package capabilities defines the platform-agnostic capability catalog and
+// resolves live account/target capabilities via registered platform resolvers.
 package capabilities
 
 import (
 	"context"
+	"sync"
+	"time"
 
 	"go.laravel.com/model"
 
@@ -15,18 +17,27 @@ import (
 type Cap string
 
 const (
-	RuntimeBotAPI  Cap = "runtime:bot_api"
-	RuntimeMTProto Cap = "runtime:mtproto"
+	// Execution runtime & protocol tiers.
+	RuntimeOfficialAPI Cap = "runtime:official_api"
+	RuntimeBotAPI      Cap = "runtime:bot_api"
+	RuntimeMTProto     Cap = "runtime:mtproto"
+	RuntimeRemoteRPA   Cap = "runtime:remote_rpa"
 
-	TargetPrivate Cap = "target:private"
-	TargetGroup   Cap = "target:group"
-	TargetChannel Cap = "target:channel"
+	// Target container types.
+	TargetPrivate          Cap = "target:private"
+	TargetGroup            Cap = "target:group"
+	TargetChannel          Cap = "target:channel"
+	TargetSocialFeed       Cap = "target:social_feed"
+	TargetSocialDraftBox   Cap = "target:social_draft_box"
+	TargetSocialCollection Cap = "target:social_collection"
 
+	// IM reading & history capabilities.
 	ReadPrivate Cap = "read:private"
 	ReadGroup   Cap = "read:group"
 	ReadChannel Cap = "read:channel"
 	ReadHistory Cap = "read:history"
 
+	// IM writing & moderation capabilities.
 	WriteMessage  Cap = "write:message"
 	WriteMedia    Cap = "write:media"
 	WriteForward  Cap = "write:forward"
@@ -34,9 +45,33 @@ const (
 	WriteRestrict Cap = "write:restrict"
 	WritePin      Cap = "write:pin"
 
+	// Content publishing capabilities (social & broadcast channels).
+	PublishText           Cap = "publish:text"
+	PublishImage          Cap = "publish:image"
+	PublishGallery        Cap = "publish:gallery"
+	PublishVideo          Cap = "publish:video"
+	PublishArticleHTML    Cap = "publish:article_html"
+	PublishDraft          Cap = "publish:draft"
+	PublishScheduleNative Cap = "publish:schedule_native"
+	PublishDelete         Cap = "publish:delete"
+
+	// Audience engagement capabilities (comments & DMs).
+	EngageReadComments     Cap = "engage:read_comments"
+	EngageReplyComment     Cap = "engage:reply_comment"
+	EngageDeleteComment    Cap = "engage:delete_comment"
+	EngageReadDM           Cap = "engage:read_dm"
+	EngageReplyDM          Cap = "engage:reply_dm"
+	EngageKeywordAutoReply Cap = "engage:keyword_auto_reply"
+
+	// Cross-account / cross-platform relay capabilities.
 	RelayViaBotText    Cap = "relay:via_bot_text"
 	RelayDirectMedia   Cap = "relay:direct_media"
 	RelayReuploadMedia Cap = "relay:reupload_media"
+	RelayReadFeed      Cap = "relay:read_feed"
+
+	// Analytics & insight collection capabilities.
+	AnalyticsAccount Cap = "analytics:account"
+	AnalyticsPost    Cap = "analytics:post"
 )
 
 type Set map[Cap]bool
@@ -47,22 +82,79 @@ type SummaryChip struct {
 	Color string `json:"color"`
 }
 
+// ResolveInput supplies all domain context needed by a platform driver to
+// compute live capabilities for (Account, Target).
+type ResolveInput struct {
+	Locale           i18n.Locale
+	Account          models.Account
+	Target           *models.AccountTarget
+	OwnerAccounts    []models.Account
+	OwnerTargets     []models.AccountTarget
+	MediaBridgeMaxMB int
+	Now              time.Time
+}
+
+// Resolution is the driver-computed capability set, missing reasons, and UI chips.
+type Resolution struct {
+	Caps           Set
+	MissingReasons map[Cap]string
+	Notes          []string
+	SummaryChips   []SummaryChip
+}
+
+// PlatformResolver computes live capabilities for accounts belonging to one platform.
+type PlatformResolver func(in ResolveInput) Resolution
+
+var (
+	resolversMu sync.RWMutex
+	resolvers   = map[string]PlatformResolver{}
+)
+
+// RegisterResolver registers the capability resolver for platform. Connectors
+// call this automatically upon registration.
+func RegisterResolver(platform string, fn PlatformResolver) {
+	resolversMu.Lock()
+	defer resolversMu.Unlock()
+	resolvers[platform] = fn
+}
+
+func lookupResolver(platform string) (PlatformResolver, bool) {
+	resolversMu.RLock()
+	defer resolversMu.RUnlock()
+	fn, ok := resolvers[platform]
+
+	return fn, ok
+}
+
 // Context carries the resolved account, optional target, owner-scoped choices,
 // active capabilities, and human-readable reasons for missing capabilities.
 type Context struct {
 	Locale           i18n.Locale
+	Platform         string
 	Account          models.Account
 	Target           *models.AccountTarget
+	OwnerAccounts    []models.Account
 	OwnerBots        []models.Account
 	OwnerTargets     []models.AccountTarget
 	MediaBridgeMaxMB int
 	Caps             Set
 	MissingReasons   map[Cap]string
 	Notes            []string
+	SummaryChips     []SummaryChip
 }
 
 func (c Context) Has(cap Cap) bool {
 	return c.Caps[cap]
+}
+
+func (c Context) HasAny(caps ...Cap) bool {
+	for _, cap := range caps {
+		if c.Caps[cap] {
+			return true
+		}
+	}
+
+	return false
 }
 
 func (c Context) Reason(cap Cap) string {
@@ -75,24 +167,24 @@ func (c Context) Reason(cap Cap) string {
 
 // Summary produces concise capability chips for overview pages.
 func (c Context) Summary() []SummaryChip {
+	if len(c.SummaryChips) > 0 {
+		out := make([]SummaryChip, len(c.SummaryChips))
+		copy(out, c.SummaryChips)
+		return out
+	}
+
 	tr := func(s string) string { return i18n.TextL(c.Locale, s) }
 	chips := []SummaryChip{}
-	if c.Has(RuntimeBotAPI) {
-		chips = append(chips, SummaryChip{Label: tr("Bot API"), Color: "info"})
+	if c.Has(RuntimeOfficialAPI) {
+		chips = append(chips, SummaryChip{Label: tr("Official API"), Color: "info"})
 	}
-	if c.Has(RuntimeMTProto) {
-		chips = append(chips, SummaryChip{Label: tr("MTProto"), Color: "primary"})
+	if c.Has(RuntimeRemoteRPA) {
+		chips = append(chips, SummaryChip{Label: tr("Remote RPA"), Color: "warning"})
 	}
-	if c.Account.IsPersonal() && !c.Account.WriteEnabled {
+	if !c.Account.WriteEnabled {
 		chips = append(chips, SummaryChip{Label: tr("Read-only safe mode"), Color: "warning"})
-	} else if c.Has(WriteMessage) {
+	} else if c.HasAny(WriteMessage, PublishText, PublishImage, PublishVideo, PublishArticleHTML) {
 		chips = append(chips, SummaryChip{Label: tr("Active write"), Color: "success"})
-	}
-	if c.Has(WriteDelete) {
-		chips = append(chips, SummaryChip{Label: tr("Can delete messages"), Color: "success"})
-	}
-	if c.Has(RelayViaBotText) {
-		chips = append(chips, SummaryChip{Label: tr("Bot relay ready"), Color: "info"})
 	}
 
 	return chips
@@ -114,215 +206,78 @@ func ResolveForLocale(
 	locale i18n.Locale,
 	account models.Account,
 	target *models.AccountTarget,
-	ownerBots []models.Account,
+	ownerAccounts []models.Account,
 	ownerTargets []models.AccountTarget,
 	mediaBridgeMaxMB int,
 ) Context {
-	tr := func(s string) string { return i18n.TextL(locale, s) }
-	caps := Set{}
-	missing := map[Cap]string{}
-	notes := []string{}
-
-	hasEnabledBot := false
-	for _, bot := range ownerBots {
-		if bot.IsBot() && bot.Enabled {
-			hasEnabledBot = true
-			break
+	platform := account.EffectivePlatform()
+	ownerBots := make([]models.Account, 0, len(ownerAccounts))
+	for _, acc := range ownerAccounts {
+		if acc.IsBot() {
+			ownerBots = append(ownerBots, acc)
 		}
 	}
 
-	if target != nil {
-		switch target.ChatType {
-		case models.ChatTypePrivate:
-			caps[TargetPrivate] = true
-		case models.ChatTypeGroup, models.ChatTypeSupergroup:
-			caps[TargetGroup] = true
-		case models.ChatTypeChannel:
-			caps[TargetChannel] = true
+	in := ResolveInput{
+		Locale:           locale,
+		Account:          account,
+		Target:           target,
+		OwnerAccounts:    ownerAccounts,
+		OwnerTargets:     ownerTargets,
+		MediaBridgeMaxMB: mediaBridgeMaxMB,
+		Now:              time.Now(),
+	}
+
+	var res Resolution
+	if resolver, ok := lookupResolver(platform); ok {
+		res = resolver(in)
+	} else {
+		reason := i18n.TextL(locale, "No active platform driver is installed for this account.")
+		res = Resolution{
+			Caps:           Set{},
+			MissingReasons: map[Cap]string{WriteMessage: reason, WriteMedia: reason, WriteForward: reason, PublishText: reason},
+			Notes:          []string{reason},
 		}
 	}
 
-	if account.IsBot() {
-		caps[RuntimeBotAPI] = true
-		caps[ReadPrivate] = true
-		caps[ReadGroup] = true
-		caps[ReadChannel] = true
+	if res.Caps == nil {
+		res.Caps = Set{}
+	}
+	if res.MissingReasons == nil {
+		res.MissingReasons = map[Cap]string{}
+	}
 
-		if target == nil {
-			caps[WriteMessage] = true
-			caps[WriteMedia] = true
-			caps[WriteForward] = true
-			caps[RelayDirectMedia] = true
-			if hasEnabledBot {
-				caps[RelayViaBotText] = true
-			}
-		} else {
-			perms := target.Permissions()
-			switch {
-			case target.IsPrivate():
-				caps[WriteMessage] = true
-				caps[WriteMedia] = true
-				caps[WriteForward] = true
-				caps[RelayDirectMedia] = true
-			case target.IsChannel():
-				if target.IsAdmin() && perms.CanPostMessages {
-					caps[WriteMessage] = true
-					caps[WriteMedia] = true
-					caps[WriteForward] = true
-					caps[RelayDirectMedia] = true
-				} else {
-					reason := tr("Promote the bot to channel administrator with Post Messages permission.")
-					missing[WriteMessage] = reason
-					missing[WriteMedia] = reason
-					missing[WriteForward] = reason
-					missing[RelayDirectMedia] = reason
-				}
-				if target.IsAdmin() && perms.CanDeleteMessages {
-					caps[WriteDelete] = true
-				} else {
-					missing[WriteDelete] = tr("Grant the bot Delete Messages permission in this channel.")
-				}
-				if target.IsAdmin() && perms.CanPinMessages {
-					caps[WritePin] = true
-				}
-			case target.IsGroup():
-				if !target.IsActiveMembership() {
-					reason := tr("The bot is no longer an active member of this group.")
-					missing[WriteMessage] = reason
-					missing[WriteMedia] = reason
-					missing[WriteForward] = reason
-					missing[RelayDirectMedia] = reason
-					missing[WriteDelete] = reason
-				} else {
-					if target.IsAdmin() || perms.CanSendMessages {
-						caps[WriteMessage] = true
-						caps[WriteForward] = true
-					} else {
-						missing[WriteMessage] = tr("Allow the bot to send messages in this group.")
-						missing[WriteForward] = tr("Allow the bot to send messages in this group.")
-					}
-					if target.IsAdmin() || perms.CanSendMedia {
-						caps[WriteMedia] = true
-						caps[RelayDirectMedia] = true
-					} else {
-						missing[WriteMedia] = tr("Allow the bot to send media in this group.")
-						missing[RelayDirectMedia] = tr("Allow the bot to send media in this group.")
-					}
-					if target.IsAdmin() && perms.CanDeleteMessages {
-						caps[WriteDelete] = true
-					} else {
-						missing[WriteDelete] = tr("Promote the bot to group administrator with Delete Messages permission.")
-					}
-					if target.IsAdmin() && perms.CanRestrictMembers {
-						caps[WriteRestrict] = true
-					} else {
-						missing[WriteRestrict] = tr("Promote the bot to group administrator with Ban Users permission.")
-					}
-					if target.IsAdmin() && perms.CanPinMessages {
-						caps[WritePin] = true
-					}
-					if !target.IsAdmin() && !account.Meta().CanReadAllGroupMessages {
-						notes = append(notes, tr("Bot Group Privacy is enabled; non-admin bots only receive commands, replies to the bot, and service messages."))
-					}
-				}
-			}
-
-			if hasEnabledBot {
-				caps[RelayViaBotText] = true
-			} else {
-				missing[RelayViaBotText] = tr("Enable at least one Bot account to relay messages via Bot.")
-			}
+	// Enforce generic risk-control cooldown guardrail across all platforms.
+	if account.IsCoolingDown(in.Now) {
+		cooldownReason := i18n.TextL(locale, "Account is temporarily in risk-control cooldown; outbound actions are paused.")
+		for _, writeCap := range []Cap{
+			WriteMessage, WriteMedia, WriteForward, WriteDelete, WriteRestrict, WritePin,
+			PublishText, PublishImage, PublishGallery, PublishVideo, PublishArticleHTML, PublishDraft,
+			EngageReplyComment, EngageReplyDM, RelayDirectMedia,
+		} {
+			delete(res.Caps, writeCap)
+			res.MissingReasons[writeCap] = cooldownReason
 		}
-	} else if account.IsPersonal() {
-		caps[RuntimeMTProto] = true
-		caps[ReadPrivate] = true
-		caps[ReadGroup] = true
-		caps[ReadChannel] = true
-		caps[ReadHistory] = true
-
-		if !account.WriteEnabled {
-			reason := tr("Personal account is in Read-only Safe Mode. Enable active sending in Settings, or relay through a Bot.")
-			missing[WriteMessage] = reason
-			missing[WriteMedia] = reason
-			missing[WriteForward] = reason
-			missing[WriteDelete] = reason
-			missing[WriteRestrict] = reason
-			missing[RelayDirectMedia] = reason
-		} else {
-			if target == nil || target.IsPrivate() {
-				caps[WriteMessage] = true
-				caps[WriteMedia] = true
-				caps[WriteForward] = true
-				caps[RelayDirectMedia] = true
-			} else {
-				perms := target.Permissions()
-				if target.IsChannel() {
-					if target.IsAdmin() && perms.CanPostMessages {
-						caps[WriteMessage] = true
-						caps[WriteMedia] = true
-						caps[WriteForward] = true
-						caps[RelayDirectMedia] = true
-					} else {
-						reason := tr("This personal account cannot post to this channel.")
-						missing[WriteMessage] = reason
-						missing[WriteMedia] = reason
-						missing[WriteForward] = reason
-						missing[RelayDirectMedia] = reason
-					}
-				} else if target.IsGroup() && target.IsActiveMembership() {
-					if target.IsAdmin() || perms.CanSendMessages {
-						caps[WriteMessage] = true
-						caps[WriteForward] = true
-					}
-					if target.IsAdmin() || perms.CanSendMedia {
-						caps[WriteMedia] = true
-						caps[RelayDirectMedia] = true
-					}
-				}
-				if target.IsAdmin() && perms.CanDeleteMessages {
-					caps[WriteDelete] = true
-				} else {
-					missing[WriteDelete] = tr("Administrator permission to delete messages is required.")
-				}
-				if target.IsAdmin() && perms.CanRestrictMembers {
-					caps[WriteRestrict] = true
-				} else {
-					missing[WriteRestrict] = tr("Administrator permission to restrict members is required.")
-				}
-			}
-		}
-
-		if hasEnabledBot {
-			caps[RelayViaBotText] = true
-			switch {
-			case mediaBridgeMaxMB <= 0:
-				missing[RelayReuploadMedia] = tr("Media bridge re-upload is disabled by server configuration (MEDIA_BRIDGE_MAX_MB=0).")
-			case target != nil && target.Permissions().HasProtectedContent:
-				missing[RelayReuploadMedia] = tr("Source chat has protected content enabled; media download and re-upload are forbidden.")
-			default:
-				caps[RelayReuploadMedia] = true
-			}
-		} else {
-			reason := tr("Enable at least one Bot account to relay messages via Bot.")
-			missing[RelayViaBotText] = reason
-			missing[RelayReuploadMedia] = reason
-		}
+		res.Notes = append(res.Notes, cooldownReason)
 	}
 
 	return Context{
 		Locale:           locale,
+		Platform:         platform,
 		Account:          account,
 		Target:           target,
+		OwnerAccounts:    ownerAccounts,
 		OwnerBots:        ownerBots,
 		OwnerTargets:     ownerTargets,
 		MediaBridgeMaxMB: mediaBridgeMaxMB,
-		Caps:             caps,
-		MissingReasons:   missing,
-		Notes:            notes,
+		Caps:             res.Caps,
+		MissingReasons:   res.MissingReasons,
+		Notes:            res.Notes,
+		SummaryChips:     res.SummaryChips,
 	}
 }
 
-// LoadContext loads the owner's bots and managed targets and resolves capabilities.
+// LoadContext loads the owner's accounts and targets and resolves live capabilities.
 func LoadContext(ctx context.Context, account models.Account, target *models.AccountTarget) (Context, error) {
 	ownerAccounts, err := model.Query[models.Account]().
 		WhereEq("owner_user_id", account.OwnerUserID).
@@ -332,13 +287,9 @@ func LoadContext(ctx context.Context, account models.Account, target *models.Acc
 		return Context{}, err
 	}
 
-	ownerBots := make([]models.Account, 0, len(ownerAccounts))
 	accountIDs := make([]int64, 0, len(ownerAccounts))
 	for _, acc := range ownerAccounts {
 		accountIDs = append(accountIDs, acc.ID)
-		if acc.IsBot() {
-			ownerBots = append(ownerBots, acc)
-		}
 	}
 
 	var ownerTargets []models.AccountTarget
@@ -357,5 +308,5 @@ func LoadContext(ctx context.Context, account models.Account, target *models.Acc
 		maxMB = svc.MediaBridgeMaxMB
 	}
 
-	return ResolveForLocale(i18n.From(ctx), account, target, ownerBots, ownerTargets, maxMB), nil
+	return ResolveForLocale(i18n.From(ctx), account, target, ownerAccounts, ownerTargets, maxMB), nil
 }

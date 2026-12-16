@@ -418,6 +418,52 @@ export const en = {
     'error.default': 'An unexpected error occurred while loading this page.',
     'error.go_back': 'Go back',
     'error.dashboard': 'Dashboard',
+
+    // Multi-platform badges & Plugin Catalog / Capability Matrix
+    'badge.degraded': 'Degraded',
+    'badge.cooldown': 'Cooldown',
+    'badge.tier_official': 'Official API',
+    'badge.tier_rpa': 'Remote RPA',
+    'badge.integrated': 'Integrated',
+    'badge.planned': 'Planned',
+    'badge.cat_im': 'IM',
+    'badge.cat_relay': 'Relay',
+    'badge.cat_publishing': 'Publishing',
+    'badge.cat_engagement': 'Engagement',
+    'badge.cat_analytics': 'Analytics',
+    'badge.type_service': 'Service',
+    'badge.type_subscription': 'Subscription',
+    'badge.type_business': 'Business',
+    'badge.type_creator': 'Creator',
+    'badge.type_standard': 'Standard',
+    'overview.row_platform': 'Platform',
+    'accounts.platforms_title': 'Supported & planned platforms',
+    'accounts.platforms_desc':
+        'Telegram is integrated today. Additional IM and social platforms plug into the same unified account, capability, and plugin architecture.',
+    'plugins_catalog.title': 'Plugins & capabilities',
+    'plugins_catalog.subheading':
+        'Live capability matrix across your accounts. Plugins become available automatically based on live account capabilities, and stay off until you explicitly enable them.',
+    'plugins_catalog.badge_summary': '{active} active · {total} plugins',
+    'plugins_catalog.matrix_title': 'Account capability matrix',
+    'plugins_catalog.matrix_desc':
+        'Account sidebars automatically hide unsupported plugins. Use this matrix to inspect missing requirements or jump directly into plugin configuration.',
+    'plugins_catalog.filter_all': 'All',
+    'plugins_catalog.col_plugin': 'Plugin',
+    'plugins_catalog.no_accounts_heading': 'Connect an account to evaluate plugins',
+    'plugins_catalog.no_accounts_desc':
+        'Once you register a Bot or connect an IM/social account, this matrix displays live plugin support levels, missing requirements, and enablement status side by side.',
+    'plugins_catalog.go_to_accounts': 'Manage accounts',
+    'plugins_catalog.cell_off': 'Off',
+    'plugins_catalog.cell_on': 'Enabled',
+    'plugins_catalog.cell_targets': '{count} targets',
+    'plugins_catalog.cell_degraded': 'Degraded',
+    'plugins_catalog.platforms_title': 'Platform connectors',
+    'plugins_catalog.platforms_desc':
+        'Hybrid hosting architecture: official API platforms connect natively in Go, while platforms without official posting APIs plug in via isolated external RPA executor nodes.',
+    'plugins_catalog.platform_category_im': 'IM & Communities',
+    'plugins_catalog.platform_category_social': 'Social Media',
+    'plugins_catalog.platform_category_hybrid': 'Content & IM',
+    'plugins_catalog.view_matrix': 'Capability matrix',
 } as const;
 
 export type AppMessageKey = keyof typeof en;

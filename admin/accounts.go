@@ -18,6 +18,7 @@ import (
 
 	"app/actions"
 	"app/capabilities"
+	"app/connectors"
 	"app/i18n"
 	"app/models"
 	"app/plugins"
@@ -34,32 +35,44 @@ type pluginSummaryView struct {
 	Key         string                `json:"key"`
 	Label       string                `json:"label"`
 	Description string                `json:"description"`
+	Category    plugins.Category      `json:"category"`
 	Icon        string                `json:"icon"`
 	Scopes      []plugins.Scope       `json:"scopes"`
 	Enabled     bool                  `json:"enabled"`
 	ActiveCount int                   `json:"active_count"`
+	Degraded    bool                  `json:"degraded"`
 	Support     plugins.SupportReport `json:"support"`
 	PageKey     string                `json:"page_key"`
 }
 
 type accountSummaryView struct {
-	ID           int64   `json:"id"`
-	Kind         string  `json:"kind"`
-	Username     string  `json:"username"`
-	DisplayName  string  `json:"display_name"`
-	TelegramID   string  `json:"telegram_id"`
-	Enabled      bool    `json:"enabled"`
-	WriteEnabled bool    `json:"write_enabled"`
-	Status       string  `json:"status"`
-	StatusError  *string `json:"status_error"`
-	MemberCount  int     `json:"member_count"`
-	TargetCount  int     `json:"target_count"`
-	ManagedCount int     `json:"managed_count"`
+	ID            int64   `json:"id"`
+	Platform      string  `json:"platform"`
+	PlatformLabel string  `json:"platform_label"`
+	Kind          string  `json:"kind"`
+	AccountType   string  `json:"account_type"`
+	AuthType      string  `json:"auth_type"`
+	ExternalID    string  `json:"external_id"`
+	Username      string  `json:"username"`
+	DisplayName   string  `json:"display_name"`
+	TelegramID    string  `json:"telegram_id"`
+	Enabled       bool    `json:"enabled"`
+	WriteEnabled  bool    `json:"write_enabled"`
+	Status        string  `json:"status"`
+	StatusError   *string `json:"status_error"`
+	MemberCount   int     `json:"member_count"`
+	TargetCount   int     `json:"target_count"`
+	ManagedCount  int     `json:"managed_count"`
 }
 
 type accountContextView struct {
 	ID                      int64                      `json:"id"`
+	Platform                string                     `json:"platform"`
+	PlatformLabel           string                     `json:"platform_label"`
 	Kind                    string                     `json:"kind"`
+	AccountType             string                     `json:"account_type"`
+	AuthType                string                     `json:"auth_type"`
+	ExternalID              string                     `json:"external_id"`
 	Username                string                     `json:"username"`
 	DisplayName             string                     `json:"display_name"`
 	Label                   string                     `json:"label"`
@@ -137,6 +150,7 @@ func accountSwitcherData(ctx context.Context) *panel.AccountSwitcherData {
 	for _, acc := range accounts {
 		data.Accounts = append(data.Accounts, panel.AccountOption{
 			ID:           acc.ID,
+			Platform:     acc.EffectivePlatform(),
 			Kind:         acc.Kind,
 			Username:     acc.Username,
 			DisplayName:  acc.DisplayName,
@@ -264,13 +278,19 @@ func ownedAccount(r *web.Request) (*models.Account, *web.Response) {
 
 func accountContextOf(acc models.Account, base string, capCtx capabilities.Context) accountContextView {
 	meta := acc.Meta()
+	platform := acc.EffectivePlatform()
 	view := accountContextView{
 		ID:                      acc.ID,
+		Platform:                platform,
+		PlatformLabel:           i18n.TextL(capCtx.Locale, connectors.PlatformLabel(platform)),
 		Kind:                    acc.Kind,
+		AccountType:             acc.EffectiveAccountType(),
+		AuthType:                acc.EffectiveAuthType(),
+		ExternalID:              acc.EffectiveExternalID(),
 		Username:                acc.Username,
 		DisplayName:             acc.DisplayName,
 		Label:                   acc.Label(),
-		TelegramID:              strconv.FormatInt(acc.TelegramID, 10),
+		TelegramID:              acc.EffectiveExternalID(),
 		Enabled:                 acc.Enabled,
 		WriteEnabled:            acc.WriteEnabled,
 		Status:                  acc.Status,
@@ -360,19 +380,25 @@ func accountsProps(r *web.Request) (string, inertia.Props, error) {
 
 	views := make([]accountSummaryView, 0, len(accounts))
 	for _, acc := range accounts {
+		platform := acc.EffectivePlatform()
 		views = append(views, accountSummaryView{
-			ID:           acc.ID,
-			Kind:         acc.Kind,
-			Username:     acc.Username,
-			DisplayName:  acc.DisplayName,
-			TelegramID:   strconv.FormatInt(acc.TelegramID, 10),
-			Enabled:      acc.Enabled,
-			WriteEnabled: acc.WriteEnabled,
-			Status:       acc.Status,
-			StatusError:  acc.StatusError,
-			MemberCount:  memberCounts[acc.ID],
-			TargetCount:  targetCounts[acc.ID],
-			ManagedCount: managedCounts[acc.ID],
+			ID:            acc.ID,
+			Platform:      platform,
+			PlatformLabel: i18n.Text(r, connectors.PlatformLabel(platform)),
+			Kind:          acc.Kind,
+			AccountType:   acc.EffectiveAccountType(),
+			AuthType:      acc.EffectiveAuthType(),
+			ExternalID:    acc.EffectiveExternalID(),
+			Username:      acc.Username,
+			DisplayName:   acc.DisplayName,
+			TelegramID:    acc.EffectiveExternalID(),
+			Enabled:       acc.Enabled,
+			WriteEnabled:  acc.WriteEnabled,
+			Status:        acc.Status,
+			StatusError:   acc.StatusError,
+			MemberCount:   memberCounts[acc.ID],
+			TargetCount:   targetCounts[acc.ID],
+			ManagedCount:  managedCounts[acc.ID],
 		})
 	}
 
@@ -380,6 +406,7 @@ func accountsProps(r *web.Request) (string, inertia.Props, error) {
 
 	return "Panel/Accounts", inertia.Props{
 		"accounts":                 views,
+		"platforms":                localizedPlatforms(r),
 		"personal_auth_configured": svc.PersonalAuthConfigured(),
 		"media_bridge_max_mb":      svc.MediaBridgeMaxMB,
 	}, nil
@@ -444,6 +471,7 @@ func accountOverviewPage(p *panel.Panel, r *web.Request) *web.Response {
 		accRow := accountBindings[plugin.Key()]
 		targetActive := activeTargetCounts[plugin.Key()]
 		enabled := accRow.Enabled || targetActive > 0
+		report := plugin.Evaluate(capCtx)
 		if enabled {
 			activePlugins++
 		}
@@ -451,11 +479,13 @@ func accountOverviewPage(p *panel.Panel, r *web.Request) *web.Response {
 			Key:         plugin.Key(),
 			Label:       i18n.Text(r, plugin.Label()),
 			Description: i18n.Text(r, plugin.Description()),
+			Category:    plugin.Category(),
 			Icon:        plugin.Icon(),
 			Scopes:      plugin.SupportedScopes(),
 			Enabled:     enabled,
 			ActiveCount: targetActive,
-			Support:     plugin.Evaluate(capCtx),
+			Degraded:    enabled && report.Level == plugins.SupportUnsupported,
+			Support:     report,
 			PageKey:     pluginPageKey(plugin.Key()),
 		})
 	}

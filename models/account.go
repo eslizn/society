@@ -3,6 +3,7 @@ package models
 import (
 	"encoding/base64"
 	"encoding/json"
+	"strconv"
 	"strings"
 	"time"
 
@@ -10,8 +11,29 @@ import (
 )
 
 const (
-	AccountKindBot      = "bot"
-	AccountKindPersonal = "personal"
+	// Supported and planned platform keys.
+	PlatformTelegram       = "telegram"
+	PlatformWeChatOA       = "wechat_oa"
+	PlatformWeChatChannels = "wechat_channels"
+	PlatformInstagram      = "instagram"
+	PlatformX              = "x"
+	PlatformDouyin         = "douyin"
+	PlatformXiaohongshu    = "xiaohongshu"
+
+	// Account types (Kind aliases retained for Telegram backwards compatibility).
+	AccountKindBot          = "bot"
+	AccountKindPersonal     = "personal"
+	AccountTypeService      = "service_account"
+	AccountTypeSubscription = "subscription"
+	AccountTypeBusiness     = "business"
+	AccountTypeCreator      = "creator"
+	AccountTypeStandard     = "standard"
+
+	// Authentication / transport modes.
+	AuthTypeToken     = "token"
+	AuthTypeOAuth2    = "oauth2"
+	AuthTypeQRSession = "qr_session"
+	AuthTypeCookieRPA = "cookie_rpa"
 
 	AccountStatusPending      = "pending"
 	AccountStatusOK           = "ok"
@@ -23,6 +45,7 @@ const (
 	AccountStatusConnected    = "connected"
 	AccountStatusDisconnected = "disconnected"
 	AccountStatusRevoked      = "revoked"
+	AccountStatusCooldown     = "cooldown"
 )
 
 // AccountMeta holds non-sensitive runtime metadata serialized in Account.MetaJSON.
@@ -33,35 +56,95 @@ type AccountMeta struct {
 	PhoneHint               string `json:"phone_hint,omitempty"`
 	LastDialogsSyncAt       string `json:"last_dialogs_sync_at,omitempty"`
 	SyncRequestedAt         string `json:"sync_requested_at,omitempty"`
+	APITier                 string `json:"api_tier,omitempty"`
+	Verified                bool   `json:"verified,omitempty"`
 }
 
-// Account is a Telegram identity (Bot or Personal) owned by a web user.
+// Account is an IM or social account identity hosted under a web operator.
 type Account struct {
-	ID            int64                    `json:"id"`
-	OwnerUserID   int64                    `json:"owner_user_id"`
-	Kind          string                   `json:"kind"`
-	TelegramID    int64                    `json:"telegram_id"`
-	Username      string                   `json:"username"`
-	DisplayName   string                   `json:"display_name"`
-	PublicID      *string                  `json:"public_id"`
-	Token         *crypt.Encrypted[string] `json:"-" db:"token_encrypted"`
-	WebhookSecret *crypt.Encrypted[string] `json:"-" db:"webhook_secret_encrypted"`
-	Session       *crypt.Encrypted[string] `json:"-" db:"session_encrypted"`
-	Enabled       bool                     `json:"enabled" db:",default"`
-	WriteEnabled  bool                     `json:"write_enabled" db:",default"`
-	Status        string                   `json:"status" db:",default"`
-	StatusError   *string                  `json:"status_error"`
-	MetaJSON      string                   `json:"meta_json" db:"meta_json,default"`
-	CreatedAt     time.Time                `json:"created_at"`
-	UpdatedAt     time.Time                `json:"updated_at"`
+	ID                int64                    `json:"id"`
+	OwnerUserID       int64                    `json:"owner_user_id"`
+	Platform          string                   `json:"platform" db:",default"`
+	Kind              string                   `json:"kind"`
+	AccountType       string                   `json:"account_type" db:",default"`
+	AuthType          string                   `json:"auth_type" db:",default"`
+	ExternalID        string                   `json:"external_id" db:",default"`
+	TelegramID        int64                    `json:"telegram_id"`
+	Username          string                   `json:"username"`
+	DisplayName       string                   `json:"display_name"`
+	PublicID          *string                  `json:"public_id"`
+	Token             *crypt.Encrypted[string] `json:"-" db:"token_encrypted"`
+	WebhookSecret     *crypt.Encrypted[string] `json:"-" db:"webhook_secret_encrypted"`
+	Session           *crypt.Encrypted[string] `json:"-" db:"session_encrypted"`
+	Credentials       *crypt.Encrypted[string] `json:"-" db:"credentials_encrypted"`
+	TokenExpiresAt    *time.Time               `json:"token_expires_at"`
+	ExecutorNodeID    *int64                   `json:"executor_node_id"`
+	RiskCooldownUntil *time.Time               `json:"risk_cooldown_until"`
+	Enabled           bool                     `json:"enabled" db:",default"`
+	WriteEnabled      bool                     `json:"write_enabled" db:",default"`
+	Status            string                   `json:"status" db:",default"`
+	StatusError       *string                  `json:"status_error"`
+	MetaJSON          string                   `json:"meta_json" db:"meta_json,default"`
+	CreatedAt         time.Time                `json:"created_at"`
+	UpdatedAt         time.Time                `json:"updated_at"`
+}
+
+// EffectivePlatform returns the canonical platform key, defaulting legacy rows to Telegram.
+func (a *Account) EffectivePlatform() string {
+	if p := strings.TrimSpace(a.Platform); p != "" {
+		return p
+	}
+
+	return PlatformTelegram
+}
+
+// EffectiveAccountType returns the canonical account subtype, falling back to legacy Kind.
+func (a *Account) EffectiveAccountType() string {
+	if t := strings.TrimSpace(a.AccountType); t != "" {
+		return t
+	}
+
+	return a.Kind
+}
+
+// EffectiveAuthType returns the canonical authentication mode for this account.
+func (a *Account) EffectiveAuthType() string {
+	if t := strings.TrimSpace(a.AuthType); t != "" {
+		return t
+	}
+	if a.EffectivePlatform() == PlatformTelegram && a.EffectiveAccountType() == AccountKindPersonal {
+		return AuthTypeQRSession
+	}
+
+	return AuthTypeToken
+}
+
+// EffectiveExternalID returns the platform-native string identifier for this account.
+func (a *Account) EffectiveExternalID() string {
+	if id := strings.TrimSpace(a.ExternalID); id != "" {
+		return id
+	}
+	if a.TelegramID != 0 {
+		return strconv.FormatInt(a.TelegramID, 10)
+	}
+
+	return ""
+}
+
+func (a *Account) IsTelegram() bool {
+	return a.EffectivePlatform() == PlatformTelegram
 }
 
 func (a *Account) IsBot() bool {
-	return a.Kind == AccountKindBot
+	return a.IsTelegram() && a.EffectiveAccountType() == AccountKindBot
 }
 
 func (a *Account) IsPersonal() bool {
-	return a.Kind == AccountKindPersonal
+	return a.IsTelegram() && a.EffectiveAccountType() == AccountKindPersonal
+}
+
+func (a *Account) IsCoolingDown(now time.Time) bool {
+	return a.RiskCooldownUntil != nil && a.RiskCooldownUntil.After(now)
 }
 
 func (a *Account) PublicIDValue() string {
@@ -114,6 +197,34 @@ func (a *Account) SetSessionBytes(data []byte) {
 	a.Session = &enc
 }
 
+// CredentialsMap decodes the unified encrypted credential JSON payload, returning
+// an empty map when unset or malformed.
+func (a *Account) CredentialsMap() map[string]any {
+	if a.Credentials == nil || strings.TrimSpace(a.Credentials.Value) == "" {
+		return map[string]any{}
+	}
+	var out map[string]any
+	if err := json.Unmarshal([]byte(a.Credentials.Value), &out); err != nil || out == nil {
+		return map[string]any{}
+	}
+
+	return out
+}
+
+// SetCredentialsMap encrypts and stores a structured credential payload.
+func (a *Account) SetCredentialsMap(creds map[string]any) {
+	if len(creds) == 0 {
+		a.Credentials = nil
+		return
+	}
+	raw, err := json.Marshal(creds)
+	if err != nil {
+		return
+	}
+	enc := crypt.NewEncrypted(string(raw))
+	a.Credentials = &enc
+}
+
 func (a *Account) Label() string {
 	if strings.TrimSpace(a.Username) != "" {
 		return "@" + a.Username
@@ -122,7 +233,7 @@ func (a *Account) Label() string {
 		return a.DisplayName
 	}
 
-	return a.Kind
+	return a.EffectiveAccountType()
 }
 
 func (a *Account) Meta() AccountMeta {

@@ -106,9 +106,10 @@ func FlashNotification(r *web.Request, notification Notification) {
 	inertia.Flash(r, "notification", notification)
 }
 
-// AccountOption is one selectable Telegram account shown in the sidebar switcher.
+// AccountOption is one selectable IM or social account shown in the sidebar switcher.
 type AccountOption struct {
 	ID           int64  `json:"id"`
+	Platform     string `json:"platform,omitempty"`
 	Kind         string `json:"kind"`
 	Username     string `json:"username"`
 	DisplayName  string `json:"display_name,omitempty"`

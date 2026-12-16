@@ -2,6 +2,7 @@ package mtproto
 
 import (
 	"context"
+	"strconv"
 	"strings"
 	"time"
 
@@ -92,6 +93,9 @@ func UpsertTargets(ctx context.Context, accountID int64, discovered []Discovered
 
 		target := models.AccountTarget{
 			AccountID:      accountID,
+			Platform:       models.PlatformTelegram,
+			ExternalID:     strconv.FormatInt(item.TelegramChatID, 10),
+			TargetKind:     models.TargetKindForChatType(item.ChatType),
 			TelegramChatID: item.TelegramChatID,
 			ChatType:       item.ChatType,
 			Title:          item.Title,

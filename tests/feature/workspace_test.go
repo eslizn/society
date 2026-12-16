@@ -46,7 +46,8 @@ func TestAccountWorkspaceSelectionAndNavigation(t *testing.T) {
 		AssertProp("panel.navigation.1.items.5.label", "Chat guard").
 		AssertProp("panel.navigation.1.items.6.label", "Settings")
 
-	// Personal account hides Members from sidebar navigation.
+	// Personal account in read-only mode hides Members and unsupported plugins (File reply, Chat guard)
+	// while dynamically showing Message relay (partial support via the owner's enabled Bot).
 	personal := client.Create(factories.Account, func(p *models.Account) {
 		p.OwnerUserID = owner.ID
 		p.Kind = models.AccountKindPersonal
@@ -62,7 +63,8 @@ func TestAccountWorkspaceSelectionAndNavigation(t *testing.T) {
 		AssertInertia("Panel/AccountOverview").
 		AssertProp("panel.navigation.1.items.0.label", "Overview").
 		AssertProp("panel.navigation.1.items.1.label", "Targets").
-		AssertProp("panel.navigation.1.items.2.label", "File reply")
+		AssertProp("panel.navigation.1.items.2.label", "Message relay").
+		AssertProp("panel.navigation.1.items.3.label", "Settings")
 	client.ActingAs(&owner).Get("/account_members?account=" + personalID).
 		AssertRedirect("/account_overview?account=" + personalID)
 

@@ -22,7 +22,7 @@ const assets = [
         href: 'https://fonts.bunny.net/css?family=albert-sans:400,500,600,700&display=swap',
     },
     { id: 'filament-stock', href: '/vendor/panel/filament.css' },
-    { id: 'filament-theme', href: '/vendor/panel/theme.css?v=16' },
+    { id: 'filament-theme', href: '/vendor/panel/theme.css?v=17' },
 ];
 
 function mountFilamentAssets() {

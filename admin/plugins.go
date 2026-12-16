@@ -3,6 +3,7 @@ package admin
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strconv"
 	"time"
 
@@ -16,10 +17,12 @@ import (
 
 	"app/actions"
 	"app/capabilities"
+	"app/connectors"
 	"app/i18n"
 	"app/models"
 	"app/plugins"
 	"app/schemaform"
+	"app/services"
 )
 
 type pluginTargetSummaryView struct {
@@ -39,12 +42,14 @@ type pluginPageMeta struct {
 	Key             string                `json:"key"`
 	Label           string                `json:"label"`
 	Description     string                `json:"description"`
+	Category        plugins.Category      `json:"category"`
 	Icon            string                `json:"icon"`
 	Scopes          []plugins.Scope       `json:"scopes"`
 	SupportsAccount bool                  `json:"supports_account"`
 	Support         plugins.SupportReport `json:"support"`
 	Mode            string                `json:"mode"`
 	Enabled         bool                  `json:"enabled"`
+	Degraded        bool                  `json:"degraded"`
 	UpdatedAt       string                `json:"updated_at"`
 }
 
@@ -55,6 +60,117 @@ type targetRefView struct {
 	Label          string `json:"label"`
 	Managed        bool   `json:"managed"`
 	Role           string `json:"role"`
+}
+
+type platformCatalogView struct {
+	Key         string          `json:"key"`
+	Label       string          `json:"label"`
+	Description string          `json:"description"`
+	Icon        string          `json:"icon"`
+	Tier        connectors.Tier `json:"tier"`
+	Category    string          `json:"category"`
+	Integrated  bool            `json:"integrated"`
+}
+
+type matrixAccountView struct {
+	ID            int64  `json:"id"`
+	Platform      string `json:"platform"`
+	PlatformLabel string `json:"platform_label"`
+	Kind          string `json:"kind"`
+	AccountType   string `json:"account_type"`
+	Label         string `json:"label"`
+	Enabled       bool   `json:"enabled"`
+	WriteEnabled  bool   `json:"write_enabled"`
+	Status        string `json:"status"`
+}
+
+type pluginMatrixCellView struct {
+	AccountID     int64                 `json:"account_id"`
+	Support       plugins.SupportReport `json:"support"`
+	Enabled       bool                  `json:"enabled"`
+	ActiveTargets int                   `json:"active_targets"`
+	Degraded      bool                  `json:"degraded"`
+	Href          string                `json:"href"`
+}
+
+type pluginMatrixRowView struct {
+	Key         string                 `json:"key"`
+	Label       string                 `json:"label"`
+	Description string                 `json:"description"`
+	Category    plugins.Category       `json:"category"`
+	Icon        string                 `json:"icon"`
+	Scopes      []plugins.Scope        `json:"scopes"`
+	Evaluations []pluginMatrixCellView `json:"evaluations"`
+}
+
+func localizedPlatforms(r *web.Request) []platformCatalogView {
+	catalog := connectors.Catalog()
+	out := make([]platformCatalogView, 0, len(catalog))
+	for _, meta := range catalog {
+		out = append(out, platformCatalogView{
+			Key:         meta.Key,
+			Label:       i18n.Text(r, meta.Label),
+			Description: i18n.Text(r, meta.Description),
+			Icon:        meta.Icon,
+			Tier:        meta.Tier,
+			Category:    meta.Category,
+			Integrated:  meta.Integrated,
+		})
+	}
+
+	return out
+}
+
+func pluginBindingActivity(r *web.Request, accountID int64, pluginKey string) (accountEnabled bool, activeTargets int, err error) {
+	rows, err := model.Query[models.PluginBinding]().
+		WhereEq("account_id", accountID).
+		WhereEq("plugin_key", pluginKey).
+		Get(r)
+	if err != nil {
+		return false, 0, err
+	}
+	for _, row := range rows {
+		if row.TargetKey == 0 {
+			accountEnabled = row.Enabled
+		} else if row.Enabled && row.Mode == models.BindingModeOverride {
+			activeTargets++
+		}
+	}
+
+	return accountEnabled, activeTargets, nil
+}
+
+// pluginNavVisible dynamically shows only plugins that are supported (full or
+// partial) for the selected account, plus any already-enabled plugin that has
+// degraded to unsupported so the operator can inspect or disable it.
+func pluginNavVisible(plugin plugins.Plugin) func(*web.Request) bool {
+	return func(r *web.Request) bool {
+		user := models.CurrentUser(r)
+		if user == nil {
+			return false
+		}
+		id, ok := requestedAccountID(r)
+		if !ok {
+			return false
+		}
+		acc, err := lookupOwnedAccount(r, user.ID, id)
+		if err != nil || acc == nil {
+			return false
+		}
+		capCtx, err := capabilities.LoadContext(r, *acc, nil)
+		if err != nil {
+			return true
+		}
+		if report := plugin.Evaluate(capCtx); report.Level != plugins.SupportUnsupported {
+			return true
+		}
+		accountEnabled, activeTargets, err := pluginBindingActivity(r, acc.ID, plugin.Key())
+		if err != nil {
+			return false
+		}
+
+		return accountEnabled || activeTargets > 0
+	}
 }
 
 func pluginNavBadge(plugin plugins.Plugin) func(*web.Request) string {
@@ -71,20 +187,15 @@ func pluginNavBadge(plugin plugins.Plugin) func(*web.Request) string {
 		if err != nil || acc == nil {
 			return ""
 		}
-		rows, err := model.Query[models.PluginBinding]().
-			WhereEq("account_id", acc.ID).
-			WhereEq("plugin_key", plugin.Key()).
-			Get(r)
+		accountEnabled, activeTargets, err := pluginBindingActivity(r, acc.ID, plugin.Key())
 		if err != nil {
 			return ""
 		}
-		activeTargets := 0
-		accountEnabled := false
-		for _, row := range rows {
-			if row.TargetKey == 0 {
-				accountEnabled = row.Enabled
-			} else if row.Enabled && row.Mode == models.BindingModeOverride {
-				activeTargets++
+		if accountEnabled || activeTargets > 0 {
+			if capCtx, err := capabilities.LoadContext(r, *acc, nil); err == nil {
+				if plugin.Evaluate(capCtx).Level == plugins.SupportUnsupported {
+					return i18n.Text(r, "Degraded")
+				}
 			}
 		}
 		if activeTargets > 0 {
@@ -96,6 +207,120 @@ func pluginNavBadge(plugin plugins.Plugin) func(*web.Request) string {
 
 		return ""
 	}
+}
+
+func pluginsCatalogProps(r *web.Request) (string, inertia.Props, error) {
+	user := models.CurrentUser(r)
+	if user == nil {
+		return "", nil, errors.New("unauthenticated")
+	}
+
+	accounts, err := model.Query[models.Account]().
+		WhereEq("owner_user_id", user.ID).
+		OrderBy("id").
+		Get(r)
+	if err != nil {
+		return "", nil, err
+	}
+
+	accountIDs := make([]int64, 0, len(accounts))
+	accountViews := make([]matrixAccountView, 0, len(accounts))
+	for _, acc := range accounts {
+		accountIDs = append(accountIDs, acc.ID)
+		platform := acc.EffectivePlatform()
+		accountViews = append(accountViews, matrixAccountView{
+			ID:            acc.ID,
+			Platform:      platform,
+			PlatformLabel: i18n.Text(r, connectors.PlatformLabel(platform)),
+			Kind:          acc.Kind,
+			AccountType:   acc.EffectiveAccountType(),
+			Label:         acc.Label(),
+			Enabled:       acc.Enabled,
+			WriteEnabled:  acc.WriteEnabled,
+			Status:        acc.Status,
+		})
+	}
+
+	var ownerTargets []models.AccountTarget
+	var bindings []models.PluginBinding
+	if len(accountIDs) > 0 {
+		ownerTargets, err = model.Query[models.AccountTarget]().
+			WhereIn("account_id", accountIDs).
+			OrderBy("id").
+			Get(r)
+		if err != nil {
+			return "", nil, err
+		}
+		bindings, err = model.Query[models.PluginBinding]().
+			WhereIn("account_id", accountIDs).
+			Get(r)
+		if err != nil {
+			return "", nil, err
+		}
+	}
+
+	type bindingKey struct {
+		accountID int64
+		pluginKey string
+	}
+	accountEnabledMap := map[bindingKey]bool{}
+	targetActiveMap := map[bindingKey]int{}
+	for _, b := range bindings {
+		k := bindingKey{accountID: b.AccountID, pluginKey: b.PluginKey}
+		if b.TargetKey == 0 {
+			accountEnabledMap[k] = b.Enabled
+		} else if b.Enabled && b.Mode == models.BindingModeOverride {
+			targetActiveMap[k]++
+		}
+	}
+
+	maxMB := services.DefaultMediaBridgeMaxMB
+	if svc := services.From(r); svc != nil {
+		maxMB = svc.MediaBridgeMaxMB
+	}
+	locale := i18n.From(r)
+
+	capByAccount := make(map[int64]capabilities.Context, len(accounts))
+	for _, acc := range accounts {
+		capByAccount[acc.ID] = capabilities.ResolveForLocale(locale, acc, nil, accounts, ownerTargets, maxMB)
+	}
+
+	allPlugins := plugins.All()
+	rows := make([]pluginMatrixRowView, 0, len(allPlugins))
+	for _, plugin := range allPlugins {
+		cells := make([]pluginMatrixCellView, 0, len(accounts))
+		for _, acc := range accounts {
+			report := plugin.Evaluate(capByAccount[acc.ID])
+			k := bindingKey{accountID: acc.ID, pluginKey: plugin.Key()}
+			accOn := accountEnabledMap[k]
+			targetOn := targetActiveMap[k]
+			enabled := accOn || targetOn > 0
+			cells = append(cells, pluginMatrixCellView{
+				AccountID:     acc.ID,
+				Support:       report,
+				Enabled:       enabled,
+				ActiveTargets: targetOn,
+				Degraded:      enabled && report.Level == plugins.SupportUnsupported,
+				Href:          accountPageURL(pluginPageKey(plugin.Key()), acc.ID),
+			})
+		}
+
+		rows = append(rows, pluginMatrixRowView{
+			Key:         plugin.Key(),
+			Label:       i18n.Text(r, plugin.Label()),
+			Description: i18n.Text(r, plugin.Description()),
+			Category:    plugin.Category(),
+			Icon:        plugin.Icon(),
+			Scopes:      plugin.SupportedScopes(),
+			Evaluations: cells,
+		})
+	}
+
+	return "Panel/Plugins", inertia.Props{
+		"accounts":  accountViews,
+		"plugins":   rows,
+		"platforms": localizedPlatforms(r),
+	}, nil
 }
 
 func bindingRow(ctx context.Context, accountID, targetKey int64, pluginKey string) (models.PluginBinding, bool, error) {
@@ -159,7 +384,7 @@ func accountPluginPage(p *panel.Panel, r *web.Request, key string) *web.Response
 	targetSummaries := make([]pluginTargetSummaryView, 0, len(targets))
 	for i := range targets {
 		target := targets[i]
-		targetCapCtx := capabilities.ResolveForLocale(baseCapCtx.Locale, *acc, &target, baseCapCtx.OwnerBots, baseCapCtx.OwnerTargets, baseCapCtx.MediaBridgeMaxMB)
+		targetCapCtx := capabilities.ResolveForLocale(baseCapCtx.Locale, *acc, &target, baseCapCtx.OwnerAccounts, baseCapCtx.OwnerTargets, baseCapCtx.MediaBridgeMaxMB)
 		report := plugin.Evaluate(targetCapCtx)
 
 		mode := models.BindingModeInherit
@@ -178,7 +403,7 @@ func accountPluginPage(p *panel.Panel, r *web.Request, key string) *web.Response
 
 		targetSummaries = append(targetSummaries, pluginTargetSummaryView{
 			TargetID:       target.ID,
-			TelegramChatID: strconv.FormatInt(target.TelegramChatID, 10),
+			TelegramChatID: target.EffectiveExternalID(),
 			ChatType:       target.ChatType,
 			Label:          target.Label(),
 			Managed:        target.Managed,
@@ -218,12 +443,14 @@ func accountPluginPage(p *panel.Panel, r *web.Request, key string) *web.Response
 			Key:             plugin.Key(),
 			Label:           pluginLabel,
 			Description:     i18n.Text(r, plugin.Description()),
+			Category:        plugin.Category(),
 			Icon:            plugin.Icon(),
 			Scopes:          plugin.SupportedScopes(),
 			SupportsAccount: supportsAccount,
 			Support:         support,
 			Mode:            models.BindingModeOverride,
 			Enabled:         accRow.Enabled,
+			Degraded:        accRow.Enabled && support.Level == plugins.SupportUnsupported,
 			UpdatedAt:       updatedAt,
 		},
 		"schema":  schema,
@@ -307,11 +534,13 @@ func targetPluginPage(p *panel.Panel, r *web.Request) *web.Response {
 
 	pluginLabel := i18n.Text(r, plugin.Label())
 
+	support := plugin.Evaluate(capCtx)
+
 	return p.Render(r, component, pluginLabel+" · "+target.Label(), inertia.Props{
 		"account": accountContextOf(*acc, webhookBaseOf(r), capCtx),
 		"target": targetRefView{
 			ID:             target.ID,
-			TelegramChatID: strconv.FormatInt(target.TelegramChatID, 10),
+			TelegramChatID: target.EffectiveExternalID(),
 			ChatType:       target.ChatType,
 			Label:          target.Label(),
 			Managed:        target.Managed,
@@ -321,12 +550,14 @@ func targetPluginPage(p *panel.Panel, r *web.Request) *web.Response {
 			Key:             plugin.Key(),
 			Label:           pluginLabel,
 			Description:     i18n.Text(r, plugin.Description()),
+			Category:        plugin.Category(),
 			Icon:            plugin.Icon(),
 			Scopes:          plugin.SupportedScopes(),
 			SupportsAccount: supportsAccount,
-			Support:         plugin.Evaluate(capCtx),
+			Support:         support,
 			Mode:            mode,
 			Enabled:         enabled,
+			Degraded:        enabled && support.Level == plugins.SupportUnsupported,
 			UpdatedAt:       updatedAt,
 		},
 		"schema":  schema,

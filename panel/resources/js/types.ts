@@ -39,7 +39,8 @@ export interface NavGroup {
 
 export interface AccountOption {
     id: number;
-    kind: 'bot' | 'personal';
+    platform?: string;
+    kind: string;
     username: string;
     display_name?: string;
     enabled: boolean;

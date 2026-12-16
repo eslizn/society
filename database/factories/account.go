@@ -1,6 +1,8 @@
 package factories
 
 import (
+	"strconv"
+
 	"go.laravel.com/crypt"
 	"go.laravel.com/factory"
 
@@ -9,10 +11,13 @@ import (
 
 var Account = factory.New(func(fake *factory.Faker) models.Account {
 	publicID := randomPublicID()
+	tgID := randomTelegramBotID()
 
 	return models.Account{
+		Platform:      models.PlatformTelegram,
 		Kind:          models.AccountKindBot,
-		TelegramID:    randomTelegramBotID(),
+		ExternalID:    strconv.FormatInt(tgID, 10),
+		TelegramID:    tgID,
 		Username:      "test_bot",
 		DisplayName:   "Test Bot",
 		PublicID:      &publicID,
@@ -30,6 +35,7 @@ var AccountMember = factory.New(func(fake *factory.Faker) models.AccountMember {
 
 var AccountTarget = factory.New(func(fake *factory.Faker) models.AccountTarget {
 	return models.AccountTarget{
+		Platform:        models.PlatformTelegram,
 		TelegramChatID:  -1001234567890,
 		ChatType:        models.ChatTypeSupergroup,
 		Title:           "Test Group",

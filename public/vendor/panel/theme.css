@@ -693,3 +693,101 @@ html.fi {
 .fi-simple-layout + .fi-no {
     padding-top: 4rem;
 }
+
+.fi-ta-table td.fi-matrix-td {
+    padding: 0.75rem;
+    vertical-align: top;
+    white-space: normal;
+}
+
+.fi-matrix-cell {
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+    min-width: 14rem;
+    max-width: 21rem;
+    padding: 0.625rem 0.75rem;
+    border-radius: var(--radius-lg);
+    border: 1px solid var(--gray-200);
+    background-color: color-mix(in oklab, var(--gray-50) 70%, var(--color-white));
+    color: inherit;
+    text-decoration: none;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.fi-matrix-cell:hover {
+    border-color: var(--primary-400);
+    background-color: color-mix(in oklab, var(--primary-500) 5%, var(--color-white));
+}
+
+.fi-matrix-cell:where(.dark, .dark *) {
+    border-color: color-mix(in oklab, var(--color-white) 10%, transparent);
+    background-color: color-mix(in oklab, var(--color-white) 3%, transparent);
+}
+
+.fi-matrix-cell:where(.dark, .dark *):hover {
+    border-color: color-mix(in oklab, var(--primary-400) 60%, transparent);
+    background-color: color-mix(in oklab, var(--primary-500) 10%, transparent);
+}
+
+.fi-matrix-cell-detail {
+    margin: 0;
+    font-size: var(--text-xs);
+    line-height: 1.45;
+    color: var(--gray-500);
+    white-space: normal;
+    overflow-wrap: anywhere;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+}
+
+.fi-matrix-cell-detail:where(.dark, .dark *) {
+    color: var(--gray-400);
+}
+
+.fi-platform-card {
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 0.75rem;
+    padding: 1rem;
+    border-radius: var(--radius-xl);
+    border: 1px solid var(--gray-200);
+    background-color: var(--color-white);
+    color: var(--gray-950);
+}
+
+.fi-platform-card:where(.dark, .dark *) {
+    border-color: color-mix(in oklab, var(--color-white) 10%, transparent);
+    background-color: color-mix(in oklab, var(--color-white) 3%, transparent);
+    color: var(--color-white);
+}
+
+.fi-platform-card-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+    font-size: var(--text-sm);
+    font-weight: var(--font-weight-medium);
+    color: var(--gray-950);
+}
+
+.fi-platform-card-title:where(.dark, .dark *) {
+    color: var(--color-white);
+}
+
+.fi-platform-card-desc {
+    margin: 0.5rem 0 0;
+    font-size: var(--text-xs);
+    line-height: 1.5;
+    color: var(--gray-500);
+}
+
+.fi-platform-card-desc:where(.dark, .dark *) {
+    color: var(--gray-400);
+}
+

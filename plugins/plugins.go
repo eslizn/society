@@ -26,6 +26,16 @@ const (
 	ScopeTarget  Scope = "target"
 )
 
+type Category string
+
+const (
+	CategoryIM         Category = "im"
+	CategoryPublishing Category = "publishing"
+	CategoryEngagement Category = "engagement"
+	CategoryRelay      Category = "relay"
+	CategoryAnalytics  Category = "analytics"
+)
+
 type SupportLevel string
 
 const (
@@ -49,13 +59,20 @@ const (
 	EventChannelPost   EventKind = "channel_post"
 	EventMemberJoined  EventKind = "member_joined"
 	EventScheduledTick EventKind = "scheduled_tick"
+	EventComment       EventKind = "comment"
+	EventDirectMessage EventKind = "direct_message"
+	EventMention       EventKind = "mention"
 )
 
 // Event is the transport-agnostic inbound event passed to plugins for planning.
 type Event struct {
 	Kind                EventKind
+	Platform            string
 	AccountID           int64
 	Target              *models.AccountTarget
+	ExternalChatID      string
+	ExternalMessageID   string
+	ExternalSenderID    string
 	ChatID              int64
 	ChatType            string
 	MessageID           int64
@@ -88,19 +105,23 @@ func (e Event) ContentText() string {
 
 // PlannedAction is one minimized outbound task returned by Plugin.Plan.
 type PlannedAction struct {
+	Platform          string
 	ExecutorAccountID int64
 	DestChatID        int64
 	DestChatType      string
+	DestExternalID    string
+	DestKind          string
 	ActionType        string
 	Payload           models.TaskPayload
 	DedupeSuffix      string
 }
 
-// Plugin is a compiled-in capability-aware Telegram feature.
+// Plugin is a compiled-in capability-aware IM or social automation feature.
 type Plugin interface {
 	Key() string
 	Label() string
 	Description() string
+	Category() Category
 	Icon() string
 	SchemaVersion() int
 	SupportedScopes() []Scope

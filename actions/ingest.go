@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 
 	"go.laravel.com/date"
 	"go.laravel.com/db"
@@ -153,7 +154,22 @@ func enqueuePlannedAction(
 		destType = models.ChatTypePrivate
 	}
 
+	platform := action.Platform
+	if platform == "" {
+		platform = models.PlatformTelegram
+	}
+	destExternalID := action.DestExternalID
+	if destExternalID == "" && action.DestChatID != 0 {
+		destExternalID = strconv.FormatInt(action.DestChatID, 10)
+	}
+	destKind := action.DestKind
+	if destKind == "" {
+		destKind = models.TargetKindForChatType(destType)
+	}
+
 	task := models.DeliveryTask{
+		Platform:          platform,
+		ExecutorKind:      models.ExecutorKindNative,
 		AccountID:         accountID,
 		ExecutorAccountID: executorID,
 		TargetID:          targetID,
@@ -162,6 +178,8 @@ func enqueuePlannedAction(
 		TelegramUserID:    telegramUserID,
 		DestChatID:        action.DestChatID,
 		DestChatType:      destType,
+		DestExternalID:    destExternalID,
+		DestKind:          destKind,
 		ActionType:        action.ActionType,
 		Status:            models.TaskPending,
 	}

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -523,7 +524,11 @@ func persistPersonalAccount(ctx context.Context, ownerUserID int64, authUser Aut
 
 	acc := models.Account{
 		OwnerUserID:  ownerUserID,
+		Platform:     models.PlatformTelegram,
 		Kind:         models.AccountKindPersonal,
+		AccountType:  models.AccountKindPersonal,
+		AuthType:     models.AuthTypeQRSession,
+		ExternalID:   strconv.FormatInt(authUser.TelegramID, 10),
 		TelegramID:   authUser.TelegramID,
 		Username:     authUser.Username,
 		DisplayName:  authUser.DisplayName,

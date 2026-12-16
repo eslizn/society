@@ -21,17 +21,26 @@ import {
     panelURL,
 } from '../../../../panel/resources/js/ui';
 import type { AccountContext, SupportReport } from '../../components/panelHelpers';
-import { AccountConnectionBadge, AccountKindBadge, SupportLevelBadge, badgeColor } from '../../components/panelHelpers';
+import {
+    AccountConnectionBadge,
+    AccountKindBadge,
+    PlatformBadge,
+    PluginCategoryBadge,
+    SupportLevelBadge,
+    badgeColor,
+} from '../../components/panelHelpers';
 import { useT } from '../../i18n';
 
 interface PluginSummary {
     key: string;
     label: string;
     description: string;
+    category?: string;
     icon: string;
     scopes: string[];
     enabled: boolean;
     active_count: number;
+    degraded?: boolean;
     support: SupportReport;
     page_key: string;
 }
@@ -191,15 +200,24 @@ export default function AccountOverview({ panel, account, stats, plugins }: Prop
                         }
                     >
                         <DescriptionList>
+                            <DescriptionRow label={t('overview.row_platform')}>
+                                <PlatformBadge platform={account.platform} label={account.platform_label} />
+                            </DescriptionRow>
                             <DescriptionRow label={t('overview.row_display_name')}>
                                 {account.display_name || '—'}
                             </DescriptionRow>
                             <DescriptionRow label={t('overview.row_telegram_id')}>
-                                <span className="fi-mono">{account.telegram_id}</span>
-                                <CopyButton value={account.telegram_id} label={t('overview.copy_telegram_id')} />
+                                <span className="fi-mono">{account.external_id || account.telegram_id}</span>
+                                <CopyButton
+                                    value={account.external_id || account.telegram_id}
+                                    label={t('overview.copy_telegram_id')}
+                                />
                             </DescriptionRow>
                             <DescriptionRow label={t('overview.row_account_type')}>
-                                <AccountKindBadge kind={account.kind} writeEnabled={account.write_enabled} />
+                                <AccountKindBadge
+                                    kind={account.account_type || account.kind}
+                                    writeEnabled={account.write_enabled}
+                                />
                             </DescriptionRow>
                             <DescriptionRow label={t('overview.row_state')}>
                                 <BotStateBadge enabled={account.enabled} />
@@ -250,6 +268,15 @@ export default function AccountOverview({ panel, account, stats, plugins }: Prop
                         icon="paperClip"
                         title={t('overview.plugins_title')}
                         description={t('overview.plugins_description')}
+                        actions={
+                            <Link
+                                href={panelURL(panel.path, 'plugins')}
+                                className={buttonClass.gray.replace('fi-size-md', 'fi-size-sm')}
+                            >
+                                <Icon d={icons.stack} className="fi-size-sm" />
+                                {t('plugins_catalog.view_matrix')}
+                            </Link>
+                        }
                         flush
                     >
                         {plugins.length === 0 ? (
@@ -276,12 +303,13 @@ export default function AccountOverview({ panel, account, stats, plugins }: Prop
                                                 <td className="fi-ta-cell">
                                                     <div className="fi-ta-col">
                                                         <div className="fi-ta-text fi-ta-text-has-descriptions fi-wrapped max-w-md">
-                                                            <span className="fi-ta-text-item inline-flex items-center gap-1.5 font-medium">
+                                                            <span className="fi-ta-text-item inline-flex flex-wrap items-center gap-1.5 font-medium">
                                                                 <Icon
                                                                     d={iconFor(plugin.icon)}
                                                                     className="fi-size-sm text-gray-400 dark:text-gray-500"
                                                                 />
-                                                                {plugin.label}
+                                                                <span>{plugin.label}</span>
+                                                                <PluginCategoryBadge category={plugin.category} />
                                                             </span>
                                                             <span className="fi-ta-text-description">
                                                                 {plugin.description}
@@ -317,19 +345,25 @@ export default function AccountOverview({ panel, account, stats, plugins }: Prop
                                                 <td className="fi-ta-cell">
                                                     <div className="fi-ta-col">
                                                         <div className="fi-ta-text">
-                                                            <Badge color={plugin.enabled ? 'success' : 'gray'} dot>
-                                                                {plugin.active_count > 0
-                                                                    ? plugin.active_count === 1
-                                                                        ? t('overview.active_targets_one', {
-                                                                              count: plugin.active_count,
-                                                                          })
-                                                                        : t('overview.active_targets_other', {
-                                                                              count: plugin.active_count,
-                                                                          })
-                                                                    : plugin.enabled
-                                                                      ? t('common.enabled')
-                                                                      : t('common.disabled')}
-                                                            </Badge>
+                                                            {plugin.degraded ? (
+                                                                <Badge color="danger" dot>
+                                                                    {t('badge.degraded')}
+                                                                </Badge>
+                                                            ) : (
+                                                                <Badge color={plugin.enabled ? 'success' : 'gray'} dot>
+                                                                    {plugin.active_count > 0
+                                                                        ? plugin.active_count === 1
+                                                                            ? t('overview.active_targets_one', {
+                                                                                  count: plugin.active_count,
+                                                                              })
+                                                                            : t('overview.active_targets_other', {
+                                                                                  count: plugin.active_count,
+                                                                              })
+                                                                        : plugin.enabled
+                                                                          ? t('common.enabled')
+                                                                          : t('common.disabled')}
+                                                                </Badge>
+                                                            )}
                                                         </div>
                                                     </div>
                                                 </td>

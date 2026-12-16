@@ -20,6 +20,7 @@ func Register(p *panel.Panel) {
 	p.AccountSwitcher(accountSwitcherData)
 
 	p.View("accounts", "Accounts", "paperAirplane", 0, accountsProps)
+	p.View("plugins", "Plugins", "stack", 1, pluginsCatalogProps)
 
 	p.ViewPageWithOptions("user_settings", "User settings", "user", 95, panel.PageOptions{
 		Hidden: true,
@@ -54,8 +55,9 @@ func Register(p *panel.Panel) {
 			icon = "paperClip"
 		}
 		p.ViewPageWithOptions(pluginPageKey(plugin.Key()), plugin.Label(), icon, 10+i, panel.PageOptions{
-			Scoped: true,
-			Badge:  pluginNavBadge(plugin),
+			Scoped:  true,
+			Visible: pluginNavVisible(plugin),
+			Badge:   pluginNavBadge(plugin),
 		}, func(r *web.Request) *web.Response {
 			return accountPluginPage(p, r, plugin.Key())
 		})

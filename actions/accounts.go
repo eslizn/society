@@ -104,7 +104,11 @@ func RegisterBot(ctx context.Context, ownerID int64, token, webhookBase string) 
 
 	account := models.Account{
 		OwnerUserID:   ownerID,
+		Platform:      models.PlatformTelegram,
 		Kind:          models.AccountKindBot,
+		AccountType:   models.AccountKindBot,
+		AuthType:      models.AuthTypeToken,
+		ExternalID:    strconv.FormatInt(info.ID, 10),
 		TelegramID:    info.ID,
 		Username:      info.Username,
 		DisplayName:   info.FirstName,
@@ -413,6 +417,9 @@ func UpsertBotTarget(ctx context.Context, accountID int64, chat telegram.Chat, m
 
 	target := models.AccountTarget{
 		AccountID:      accountID,
+		Platform:       models.PlatformTelegram,
+		ExternalID:     strconv.FormatInt(chat.ID, 10),
+		TargetKind:     models.TargetKindForChatType(chat.Type),
 		TelegramChatID: chat.ID,
 		ChatType:       chat.Type,
 		Title:          chat.Title,

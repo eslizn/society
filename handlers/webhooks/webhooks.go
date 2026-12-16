@@ -10,18 +10,57 @@ import (
 	"go.laravel.com/web"
 
 	"app/actions"
+	"app/connectors"
 	"app/models"
 	"app/telegram"
 )
 
 const maxWebhookBodyBytes = 1 << 20
 
+// Platform dispatches inbound webhooks for any integrated platform connector.
+func Platform(r *web.Request) *web.Response {
+	platform := r.PathValue("platform")
+	publicID := r.PathValue("account")
+	if platform == "" || publicID == "" {
+		return web.Abort(http.StatusNotFound)
+	}
+	if platform == models.PlatformTelegram {
+		return handleTelegramWebhook(r, publicID)
+	}
+
+	driver, ok := connectors.Lookup(platform)
+	if !ok {
+		return web.Abort(http.StatusNotFound)
+	}
+	webhookDriver, ok := driver.(connectors.WebhookDriver)
+	if !ok {
+		return web.Abort(http.StatusNotFound)
+	}
+
+	accounts, err := model.Query[models.Account]().
+		WhereEq("platform", platform).
+		WhereEq("public_id", publicID).
+		Get(r)
+	if err != nil {
+		return web.Fail(err)
+	}
+	if len(accounts) == 0 {
+		return web.Abort(http.StatusNotFound)
+	}
+
+	return webhookDriver.HandleWebhook(r, accounts[0])
+}
+
 // Telegram stores one verified webhook update in the durable delivery queue
 // and acknowledges it; delivery happens in the background worker.
 func Telegram(r *web.Request) *web.Response {
+	return handleTelegramWebhook(r, r.PathValue("bot"))
+}
+
+func handleTelegramWebhook(r *web.Request, publicID string) *web.Response {
 	accounts, err := model.Query[models.Account]().
 		WhereEq("kind", models.AccountKindBot).
-		WhereEq("public_id", r.PathValue("bot")).
+		WhereEq("public_id", publicID).
 		Get(r)
 	if err != nil {
 		return web.Fail(err)

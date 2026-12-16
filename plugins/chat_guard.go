@@ -62,6 +62,7 @@ func (chatGuardPlugin) Label() string { return "Chat guard" }
 func (chatGuardPlugin) Description() string {
 	return "Lightweight group and channel automation: welcome messages, keyword replies, and scheduled posts."
 }
+func (chatGuardPlugin) Category() Category       { return CategoryIM }
 func (chatGuardPlugin) Icon() string             { return "shieldCheck" }
 func (chatGuardPlugin) SchemaVersion() int       { return 1 }
 func (chatGuardPlugin) SupportedScopes() []Scope { return []Scope{ScopeTarget} }

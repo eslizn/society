@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Form, Link } from '@inertiajs/react';
 
-import { Icon, icons } from '../../../../panel/resources/js/icons';
+import { Icon, iconFor, icons } from '../../../../panel/resources/js/icons';
 import type { PanelShell } from '../../../../panel/resources/js/types';
 import {
     Badge,
@@ -17,19 +17,25 @@ import {
     panelURL,
 } from '../../../../panel/resources/js/ui';
 import { PersonalLoginPanel } from '../../components/PersonalLoginPanel';
-import type { AccountSummary } from '../../components/panelHelpers';
-import { AccountConnectionBadge, AccountKindBadge } from '../../components/panelHelpers';
+import type { AccountSummary, PlatformCatalogItem } from '../../components/panelHelpers';
+import { AccountConnectionBadge, AccountKindBadge, PlatformBadge } from '../../components/panelHelpers';
 import { useT } from '../../i18n';
 
 interface Props {
     panel: PanelShell;
     accounts: AccountSummary[];
+    platforms?: PlatformCatalogItem[];
     personal_auth_configured: boolean;
 }
 
 type KindFilter = 'all' | 'bot' | 'personal';
 
-export default function Accounts({ panel, accounts, personal_auth_configured: personalAuthConfigured }: Props) {
+export default function Accounts({
+    panel,
+    accounts,
+    platforms = [],
+    personal_auth_configured: personalAuthConfigured,
+}: Props) {
     const t = useT();
     const prefix = panel.path === '/' ? '' : panel.path;
     const tokenInput = useRef<HTMLInputElement>(null);
@@ -208,7 +214,9 @@ export default function Accounts({ panel, accounts, personal_auth_configured: pe
                                                     </Link>
                                                     <span className="fi-ta-text-description">
                                                         {account.display_name ? `${account.display_name} · ` : ''}ID{' '}
-                                                        <span className="fi-mono">{account.telegram_id}</span>
+                                                        <span className="fi-mono">
+                                                            {account.external_id || account.telegram_id}
+                                                        </span>
                                                     </span>
                                                     {account.status_error ? (
                                                         <span className="block break-words text-xs text-red-600 dark:text-red-400">
@@ -220,9 +228,13 @@ export default function Accounts({ panel, accounts, personal_auth_configured: pe
                                         </td>
                                         <td className="fi-ta-cell">
                                             <div className="fi-ta-col">
-                                                <div className="fi-ta-text">
+                                                <div className="fi-ta-text flex flex-wrap items-center gap-1.5">
+                                                    <PlatformBadge
+                                                        platform={account.platform}
+                                                        label={account.platform_label}
+                                                    />
                                                     <AccountKindBadge
-                                                        kind={account.kind}
+                                                        kind={account.account_type || account.kind}
                                                         writeEnabled={account.write_enabled}
                                                     />
                                                 </div>
@@ -287,6 +299,51 @@ export default function Accounts({ panel, accounts, personal_auth_configured: pe
         </Section>
     );
 
+    const platformsSection =
+        platforms.length > 0 ? (
+            <Section
+                icon="globe"
+                title={t('accounts.platforms_title')}
+                description={t('accounts.platforms_desc')}
+                actions={
+                    <Link
+                        href={panelURL(panel.path, 'plugins')}
+                        className={buttonClass.gray.replace('fi-size-md', 'fi-size-sm')}
+                    >
+                        <Icon d={icons.stack} className="fi-size-sm" />
+                        {t('plugins_catalog.view_matrix')}
+                    </Link>
+                }
+            >
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                    {platforms.map((platform) => (
+                        <div key={platform.key} className="fi-platform-card">
+                            <div>
+                                <div className="flex items-start justify-between gap-2">
+                                    <span className="fi-platform-card-title">
+                                        <Icon
+                                            d={iconFor(platform.icon)}
+                                            className="fi-size-sm text-gray-500 dark:text-gray-400"
+                                        />
+                                        {platform.label}
+                                    </span>
+                                    <Badge color={platform.integrated ? 'success' : 'gray'} dot>
+                                        {platform.integrated ? t('badge.integrated') : t('badge.planned')}
+                                    </Badge>
+                                </div>
+                                <p className="fi-platform-card-desc">{platform.description}</p>
+                            </div>
+                            <div className="flex flex-wrap gap-1.5">
+                                <Badge color={platform.tier === 'official_api' ? 'info' : 'warning'}>
+                                    {platform.tier === 'official_api' ? t('badge.tier_official') : t('badge.tier_rpa')}
+                                </Badge>
+                            </div>
+                        </div>
+                    ))}
+                </div>
+            </Section>
+        ) : null;
+
     return (
         <Shell>
             <Page
@@ -306,12 +363,14 @@ export default function Accounts({ panel, accounts, personal_auth_configured: pe
                             {registerSection}
                             {listSection}
                             {personalSection}
+                            {platformsSection}
                         </>
                     ) : (
                         <>
                             {listSection}
                             {registerSection}
                             {personalSection}
+                            {platformsSection}
                         </>
                     )}
                 </div>

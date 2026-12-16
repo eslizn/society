@@ -3,18 +3,15 @@ package actions
 import (
 	"context"
 	"encoding/json"
-	"strconv"
-	"strings"
 	"time"
 
 	"go.laravel.com/date"
 	"go.laravel.com/db"
 	"go.laravel.com/model"
 
+	"app/connectors"
 	"app/models"
 	"app/plugins"
-	"app/services"
-	"app/telegram"
 )
 
 const (
@@ -256,16 +253,21 @@ func ProcessNext(ctx context.Context) (bool, error) {
 	return processed, err
 }
 
-// ProcessNextWithPacer claims the oldest due pending Bot-executable task whose
-// executor chat is not currently cooling down. Tasks requiring an active
+// ProcessNextWithPacer claims the oldest due pending native task whose
+// executor target is not currently cooling down. Tasks requiring an active
 // Personal MTProto session (reupload_media or Personal-executor writes) are
-// handled exclusively by telegram:mtproto.
+// handled exclusively by telegram:mtproto, and remote tasks by executor nodes.
 func ProcessNextWithPacer(ctx context.Context, pacer *Pacer) (bool, time.Duration, error) {
 	now := date.Now(ctx)
 	q := model.Query[models.DeliveryTask]().
 		WhereEq("status", models.TaskPending).
+		WhereRaw("COALESCE(executor_kind, 'native') = ?", models.ExecutorKindNative).
 		Where("action_type", "!=", models.TaskActionReuploadMedia).
-		WhereRaw("executor_account_id IN (SELECT id FROM accounts WHERE kind = ?)", models.AccountKindBot).
+		WhereRaw(
+			"executor_account_id IN (SELECT id FROM accounts WHERE NOT (COALESCE(platform, 'telegram') = 'telegram' AND kind = ?) AND (risk_cooldown_until IS NULL OR risk_cooldown_until <= ?))",
+			models.AccountKindPersonal,
+			now,
+		).
 		WhereGroup(func(q *model.Builder[models.DeliveryTask]) *model.Builder[models.DeliveryTask] {
 			return q.WhereNull("next_attempt_at").OrWhere("next_attempt_at", "<=", now)
 		})
@@ -376,6 +378,9 @@ func PrepareAndClaimTask(ctx context.Context, claimed models.DeliveryTask) (*Cla
 	if !executor.WriteEnabled {
 		return nil, finishTask(ctx, &task, models.TaskCancelled, "write_disabled")
 	}
+	if executor.IsCoolingDown(date.Now(ctx)) {
+		return nil, nil
+	}
 
 	var target *models.AccountTarget
 	if task.TargetID != nil {
@@ -472,7 +477,7 @@ func RecordRelayFingerprint(ctx context.Context, accountID, chatID, messageID in
 	recordRelayFingerprint(ctx, accountID, chatID, messageID)
 }
 
-// ProcessTask delivers one Bot-executable delivery_tasks row atomically.
+// ProcessTask delivers one native delivery_tasks row atomically via its platform driver.
 func ProcessTask(ctx context.Context, claimed models.DeliveryTask) error {
 	_, _, err := processTask(ctx, claimed)
 
@@ -488,111 +493,102 @@ func processTask(ctx context.Context, claimed models.DeliveryTask) (bool, string
 	executor := ct.Executor
 	payload := ct.Payload
 
-	if !executor.IsBot() {
-		return false, executor.Kind, finishTask(ctx, &task, models.TaskFailed, "mtproto_unavailable")
+	driver, ok := connectors.Lookup(executor.EffectivePlatform())
+	if !ok {
+		return false, executor.EffectiveAccountType(), finishTask(ctx, &task, models.TaskFailed, "driver_missing")
 	}
 
-	token := executor.TokenValue()
-	client := services.From(ctx).Telegram
+	res, execErr := driver.Execute(ctx, connectors.ExecRequest{
+		Task:          &task,
+		SourceAccount: ct.SourceAccount,
+		Executor:      executor,
+		Target:        ct.Target,
+		Payload:       payload,
+		MaxAttempts:   maxAttempts,
+	})
 
-	switch task.ActionType {
-	case models.TaskActionSendAttachment:
-		err := client.SendByFileID(ctx, token, payload.MediaKind, task.DestChatID, payload.FileID, payload.ReplyToID, payload.Silent)
-		if err == nil {
-			return true, executor.Kind, finishTask(ctx, &task, models.TaskDone, "delivered")
+	if execErr == nil {
+		if res.RecordRelayLoop && res.SentMessageID > 0 {
+			recordRelayFingerprint(ctx, executor.ID, task.DestChatID, res.SentMessageID)
 		}
-		if telegram.IsRateLimit(err) {
-			return true, executor.Kind, deferTask(ctx, &task, telegram.RetryAfter(err))
-		}
-		if telegram.IsExplicit(err) {
-			// Transition to send_source_link before fallback so any 429 or
-			// inconclusive getChat retry resumes directly at source-link.
-			task.ActionType = models.TaskActionSendSourceLink
-			payload.FileID = ""
-			task.SetPayload(payload)
-
-			return true, executor.Kind, sendSourceLink(ctx, client, token, &task, payload)
+		code := res.ResultCode
+		if code == "" {
+			code = "delivered"
 		}
 
-		return true, executor.Kind, finishTask(ctx, &task, models.TaskDeliveryUnknown, "delivery_unknown")
-
-	case models.TaskActionSendSourceLink:
-		return true, executor.Kind, sendSourceLink(ctx, client, token, &task, payload)
-
-	case models.TaskActionSendText:
-		sentID, err := client.SendMessageWithID(ctx, token, task.DestChatID, payload.Text, payload.ReplyToID, payload.Silent)
-		if err == nil {
-			if payload.RecordRelayLoop && sentID > 0 {
-				recordRelayFingerprint(ctx, executor.ID, task.DestChatID, sentID)
-			}
-
-			return true, executor.Kind, finishTask(ctx, &task, models.TaskDone, "sent_text")
-		}
-		if telegram.IsRateLimit(err) {
-			return true, executor.Kind, deferTask(ctx, &task, telegram.RetryAfter(err))
-		}
-		if telegram.IsExplicit(err) {
-			return true, executor.Kind, finishTask(ctx, &task, models.TaskFailed, "rejected")
-		}
-
-		return true, executor.Kind, finishTask(ctx, &task, models.TaskDeliveryUnknown, "delivery_unknown")
-
-	case models.TaskActionCopyMessage:
-		sentID, err := client.CopyMessage(ctx, token, task.DestChatID, payload.FromChatID, payload.MessageID, payload.Silent)
-		if err == nil {
-			if payload.RecordRelayLoop && sentID > 0 {
-				recordRelayFingerprint(ctx, executor.ID, task.DestChatID, sentID)
-			}
-
-			return true, executor.Kind, finishTask(ctx, &task, models.TaskDone, "copied")
-		}
-		if telegram.IsRateLimit(err) {
-			return true, executor.Kind, deferTask(ctx, &task, telegram.RetryAfter(err))
-		}
-		if telegram.IsExplicit(err) {
-			return true, executor.Kind, finishTask(ctx, &task, models.TaskFailed, "copy_rejected")
-		}
-
-		return true, executor.Kind, finishTask(ctx, &task, models.TaskDeliveryUnknown, "delivery_unknown")
-
-	case models.TaskActionForwardMessage:
-		sentID, err := client.ForwardMessage(ctx, token, task.DestChatID, payload.FromChatID, payload.MessageID, payload.Silent)
-		if err == nil {
-			if payload.RecordRelayLoop && sentID > 0 {
-				recordRelayFingerprint(ctx, executor.ID, task.DestChatID, sentID)
-			}
-
-			return true, executor.Kind, finishTask(ctx, &task, models.TaskDone, "forwarded")
-		}
-		if telegram.IsRateLimit(err) {
-			return true, executor.Kind, deferTask(ctx, &task, telegram.RetryAfter(err))
-		}
-		if telegram.IsExplicit(err) {
-			return true, executor.Kind, finishTask(ctx, &task, models.TaskFailed, "forward_rejected")
-		}
-
-		return true, executor.Kind, finishTask(ctx, &task, models.TaskDeliveryUnknown, "delivery_unknown")
-
-	case models.TaskActionDeleteMessage:
-		err := client.DeleteMessage(ctx, token, task.DestChatID, payload.MessageID)
-		if err == nil {
-			return true, executor.Kind, finishTask(ctx, &task, models.TaskDone, "deleted")
-		}
-		if telegram.IsRateLimit(err) {
-			return true, executor.Kind, deferTask(ctx, &task, telegram.RetryAfter(err))
-		}
-		if telegram.IsExplicit(err) {
-			return true, executor.Kind, finishTask(ctx, &task, models.TaskFailed, "delete_rejected")
-		}
-
-		return true, executor.Kind, finishTask(ctx, &task, models.TaskDeliveryUnknown, "delivery_unknown")
-
-	case models.TaskActionReuploadMedia:
-		return false, executor.Kind, finishTask(ctx, &task, models.TaskFailed, "mtproto_unavailable")
-
-	default:
-		return false, executor.Kind, finishTask(ctx, &task, models.TaskFailed, "unknown_action")
+		return res.Contacted, executor.EffectiveAccountType(), finishTask(ctx, &task, models.TaskDone, code)
 	}
+
+	if retryAfter, ok := connectors.IsRateLimit(execErr); ok {
+		return res.Contacted, executor.EffectiveAccountType(), deferTask(ctx, &task, retryAfter)
+	}
+
+	if delay, ok := connectors.IsRetryLater(execErr); ok {
+		pctx, cancel := persistContext(ctx)
+		defer cancel()
+
+		next := date.Now(pctx).Add(delay)
+		task.Status = models.TaskPending
+		task.NextAttemptAt = &next
+
+		return res.Contacted, executor.EffectiveAccountType(), model.Save(pctx, &task)
+	}
+
+	if code, ok := connectors.IsAuthExpired(execErr); ok {
+		markAccountAuthExpired(ctx, executor.ID, execErr.Error())
+
+		return res.Contacted, executor.EffectiveAccountType(), finishTask(ctx, &task, models.TaskFailed, code)
+	}
+
+	if rc, ok := connectors.IsRiskChallenge(execErr); ok {
+		cooldown := rc.Cooldown
+		if cooldown <= 0 {
+			cooldown = 15 * time.Minute
+		}
+		markAccountRiskCooldown(ctx, executor.ID, cooldown, execErr.Error())
+		code := rc.Code
+		if code == "" {
+			code = "risk_challenge"
+		}
+
+		return res.Contacted, executor.EffectiveAccountType(), finishTask(ctx, &task, models.TaskFailed, code)
+	}
+
+	if code, ok := connectors.IsPermanent(execErr); ok {
+		return res.Contacted, executor.EffectiveAccountType(), finishTask(ctx, &task, models.TaskFailed, code)
+	}
+
+	if code, ok := connectors.IsInconclusive(execErr); ok {
+		return res.Contacted, executor.EffectiveAccountType(), finishTask(ctx, &task, models.TaskDeliveryUnknown, code)
+	}
+
+	return res.Contacted, executor.EffectiveAccountType(), finishTask(ctx, &task, models.TaskDeliveryUnknown, "delivery_unknown")
+}
+
+func markAccountAuthExpired(ctx context.Context, accountID int64, msg string) {
+	pctx, cancel := persistContext(ctx)
+	defer cancel()
+
+	_, _ = model.Query[models.Account]().
+		WhereEq("id", accountID).
+		Update(pctx, db.Values{
+			"status":       models.AccountStatusAuthRequired,
+			"status_error": msg,
+		})
+}
+
+func markAccountRiskCooldown(ctx context.Context, accountID int64, cooldown time.Duration, msg string) {
+	pctx, cancel := persistContext(ctx)
+	defer cancel()
+
+	until := date.Now(pctx).Add(cooldown)
+	_, _ = model.Query[models.Account]().
+		WhereEq("id", accountID).
+		Update(pctx, db.Values{
+			"status":              models.AccountStatusCooldown,
+			"status_error":        msg,
+			"risk_cooldown_until": until,
+		})
 }
 
 func recordRelayFingerprint(ctx context.Context, accountID, chatID, messageID int64) {
@@ -606,65 +602,6 @@ func recordRelayFingerprint(ctx context.Context, accountID, chatID, messageID in
 		ExpiresAt: date.Now(pctx).Add(24 * time.Hour),
 	}
 	_ = model.Create(pctx, &row)
-}
-
-func notifyUndeliverable(ctx context.Context, client *telegram.Client, token string, task *models.DeliveryTask, payload models.TaskPayload) {
-	_ = client.SendMessage(ctx, token, task.DestChatID, UndeliverableNotice, payload.ReplyToID, payload.Silent)
-}
-
-func sendSourceLink(ctx context.Context, client *telegram.Client, token string, task *models.DeliveryTask, payload models.TaskPayload) error {
-	if payload.SourceChatID == nil || payload.SourceUsername == nil || payload.SourceMessageID == nil {
-		notifyUndeliverable(ctx, client, token, task, payload)
-
-		return finishTask(ctx, task, models.TaskFailed, "undeliverable")
-	}
-
-	chat, err := client.GetChat(ctx, token, *payload.SourceChatID)
-	if err != nil {
-		if telegram.IsRateLimit(err) {
-			return deferTask(ctx, task, telegram.RetryAfter(err))
-		}
-		if telegram.IsExplicit(err) {
-			notifyUndeliverable(ctx, client, token, task, payload)
-
-			return finishTask(ctx, task, models.TaskFailed, "source_unavailable")
-		}
-		if task.Attempts >= maxAttempts {
-			notifyUndeliverable(ctx, client, token, task, payload)
-
-			return finishTask(ctx, task, models.TaskFailed, "source_unavailable")
-		}
-
-		pctx, cancel := persistContext(ctx)
-		defer cancel()
-
-		next := date.Now(pctx).Add(30 * time.Second)
-		task.Status = models.TaskPending
-		task.NextAttemptAt = &next
-
-		return model.Save(pctx, task)
-	}
-
-	if chat.ID != *payload.SourceChatID || chat.Type != "channel" || chat.Username == "" ||
-		chat.HasProtectedContent || !strings.EqualFold(chat.Username, *payload.SourceUsername) {
-		notifyUndeliverable(ctx, client, token, task, payload)
-
-		return finishTask(ctx, task, models.TaskFailed, "source_unavailable")
-	}
-
-	link := "https://t.me/" + chat.Username + "/" + strconv.FormatInt(*payload.SourceMessageID, 10)
-	err = client.SendMessage(ctx, token, task.DestChatID, link, payload.ReplyToID, payload.Silent)
-	if err == nil {
-		return finishTask(ctx, task, models.TaskDone, "source_link")
-	}
-	if telegram.IsRateLimit(err) {
-		return deferTask(ctx, task, telegram.RetryAfter(err))
-	}
-	if telegram.IsExplicit(err) {
-		return finishTask(ctx, task, models.TaskFailed, "source_link_rejected")
-	}
-
-	return finishTask(ctx, task, models.TaskDeliveryUnknown, "delivery_unknown")
 }
 
 // SweepStuckSending marks tasks left in sending state by a previous worker as
