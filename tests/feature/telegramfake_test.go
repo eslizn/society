@@ -21,15 +21,19 @@ type telegramCall struct {
 }
 
 type telegramFake struct {
-	server          *httptest.Server
-	mu              sync.Mutex
-	calls           []telegramCall
-	botID           int64
-	chatID          int64
-	chatUsername    string
-	failAttachments bool
-	rateLimitSends  bool
-	dropSends       bool
+	server               *httptest.Server
+	mu                   sync.Mutex
+	calls                []telegramCall
+	botID                int64
+	chatID               int64
+	chatUsername         string
+	chatProtected        bool
+	failAttachments      bool
+	failSetWebhook       bool
+	failDeleteWebhook    bool
+	rateLimitSends       bool
+	rateLimitSendMessage bool
+	dropSends            bool
 }
 
 func newTelegramFake(t *testing.T) *telegramFake {
@@ -77,34 +81,63 @@ func (f *telegramFake) handle(w http.ResponseWriter, r *http.Request) {
 
 	f.mu.Lock()
 	f.calls = append(f.calls, telegramCall{Method: method, Body: body})
+	botID := f.botID
+	chatID := f.chatID
+	chatUsername := f.chatUsername
+	chatProtected := f.chatProtected
+	failAttachments := f.failAttachments
+	failSetWebhook := f.failSetWebhook
+	failDeleteWebhook := f.failDeleteWebhook
+	rateLimitSends := f.rateLimitSends
+	rateLimitSendMessage := f.rateLimitSendMessage
+	dropSends := f.dropSends
 	f.mu.Unlock()
 
 	switch method {
 	case "getMe":
 		writeJSON(w, http.StatusOK, fmt.Sprintf(
-			`{"ok":true,"result":{"id":%d,"username":"my_test_bot","first_name":"My Test Bot"}}`, f.botID))
+			`{"ok":true,"result":{"id":%d,"username":"my_test_bot","first_name":"My Test Bot"}}`, botID))
 	case "getChat":
 		writeJSON(w, http.StatusOK, fmt.Sprintf(
-			`{"ok":true,"result":{"id":%d,"type":"channel","username":%q}}`, f.chatID, f.chatUsername))
+			`{"ok":true,"result":{"id":%d,"type":"channel","username":%q,"has_protected_content":%t}}`, chatID, chatUsername, chatProtected))
+	case "setWebhook":
+		if failSetWebhook {
+			writeJSON(w, http.StatusBadRequest,
+				`{"ok":false,"error_code":400,"description":"Bad Request: bad webhook"}`)
+			return
+		}
+		writeJSON(w, http.StatusOK, `{"ok":true,"result":true}`)
+	case "deleteWebhook":
+		if failDeleteWebhook {
+			writeJSON(w, http.StatusInternalServerError,
+				`{"ok":false,"error_code":500,"description":"Internal Server Error"}`)
+			return
+		}
+		writeJSON(w, http.StatusOK, `{"ok":true,"result":true}`)
 	case "sendDocument", "sendPhoto", "sendVideo", "sendAudio":
-		if f.dropSends {
+		if dropSends {
 			if conn, _, err := w.(http.Hijacker).Hijack(); err == nil {
 				conn.Close()
 			}
 			return
 		}
-		if f.rateLimitSends {
+		if rateLimitSends {
 			writeJSON(w, http.StatusTooManyRequests,
 				`{"ok":false,"error_code":429,"description":"Too Many Requests: retry after 30","parameters":{"retry_after":30}}`)
 			return
 		}
-		if f.failAttachments {
+		if failAttachments {
 			writeJSON(w, http.StatusBadRequest,
 				`{"ok":false,"error_code":400,"description":"Bad Request: wrong file identifier"}`)
 			return
 		}
 		writeJSON(w, http.StatusOK, `{"ok":true,"result":{"message_id":99}}`)
 	case "sendMessage":
+		if rateLimitSendMessage {
+			writeJSON(w, http.StatusTooManyRequests,
+				`{"ok":false,"error_code":429,"description":"Too Many Requests: retry after 30","parameters":{"retry_after":30}}`)
+			return
+		}
 		writeJSON(w, http.StatusOK, `{"ok":true,"result":{"message_id":100}}`)
 	default:
 		writeJSON(w, http.StatusOK, `{"ok":true,"result":true}`)

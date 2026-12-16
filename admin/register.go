@@ -24,7 +24,11 @@ func Register(p *panel.Panel) {
 	})
 	for i, definition := range modules.All() {
 		definition := definition
-		p.ViewPage(modulePageKey(definition.Key), definition.Label, "paperClip", 10+i, true, func(r *web.Request) *web.Response {
+		icon := definition.Icon
+		if icon == "" {
+			icon = "paperClip"
+		}
+		p.ViewPage(modulePageKey(definition.Key), definition.Label, icon, 10+i, true, func(r *web.Request) *web.Response {
 			return botModulePage(p, r, definition.Key)
 		})
 	}
@@ -35,6 +39,7 @@ func Register(p *panel.Panel) {
 	p.Post("/bots/{bot}/token", updateBotToken)
 	p.Post("/bots/{bot}/enabled", setBotEnabled)
 	p.Post("/bots/{bot}/webhook", syncBotWebhook)
+	p.Post("/bots/{bot}/delete", deleteBot)
 	p.Post("/bots/{bot}/members", addMember)
 	p.Post("/bots/{bot}/members/remove", removeMember)
 	p.Post("/bots/{bot}/modules", saveModule)

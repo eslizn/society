@@ -2,6 +2,8 @@ package webhooks
 
 import (
 	"crypto/subtle"
+	"encoding/json"
+	"io"
 	"net/http"
 
 	"go.laravel.com/model"
@@ -11,6 +13,8 @@ import (
 	"app/models"
 	"app/telegram"
 )
+
+const maxWebhookBodyBytes = 1 << 20
 
 // Telegram stores one verified message update in the durable inbox and
 // acknowledges it; delivery happens in the background worker.
@@ -29,8 +33,19 @@ func Telegram(r *web.Request) *web.Response {
 		return web.Abort(http.StatusNotFound)
 	}
 
+	if r.Body == nil {
+		return web.Abort(http.StatusBadRequest)
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxWebhookBodyBytes+1))
+	if err != nil {
+		return web.Abort(http.StatusBadRequest)
+	}
+	if len(raw) > maxWebhookBodyBytes {
+		return web.Abort(http.StatusRequestEntityTooLarge)
+	}
+
 	var update telegram.Update
-	if err := r.JSONInto(&update); err != nil {
+	if err := json.Unmarshal(raw, &update); err != nil {
 		return web.Abort(http.StatusBadRequest)
 	}
 	if !bot.Enabled {

@@ -3,6 +3,7 @@ package actions
 import (
 	"context"
 
+	"go.laravel.com/db"
 	"go.laravel.com/model"
 
 	"app/models"
@@ -41,6 +42,17 @@ func updateExists(ctx context.Context, botID, updateID int64) (bool, error) {
 		Count(ctx)
 
 	return count > 0, err
+}
+
+// MaxPendingPerBot bounds unfinished inbox rows per bot so burst traffic
+// cannot grow the persistent queue unbounded.
+var MaxPendingPerBot = 1000
+
+func pendingCount(ctx context.Context, botID int64) (int, error) {
+	return model.Query[models.TelegramUpdate]().
+		WhereEq("bot_id", botID).
+		WhereEq("status", models.UpdatePending).
+		Count(ctx)
 }
 
 // Ingest stores one minimized private-chat message in the persistent inbox
@@ -91,6 +103,16 @@ func Ingest(ctx context.Context, bot *models.Bot, update telegram.Update) error 
 		return nil
 	}
 
+	if MaxPendingPerBot > 0 {
+		pending, err := pendingCount(ctx, bot.ID)
+		if err != nil {
+			return err
+		}
+		if pending >= MaxPendingPerBot {
+			return nil
+		}
+	}
+
 	row := models.TelegramUpdate{
 		BotID:          bot.ID,
 		UpdateID:       update.UpdateID,
@@ -103,18 +125,17 @@ func Ingest(ctx context.Context, bot *models.Bot, update telegram.Update) error 
 		Action:         models.ActionSendAttachment,
 		Status:         models.UpdatePending,
 	}
-	if origin := message.ForwardOrigin; origin != nil && origin.Type == "channel" {
+	if origin := message.ForwardOrigin; origin != nil && origin.Type == "channel" &&
+		origin.Chat.ID != 0 && origin.Chat.Username != "" && origin.MessageID > 0 {
 		row.SourceChatID = new(origin.Chat.ID)
-		if origin.Chat.Username != "" {
-			row.SourceUsername = new(origin.Chat.Username)
-		}
+		row.SourceUsername = new(origin.Chat.Username)
 		row.SourceMessageID = new(origin.MessageID)
 	}
 
 	if err := model.Create(ctx, &row); err != nil {
 		// A concurrent redelivery may have inserted the row first; the
 		// unique (bot_id, update_id) constraint decides.
-		if exists, lookupErr := updateExists(ctx, bot.ID, update.UpdateID); lookupErr == nil && exists {
+		if db.IsUniqueViolation(err) {
 			return nil
 		}
 

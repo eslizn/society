@@ -23,10 +23,17 @@ type Client struct {
 	HTTP    *http.Client
 }
 
+func noRedirect(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
 func New() *Client {
 	return &Client{
 		BaseURL: DefaultBaseURL,
-		HTTP:    &http.Client{Timeout: 15 * time.Second},
+		HTTP: &http.Client{
+			Timeout:       15 * time.Second,
+			CheckRedirect: noRedirect,
+		},
 	}
 }
 
@@ -72,10 +79,11 @@ type BotInfo struct {
 }
 
 type Chat struct {
-	ID       int64  `json:"id"`
-	Type     string `json:"type"`
-	Username string `json:"username"`
-	Title    string `json:"title"`
+	ID                  int64  `json:"id"`
+	Type                string `json:"type"`
+	Username            string `json:"username"`
+	Title               string `json:"title"`
+	HasProtectedContent bool   `json:"has_protected_content"`
 }
 
 type File struct {
@@ -136,7 +144,10 @@ func (c *Client) httpClient() *http.Client {
 		return c.HTTP
 	}
 
-	return &http.Client{Timeout: 15 * time.Second}
+	return &http.Client{
+		Timeout:       15 * time.Second,
+		CheckRedirect: noRedirect,
+	}
 }
 
 func (c *Client) call(ctx context.Context, token, method string, payload any, out any) error {
@@ -163,6 +174,10 @@ func (c *Client) call(ctx context.Context, token, method string, payload any, ou
 		return fmt.Errorf("telegram %s: request failed", method)
 	}
 	defer resp.Body.Close()
+
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return fmt.Errorf("telegram %s: unexpected redirect", method)
+	}
 
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {

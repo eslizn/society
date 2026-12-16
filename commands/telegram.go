@@ -8,6 +8,7 @@ import (
 
 	laravel "go.laravel.com"
 	"go.laravel.com/console"
+	"go.laravel.com/db"
 	"go.laravel.com/hash"
 	"go.laravel.com/model"
 
@@ -29,25 +30,25 @@ func (*TelegramWork) Run(ctx context.Context, c *console.Console) error {
 
 	c.Line("Processing Telegram updates...")
 
+	pacer := actions.NewPacer(actions.DefaultChatCooldown)
+
 	for {
-		processed, err := actions.ProcessNext(ctx)
+		processed, wait, err := actions.ProcessNextWithPacer(ctx, pacer)
 		if err != nil {
 			c.Line(fmt.Sprintf("telegram worker: %v", err))
 		}
 
+		delay := 500 * time.Millisecond
 		if processed {
-			select {
-			case <-ctx.Done():
-				return nil
-			case <-time.After(100 * time.Millisecond):
-			}
-			continue
+			delay = 100 * time.Millisecond
+		} else if wait > 0 && wait < delay {
+			delay = wait
 		}
 
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-time.After(500 * time.Millisecond):
+		case <-time.After(delay):
 		}
 	}
 }
@@ -86,7 +87,14 @@ func (*CreateUser) Run(ctx context.Context, c *console.Console) error {
 	if len(c.Args) < 2 {
 		return fmt.Errorf("usage: user:create <email> <password> [name]")
 	}
-	email := strings.TrimSpace(c.Args[0])
+	email := strings.ToLower(strings.TrimSpace(c.Args[0]))
+	if email == "" || !strings.Contains(email, "@") {
+		return fmt.Errorf("email must be a valid address")
+	}
+	if c.Args[1] == "" {
+		return fmt.Errorf("password cannot be empty")
+	}
+
 	name := ""
 	if len(c.Args) > 2 {
 		name = strings.TrimSpace(c.Args[2])
@@ -113,6 +121,10 @@ func (*CreateUser) Run(ctx context.Context, c *console.Console) error {
 
 	user := models.User{Name: name, Email: email, Password: password}
 	if err := model.Create(ctx, &user); err != nil {
+		if db.IsUniqueViolation(err) {
+			return fmt.Errorf("user %s already exists", email)
+		}
+
 		return err
 	}
 

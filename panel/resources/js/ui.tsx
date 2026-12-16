@@ -1,7 +1,4 @@
-import { Chart, registerables } from 'chart.js';
 import { Form, Link, usePage } from '@inertiajs/react';
-
-Chart.register(...registerables);
 import type { ButtonHTMLAttributes, InputHTMLAttributes, ReactNode, Ref, TextareaHTMLAttributes } from 'react';
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 
@@ -1547,48 +1544,28 @@ export function Page({
 }
 
 function StatChart({ values, color }: { values: number[]; color?: string }) {
-    const canvas = useRef<HTMLCanvasElement>(null);
-    const background = useRef<HTMLSpanElement>(null);
-    const border = useRef<HTMLSpanElement>(null);
-
-    useEffect(() => {
-        const node = canvas.current;
-        const backgroundNode = background.current;
-        const borderNode = border.current;
-        if (!node || !backgroundNode || !borderNode) {
-            return;
-        }
-        const chart = new Chart(node, {
-            type: 'line',
-            data: {
-                labels: values.map((_, index) => index),
-                datasets: [
-                    {
-                        data: values,
-                        borderWidth: 2,
-                        fill: 'start',
-                        tension: 0.5,
-                        backgroundColor: getComputedStyle(backgroundNode).color,
-                        borderColor: getComputedStyle(borderNode).color,
-                        pointRadius: 0,
-                    },
-                ],
-            },
-            options: {
-                animation: false,
-                maintainAspectRatio: false,
-                plugins: { legend: { display: false }, tooltip: { enabled: false } },
-                scales: { x: { display: false }, y: { display: false } },
-            },
-        });
-        return () => chart.destroy();
-    }, [values, color]);
+    const min = Math.min(...values);
+    const max = Math.max(...values);
+    const span = max - min || 1;
+    const points = values.map((value, index) => {
+        const x = (index / (values.length - 1)) * 100;
+        const y = 28 - ((value - min) / span) * 24;
+        return `${x.toFixed(2)},${y.toFixed(2)}`;
+    });
+    const area = `0,30 ${points.join(' ')} 100,30`;
 
     return (
         <div className={`fi-wi-stats-overview-stat-chart${color ? ` fi-color fi-color-${color}` : ''}`}>
-            <canvas ref={canvas} aria-hidden />
-            <span ref={background} className="fi-wi-stats-overview-stat-chart-bg-color" />
-            <span ref={border} className="fi-wi-stats-overview-stat-chart-border-color" />
+            <svg viewBox="0 0 100 30" preserveAspectRatio="none" className="h-full w-full" aria-hidden>
+                <polygon points={area} fill="currentColor" fillOpacity={0.12} />
+                <polyline
+                    points={points.join(' ')}
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth={2}
+                    vectorEffect="non-scaling-stroke"
+                />
+            </svg>
         </div>
     );
 }

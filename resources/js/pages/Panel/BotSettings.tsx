@@ -35,9 +35,11 @@ interface Props {
 export default function BotSettings({ panel, bot }: Props) {
     const prefix = panel.path === '/' ? '' : panel.path;
     const [replacing, setReplacing] = useState(false);
+    const [deleting, setDeleting] = useState(false);
 
     const webhookForm = useForm({});
     const tokenForm = useForm({ token: '' });
+    const deleteForm = useForm({});
 
     function closeTokenModal() {
         if (tokenForm.processing) {
@@ -69,6 +71,19 @@ export default function BotSettings({ panel, bot }: Props) {
         webhookForm.post(`${prefix}/bots/${bot.id}/webhook`, {
             preserveScroll: true,
             only: ['bot'],
+        });
+    }
+
+    function closeDeleteModal() {
+        if (deleteForm.processing) {
+            return;
+        }
+        setDeleting(false);
+    }
+
+    function confirmDelete() {
+        deleteForm.post(`${prefix}/bots/${bot.id}/delete`, {
+            onError: () => setDeleting(false),
         });
     }
 
@@ -141,6 +156,29 @@ export default function BotSettings({ panel, bot }: Props) {
                             </DescriptionRow>
                         </DescriptionList>
                     </Section>
+
+                    <Section
+                        icon="trash"
+                        title="Danger zone"
+                        description="Permanently unregister this bot from the console."
+                        actions={
+                            <Button
+                                color="danger"
+                                size="sm"
+                                type="button"
+                                icon="trash"
+                                onClick={() => setDeleting(true)}
+                            >
+                                Delete bot
+                            </Button>
+                        }
+                    >
+                        <p className="text-sm text-gray-600 dark:text-gray-400">
+                            Deleting <span className="font-medium text-gray-950 dark:text-white">@{bot.username}</span>{' '}
+                            removes its Telegram webhook, authorized users, module settings, and any queued deliveries.
+                            You can register the bot again later with its token.
+                        </p>
+                    </Section>
                 </div>
 
                 {replacing ? (
@@ -181,6 +219,29 @@ export default function BotSettings({ panel, bot }: Props) {
                         </Button>
                         <Button type="submit" form="replace-token-form" loading={tokenForm.processing}>
                             {tokenForm.processing ? 'Updating…' : 'Update token'}
+                        </Button>
+                    </Modal>
+                ) : null}
+
+                {deleting ? (
+                    <Modal
+                        icon="trash"
+                        color="danger"
+                        title={`Delete @${bot.username}?`}
+                        description="This removes the bot, its authorized users, module settings, and queued updates, and attempts to clear its Telegram webhook."
+                        onClose={closeDeleteModal}
+                    >
+                        <Button color="gray" type="button" disabled={deleteForm.processing} onClick={closeDeleteModal}>
+                            Cancel
+                        </Button>
+                        <Button
+                            color="danger"
+                            type="button"
+                            icon="trash"
+                            loading={deleteForm.processing}
+                            onClick={confirmDelete}
+                        >
+                            {deleteForm.processing ? 'Deleting…' : 'Delete bot'}
                         </Button>
                     </Modal>
                 ) : null}

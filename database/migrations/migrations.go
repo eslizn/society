@@ -10,4 +10,5 @@ var All = []db.Migration{
 	{Name: "2026_12_11_120100_create_bot_members_table", Run: createBotMembersTable},
 	{Name: "2026_12_11_120200_create_bot_modules_table", Run: createBotModulesTable},
 	{Name: "2026_12_11_120300_create_telegram_updates_table", Run: createTelegramUpdatesTable},
+	{Name: "2026_12_16_000000_add_bot_and_update_indexes", Run: addBotAndUpdateIndexes},
 }

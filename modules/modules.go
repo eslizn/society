@@ -28,22 +28,50 @@ func MediaKinds() []string {
 	return slices.Clone(mediaKinds)
 }
 
-// Definition describes one registered module.
+// Definition describes one registered module and its configuration codec.
 type Definition struct {
-	Key           string
-	Label         string
-	Description   string
-	SchemaVersion int
+	Key            string
+	Label          string
+	Description    string
+	Icon           string
+	SchemaVersion  int
+	DefaultConfig  func() ([]byte, error)
+	ValidateConfig func(json.RawMessage) error
+}
+
+// DefaultConfigJSON returns the module's serialized default configuration.
+func (d Definition) DefaultConfigJSON() ([]byte, error) {
+	if d.DefaultConfig == nil {
+		return []byte("{}"), nil
+	}
+
+	return d.DefaultConfig()
+}
+
+// Validate checks a raw JSON config payload against the module's schema.
+func (d Definition) Validate(raw json.RawMessage) error {
+	if d.ValidateConfig == nil {
+		return nil
+	}
+
+	return d.ValidateConfig(raw)
+}
+
+func defaultFileReplyConfigJSON() ([]byte, error) {
+	return json.Marshal(DefaultFileReplyConfig())
 }
 
 // All returns the module registry. Registration order is display order.
 func All() []Definition {
 	return []Definition{
 		{
-			Key:           FileReplyKey,
-			Label:         "File reply",
-			Description:   "Echo a private-chat attachment back as a Telegram file.",
-			SchemaVersion: 1,
+			Key:            FileReplyKey,
+			Label:          "File reply",
+			Description:    "Echo a private-chat attachment back as a Telegram file.",
+			Icon:           "paperClip",
+			SchemaVersion:  1,
+			DefaultConfig:  defaultFileReplyConfigJSON,
+			ValidateConfig: ValidateFileReplyConfig,
 		},
 	}
 }

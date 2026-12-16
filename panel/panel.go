@@ -491,6 +491,7 @@ func (p *Panel) login(r *web.Request) *web.Response {
 
 		return web.Fail(err)
 	}
+	_ = rate.Clear(r, key)
 
 	FlashNotification(r, Notification{Status: "success", Title: "Signed in."})
 

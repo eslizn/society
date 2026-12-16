@@ -9,6 +9,7 @@ import (
 	"fmt"
 
 	"go.laravel.com/crypt"
+	"go.laravel.com/db"
 	"go.laravel.com/model"
 
 	"app/models"
@@ -19,6 +20,8 @@ import (
 var (
 	ErrBotAlreadyRegistered = errors.New("bot is already registered")
 	ErrBotIdentityMismatch  = errors.New("token belongs to a different bot")
+	ErrWebhookSyncFailed    = errors.New("webhook sync failed")
+	ErrWebhookDeleteFailed  = errors.New("webhook delete failed")
 )
 
 func encrypted(value string) *crypt.Encrypted[string] {
@@ -98,48 +101,44 @@ func RegisterBot(ctx context.Context, ownerID int64, token, webhookBase string) 
 		Enabled:       false,
 		WebhookStatus: models.WebhookPending,
 	}
-	if err := model.Create(ctx, &bot); err != nil {
-		return nil, err
-	}
 
-	for _, definition := range modules.All() {
-		row := models.BotModule{
-			BotID:         bot.ID,
-			ModuleKey:     definition.Key,
-			SchemaVersion: definition.SchemaVersion,
-			Enabled:       false,
-			ConfigJSON:    string(defaultModuleConfig(definition.Key)),
+	err = db.Transaction(ctx, func(ctx context.Context) error {
+		if err := model.Create(ctx, &bot); err != nil {
+			return err
 		}
-		if err := model.Create(ctx, &row); err != nil {
-			return nil, err
+
+		for _, definition := range modules.All() {
+			raw, err := definition.DefaultConfigJSON()
+			if err != nil {
+				return err
+			}
+			row := models.BotModule{
+				BotID:         bot.ID,
+				ModuleKey:     definition.Key,
+				SchemaVersion: definition.SchemaVersion,
+				Enabled:       false,
+				ConfigJSON:    string(raw),
+			}
+			if err := model.Create(ctx, &row); err != nil {
+				return err
+			}
 		}
+
+		return nil
+	})
+	if err != nil {
+		if db.IsUniqueViolation(err) {
+			if _, exists, lookupErr := botByTelegramID(ctx, info.ID); lookupErr == nil && exists {
+				return nil, ErrBotAlreadyRegistered
+			}
+		}
+
+		return nil, err
 	}
 
 	_ = SyncBotWebhook(ctx, &bot, webhookBase)
 
 	return &bot, nil
-}
-
-func defaultModuleConfig(key string) []byte {
-	if key == modules.FileReplyKey {
-		config := modules.DefaultFileReplyConfig()
-
-		return []byte(fmt.Sprintf(`{"kinds":%s,"silent":%t}`, quoteKinds(config.Kinds), config.Silent))
-	}
-
-	return []byte("{}")
-}
-
-func quoteKinds(kinds []string) string {
-	joined := ""
-	for i, kind := range kinds {
-		if i > 0 {
-			joined += ","
-		}
-		joined += fmt.Sprintf("%q", kind)
-	}
-
-	return "[" + joined + "]"
 }
 
 // SyncBotWebhook registers or refreshes the bot's webhook and records the
@@ -179,11 +178,14 @@ func SetBotEnabled(ctx context.Context, bot *models.Bot, enabled bool, webhookBa
 		return nil
 	}
 
-	bot.Enabled = false
-	if err := model.Save(ctx, bot); err != nil {
-		return err
-	}
-	if err := CancelPendingForBot(ctx, bot.ID); err != nil {
+	if err := db.Transaction(ctx, func(ctx context.Context) error {
+		bot.Enabled = false
+		if err := model.Save(ctx, bot); err != nil {
+			return err
+		}
+
+		return CancelPendingForBot(ctx, bot.ID)
+	}); err != nil {
 		return err
 	}
 
@@ -217,5 +219,25 @@ func UpdateBotToken(ctx context.Context, bot *models.Bot, token, webhookBase str
 		return err
 	}
 
-	return SyncBotWebhook(ctx, bot, webhookBase)
+	if err := SyncBotWebhook(ctx, bot, webhookBase); err != nil {
+		return fmt.Errorf("%w: %w", ErrWebhookSyncFailed, err)
+	}
+
+	return nil
+}
+
+// DeleteBot removes the bot and its cascaded members, modules, and queued
+// updates locally, then clears its webhook on Telegram. A webhook deletion
+// failure is wrapped in ErrWebhookDeleteFailed after local removal completes.
+func DeleteBot(ctx context.Context, bot *models.Bot) error {
+	token := bot.TokenValue()
+	if _, err := model.Query[models.Bot]().WhereEq("id", bot.ID).Delete(ctx); err != nil {
+		return err
+	}
+
+	if err := services.From(ctx).Telegram.DeleteWebhook(ctx, token); err != nil {
+		return fmt.Errorf("%w: %w", ErrWebhookDeleteFailed, err)
+	}
+
+	return nil
 }

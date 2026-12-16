@@ -1,6 +1,8 @@
 package bootstrap
 
 import (
+	"strings"
+
 	"github.com/eslizn/telegram/panel"
 	laravel "go.laravel.com"
 	"go.laravel.com/auth"
@@ -24,7 +26,12 @@ import (
 )
 
 func Options() laravel.Options {
+	var trustedProxies []string
+
 	return laravel.Options{
+		Configure: func(_ *config.Config, env *config.Env) {
+			trustedProxies = splitCSV(env.String("TRUSTED_PROXIES", ""))
+		},
 		Packages: []laravel.Package{
 			panel.New(admin.Register),
 		},
@@ -35,6 +42,10 @@ func Options() laravel.Options {
 			Health:   "/up",
 		},
 		Middleware: func(m *laravel.Middleware, cfg *config.Config) {
+			if len(trustedProxies) > 0 {
+				m.Proxies = trustedProxies
+			}
+
 			m.Web.Append(auth.Session[models.User]{})
 
 			m.Web.Append(inertia.Middleware{
@@ -56,6 +67,17 @@ func Options() laravel.Options {
 
 		Services: laravel.BuildServices(services.New),
 	}
+}
+
+func splitCSV(raw string) []string {
+	var items []string
+	for part := range strings.SplitSeq(raw, ",") {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			items = append(items, trimmed)
+		}
+	}
+
+	return items
 }
 
 func share(r *web.Request) (inertia.Props, error) {

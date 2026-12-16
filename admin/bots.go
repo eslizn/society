@@ -2,15 +2,14 @@ package admin
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net/url"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/eslizn/telegram/panel"
 	"go.laravel.com/config"
+	"go.laravel.com/db"
 	"go.laravel.com/inertia"
 	"go.laravel.com/model"
 	"go.laravel.com/validation"
@@ -33,16 +32,6 @@ type moduleSummaryView struct {
 	Description string `json:"description"`
 	Enabled     bool   `json:"enabled"`
 	PageKey     string `json:"page_key"`
-}
-
-type moduleView struct {
-	Key         string   `json:"key"`
-	Label       string   `json:"label"`
-	Description string   `json:"description"`
-	Enabled     bool     `json:"enabled"`
-	Kinds       []string `json:"kinds"`
-	Silent      bool     `json:"silent"`
-	UpdatedAt   string   `json:"updated_at"`
 }
 
 type botSummaryView struct {
@@ -129,6 +118,7 @@ func currentBot(r *web.Request) (*models.Bot, *web.Response) {
 		bots, err := model.Query[models.Bot]().
 			WhereEq("owner_user_id", user.ID).
 			OrderBy("id").
+			Limit(1).
 			Get(r)
 		if err != nil {
 			return nil, web.Fail(err)
@@ -201,14 +191,32 @@ func botsProps(r *web.Request) (string, inertia.Props, error) {
 		return "", nil, err
 	}
 
-	views := make([]botSummaryView, 0, len(bots))
-	for _, bot := range bots {
-		count, err := model.Query[models.BotMember]().
-			WhereEq("bot_id", bot.ID).
-			Count(r)
+	type botMemberCount struct {
+		BotID       int64
+		MemberCount int
+	}
+	memberCounts := make(map[int64]int, len(bots))
+	if len(bots) > 0 {
+		ids := make([]int64, 0, len(bots))
+		for _, bot := range bots {
+			ids = append(ids, bot.ID)
+		}
+		rows, err := db.Table("bot_members").
+			Select("bot_id").
+			SelectRaw("count(*) as member_count").
+			WhereIn("bot_id", ids).
+			GroupBy("bot_id").
+			Get[botMemberCount](r)
 		if err != nil {
 			return "", nil, err
 		}
+		for _, row := range rows {
+			memberCounts[row.BotID] = row.MemberCount
+		}
+	}
+
+	views := make([]botSummaryView, 0, len(bots))
+	for _, bot := range bots {
 		views = append(views, botSummaryView{
 			ID:            bot.ID,
 			Username:      bot.Username,
@@ -217,7 +225,7 @@ func botsProps(r *web.Request) (string, inertia.Props, error) {
 			Enabled:       bot.Enabled,
 			WebhookStatus: bot.WebhookStatus,
 			WebhookError:  bot.WebhookError,
-			MemberCount:   count,
+			MemberCount:   memberCounts[bot.ID],
 		})
 	}
 
@@ -242,13 +250,21 @@ func botOverviewPage(p *panel.Panel, r *web.Request) *web.Response {
 		return web.Fail(err)
 	}
 
+	moduleRows, err := model.Query[models.BotModule]().
+		WhereEq("bot_id", bot.ID).
+		Get(r)
+	if err != nil {
+		return web.Fail(err)
+	}
+	byKey := make(map[string]models.BotModule, len(moduleRows))
+	for _, row := range moduleRows {
+		byKey[row.ModuleKey] = row
+	}
+
 	summaries := make([]moduleSummaryView, 0, len(modules.All()))
 	enabledModules := 0
 	for _, definition := range modules.All() {
-		row, _, err := moduleRow(r, bot.ID, definition.Key)
-		if err != nil {
-			return web.Fail(err)
-		}
+		row := byKey[definition.Key]
 		if row.Enabled {
 			enabledModules++
 		}
@@ -317,43 +333,6 @@ func botSettingsPage(p *panel.Panel, r *web.Request) *web.Response {
 
 	return p.Render(r, "Panel/BotSettings", "Settings", inertia.Props{
 		"bot": botContextOf(*bot, webhookBaseOf(r)),
-	})
-}
-
-func botModulePage(p *panel.Panel, r *web.Request, key string) *web.Response {
-	if key != modules.FileReplyKey {
-		return web.Abort(404)
-	}
-	definition, _ := modules.Lookup(key)
-
-	bot, denied := currentBot(r)
-	if denied != nil {
-		return denied
-	}
-
-	row, _, err := moduleRow(r, bot.ID, key)
-	if err != nil {
-		return web.Fail(err)
-	}
-
-	view := moduleView{
-		Key:         definition.Key,
-		Label:       definition.Label,
-		Description: definition.Description,
-		Kinds:       modules.MediaKinds(),
-	}
-	if row.ID != 0 {
-		config := modules.DecodeFileReplyConfig(row.ConfigJSON)
-		view.Enabled = row.Enabled
-		view.Kinds = config.Kinds
-		view.Silent = config.Silent
-		view.UpdatedAt = row.UpdatedAt.Format(time.RFC3339Nano)
-	}
-
-	return p.Render(r, "Panel/ModuleFileReply", definition.Label, inertia.Props{
-		"bot":         botContextOf(*bot, webhookBaseOf(r)),
-		"module":      view,
-		"media_kinds": modules.MediaKinds(),
 	})
 }
 
@@ -518,6 +497,12 @@ func backError(r *web.Request, fallback, title, body string) *web.Response {
 	return backOr(r, fallback)
 }
 
+func backWarning(r *web.Request, fallback, title, body string) *web.Response {
+	panel.FlashNotification(r, panel.Notification{Status: "warning", Title: title, Body: body})
+
+	return backOr(r, fallback)
+}
+
 type botTokenForm struct {
 	Token string `json:"token"`
 }
@@ -541,11 +526,19 @@ func createBot(r *web.Request) *web.Response {
 		return backError(r, "/bots", "Could not register bot", "Telegram rejected this token: "+err.Error())
 	}
 
-	panel.FlashNotification(r, panel.Notification{
-		Status: "success",
-		Title:  "Bot registered",
-		Body:   "Confirm the webhook status, then enable the bot.",
-	})
+	if bot.WebhookStatus == models.WebhookFailed {
+		panel.FlashNotification(r, panel.Notification{
+			Status: "warning",
+			Title:  "Bot registered, but webhook failed",
+			Body:   "Check the webhook error below and retry before enabling the bot.",
+		})
+	} else {
+		panel.FlashNotification(r, panel.Notification{
+			Status: "success",
+			Title:  "Bot registered",
+			Body:   "Confirm the webhook status, then enable the bot.",
+		})
+	}
 
 	return web.Redirect(botPageURL("bot_overview", bot.ID))
 }
@@ -565,6 +558,9 @@ func updateBotToken(r *web.Request) *web.Response {
 	err = actions.UpdateBotToken(r, bot, strings.TrimSpace(form.Token), webhookBaseOf(r))
 	if errors.Is(err, actions.ErrBotIdentityMismatch) {
 		return backError(r, fallback, "Token not updated", "That token belongs to a different bot.")
+	}
+	if errors.Is(err, actions.ErrWebhookSyncFailed) {
+		return backWarning(r, fallback, "Token updated, but webhook failed", "The new token was saved. Check the webhook error below and retry.")
 	}
 	if err != nil {
 		return backError(r, fallback, "Token not updated", "Could not update the token: "+err.Error())
@@ -596,6 +592,9 @@ func setBotEnabled(r *web.Request) *web.Response {
 	if form.Enabled {
 		return backWith(r, fallback, "Bot enabled")
 	}
+	if bot.WebhookStatus == models.WebhookFailed {
+		return backWarning(r, fallback, "Bot disabled, but webhook removal failed", "New updates are ignored locally, though Telegram still has the old webhook URL.")
+	}
 
 	return backWith(r, fallback, "Bot disabled")
 }
@@ -612,6 +611,35 @@ func syncBotWebhook(r *web.Request) *web.Response {
 	}
 
 	return backWith(r, botPageURL("bot_settings", bot.ID), "Webhook registered")
+}
+
+func deleteBot(r *web.Request) *web.Response {
+	bot, denied := ownedBot(r)
+	if denied != nil {
+		return denied
+	}
+
+	err := actions.DeleteBot(r, bot)
+	if errors.Is(err, actions.ErrWebhookDeleteFailed) {
+		panel.FlashNotification(r, panel.Notification{
+			Status: "warning",
+			Title:  "Bot deleted, but webhook removal failed",
+			Body:   "@" + bot.Username + " and its local data were removed, though Telegram could not clear the old webhook.",
+		})
+
+		return web.Redirect("/bots")
+	}
+	if err != nil {
+		return backError(r, botPageURL("bot_settings", bot.ID), "Bot not deleted", "Could not delete the bot: "+err.Error())
+	}
+
+	panel.FlashNotification(r, panel.Notification{
+		Status: "success",
+		Title:  "Bot deleted",
+		Body:   "@" + bot.Username + " and its local data were removed.",
+	})
+
+	return web.Redirect("/bots")
 }
 
 type memberForm struct {
@@ -645,19 +673,12 @@ func addMember(r *web.Request) *web.Response {
 		return backError(r, fallback, "User not authorized", "Enter a positive numeric Telegram user ID.")
 	}
 
-	count, err := model.Query[models.BotMember]().
-		WhereEq("bot_id", bot.ID).
-		WhereEq("telegram_user_id", telegramUserID).
-		Count(r)
-	if err != nil {
-		return web.Fail(err)
-	}
-	if count > 0 {
-		return backError(r, fallback, "User not authorized", "That user is already authorized.")
-	}
-
 	member := models.BotMember{BotID: bot.ID, TelegramUserID: telegramUserID}
 	if err := model.Create(r, &member); err != nil {
+		if db.IsUniqueViolation(err) {
+			return backError(r, fallback, "User not authorized", "That user is already authorized.")
+		}
+
 		return web.Fail(err)
 	}
 
@@ -681,87 +702,18 @@ func removeMember(r *web.Request) *web.Response {
 		return backError(r, fallback, "User not removed", "Enter a positive numeric Telegram user ID.")
 	}
 
-	if _, err := model.Query[models.BotMember]().
-		WhereEq("bot_id", bot.ID).
-		WhereEq("telegram_user_id", telegramUserID).
-		Delete(r); err != nil {
-		return web.Fail(err)
-	}
-	if err := actions.CancelPendingForMember(r, bot.ID, telegramUserID); err != nil {
+	if err := db.Transaction(r, func(ctx context.Context) error {
+		if _, err := model.Query[models.BotMember]().
+			WhereEq("bot_id", bot.ID).
+			WhereEq("telegram_user_id", telegramUserID).
+			Delete(ctx); err != nil {
+			return err
+		}
+
+		return actions.CancelPendingForMember(ctx, bot.ID, telegramUserID)
+	}); err != nil {
 		return web.Fail(err)
 	}
 
 	return backWith(r, fallback, "User removed")
-}
-
-type moduleForm struct {
-	ModuleKey string   `json:"module_key"`
-	Enabled   bool     `json:"enabled"`
-	Kinds     []string `json:"kinds"`
-	Silent    bool     `json:"silent"`
-}
-
-func (f *moduleForm) Rules() validation.Rules {
-	return validation.For(f, rule.Field(&f.ModuleKey, rule.Required))
-}
-
-func saveModule(r *web.Request) *web.Response {
-	bot, denied := ownedBot(r)
-	if denied != nil {
-		return denied
-	}
-
-	form, err := r.Validate[moduleForm]()
-	if err != nil {
-		return web.Fail(err)
-	}
-
-	fallback := botPageURL(modulePageKey(form.ModuleKey), bot.ID)
-
-	definition, ok := modules.Lookup(form.ModuleKey)
-	if !ok {
-		return backError(r, fallback, "Module not found", "Unknown module.")
-	}
-
-	kinds := form.Kinds
-	if kinds == nil {
-		kinds = []string{}
-	}
-	raw, err := json.Marshal(modules.FileReplyConfig{Kinds: kinds, Silent: form.Silent})
-	if err != nil {
-		return web.Fail(err)
-	}
-	if err := modules.ValidateFileReplyConfig(raw); err != nil {
-		return backError(r, fallback, "Configuration not saved", err.Error())
-	}
-
-	row, found, err := moduleRow(r, bot.ID, definition.Key)
-	if err != nil {
-		return web.Fail(err)
-	}
-
-	saved := models.BotModule{
-		BotID:         bot.ID,
-		ModuleKey:     definition.Key,
-		SchemaVersion: definition.SchemaVersion,
-		Enabled:       form.Enabled,
-		ConfigJSON:    string(raw),
-	}
-	if found {
-		saved.ID = row.ID
-		saved.CreatedAt = row.CreatedAt
-		if err := model.Save(r, &saved); err != nil {
-			return web.Fail(err)
-		}
-	} else if err := model.Create(r, &saved); err != nil {
-		return web.Fail(err)
-	}
-
-	if !form.Enabled {
-		if err := actions.CancelPendingForModule(r, bot.ID, definition.Key); err != nil {
-			return web.Fail(err)
-		}
-	}
-
-	return backWith(r, fallback, "Module settings saved")
 }
