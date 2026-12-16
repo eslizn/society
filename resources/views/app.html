@@ -4,6 +4,13 @@
         <meta charset="utf-8">
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <link rel="icon" href="/favicon.ico">
+        <script>
+            (function () {
+                var mode = localStorage.getItem('filament:theme:mode') || localStorage.getItem('theme') || 'system';
+                var dark = mode === 'dark' || (mode === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches);
+                if (dark) document.documentElement.classList.add('dark');
+            })();
+        </script>
         <link rel="preconnect" href="https://fonts.bunny.net">
         <link rel="stylesheet" href="https://fonts.bunny.net/css?family=instrument-sans:400,500,600|instrument-serif:400,400i">
         {{viteReactRefresh}}
@@ -11,7 +18,7 @@
         {{if index .Data "filament"}}
             <link id="filament-font" rel="stylesheet" href="https://fonts.bunny.net/css?family=albert-sans:400,500,600,700&display=swap">
             <link id="filament-stock" rel="stylesheet" href="/vendor/panel/filament.css">
-            <link id="filament-theme" rel="stylesheet" href="/vendor/panel/theme.css?v=9">
+            <link id="filament-theme" rel="stylesheet" href="/vendor/panel/theme.css?v=13">
         {{end}}
         {{.Head}}
     </head>

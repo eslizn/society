@@ -1,8 +1,20 @@
+import type { FormEvent } from 'react';
 import { useState } from 'react';
-import { Form } from '@inertiajs/react';
+import { useForm } from '@inertiajs/react';
 
 import type { PanelShell } from '../../../../panel/resources/js/types';
-import { Button, Field, Modal, Page, Section, Shell, TextInput } from '../../../../panel/resources/js/ui';
+import {
+    Badge,
+    Button,
+    CopyButton,
+    EmptyState,
+    Field,
+    Modal,
+    Page,
+    Section,
+    Shell,
+    TextInput,
+} from '../../../../panel/resources/js/ui';
 
 interface Bot {
     id: number;
@@ -24,96 +36,180 @@ export default function BotMembers({ panel, bot, members }: Props) {
     const prefix = panel.path === '/' ? '' : panel.path;
     const [removing, setRemoving] = useState<string | null>(null);
 
+    const addForm = useForm({ telegram_user_id: '' });
+    const removeForm = useForm({ telegram_user_id: '' });
+
+    function submitAdd(event: FormEvent<HTMLFormElement>) {
+        event.preventDefault();
+        addForm.post(`${prefix}/bots/${bot.id}/members`, {
+            preserveScroll: true,
+            only: ['members', 'bot'],
+            onSuccess: (page) => {
+                const notice = page.flash?.notification as { status?: string } | undefined;
+                if (notice?.status !== 'danger') {
+                    addForm.setDefaults('telegram_user_id', '');
+                    addForm.setData('telegram_user_id', '');
+                }
+            },
+        });
+    }
+
+    function confirmRemove() {
+        if (!removing) {
+            return;
+        }
+        const target = removing;
+        removeForm.transform(() => ({ telegram_user_id: target }));
+        removeForm.post(`${prefix}/bots/${bot.id}/members/remove`, {
+            preserveScroll: true,
+            only: ['members', 'bot'],
+            onFinish: () => setRemoving(null),
+        });
+    }
+
     return (
         <Shell>
-            <Page title="Members">
-                <div className="grid gap-6">
+            <Page
+                title="Members"
+                subheading={`@${bot.username}`}
+                badge={
+                    <Badge color="gray">
+                        {members.length} authorized user{members.length === 1 ? '' : 's'}
+                    </Badge>
+                }
+            >
+                <div className="grid min-w-0 grid-cols-1 gap-6">
                     <Section
-                        title="Authorized users"
-                        description={`Only these Telegram users can use @${bot.username} in private chats.`}
-                    >
-                        {members.length === 0 ? (
-                            <p className="text-sm text-gray-500 dark:text-gray-400">
-                                No users authorized yet. Add a Telegram user ID below.
-                            </p>
-                        ) : (
-                            <ul>
-                                {members.map((member) => (
-                                    <li
-                                        key={member.telegram_user_id}
-                                        className="flex flex-wrap items-center justify-between gap-3 border-b py-3 last:border-0 dark:border-gray-700"
-                                    >
-                                        <span className="grid gap-1">
-                                            <span className="font-medium">{member.telegram_user_id}</span>
-                                            <span className="text-sm text-gray-500 dark:text-gray-400">
-                                                Joined {member.joined_at}
-                                            </span>
-                                        </span>
-                                        <Button
-                                            color="danger"
-                                            type="button"
-                                            onClick={() => setRemoving(member.telegram_user_id)}
-                                        >
-                                            Remove
-                                        </Button>
-                                    </li>
-                                ))}
-                            </ul>
-                        )}
-                    </Section>
-
-                    <Section
+                        icon="userPlus"
                         title="Authorize a user"
-                        description="The numeric Telegram user ID of the person to allow."
+                        description="Allow a Telegram account to interact with this bot in private chats."
                     >
-                        <Form
-                            action={`${prefix}/bots/${bot.id}/members`}
-                            method="post"
-                            resetOnSuccess
-                            options={{ preserveScroll: true, only: ['members', 'bot'] }}
-                        >
-                            {({ processing, errors }) => (
-                                <div className="flex flex-wrap items-end gap-2">
-                                    <Field label="Telegram user ID" required error={errors.telegram_user_id}>
+                        <form onSubmit={submitAdd} className="max-w-xl">
+                            <Field
+                                label="Telegram user ID"
+                                htmlFor="telegram-user-id"
+                                required
+                                hint="Enter a positive numeric Telegram user ID (for example from @userinfobot)."
+                                error={addForm.errors.telegram_user_id}
+                            >
+                                <div className="flex flex-wrap items-center gap-2">
+                                    <div className="min-w-56 flex-1">
                                         <TextInput
+                                            id="telegram-user-id"
                                             name="telegram_user_id"
                                             inputMode="numeric"
                                             required
                                             placeholder="e.g. 123456789"
+                                            value={addForm.data.telegram_user_id}
+                                            onChange={(event) =>
+                                                addForm.setData('telegram_user_id', event.target.value)
+                                            }
+                                            invalid={Boolean(addForm.errors.telegram_user_id)}
                                         />
-                                    </Field>
-                                    <Button type="submit" disabled={processing}>
-                                        Authorize user
+                                    </div>
+                                    <Button type="submit" loading={addForm.processing} icon="plus">
+                                        {addForm.processing ? 'Authorizing…' : 'Authorize user'}
                                     </Button>
                                 </div>
-                            )}
-                        </Form>
+                            </Field>
+                        </form>
+                    </Section>
+
+                    <Section
+                        icon="users"
+                        title="Authorized users"
+                        description={`Only these Telegram users can use @${bot.username} in private chats.`}
+                        flush
+                    >
+                        {members.length === 0 ? (
+                            <EmptyState
+                                icon="users"
+                                heading="No authorized users yet"
+                                description="Add a numeric Telegram user ID above to grant someone access to this bot."
+                            />
+                        ) : (
+                            <div className="fi-ta-content">
+                                <table className="fi-ta-table">
+                                    <thead>
+                                        <tr>
+                                            <th className="fi-ta-header-cell">Telegram user ID</th>
+                                            <th className="fi-ta-header-cell">Authorized on</th>
+                                            <th className="fi-ta-header-cell" />
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        {members.map((member) => (
+                                            <tr key={member.telegram_user_id} className="fi-ta-row">
+                                                <td className="fi-ta-cell">
+                                                    <div className="fi-ta-col">
+                                                        <div className="fi-ta-text">
+                                                            <div className="inline-flex items-center gap-2">
+                                                                <span className="fi-mono font-medium">
+                                                                    {member.telegram_user_id}
+                                                                </span>
+                                                                <CopyButton
+                                                                    value={member.telegram_user_id}
+                                                                    label={`Copy user ID ${member.telegram_user_id}`}
+                                                                />
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                </td>
+                                                <td className="fi-ta-cell">
+                                                    <div className="fi-ta-col">
+                                                        <div className="fi-ta-text">
+                                                            <span className="fi-ta-text-item text-sm text-gray-500 dark:text-gray-400">
+                                                                {member.joined_at}
+                                                            </span>
+                                                        </div>
+                                                    </div>
+                                                </td>
+                                                <td className="fi-ta-cell">
+                                                    <div className="fi-ta-actions fi-align-end">
+                                                        <Button
+                                                            color="danger"
+                                                            outlined
+                                                            size="sm"
+                                                            type="button"
+                                                            icon="trash"
+                                                            onClick={() => setRemoving(member.telegram_user_id)}
+                                                        >
+                                                            Remove
+                                                        </Button>
+                                                    </div>
+                                                </td>
+                                            </tr>
+                                        ))}
+                                    </tbody>
+                                </table>
+                            </div>
+                        )}
                     </Section>
                 </div>
 
                 {removing ? (
                     <Modal
-                        title="Remove authorized user"
-                        description={`${removing} will no longer be able to use this bot, and their pending replies will be cancelled.`}
-                        onClose={() => setRemoving(null)}
+                        icon="exclamationTriangle"
+                        color="danger"
+                        title="Remove authorized user?"
+                        description={`User ${removing} will no longer be able to use @${bot.username}, and any pending replies will be cancelled.`}
+                        onClose={() => {
+                            if (!removeForm.processing) {
+                                setRemoving(null);
+                            }
+                        }}
                     >
-                        <Form
-                            action={`${prefix}/bots/${bot.id}/members/remove`}
-                            method="post"
-                            options={{ preserveScroll: true, only: ['members', 'bot'] }}
+                        <Button
+                            color="gray"
+                            type="button"
+                            disabled={removeForm.processing}
+                            onClick={() => setRemoving(null)}
                         >
-                            {({ processing }) => (
-                                <>
-                                    <input type="hidden" name="telegram_user_id" value={removing} />
-                                    <Button color="gray" type="button" onClick={() => setRemoving(null)}>
-                                        Cancel
-                                    </Button>
-                                    <Button color="danger" type="submit" disabled={processing}>
-                                        Remove user
-                                    </Button>
-                                </>
-                            )}
-                        </Form>
+                            Cancel
+                        </Button>
+                        <Button color="danger" type="button" loading={removeForm.processing} onClick={confirmRemove}>
+                            {removeForm.processing ? 'Removing…' : 'Remove user'}
+                        </Button>
                     </Modal>
                 ) : null}
             </Page>

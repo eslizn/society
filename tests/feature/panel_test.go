@@ -43,3 +43,18 @@ func TestUsersCanSignInAndOut(t *testing.T) {
 
 	client.Post("/logout", url.Values{}).AssertRedirect("/login")
 }
+
+func TestFaviconDoesNotHijackLoginRedirect(t *testing.T) {
+	client := tests.New(t)
+	user := client.Create(factories.User, func(user *models.User) {
+		user.Email = "taylor@example.com"
+	})
+
+	client.Get("/login").AssertOK()
+	client.Get("/favicon.ico").AssertOK()
+
+	client.Post("/login", url.Values{
+		"email":    {user.Email},
+		"password": {"password"},
+	}).AssertRedirect("/")
+}

@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/eslizn/telegram/panel"
 	"go.laravel.com/config"
@@ -94,9 +96,11 @@ func botSwitcherData(ctx context.Context) *panel.BotSwitcherData {
 	data := &panel.BotSwitcherData{}
 	for _, bot := range bots {
 		data.Bots = append(data.Bots, panel.BotOption{
-			ID:       bot.ID,
-			Username: bot.Username,
-			Enabled:  bot.Enabled,
+			ID:            bot.ID,
+			Username:      bot.Username,
+			DisplayName:   bot.DisplayName,
+			Enabled:       bot.Enabled,
+			WebhookStatus: bot.WebhookStatus,
 		})
 	}
 
@@ -257,12 +261,21 @@ func botOverviewPage(p *panel.Panel, r *web.Request) *web.Response {
 		})
 	}
 
+	pendingColor := ""
+	if pending > 0 {
+		pendingColor = "warning"
+	}
+	modulesColor := ""
+	if enabledModules > 0 {
+		modulesColor = "success"
+	}
+
 	return p.Render(r, "Panel/BotOverview", "Overview", inertia.Props{
 		"bot": botContextOf(*bot, webhookBaseOf(r)),
 		"stats": []panel.Stat{
-			{Label: "Authorized users", Value: strconv.Itoa(members), Hint: "Telegram users allowed to use this bot"},
-			{Label: "Pending deliveries", Value: strconv.Itoa(pending), Hint: "Waiting in the inbox"},
-			{Label: "Modules enabled", Value: strconv.Itoa(enabledModules), Hint: "Of " + strconv.Itoa(len(summaries)) + " registered modules"},
+			{Label: "Authorized users", Value: strconv.Itoa(members), Hint: "Allowed in private chats", Icon: "users"},
+			{Label: "Pending deliveries", Value: strconv.Itoa(pending), Hint: "Waiting in the inbox", Icon: "clock", Color: pendingColor},
+			{Label: "Modules enabled", Value: strconv.Itoa(enabledModules), Hint: "Of " + strconv.Itoa(len(summaries)) + " registered", Icon: "paperClip", Color: modulesColor},
 		},
 		"modules": summaries,
 	})
@@ -334,7 +347,7 @@ func botModulePage(p *panel.Panel, r *web.Request, key string) *web.Response {
 		view.Enabled = row.Enabled
 		view.Kinds = config.Kinds
 		view.Silent = config.Silent
-		view.UpdatedAt = row.UpdatedAt.Format("2006-01-02T15:04:05Z07:00")
+		view.UpdatedAt = row.UpdatedAt.Format(time.RFC3339Nano)
 	}
 
 	return p.Render(r, "Panel/ModuleFileReply", definition.Label, inertia.Props{
@@ -379,11 +392,20 @@ func overview(ctx context.Context) ([]panel.Stat, error) {
 		}
 	}
 
+	enabledColor := ""
+	if enabled > 0 {
+		enabledColor = "success"
+	}
+	pendingColor := ""
+	if pending > 0 {
+		pendingColor = "warning"
+	}
+
 	return []panel.Stat{
-		{Label: "Bots", Value: strconv.Itoa(len(bots)), Hint: "Registered bots"},
-		{Label: "Enabled", Value: strconv.Itoa(enabled), Hint: "Bots accepting updates"},
-		{Label: "Authorized users", Value: strconv.Itoa(members), Hint: "Across your bots"},
-		{Label: "Pending deliveries", Value: strconv.Itoa(pending), Hint: "Waiting in the inbox"},
+		{Label: "Bots", Value: strconv.Itoa(len(bots)), Hint: "Registered to your account", Icon: "paperAirplane"},
+		{Label: "Enabled", Value: strconv.Itoa(enabled), Hint: "Accepting webhook updates", Icon: "checkCircle", Color: enabledColor},
+		{Label: "Authorized users", Value: strconv.Itoa(members), Hint: "Across all bots", Icon: "users"},
+		{Label: "Pending deliveries", Value: strconv.Itoa(pending), Hint: "Waiting in the inbox", Icon: "clock", Color: pendingColor},
 	}, nil
 }
 
@@ -393,9 +415,18 @@ func searchBots(ctx context.Context, query string) ([]panel.SearchHit, error) {
 		return nil, nil
 	}
 
+	cleaned := strings.TrimPrefix(strings.TrimSpace(query), "@")
+	if cleaned == "" {
+		return []panel.SearchHit{}, nil
+	}
+	pattern := "%" + cleaned + "%"
+
 	bots, err := model.Query[models.Bot]().
 		WhereEq("owner_user_id", user.ID).
-		WhereLike("username", "%"+query+"%", false).
+		WhereGroup(func(q *model.Builder[models.Bot]) *model.Builder[models.Bot] {
+			return q.WhereLike("username", pattern, false).OrWhereLike("display_name", pattern, false)
+		}).
+		OrderBy("id").
 		Get(ctx)
 	if err != nil {
 		return nil, err
@@ -403,9 +434,17 @@ func searchBots(ctx context.Context, query string) ([]panel.SearchHit, error) {
 
 	hits := make([]panel.SearchHit, 0, len(bots))
 	for _, bot := range bots {
+		state := "Disabled"
+		if bot.Enabled {
+			state = "Enabled"
+		}
+		detail := state
+		if bot.DisplayName != "" {
+			detail = bot.DisplayName + " · " + state
+		}
 		hits = append(hits, panel.SearchHit{
 			Title:  "@" + bot.Username,
-			Detail: bot.DisplayName,
+			Detail: detail,
 			Href:   botPageURL("bot_overview", bot.ID),
 		})
 	}
@@ -440,10 +479,31 @@ func ownedBot(r *web.Request) (*models.Bot, *web.Response) {
 
 func backOr(r *web.Request, fallback string) *web.Response {
 	if referer := strings.TrimSpace(r.Header.Get("Referer")); referer != "" {
-		return web.Redirect(referer)
+		if target, ok := sameOriginTarget(r, referer); ok {
+			return web.Redirect(target)
+		}
 	}
 
 	return web.Redirect(fallback)
+}
+
+func sameOriginTarget(r *web.Request, referer string) (string, bool) {
+	parsed, err := url.Parse(referer)
+	if err != nil {
+		return "", false
+	}
+	if parsed.Scheme == "" && parsed.Host == "" {
+		if !strings.HasPrefix(parsed.Path, "/") || strings.HasPrefix(parsed.Path, "//") {
+			return "", false
+		}
+
+		return parsed.RequestURI(), true
+	}
+	if parsed.Host != "" && strings.EqualFold(parsed.Host, r.Host) {
+		return parsed.RequestURI(), true
+	}
+
+	return "", false
 }
 
 func backWith(r *web.Request, fallback, title string) *web.Response {

@@ -107,9 +107,11 @@ func FlashNotification(r *web.Request, notification Notification) {
 
 // BotOption is one selectable bot shown in the sidebar switcher.
 type BotOption struct {
-	ID       int64  `json:"id"`
-	Username string `json:"username"`
-	Enabled  bool   `json:"enabled"`
+	ID            int64  `json:"id"`
+	Username      string `json:"username"`
+	DisplayName   string `json:"display_name,omitempty"`
+	Enabled       bool   `json:"enabled"`
+	WebhookStatus string `json:"webhook_status,omitempty"`
 }
 
 // BotSwitcherData supplies the sidebar bot switcher. CurrentID is the
@@ -268,12 +270,14 @@ func (p *Panel) routes(route *routing.Router, _ *config.Config) {
 		for _, extra := range p.posts {
 			route.Post(extra.path, extra.handle)
 		}
-		route.Get("/{resource}", p.index).Name("panel.resources.index")
-		route.Get("/{resource}/create", p.create).Name("panel.resources.create")
-		route.Post("/{resource}", p.store).Name("panel.resources.store")
-		route.Get("/{resource}/{record}/edit", p.edit).Name("panel.resources.edit")
-		route.Put("/{resource}/{record}", p.update).Name("panel.resources.update")
-		route.Delete("/{resource}/{record}", p.destroy).Name("panel.resources.destroy")
+		if len(p.resources) > 0 {
+			route.Get("/{resource}", p.index).Name("panel.resources.index")
+			route.Get("/{resource}/create", p.create).Name("panel.resources.create")
+			route.Post("/{resource}", p.store).Name("panel.resources.store")
+			route.Get("/{resource}/{record}/edit", p.edit).Name("panel.resources.edit")
+			route.Put("/{resource}/{record}", p.update).Name("panel.resources.update")
+			route.Delete("/{resource}/{record}", p.destroy).Name("panel.resources.destroy")
+		}
 	})
 }
 

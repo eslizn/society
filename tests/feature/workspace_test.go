@@ -1,6 +1,7 @@
 package feature_test
 
 import (
+	"net/url"
 	"strconv"
 	"testing"
 
@@ -83,4 +84,83 @@ func TestBotWorkspaceWithoutBotsRedirectsToList(t *testing.T) {
 
 	client.ActingAs(&user).Get("/bot_overview").AssertRedirect("/bots")
 	client.ActingAs(&user).Get("/bot_members").AssertRedirect("/bots")
+}
+
+func TestGlobalSearchMatchesUsernameWithAtPrefixAndDisplayName(t *testing.T) {
+	client := tests.New(t)
+
+	owner := client.Create(factories.User)
+	bot := client.Create(factories.Bot, func(bot *models.Bot) {
+		bot.OwnerUserID = owner.ID
+		bot.Username = "file_echo_bot"
+		bot.DisplayName = "Archive Helper"
+		bot.Enabled = true
+		bot.WebhookStatus = models.WebhookOK
+	})
+	other := client.Create(factories.User)
+	client.Create(factories.Bot, func(bot *models.Bot) {
+		bot.OwnerUserID = other.ID
+		bot.Username = "file_echo_other"
+		bot.DisplayName = "Archive Other"
+	})
+
+	wantHref := "/bot_overview?bot=" + strconv.FormatInt(bot.ID, 10)
+
+	client.ActingAs(&owner).GetJSON("/search?q=@file_echo").
+		AssertOK().
+		AssertJSONCount("", 1).
+		AssertJSONPath("0.title", "@file_echo_bot").
+		AssertJSONPath("0.detail", "Archive Helper · Enabled").
+		AssertJSONPath("0.href", wantHref)
+
+	client.ActingAs(&owner).GetJSON("/search?q=Archive").
+		AssertOK().
+		AssertJSONCount("", 1).
+		AssertJSONPath("0.title", "@file_echo_bot").
+		AssertJSONPath("0.href", wantHref)
+}
+
+func TestBotActionsIgnoreExternalRefererHeader(t *testing.T) {
+	client := tests.New(t)
+	fake := newTelegramFake(t)
+	fake.install(client)
+
+	owner := client.Create(factories.User)
+	bot := client.Create(factories.Bot, func(bot *models.Bot) {
+		bot.OwnerUserID = owner.ID
+		bot.Enabled = false
+		bot.WebhookStatus = models.WebhookOK
+	})
+	botID := strconv.FormatInt(bot.ID, 10)
+
+	client.ActingAs(&owner).
+		From("https://evil.example/phish").
+		Post("/bots/"+botID+"/members", url.Values{"telegram_user_id": {"4242"}}).
+		AssertRedirect("/bot_members?bot=" + botID)
+}
+
+func TestModuleSaveAcceptsJSONPayloadFromInertiaUseForm(t *testing.T) {
+	client := tests.New(t)
+
+	owner := client.Create(factories.User)
+	bot := client.Create(factories.Bot, func(bot *models.Bot) {
+		bot.OwnerUserID = owner.ID
+		bot.Enabled = true
+		bot.WebhookStatus = models.WebhookOK
+	})
+	botID := strconv.FormatInt(bot.ID, 10)
+	moduleURL := "/module_file_reply?bot=" + botID
+
+	client.ActingAs(&owner).
+		From(moduleURL).
+		PostJSON("/bots/"+botID+"/modules", map[string]any{
+			"module_key": "file_reply",
+			"enabled":    true,
+			"kinds":      []string{"document", "video"},
+			"silent":     true,
+		}).
+		AssertRedirect(moduleURL).
+		AssertFlash("notification.status", "success").
+		AssertProp("module.enabled", true).
+		AssertProp("module.silent", true)
 }

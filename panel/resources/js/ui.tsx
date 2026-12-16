@@ -2,10 +2,10 @@ import { Chart, registerables } from 'chart.js';
 import { Form, Link, usePage } from '@inertiajs/react';
 
 Chart.register(...registerables);
-import type { ButtonHTMLAttributes, InputHTMLAttributes, ReactNode, TextareaHTMLAttributes } from 'react';
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import type { ButtonHTMLAttributes, InputHTMLAttributes, ReactNode, Ref, TextareaHTMLAttributes } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 
-import { Icon, icons } from './icons';
+import { Icon, iconFor, icons } from './icons';
 import type { Notification, PanelShell, Stat } from './types';
 
 export function panelURL(base: string, suffix = '') {
@@ -24,10 +24,8 @@ const assets = [
         href: 'https://fonts.bunny.net/css?family=albert-sans:400,500,600,700&display=swap',
     },
     { id: 'filament-stock', href: '/vendor/panel/filament.css' },
-    { id: 'filament-theme', href: '/vendor/panel/theme.css?v=9' },
+    { id: 'filament-theme', href: '/vendor/panel/theme.css?v=13' },
 ];
-
-let assetUsers = 0;
 
 function mountFilamentAssets() {
     document.documentElement.classList.add('fi');
@@ -43,23 +41,9 @@ function mountFilamentAssets() {
     }
 }
 
-function unmountFilamentAssets() {
-    document.documentElement.classList.remove('fi');
-    for (const asset of assets) {
-        document.getElementById(asset.id)?.remove();
-    }
-}
-
 function useFilamentAssets() {
     useLayoutEffect(() => {
-        assetUsers += 1;
         mountFilamentAssets();
-        return () => {
-            assetUsers -= 1;
-            if (assetUsers === 0) {
-                unmountFilamentAssets();
-            }
-        };
     }, []);
 }
 
@@ -73,8 +57,19 @@ export const buttonClass = {
 export function TextInput({
     invalid,
     prefix,
+    revealable,
+    type,
+    inputRef,
     ...props
-}: InputHTMLAttributes<HTMLInputElement> & { invalid?: boolean; prefix?: string }) {
+}: InputHTMLAttributes<HTMLInputElement> & {
+    invalid?: boolean;
+    prefix?: string;
+    revealable?: boolean;
+    inputRef?: Ref<HTMLInputElement>;
+}) {
+    const [revealed, setRevealed] = useState(false);
+    const resolvedType = revealable && type === 'password' ? (revealed ? 'text' : 'password') : type;
+
     return (
         <div className={`fi-fo-text-input fi-input-wrp${invalid ? ' fi-invalid' : ''}`}>
             {prefix ? (
@@ -83,8 +78,21 @@ export function TextInput({
                 </div>
             ) : null}
             <div className="fi-input-wrp-content-ctn">
-                <input {...props} className="fi-input" />
+                <input {...props} ref={inputRef} type={resolvedType} className="fi-input" />
             </div>
+            {revealable && type === 'password' ? (
+                <div className="fi-input-wrp-suffix">
+                    <button
+                        type="button"
+                        className="fi-input-reveal-btn"
+                        aria-label={revealed ? 'Hide value' : 'Show value'}
+                        aria-pressed={revealed}
+                        onClick={() => setRevealed((current) => !current)}
+                    >
+                        <Icon d={revealed ? icons.eyeSlash : icons.eye} className="fi-size-sm" />
+                    </button>
+                </div>
+            ) : null}
         </div>
     );
 }
@@ -348,14 +356,226 @@ export function Toggle({
 
 export function Button({
     color = 'primary',
+    size = 'md',
+    outlined = false,
+    loading = false,
+    icon,
     className = '',
+    disabled,
     children,
     ...props
-}: ButtonHTMLAttributes<HTMLButtonElement> & { color?: keyof typeof buttonClass }) {
+}: ButtonHTMLAttributes<HTMLButtonElement> & {
+    color?: keyof typeof buttonClass;
+    size?: 'sm' | 'md';
+    outlined?: boolean;
+    loading?: boolean;
+    icon?: string;
+}) {
+    const base = outlined
+        ? `fi-btn fi-size-${size} fi-outlined${color !== 'gray' ? ` fi-color fi-color-${color} fi-text-color-600 dark:fi-text-color-400` : ''}`
+        : size === 'sm'
+          ? buttonClass[color].replace('fi-size-md', 'fi-size-sm')
+          : buttonClass[color];
+
     return (
-        <button {...props} className={`${buttonClass[color]} ${className}`.trim()}>
+        <button {...props} disabled={disabled || loading} className={`${base} ${className}`.trim()}>
+            {loading ? (
+                <span className="fi-spinner" aria-hidden />
+            ) : icon ? (
+                <Icon d={iconFor(icon)} className="fi-size-sm" />
+            ) : null}
             {children}
         </button>
+    );
+}
+
+export type BadgeColor = 'success' | 'danger' | 'warning' | 'info' | 'primary' | 'gray';
+
+export function Badge({
+    color = 'gray',
+    dot = false,
+    icon,
+    children,
+}: {
+    color?: BadgeColor;
+    dot?: boolean;
+    icon?: string;
+    children: ReactNode;
+}) {
+    const classes =
+        color === 'gray'
+            ? 'fi-badge fi-size-sm'
+            : `fi-badge fi-size-sm fi-color fi-color-${color} fi-text-color-700 dark:fi-text-color-400`;
+    const dotClass =
+        color === 'success' || color === 'danger' || color === 'warning'
+            ? `fi-status-dot fi-status-dot-${color}`
+            : 'fi-status-dot';
+
+    return (
+        <span className={classes}>
+            {dot ? <span className={dotClass} aria-hidden /> : null}
+            {icon ? <Icon d={iconFor(icon)} className="fi-size-sm" /> : null}
+            <span className="fi-badge-label-ctn">
+                <span className="fi-badge-label">{children}</span>
+            </span>
+        </span>
+    );
+}
+
+export function BotStateBadge({ enabled }: { enabled: boolean }) {
+    return (
+        <Badge color={enabled ? 'success' : 'gray'} dot>
+            {enabled ? 'Enabled' : 'Disabled'}
+        </Badge>
+    );
+}
+
+export function WebhookBadge({ status }: { status: string }) {
+    switch (status) {
+        case 'ok':
+            return (
+                <Badge color="success" icon="checkCircle">
+                    OK
+                </Badge>
+            );
+        case 'pending':
+            return (
+                <Badge color="warning" icon="clock">
+                    Pending
+                </Badge>
+            );
+        case 'failed':
+            return (
+                <Badge color="danger" icon="xCircle">
+                    Failed
+                </Badge>
+            );
+        case 'removed':
+            return <Badge color="gray">Removed</Badge>;
+        default:
+            return <Badge color="gray">{status || 'Unknown'}</Badge>;
+    }
+}
+
+export function Callout({
+    color = 'info',
+    title,
+    description,
+    actions,
+}: {
+    color?: 'danger' | 'warning' | 'info' | 'success';
+    title: string;
+    description?: string;
+    actions?: ReactNode;
+}) {
+    const iconName =
+        color === 'danger'
+            ? icons.xCircle
+            : color === 'warning'
+              ? icons.exclamationTriangle
+              : color === 'success'
+                ? icons.checkCircle
+                : icons.informationCircle;
+
+    return (
+        <div
+            className={`fi-callout fi-color fi-color-${color}`}
+            role={color === 'danger' || color === 'warning' ? 'alert' : 'status'}
+        >
+            <span className={`fi-callout-icon fi-color fi-color-${color}`}>
+                <Icon d={iconName} className="fi-size-lg" />
+            </span>
+            <div className="fi-callout-main">
+                <div className="fi-callout-text">
+                    <h4 className="fi-callout-heading">{title}</h4>
+                    {description ? <p className="fi-callout-description">{description}</p> : null}
+                </div>
+                {actions ? <div className="fi-callout-footer">{actions}</div> : null}
+            </div>
+        </div>
+    );
+}
+
+export function EmptyState({
+    icon = 'folder',
+    heading,
+    description,
+    action,
+    contained = false,
+}: {
+    icon?: string;
+    heading: string;
+    description?: string;
+    action?: ReactNode;
+    contained?: boolean;
+}) {
+    return (
+        <div className={`fi-empty-state${contained ? '' : ' fi-empty-state-not-contained fi-table-empty'}`}>
+            <div className="fi-empty-state-content">
+                <div className="fi-empty-state-icon-bg">
+                    <Icon d={iconFor(icon)} className="fi-size-lg" />
+                </div>
+                <div className="fi-empty-state-text-ctn">
+                    <h3 className="fi-empty-state-heading">{heading}</h3>
+                    {description ? <p className="fi-empty-state-description">{description}</p> : null}
+                </div>
+                {action ? <div className="fi-empty-state-footer mt-5">{action}</div> : null}
+            </div>
+        </div>
+    );
+}
+
+export function CopyButton({ value, label = 'Copy' }: { value: string; label?: string }) {
+    const [copied, setCopied] = useState(false);
+
+    useEffect(() => {
+        if (!copied) {
+            return;
+        }
+        const timer = window.setTimeout(() => setCopied(false), 1800);
+        return () => window.clearTimeout(timer);
+    }, [copied]);
+
+    function copy() {
+        if (navigator.clipboard?.writeText) {
+            void navigator.clipboard.writeText(value).then(() => setCopied(true));
+            return;
+        }
+        const area = document.createElement('textarea');
+        area.value = value;
+        area.style.position = 'fixed';
+        area.style.opacity = '0';
+        document.body.appendChild(area);
+        area.select();
+        document.execCommand('copy');
+        document.body.removeChild(area);
+        setCopied(true);
+    }
+
+    return (
+        <button
+            type="button"
+            className={`fi-copy-btn${copied ? ' fi-copied' : ''}`}
+            aria-label={copied ? 'Copied' : label}
+            title={copied ? 'Copied' : label}
+            onClick={copy}
+        >
+            <Icon d={copied ? icons.check : icons.copy} className="fi-size-sm" />
+            <span>{copied ? 'Copied' : 'Copy'}</span>
+        </button>
+    );
+}
+
+export function DescriptionList({ children }: { children: ReactNode }) {
+    return <dl className="fi-dl">{children}</dl>;
+}
+
+export function DescriptionRow({ label, children }: { label: string; children: ReactNode }) {
+    return (
+        <div className="fi-dl-row">
+            <dt className="fi-dl-label">{label}</dt>
+            <dd className="fi-dl-value">{children}</dd>
+        </div>
     );
 }
 
@@ -363,12 +583,14 @@ export function Field({
     label,
     required,
     htmlFor,
+    hint,
     error,
     children,
 }: {
     label: string;
     required?: boolean;
     htmlFor?: string;
+    hint?: string;
     error?: string;
     children: ReactNode;
 }) {
@@ -386,6 +608,7 @@ export function Field({
             </div>
             <div className="fi-fo-field-content-col">
                 {children}
+                {hint ? <p className="fi-fo-field-wrp-helper-text">{hint}</p> : null}
                 <FieldError message={error} />
             </div>
         </div>
@@ -415,8 +638,24 @@ export function LoginCard({ panel }: { panel: PanelShell }) {
                         <div className="fi-simple-page">
                             <div className="fi-simple-page-content">
                                 <header className="fi-simple-header">
-                                    <div className="fi-logo">{panel.brand}</div>
+                                    <div className="flex justify-center">
+                                        <img
+                                            alt={panel.brand}
+                                            src="/vendor/panel/logo-dark.svg"
+                                            className="fi-logo fi-logo-light"
+                                            style={{ height: '1.75rem' }}
+                                        />
+                                        <img
+                                            alt=""
+                                            src="/vendor/panel/logo-primary.svg"
+                                            className="fi-logo fi-logo-dark"
+                                            style={{ height: '1.75rem' }}
+                                        />
+                                    </div>
                                     <h1 className="fi-simple-header-heading">Sign in</h1>
+                                    <p className="fi-simple-header-subheading">
+                                        Manage your Telegram bots, access lists, and modules.
+                                    </p>
                                 </header>
                                 <Form action={panelURL(panel.path, 'login')} method="post" className="fi-sc-form">
                                     {({ errors, processing }) => (
@@ -429,6 +668,7 @@ export function LoginCard({ panel }: { panel: PanelShell }) {
                                                     autoComplete="username"
                                                     autoFocus
                                                     required
+                                                    placeholder="you@example.com"
                                                     invalid={Boolean(errors.email)}
                                                 />
                                             </Field>
@@ -439,6 +679,7 @@ export function LoginCard({ panel }: { panel: PanelShell }) {
                                                     name="password"
                                                     autoComplete="current-password"
                                                     required
+                                                    revealable
                                                     invalid={Boolean(errors.password)}
                                                 />
                                             </Field>
@@ -453,7 +694,11 @@ export function LoginCard({ panel }: { panel: PanelShell }) {
                                                     <span className="fi-fo-field-label-content">Remember me</span>
                                                 </label>
                                             </div>
-                                            <Button type="submit" disabled={processing}>
+                                            <Button
+                                                type="submit"
+                                                loading={processing}
+                                                className="w-full justify-center"
+                                            >
                                                 {processing ? 'Signing in…' : 'Sign in'}
                                             </Button>
                                         </>
@@ -468,68 +713,84 @@ export function LoginCard({ panel }: { panel: PanelShell }) {
     );
 }
 
-const notificationMeta: Record<string, { icon: string; color: string }> = {
-    success: { icon: icons.checkCircle, color: '#16a34a' },
-    danger: { icon: icons.xCircle, color: '#dc2626' },
-    warning: { icon: icons.exclamationTriangle, color: '#d97706' },
-    info: { icon: icons.informationCircle, color: '#2563eb' },
+const notificationIcons: Record<string, string> = {
+    success: icons.checkCircle,
+    danger: icons.xCircle,
+    warning: icons.exclamationTriangle,
+    info: icons.informationCircle,
 };
 
-function NotificationCard({ notification }: { notification: Notification }) {
-    const [visible, setVisible] = useState(true);
+function NotificationCard({ notification, onDismiss }: { notification: Notification; onDismiss: () => void }) {
+    const [paused, setPaused] = useState(false);
+    const status = notification.status in notificationIcons ? notification.status : 'info';
 
     useEffect(() => {
-        if (notification.status === 'danger') {
+        if (status === 'danger' || paused) {
             return;
         }
-        const timer = setTimeout(() => setVisible(false), 6000);
-
-        return () => clearTimeout(timer);
-    }, [notification]);
-
-    if (!visible) {
-        return null;
-    }
-
-    const meta = notificationMeta[notification.status] ?? notificationMeta.info;
+        const timer = window.setTimeout(onDismiss, 6000);
+        return () => window.clearTimeout(timer);
+    }, [status, paused, onDismiss]);
 
     return (
-        <div className="fi-no-notification" style={{ visibility: 'visible' }}>
-            <div className="fi-section" style={{ width: '20rem' }}>
-                <div className="fi-section-content-ctn">
-                    <div className="fi-section-content">
-                        <div style={{ display: 'flex', gap: '0.75rem', alignItems: 'flex-start' }}>
-                            <span style={{ color: meta.color, flexShrink: 0, marginTop: '0.125rem' }}>
-                                <Icon d={meta.icon} />
-                            </span>
-                            <div style={{ flex: 1, minWidth: 0 }}>
-                                <p style={{ fontWeight: 600 }}>{notification.title}</p>
-                                {notification.body ? (
-                                    <p style={{ fontSize: '0.875rem', opacity: 0.75 }}>{notification.body}</p>
-                                ) : null}
-                            </div>
-                            <button
-                                type="button"
-                                className="fi-icon-btn"
-                                aria-label="Dismiss notification"
-                                onClick={() => setVisible(false)}
-                            >
-                                <Icon d={icons.x} />
-                            </button>
-                        </div>
-                    </div>
+        <div
+            className={`fi-no-notification fi-no-visible fi-color fi-color-${status}`}
+            role={status === 'danger' ? 'alert' : 'status'}
+            aria-live={status === 'danger' ? 'assertive' : 'polite'}
+            onMouseEnter={() => setPaused(true)}
+            onMouseLeave={() => setPaused(false)}
+        >
+            <span className={`fi-no-notification-icon fi-color fi-color-${status}`}>
+                <Icon d={notificationIcons[status]} className="fi-size-lg" />
+            </span>
+            <div className="fi-no-notification-main">
+                <div className="fi-no-notification-text">
+                    <p className="fi-no-notification-title">{notification.title}</p>
+                    {notification.body ? <p className="fi-no-notification-body">{notification.body}</p> : null}
                 </div>
             </div>
+            <button
+                type="button"
+                className="fi-icon-btn fi-size-sm"
+                aria-label="Dismiss notification"
+                onClick={onDismiss}
+            >
+                <Icon d={icons.x} className="fi-size-sm" />
+            </button>
         </div>
     );
 }
 
-function BotSwitcher({ panel, url }: { panel: PanelShell; url: string }) {
+function BotSwitcher({ panel, url, onNavigate }: { panel: PanelShell; url: string; onNavigate: () => void }) {
     const [open, setOpen] = useState(false);
+    const root = useRef<HTMLDivElement>(null);
     const bots = panel.bots ?? [];
-    const current = bots.find((bot) => bot.id === panel.current_bot_id) ?? bots[0];
+    const selectedId = panel.current_bot_id ?? 0;
+    const current = selectedId ? bots.find((bot) => bot.id === selectedId) : undefined;
 
-    if (!current) {
+    useEffect(() => {
+        if (!open) {
+            return;
+        }
+        function handlePointer(event: MouseEvent) {
+            if (!root.current?.contains(event.target as Node)) {
+                setOpen(false);
+            }
+        }
+        function handleKey(event: KeyboardEvent) {
+            if (event.key === 'Escape') {
+                setOpen(false);
+            }
+        }
+        document.addEventListener('mousedown', handlePointer);
+        document.addEventListener('keydown', handleKey);
+        return () => {
+            document.removeEventListener('mousedown', handlePointer);
+            document.removeEventListener('keydown', handleKey);
+        };
+    }, [open]);
+
+    if (bots.length === 0) {
         return null;
     }
 
@@ -538,113 +799,132 @@ function BotSwitcher({ panel, url }: { panel: PanelShell; url: string }) {
     const scopedPages = ['bot_overview', 'bot_members', 'bot_settings'];
     const target = scopedPages.includes(segment) || segment.startsWith('module_') ? segment : 'bot_overview';
     const botURL = (id: number) => `${base}/${target}?bot=${id}`;
-    const dot = (enabled: boolean) => (
-        <span
-            style={{
-                width: '0.5rem',
-                height: '0.5rem',
-                borderRadius: '9999px',
-                backgroundColor: enabled ? '#16a34a' : '#9ca3af',
-                flexShrink: 0,
-                display: 'inline-block',
-            }}
-        />
-    );
+
+    const choose = () => {
+        setOpen(false);
+        onNavigate();
+    };
 
     return (
-        <div style={{ position: 'relative', padding: '0 1rem 0.5rem' }}>
+        <div className="fi-bot-switcher" ref={root}>
             <button
                 type="button"
-                className="fi-btn fi-size-md"
-                style={{ width: '100%', justifyContent: 'space-between' }}
+                className="fi-btn fi-size-md fi-bot-switcher-trigger"
                 aria-haspopup="listbox"
                 aria-expanded={open}
                 onClick={() => setOpen((value) => !value)}
             >
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', overflow: 'hidden' }}>
-                    {dot(current.enabled)}
-                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                        @{current.username}
-                    </span>
+                <span className="inline-flex min-w-0 items-center gap-2 overflow-hidden">
+                    {current ? (
+                        <>
+                            <span
+                                className={`fi-status-dot${current.enabled ? ' fi-status-dot-success' : ''}`}
+                                aria-hidden
+                            />
+                            <span className="truncate font-medium">@{current.username}</span>
+                        </>
+                    ) : (
+                        <>
+                            <Icon d={icons.paperAirplane} className="fi-size-sm shrink-0 opacity-60" />
+                            <span className="truncate text-gray-500 dark:text-gray-400">Switch bot…</span>
+                        </>
+                    )}
                 </span>
-                <Icon d={icons.chevronDown} />
+                <Icon d={open ? icons.chevronUp : icons.chevronDown} className="fi-size-sm shrink-0 opacity-70" />
             </button>
             {open ? (
-                <>
-                    <button
-                        type="button"
-                        aria-label="Close bot switcher"
-                        style={{ position: 'fixed', inset: 0, zIndex: 40, cursor: 'default' }}
-                        onClick={() => setOpen(false)}
-                    />
-                    <div
-                        className="fi-dropdown-panel"
-                        role="listbox"
-                        style={{
-                            position: 'absolute',
-                            zIndex: 50,
-                            insetInlineStart: '1rem',
-                            insetInlineEnd: '1rem',
-                            top: 'calc(100% + 0.25rem)',
-                        }}
-                    >
-                        <ul className="fi-dropdown-list">
-                            {bots.map((bot) => (
-                                <li key={bot.id}>
+                <div className="fi-dropdown-panel fi-bot-switcher-panel" role="listbox" aria-label="Bots">
+                    <ul className="fi-dropdown-list">
+                        {bots.map((bot) => {
+                            const active = bot.id === selectedId;
+                            return (
+                                <li key={bot.id} role="option" aria-selected={active}>
                                     <Link
                                         href={botURL(bot.id)}
-                                        className="fi-dropdown-list-item"
-                                        onClick={() => setOpen(false)}
+                                        className={`fi-dropdown-list-item${active ? ' fi-selected' : ''}`}
+                                        onClick={choose}
                                     >
-                                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
-                                            {dot(bot.enabled)}@{bot.username}
-                                            {bot.id === current.id ? <Icon d={icons.check} /> : null}
+                                        <span
+                                            className={`fi-status-dot${bot.enabled ? ' fi-status-dot-success' : ''}`}
+                                            aria-hidden
+                                        />
+                                        <span className="fi-dropdown-list-item-label min-w-0 flex-1 truncate">
+                                            @{bot.username}
                                         </span>
+                                        {active ? (
+                                            <Icon
+                                                d={icons.check}
+                                                className="fi-size-sm shrink-0 text-primary-600 dark:text-primary-400"
+                                            />
+                                        ) : null}
                                     </Link>
                                 </li>
-                            ))}
-                            <li>
-                                <Link
-                                    href={panelURL(panel.path, 'bots')}
-                                    className="fi-dropdown-list-item"
-                                    onClick={() => setOpen(false)}
-                                >
-                                    All bots
-                                </Link>
-                            </li>
-                            <li>
-                                <Link
-                                    href={`${panelURL(panel.path, 'bots')}#register`}
-                                    className="fi-dropdown-list-item"
-                                    onClick={() => setOpen(false)}
-                                >
-                                    Register a bot
-                                </Link>
-                            </li>
-                        </ul>
-                    </div>
-                </>
+                            );
+                        })}
+                    </ul>
+                    <ul className="fi-dropdown-list">
+                        <li>
+                            <Link
+                                href={panelURL(panel.path, 'bots')}
+                                className="fi-dropdown-list-item"
+                                onClick={choose}
+                            >
+                                <Icon d={icons.squares2x2} className="fi-size-sm" />
+                                <span className="fi-dropdown-list-item-label">All bots</span>
+                            </Link>
+                        </li>
+                        <li>
+                            <Link
+                                href={`${panelURL(panel.path, 'bots')}#register`}
+                                className="fi-dropdown-list-item"
+                                onClick={choose}
+                            >
+                                <Icon d={icons.plus} className="fi-size-sm" />
+                                <span className="fi-dropdown-list-item-label">Register a bot</span>
+                            </Link>
+                        </li>
+                    </ul>
+                </div>
             ) : null}
         </div>
     );
 }
 
+function readFlashNotification(flash: Record<string, unknown>): Notification | null {
+    const raw = flash.notification as Partial<Notification> | undefined;
+    if (raw && typeof raw.title === 'string' && raw.title !== '') {
+        return {
+            status: typeof raw.status === 'string' ? raw.status : 'info',
+            title: raw.title,
+            body: typeof raw.body === 'string' ? raw.body : undefined,
+        };
+    }
+    const toast = flash.toast;
+    return typeof toast === 'string' && toast !== '' ? { status: 'success', title: toast } : null;
+}
+
 export function Shell({ children }: { children: ReactNode }) {
     const page = usePage<{ panel: PanelShell }>();
     const panel = page.props.panel;
-    const flashNotification: Notification | null = (() => {
-        const raw = page.flash.notification as Partial<Notification> | undefined;
-        if (raw && typeof raw.title === 'string') {
-            return {
-                status: typeof raw.status === 'string' ? raw.status : 'info',
-                title: raw.title,
-                body: typeof raw.body === 'string' ? raw.body : undefined,
-            };
-        }
-        const toast = page.flash.toast;
+    const [activeToast, setActiveToast] = useState<{ id: number; notification: Notification } | null>(() => {
+        const initial = readFlashNotification(page.flash);
+        return initial ? { id: 1, notification: initial } : null;
+    });
+    const toastSeq = useRef(1);
+    const lastFlashRef = useRef<Record<string, unknown>>(page.flash);
 
-        return typeof toast === 'string' && toast !== '' ? { status: 'success', title: toast } : null;
-    })();
+    useEffect(() => {
+        if (page.flash === lastFlashRef.current) {
+            return;
+        }
+        lastFlashRef.current = page.flash;
+        const incoming = readFlashNotification(page.flash);
+        if (incoming) {
+            toastSeq.current += 1;
+            setActiveToast({ id: toastSeq.current, notification: incoming });
+        }
+    }, [page.flash]);
+
     const [open, setOpen] = useState(true);
     const [collapsed, setCollapsed] = useState<string[]>([]);
     const { mode, setMode } = useTheme();
@@ -652,9 +932,11 @@ export function Shell({ children }: { children: ReactNode }) {
     useFilamentAssets();
 
     useLayoutEffect(() => {
-        if (!window.matchMedia('(min-width: 64rem)').matches) {
-            setOpen(false);
-        }
+        const media = window.matchMedia('(min-width: 64rem)');
+        const syncSidebar = () => setOpen(media.matches);
+        syncSidebar();
+        media.addEventListener('change', syncSidebar);
+
         const stored = window.localStorage.getItem('filament:sidebar:collapsed_groups');
         if (stored) {
             try {
@@ -666,6 +948,8 @@ export function Shell({ children }: { children: ReactNode }) {
                 setCollapsed([]);
             }
         }
+
+        return () => media.removeEventListener('change', syncSidebar);
     }, []);
 
     return (
@@ -688,9 +972,9 @@ export function Shell({ children }: { children: ReactNode }) {
                     <div className="fi-sidebar-header-ctn">
                         <header className="fi-sidebar-header">
                             <div className="fi-sidebar-header-logo-ctn">
-                                <Link href={panel.path}>
+                                <Link href={panel.path} aria-label={panel.brand} onClick={() => closeOnMobile(setOpen)}>
                                     <img
-                                        alt={`${panel.brand} logo`}
+                                        alt=""
                                         src="/vendor/panel/logo-dark.svg"
                                         className="fi-logo fi-logo-light"
                                         style={{ height: '1.5rem' }}
@@ -706,9 +990,11 @@ export function Shell({ children }: { children: ReactNode }) {
                         </header>
                         <div className="fi-sidebar-header-controls">
                             <div className="fi-global-search-ctn">
-                                <GlobalSearch path={panel.path} />
+                                <GlobalSearch path={panel.path} onNavigate={() => closeOnMobile(setOpen)} />
                             </div>
-                            {panel.bots && panel.bots.length > 0 ? <BotSwitcher panel={panel} url={url} /> : null}
+                            {panel.bots && panel.bots.length > 0 ? (
+                                <BotSwitcher panel={panel} url={url} onNavigate={() => closeOnMobile(setOpen)} />
+                            ) : null}
                         </div>
                     </div>
                     <nav className="fi-sidebar-nav" aria-label="Navigation">
@@ -740,6 +1026,7 @@ export function Shell({ children }: { children: ReactNode }) {
                                                 type="button"
                                                 className="fi-icon-btn fi-sidebar-group-collapse-btn"
                                                 aria-label={group.group}
+                                                aria-expanded={!collapsed.includes(group.group)}
                                             >
                                                 <Icon d={icons.chevronUp} className="fi-size-md" />
                                             </button>
@@ -747,22 +1034,24 @@ export function Shell({ children }: { children: ReactNode }) {
                                     ) : null}
                                     {group.group && collapsed.includes(group.group) ? null : (
                                         <ul className="fi-sidebar-group-items">
-                                            {group.items.map((item) => (
-                                                <NavItem
-                                                    key={item.key}
-                                                    href={item.href}
-                                                    icon={item.icon || 'document'}
-                                                    badge={item.badge}
-                                                    active={
-                                                        item.exact
-                                                            ? url === item.href
-                                                            : url === item.href || url.startsWith(`${item.href}/`)
-                                                    }
-                                                    onClick={() => closeOnMobile(setOpen)}
-                                                >
-                                                    {item.label}
-                                                </NavItem>
-                                            ))}
+                                            {group.items.map((item) => {
+                                                const itemPath = item.href.split('?')[0] ?? item.href;
+                                                const active = item.exact
+                                                    ? url === itemPath
+                                                    : url === itemPath || url.startsWith(`${itemPath}/`);
+                                                return (
+                                                    <NavItem
+                                                        key={item.key}
+                                                        href={item.href}
+                                                        icon={item.icon || 'document'}
+                                                        badge={item.badge}
+                                                        active={active}
+                                                        onClick={() => closeOnMobile(setOpen)}
+                                                    >
+                                                        {item.label}
+                                                    </NavItem>
+                                                );
+                                            })}
                                         </ul>
                                     )}
                                 </li>
@@ -770,7 +1059,6 @@ export function Shell({ children }: { children: ReactNode }) {
                         </ul>
                     </nav>
                     <div className="fi-sidebar-footer">
-                        <Notifications />
                         <UserMenu panel={panel} mode={mode} setMode={setMode} />
                     </div>
                 </aside>
@@ -780,11 +1068,12 @@ export function Shell({ children }: { children: ReactNode }) {
                     </main>
                 </div>
             </div>
-            {flashNotification ? (
+            {activeToast ? (
                 <div className="fi-no fi-align-end fi-vertical-align-start">
                     <NotificationCard
-                        key={`${flashNotification.status}:${flashNotification.title}:${flashNotification.body ?? ''}`}
-                        notification={flashNotification}
+                        key={activeToast.id}
+                        notification={activeToast.notification}
+                        onDismiss={() => setActiveToast(null)}
                     />
                 </div>
             ) : null}
@@ -797,23 +1086,6 @@ function closeOnMobile(setOpen: (open: boolean) => void) {
         setOpen(false);
     }
 }
-
-const navIcons: Record<string, string> = {
-    home: icons.home,
-    document: icons.document,
-    bag: icons.bag,
-    users: icons.users,
-    tag: icons.tag,
-    stack: icons.stack,
-    news: icons.news,
-    calendar: icons.calendar,
-    clock: icons.clock,
-    cash: icons.cash,
-    building: icons.building,
-    briefcase: icons.briefcase,
-    clipboard: icons.clipboard,
-    folder: icons.folder,
-};
 
 function NavItem({
     href,
@@ -838,7 +1110,7 @@ function NavItem({
                 className="fi-sidebar-item-btn"
                 aria-current={active ? 'page' : undefined}
             >
-                <Icon d={navIcons[icon] ?? icons.document} className="fi-size-lg" />
+                <Icon d={iconFor(icon)} className="fi-size-lg" />
                 <span className="fi-sidebar-item-label">{children}</span>
                 {badge ? (
                     <span className="fi-sidebar-item-badge-ctn">
@@ -850,40 +1122,95 @@ function NavItem({
     );
 }
 
-function GlobalSearch({ path }: { path: string }) {
+function GlobalSearch({ path, onNavigate }: { path: string; onNavigate: () => void }) {
+    const root = useRef<HTMLDivElement>(null);
     const input = useRef<HTMLInputElement>(null);
     const [term, setTerm] = useState('');
+    const [open, setOpen] = useState(false);
+    const [loading, setLoading] = useState(false);
+    const [searched, setSearched] = useState(false);
     const [hits, setHits] = useState<{ title: string; detail: string; href: string }[]>([]);
+    const [shortcut, setShortcut] = useState('Ctrl+K');
 
     useEffect(() => {
-        function focus(event: KeyboardEvent) {
-            if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
-                event.preventDefault();
-                input.current?.focus();
-            }
+        if (typeof navigator !== 'undefined' && /mac|iphone|ipad/i.test(navigator.platform || navigator.userAgent)) {
+            setShortcut('⌘K');
         }
-        window.addEventListener('keydown', focus);
-        return () => window.removeEventListener('keydown', focus);
     }, []);
 
     useEffect(() => {
-        if (term.trim().length < 2) {
+        function handleKey(event: KeyboardEvent) {
+            if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+                event.preventDefault();
+                input.current?.focus();
+                setOpen(true);
+            } else if (event.key === 'Escape' || event.key === 'Esc' || event.code === 'Escape') {
+                setOpen(false);
+                if (document.activeElement === input.current) {
+                    input.current?.blur();
+                }
+            }
+        }
+        function handleClickOutside(event: MouseEvent) {
+            if (!root.current?.contains(event.target as Node)) {
+                setOpen(false);
+            }
+        }
+        window.addEventListener('keydown', handleKey, true);
+        document.addEventListener('mousedown', handleClickOutside);
+        return () => {
+            window.removeEventListener('keydown', handleKey, true);
+            document.removeEventListener('mousedown', handleClickOutside);
+        };
+    }, []);
+
+    useEffect(() => {
+        const trimmed = term.trim();
+        if (trimmed.length < 2) {
             setHits([]);
+            setLoading(false);
+            setSearched(false);
             return;
         }
+        setLoading(true);
+        const controller = new AbortController();
         const timer = window.setTimeout(() => {
-            void fetch(`${panelURL(path, 'search')}?q=${encodeURIComponent(term.trim())}`, {
+            void fetch(`${panelURL(path, 'search')}?q=${encodeURIComponent(trimmed)}`, {
                 headers: { Accept: 'application/json' },
+                signal: controller.signal,
             })
                 .then((response) => response.json())
-                .then((rows: { title: string; detail: string; href: string }[]) => setHits(rows))
-                .catch(() => setHits([]));
-        }, 250);
-        return () => window.clearTimeout(timer);
+                .then((rows: { title: string; detail: string; href: string }[]) => {
+                    setHits(Array.isArray(rows) ? rows : []);
+                    setSearched(true);
+                })
+                .catch((error: unknown) => {
+                    if (error instanceof DOMException && error.name === 'AbortError') {
+                        return;
+                    }
+                    setHits([]);
+                    setSearched(true);
+                })
+                .finally(() => setLoading(false));
+        }, 200);
+        return () => {
+            window.clearTimeout(timer);
+            controller.abort();
+        };
     }, [path, term]);
 
+    const showResults = open && term.trim().length >= 2 && (loading || searched);
+
     return (
-        <div className="fi-global-search">
+        <div
+            className="fi-global-search"
+            ref={root}
+            onBlur={(event) => {
+                if (!root.current?.contains(event.relatedTarget as Node | null)) {
+                    setOpen(false);
+                }
+            }}
+        >
             <div className="fi-input-wrp">
                 <div className="fi-input-wrp-prefix">
                     <Icon d={icons.search} />
@@ -892,30 +1219,77 @@ function GlobalSearch({ path }: { path: string }) {
                     <input
                         ref={input}
                         value={term}
-                        onChange={(event) => setTerm(event.target.value)}
+                        onFocus={() => setOpen(true)}
+                        onKeyDown={(event) => {
+                            if (event.key === 'Escape' || event.key === 'Esc' || event.code === 'Escape') {
+                                event.preventDefault();
+                                setOpen(false);
+                                event.currentTarget.blur();
+                            }
+                        }}
+                        onChange={(event) => {
+                            setTerm(event.target.value);
+                            setOpen(true);
+                        }}
                         className="fi-input"
-                        placeholder="Search"
+                        placeholder="Search bots"
                         aria-label="Global search"
                     />
                 </div>
                 <div className="fi-input-wrp-suffix">
-                    <span className="text-xs" style={{ color: 'var(--gray-400)' }}>
-                        Ctrl+K
-                    </span>
+                    {term ? (
+                        <button
+                            type="button"
+                            className="fi-input-reveal-btn"
+                            aria-label="Clear search"
+                            onClick={() => {
+                                setTerm('');
+                                setHits([]);
+                                setSearched(false);
+                                input.current?.focus();
+                            }}
+                        >
+                            <Icon d={icons.x} className="fi-size-sm" />
+                        </button>
+                    ) : (
+                        <kbd className="text-xs font-sans" style={{ color: 'var(--gray-400)' }}>
+                            {shortcut}
+                        </kbd>
+                    )}
                 </div>
             </div>
-            {hits.length > 0 ? (
+            {showResults ? (
                 <div className="fi-global-search-results-ctn">
-                    <ul className="fi-dropdown-list">
-                        {hits.map((hit) => (
-                            <li key={hit.href}>
-                                <Link href={hit.href} className="fi-dropdown-list-item" onClick={() => setTerm('')}>
-                                    <span className="fi-dropdown-list-item-label">{hit.title}</span>
-                                    <span className="fi-account-widget-user-name">{hit.detail}</span>
-                                </Link>
-                            </li>
-                        ))}
-                    </ul>
+                    {loading && hits.length === 0 ? (
+                        <div className="fi-global-search-empty">Searching…</div>
+                    ) : hits.length === 0 ? (
+                        <div className="fi-global-search-empty">No bots matching “{term.trim()}”.</div>
+                    ) : (
+                        <ul className="fi-dropdown-list">
+                            {hits.map((hit) => (
+                                <li key={hit.href}>
+                                    <Link
+                                        href={hit.href}
+                                        className="fi-dropdown-list-item"
+                                        onClick={() => {
+                                            setTerm('');
+                                            setOpen(false);
+                                            onNavigate();
+                                        }}
+                                    >
+                                        <span className="grid min-w-0 flex-1 text-start">
+                                            <span className="fi-dropdown-list-item-label truncate">{hit.title}</span>
+                                            {hit.detail ? (
+                                                <span className="truncate text-xs text-gray-500 dark:text-gray-400">
+                                                    {hit.detail}
+                                                </span>
+                                            ) : null}
+                                        </span>
+                                    </Link>
+                                </li>
+                            ))}
+                        </ul>
+                    )}
                 </div>
             ) : null}
         </div>
@@ -963,46 +1337,6 @@ function ThemeButton({
     );
 }
 
-function Notifications() {
-    const [open, setOpen] = useState(false);
-    const menu = useRef<HTMLDivElement>(null);
-
-    useEffect(() => {
-        function close(event: MouseEvent) {
-            if (!menu.current?.contains(event.target as Node)) {
-                setOpen(false);
-            }
-        }
-        document.addEventListener('mousedown', close);
-        return () => document.removeEventListener('mousedown', close);
-    }, []);
-
-    return (
-        <div className="fi-dropdown" ref={menu}>
-            <button
-                type="button"
-                className="fi-sidebar-database-notifications-btn"
-                aria-label="Notifications"
-                aria-expanded={open}
-                onClick={() => setOpen((value) => !value)}
-            >
-                <Icon d={icons.bell} className="fi-size-lg" />
-                <span className="fi-sidebar-database-notifications-btn-label">Notifications</span>
-            </button>
-            {open ? (
-                <div className="fi-dropdown-panel fi-user-menu-panel-up">
-                    <div className="fi-dropdown-header">
-                        <span>Notifications</span>
-                    </div>
-                    <div className="fi-dropdown-list">
-                        <div className="fi-dropdown-list-item">No notifications</div>
-                    </div>
-                </div>
-            ) : null}
-        </div>
-    );
-}
-
 function UserMenu({
     panel,
     mode,
@@ -1015,16 +1349,29 @@ function UserMenu({
     const [open, setOpen] = useState(false);
     const menu = useRef<HTMLDivElement>(null);
     const name = panel.user?.name ?? panel.brand;
+    const email = panel.user?.email;
 
     useEffect(() => {
+        if (!open) {
+            return;
+        }
         function close(event: MouseEvent) {
             if (!menu.current?.contains(event.target as Node)) {
                 setOpen(false);
             }
         }
+        function onKey(event: KeyboardEvent) {
+            if (event.key === 'Escape') {
+                setOpen(false);
+            }
+        }
         document.addEventListener('mousedown', close);
-        return () => document.removeEventListener('mousedown', close);
-    }, []);
+        document.addEventListener('keydown', onKey);
+        return () => {
+            document.removeEventListener('mousedown', close);
+            document.removeEventListener('keydown', onKey);
+        };
+    }, [open]);
 
     return (
         <div className="fi-dropdown fi-user-menu" ref={menu}>
@@ -1036,14 +1383,21 @@ function UserMenu({
                 onClick={() => setOpen((value) => !value)}
             >
                 <img alt="" className="fi-avatar fi-circular fi-size-md fi-user-avatar" src={avatarSrc(name)} />
-                <span className="fi-user-menu-trigger-text">{name}</span>
-                <Icon d={icons.chevronUpSolid} className="fi-size-md" filled />
+                <span className="fi-user-menu-trigger-text truncate">{name}</span>
+                <Icon d={icons.chevronUpSolid} className="fi-size-md shrink-0" filled />
             </button>
             {open ? (
                 <div className="fi-dropdown-panel fi-user-menu-panel-up" role="menu">
                     <div className="fi-dropdown-header">
                         <Icon d={icons.userSolid} filled />
-                        <span>{name}</span>
+                        <div className="grid min-w-0">
+                            <span className="truncate font-medium">{name}</span>
+                            {email ? (
+                                <span className="truncate text-xs font-normal text-gray-500 dark:text-gray-400">
+                                    {email}
+                                </span>
+                            ) : null}
+                        </div>
                     </div>
                     <div className="fi-dropdown-list" role="group">
                         <ThemeSwitcher
@@ -1059,7 +1413,9 @@ function UserMenu({
                             {({ processing }) => (
                                 <button type="submit" disabled={processing} className="fi-dropdown-list-item">
                                     <Icon d={icons.logout} />
-                                    <span className="fi-dropdown-list-item-label">Sign out</span>
+                                    <span className="fi-dropdown-list-item-label">
+                                        {processing ? 'Signing out…' : 'Sign out'}
+                                    </span>
                                 </button>
                             )}
                         </Form>
@@ -1077,7 +1433,7 @@ function avatarSrc(name: string) {
         .slice(0, 2)
         .map((part) => part.slice(0, 1).toUpperCase())
         .join('');
-    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="#09090b"/><text x="32" y="38" text-anchor="middle" fill="#fff" font-family="Albert Sans,sans-serif" font-size="26">${initials}</text></svg>`;
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" rx="32" fill="#2563eb"/><text x="32" y="40" text-anchor="middle" fill="#fff" font-family="Albert Sans,sans-serif" font-weight="600" font-size="24">${initials}</text></svg>`;
     return `data:image/svg+xml,${encodeURIComponent(svg)}`;
 }
 
@@ -1106,7 +1462,6 @@ function useTheme() {
         media.addEventListener('change', apply);
         return () => {
             media.removeEventListener('change', apply);
-            document.documentElement.classList.remove('dark');
         };
     }, [mode]);
 
@@ -1121,23 +1476,32 @@ function useTheme() {
 export function Section({
     title,
     description,
+    icon,
     actions,
+    flush = false,
     children,
 }: {
     title?: string;
     description?: string;
+    icon?: string;
     actions?: ReactNode;
+    flush?: boolean;
     children: ReactNode;
 }) {
+    const hasHeader = Boolean(title || description || actions);
+
     return (
-        <section className="fi-section">
-            {title || description || actions ? (
+        <section
+            className={`fi-section${hasHeader ? ' fi-section-has-header' : ''}${flush ? ' fi-section-flush' : ''}`}
+        >
+            {hasHeader ? (
                 <header className="fi-section-header">
+                    {icon ? <Icon d={iconFor(icon)} className="fi-size-lg text-gray-400 dark:text-gray-500" /> : null}
                     <div className="fi-section-header-text-ctn">
                         {title ? <h3 className="fi-section-header-heading">{title}</h3> : null}
                         {description ? <p className="fi-section-header-description">{description}</p> : null}
                     </div>
-                    {actions}
+                    {actions ? <div className="fi-section-header-after-ctn">{actions}</div> : null}
                 </header>
             ) : null}
             <div className="fi-section-content-ctn">
@@ -1149,11 +1513,15 @@ export function Section({
 
 export function Page({
     title,
+    subheading,
+    badge,
     actions,
     widgets,
     children,
 }: {
     title: string;
+    subheading?: ReactNode;
+    badge?: ReactNode;
     actions?: ReactNode;
     widgets?: ReactNode;
     children: ReactNode;
@@ -1163,7 +1531,11 @@ export function Page({
             <div className="fi-page-header-main-ctn">
                 <header className="fi-header">
                     <div>
-                        <h1 className="fi-header-heading">{title}</h1>
+                        <div className="fi-header-heading-row">
+                            <h1 className="fi-header-heading">{title}</h1>
+                            {badge}
+                        </div>
+                        {subheading ? <p className="fi-header-subheading">{subheading}</p> : null}
                     </div>
                     {actions ? <div className="fi-header-actions-ctn">{actions}</div> : null}
                 </header>
@@ -1265,25 +1637,70 @@ export function StatsGrid({ stats }: { stats?: Stat[] }) {
 export function Modal({
     title,
     description,
+    icon,
+    color = 'primary',
+    body,
     onClose,
     children,
 }: {
     title: string;
-    description: string;
+    description?: string;
+    icon?: string;
+    color?: 'danger' | 'primary' | 'warning';
+    body?: ReactNode;
     onClose: () => void;
     children: ReactNode;
 }) {
+    const headingId = useId();
+
+    useEffect(() => {
+        function handleKey(event: KeyboardEvent) {
+            if (event.key === 'Escape') {
+                onClose();
+            }
+        }
+        const previousOverflow = document.body.style.overflow;
+        document.body.style.overflow = 'hidden';
+        document.addEventListener('keydown', handleKey);
+        return () => {
+            document.body.style.overflow = previousOverflow;
+            document.removeEventListener('keydown', handleKey);
+        };
+    }, [onClose]);
+
+    const hasContent = Boolean(body);
+
     return (
-        <div className="fi-modal">
-            <button type="button" className="fi-modal-close-overlay" aria-label="Close dialog" onClick={onClose} />
+        <div className="fi-modal fi-align-start" role="dialog" aria-modal="true" aria-labelledby={headingId}>
+            <div className="fi-modal-close-overlay" aria-hidden="true" onClick={onClose} />
             <div className="fi-modal-window-ctn">
-                <div className="fi-modal-window fi-width-md">
+                <div
+                    className={`fi-modal-window fi-width-md fi-modal-window-has-close-btn fi-modal-window-has-footer${hasContent ? ' fi-modal-window-has-content' : ''}${icon ? ' fi-modal-window-has-icon' : ''}`}
+                >
+                    <button
+                        type="button"
+                        className="fi-icon-btn fi-modal-close-btn"
+                        aria-label="Close dialog"
+                        onClick={onClose}
+                    >
+                        <Icon d={icons.x} className="fi-size-md" />
+                    </button>
                     <div className="fi-modal-header">
-                        <h2 className="fi-modal-heading">{title}</h2>
+                        {icon ? (
+                            <div className="fi-modal-icon-ctn" style={{ marginBottom: 0 }}>
+                                <div className={`fi-modal-icon-bg fi-color fi-color-${color}`}>
+                                    <Icon d={iconFor(icon)} className="fi-size-lg" />
+                                </div>
+                            </div>
+                        ) : null}
+                        <div className="min-w-0 flex-1">
+                            <h2 id={headingId} className="fi-modal-heading">
+                                {title}
+                            </h2>
+                            {description ? <p className="fi-modal-description">{description}</p> : null}
+                        </div>
                     </div>
-                    <div className="fi-modal-content">
-                        <p className="fi-modal-description">{description}</p>
-                    </div>
+                    {hasContent ? <div className="fi-modal-content">{body}</div> : null}
                     <div className="fi-modal-footer fi-align-end">
                         <div className="fi-modal-footer-actions">{children}</div>
                     </div>

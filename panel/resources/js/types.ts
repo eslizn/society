@@ -29,7 +29,9 @@ export interface NavGroup {
 export interface BotOption {
     id: number;
     username: string;
+    display_name?: string;
     enabled: boolean;
+    webhook_status?: string;
 }
 
 export interface Notification {

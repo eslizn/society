@@ -15,8 +15,8 @@ func Register(p *panel.Panel) {
 	p.Stats(overview)
 	p.Search(searchBots)
 	p.BotSwitcher(botSwitcherData)
-	p.View("bots", "Bots", "bell", 0, botsProps)
-	p.ViewPage("bot_overview", "Overview", "home", 0, true, func(r *web.Request) *web.Response {
+	p.View("bots", "Bots", "paperAirplane", 0, botsProps)
+	p.ViewPage("bot_overview", "Overview", "squares2x2", 0, true, func(r *web.Request) *web.Response {
 		return botOverviewPage(p, r)
 	})
 	p.ViewPage("bot_members", "Members", "users", 1, true, func(r *web.Request) *web.Response {
@@ -24,11 +24,11 @@ func Register(p *panel.Panel) {
 	})
 	for i, definition := range modules.All() {
 		definition := definition
-		p.ViewPage(modulePageKey(definition.Key), definition.Label, "document", 10+i, true, func(r *web.Request) *web.Response {
+		p.ViewPage(modulePageKey(definition.Key), definition.Label, "paperClip", 10+i, true, func(r *web.Request) *web.Response {
 			return botModulePage(p, r, definition.Key)
 		})
 	}
-	p.ViewPage("bot_settings", "Settings", "computer", 90, true, func(r *web.Request) *web.Response {
+	p.ViewPage("bot_settings", "Settings", "cog", 90, true, func(r *web.Request) *web.Response {
 		return botSettingsPage(p, r)
 	})
 	p.Post("/bots", createBot)
