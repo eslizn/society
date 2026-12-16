@@ -4,7 +4,7 @@ import (
 	"context"
 	"strconv"
 
-	"github.com/eslizn/telegram/panel"
+	"github.com/eslizn/society/panel"
 	"go.laravel.com/web"
 
 	"app/i18n"

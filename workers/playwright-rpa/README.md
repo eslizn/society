@@ -1,4 +1,4 @@
-# Playwright RPA Executor Worker
+# Society Playwright RPA Worker
 
 Standalone lightweight Playwright worker implementing the **Remote Executor Protocol** for Tier-2 platforms without official posting APIs:
 
@@ -26,8 +26,8 @@ Standalone lightweight Playwright worker implementing the **Remote Executor Prot
 Or with Docker:
 
 ```bash
-docker build -t social-rpa-worker .
-docker run --rm --env-file .env social-rpa-worker
+docker build -t society-rpa-worker .
+docker run --rm --env-file .env society-rpa-worker
 ```
 
 ## Protocol Endpoints

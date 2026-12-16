@@ -7,7 +7,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/eslizn/telegram/panel"
+	"github.com/eslizn/society/panel"
 	"go.laravel.com/db"
 	"go.laravel.com/inertia"
 	"go.laravel.com/model"

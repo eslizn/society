@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/eslizn/telegram/panel"
+	"github.com/eslizn/society/panel"
 	"go.laravel.com/config"
 	"go.laravel.com/date"
 	"go.laravel.com/db"

@@ -1,4 +1,4 @@
-module github.com/eslizn/telegram/panel
+module github.com/eslizn/society/panel
 
 go 1.27
 

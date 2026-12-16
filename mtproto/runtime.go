@@ -258,7 +258,7 @@ func (r *Runner) connectOnce(ctx context.Context, accountID int64, syncReq <-cha
 			return err
 		},
 		Device: gotd.DeviceConfig{
-			DeviceModel:   "Telegram Console",
+			DeviceModel:   "Society",
 			SystemVersion: "Linux",
 			AppVersion:    "2.0",
 		},

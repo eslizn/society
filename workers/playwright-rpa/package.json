@@ -1,8 +1,8 @@
 {
-    "name": "social-im-playwright-rpa-worker",
+    "name": "society-playwright-rpa-worker",
     "version": "0.1.0",
     "private": true,
-    "description": "Standalone lightweight Playwright RPA worker implementing the Remote Executor protocol for Xiaohongshu, Douyin, and WeChat Channels.",
+    "description": "Standalone lightweight Playwright RPA worker implementing the Society Remote Executor protocol for Xiaohongshu, Douyin, and WeChat Channels.",
     "type": "module",
     "scripts": {
         "start": "node src/index.mjs",

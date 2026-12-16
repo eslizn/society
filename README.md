@@ -1,26 +1,43 @@
-# Telegram Console
+# Society
 
-A multi-account, multi-target Telegram automation platform built on Laravel for Go.
-Each web user manages their own **Bot** accounts (Bot API + Webhook) and **Personal**
-accounts (pure-Go `gotd/td` MTProto), discovers and opts into **Private chats, Groups,
-and Channels** as targets, and configures capability-aware dynamic plugins (`file_reply`,
-`message_relay`, `chat_guard`) rendered straight from live server-computed schemas.
+A self-hosted, multi-platform IM and social account hosting console built on Laravel for Go, Inertia + React + TypeScript, and SQLite.
 
-Design and acceptance criteria live in
-[`specs/multi-account-plugins/`](specs/multi-account-plugins/) (and original MVP spec in
-[`specs/telegram-bot-mvp/`](specs/telegram-bot-mvp/)).
+Society unifies credential hosting, Read-only Safe Mode guardrails, capability-aware dynamic plugins, cross-platform content publishing, analytics snapshots, and remote Playwright RPA worker nodes in a single control plane.
 
-## How it works
+## Supported Platforms
 
-- One container image runs four processes under `supervisord`:
-  1. `web` — Inertia + React + Filament-style console & Bot webhooks (`/api/hooks/telegram/{public_id}`).
-  2. `telegram-worker` (`telegram:work`) — Bot API delivery worker with chat-type-aware pacing (1s private, 3s group/channel).
-  3. `telegram-mtproto` (`telegram:mtproto`) — Single-instance locked MTProto supervisor for Personal accounts, dialog sync, live update ingestion, Personal direct writes (2s/chat, 15/min cap), and bounded single-concurrency streaming media bridging (`reupload_media`).
-  4. `scheduler` (`schedule:work`) — Per-minute recurring announcements (`telegram:schedules:dispatch`) and hourly pruning (`telegram:prune`).
-- SQLite (WAL mode) on the persistent volume stores accounts (Bot tokens, webhook secrets, and MTProto sessions encrypted with `APP_KEY`), targets, allowlists, plugin bindings, schedules, anti-loop fingerprints, and the durable delivery queue — no Redis required.
-- Personal accounts default to **Read-only Safe Mode** (`write_enabled = false`), enabling safe **Personal read + Bot write** relaying without risking personal-account anti-spam blocks.
+- **Tier 1 — Official APIs**:
+  - **Telegram** (`telegram`): Bot API (`bot` via webhook) and Personal MTProto sessions (`personal` via `gotd/td` QR / phone login).
+  - **WeChat Official Account** (`wechat_oa`): Service (`service_account`) and Subscription (`subscription`) accounts with webhook + Safe Mode AES verification, asset upload, and draft/broadcast publishing.
+  - **X (Twitter)** (`x`): OAuth2 PKCE + developer token onboarding, post publishing, mention polling, and metrics sync.
+  - **Instagram** (`instagram`): Meta OAuth2 + Graph token onboarding for Business/Creator accounts, single/carousel media publishing, comment/DM automation, and insights sync.
+- **Tier 2 — Remote Playwright RPA (`workers/playwright-rpa/`)**:
+  - **Xiaohongshu / 小红书** (`xiaohongshu`)
+  - **Douyin / 抖音** (`douyin`)
+  - **WeChat Channels / 微信视频号** (`wechat_channels`)
+  - Executed by isolated external Playwright workers via the Bearer-authenticated Remote Executor Protocol (`/api/executors/*`).
 
-## Local development
+## Key Features
+
+- **Unified Account & Target Workspace**: Account-scoped overviews, discovered chats/targets/destinations, safe Read-only Guardrail mode (`write_enabled = false` by default for personal/RPA sessions), and EN / `zh-CN` bilingual UI (`auto` browser detection with English fallback).
+- **Capability-Driven Plugin Matrix**: `file_reply`, `message_relay`, `chat_guard`, `cross_publisher`, `comment_dm_responder`, and `analytics_collector` compute live support levels (`full`, `partial`, `unsupported`) and dynamic schemas from connector + live node state.
+- **Content Hub & Media Library**: Draft once in a multi-platform editor, upload reusable assets (`local` / S3 / R2), distribute simultaneously across API and RPA destinations, and retry failed publications via durable workflows.
+- **Executor Nodes**: Register remote Playwright nodes with hashed one-time `exec_...` tokens, stream live QR login captures, reclaim expired task leases (`executors:reclaim`), and apply automatic risk cooldowns on captcha/auth challenges.
+- **Analytics Dashboard**: Scheduled follower & engagement snapshots (`analytics:sync`) and deduplicated inbound engagement event streams.
+
+Architecture specifications are archived under [`specs/`](specs/).
+
+## Architecture Overview
+
+- The main container runs four processes under [`deploy/supervisord.conf`](deploy/supervisord.conf):
+  1. `web` — Inertia + React console, OAuth callbacks, webhook ingress (`/api/hooks/*`), and Remote Executor API (`/api/executors/*`).
+  2. `telegram-worker` (`telegram:work`) — Outbound delivery worker with per-platform pacing and backoff.
+  3. `telegram-mtproto` (`telegram:mtproto`) — Single-instance locked MTProto supervisor for Personal accounts, dialog sync, live update ingestion, conservative direct writes (2s/chat, 15/min cap), and bounded streaming media bridging (`reupload_media`).
+  4. `scheduler` (`schedule:work`) — Runs `telegram:prune`, `telegram:schedules:dispatch`, `accounts:tokens:refresh`, `platforms:poll`, `analytics:sync`, and `executors:reclaim`.
+- SQLite (WAL mode) on `/data/database.sqlite` stores encrypted credentials, targets, plugin bindings, media metadata, analytics, executor leases, and queued tasks (`APP_KEY` encrypts secrets at rest).
+- For Tier-2 RPA execution, run the companion worker in [`workers/playwright-rpa/`](workers/playwright-rpa/) anywhere with Playwright + Chromium.
+
+## Local Development
 
 ```shell
 cp .env.example .env
@@ -29,19 +46,24 @@ go run . migrate
 go run . db:seed           # optional: creates test@example.com / password
 npm ci && npm run build
 go run .                   # web server
-go run . telegram:work     # Bot delivery worker, in another terminal
-go run . telegram:mtproto  # optional: Personal MTProto supervisor
+go run . telegram:work     # delivery worker, in another terminal
+go run . telegram:mtproto  # optional: Telegram Personal MTProto supervisor
+go run . schedule:work     # optional: scheduler (tokens, polling, analytics, leases)
 ```
 
 Optional environment variables:
 
-- `TELEGRAM_API_ID` & `TELEGRAM_API_HASH` (from https://my.telegram.org/apps): required to enable Personal account QR / phone login and `telegram:mtproto`. Leave empty for Bot-only deployments.
-- `MEDIA_BRIDGE_MAX_MB` (default `20`, hard cap `50`, set `0` to disable): maximum file size for cross-account `reupload_media` relay streaming. Streamed to an immediately-deleted temp file and never stored persistently; `has_protected_content` sources are always rejected.
+- `TELEGRAM_API_ID` & `TELEGRAM_API_HASH` (from https://my.telegram.org/apps): required for Telegram Personal QR/phone login and `telegram:mtproto`.
+- `MEDIA_BRIDGE_MAX_MB` (default `20`, hard cap `50`, set `0` to disable): maximum file size for cross-account `reupload_media` streaming.
+- `X_CLIENT_ID` & `X_CLIENT_SECRET`: enables X OAuth2 PKCE login (otherwise Developer Access Token onboarding works out of the box).
+- `META_APP_ID` & `META_APP_SECRET`: enables Meta OAuth2 login for Instagram Business/Creator accounts.
+- `FILESYSTEM_DISK` (`local` default, or `s3` with `AWS_*`): configures reusable media library storage.
 
 Useful operator commands:
 
 - `go run . user:create <email> <password> [name]` — provision a web user (no public signup).
-- `go run . telegram:webhooks:sync` — re-register enabled Bot webhooks on older `allowed_updates` versions.
+- `go run . telegram:webhooks:sync` — re-register enabled Telegram Bot webhooks.
+- `go run . executors:reclaim` — mark stale RPA nodes offline and reclaim expired task leases.
 
 ## Deploying to Fly.io
 
@@ -53,38 +75,38 @@ to **~5 active Personal accounts** with `MEDIA_BRIDGE_MAX_MB=20`. Scale to 1 GB 
 running more concurrent MTProto sessions or raising `MEDIA_BRIDGE_MAX_MB` up to 50 MB.
 
 ```shell
-# In fly.toml, set app = '<your-app>' and APP_URL to match.
-fly apps create <your-app>
-fly volumes create data --region sin --size 1 --app <your-app>
-fly secrets set APP_KEY="$(go run . key:generate --show)" --app <your-app>
-# Optional: enable Personal MTProto login
-fly secrets set TELEGRAM_API_ID="<id>" TELEGRAM_API_HASH="<hash>" MEDIA_BRIDGE_MAX_MB="20" --app <your-app>
-fly deploy --app <your-app> --ha=false
-fly ssh console --app <your-app> -C "/app/app user:create you@example.com '<password>'"
+# In fly.toml, ensure `app` and `APP_URL` match your Fly app name (default: society).
+fly apps create society
+fly volumes create data --region sin --size 1 --app society
+fly secrets set APP_KEY="$(go run . key:generate --show)" --app society
+# Optional: enable Telegram Personal MTProto or OAuth2 connectors
+fly secrets set TELEGRAM_API_ID="<id>" TELEGRAM_API_HASH="<hash>" MEDIA_BRIDGE_MAX_MB="20" --app society
+fly deploy --app society --ha=false
+fly ssh console --app society -C "/app/app user:create you@example.com '<password>'"
 ```
 
 Migrations run automatically at container start. Keep `APP_KEY` safe and unchanged:
-Bot tokens, webhook secrets, and Personal MTProto sessions in SQLite are encrypted with it.
+platform tokens, OAuth secrets, MTProto sessions, and RPA cookies in SQLite are encrypted with it.
 
-### Backups and restore
+### Backups and Restore
 
 Fly volume snapshots are not a substitute for backups. Take consistent
 off-volume SQLite backups with the bundled `sqlite3` CLI:
 
 ```shell
 # 1. Produce a consistent backup inside the Machine.
-fly ssh console --app <your-app> -C "sqlite3 /data/database.sqlite \".backup '/tmp/database-backup.sqlite'\""
+fly ssh console --app society -C "sqlite3 /data/database.sqlite \".backup '/tmp/database-backup.sqlite'\""
 # 2. Copy it out (base64 keeps the transfer binary-safe).
-fly ssh console --app <your-app> -C "base64 /tmp/database-backup.sqlite" > database-backup.b64
+fly ssh console --app society -C "base64 /tmp/database-backup.sqlite" > database-backup.b64
 base64 -d database-backup.b64 > database-backup.sqlite
 ```
 
-To restore, stop the app (`fly machine stop <id> --app <your-app>`), upload, then restart:
+To restore, stop the app (`fly machine stop <id> --app society`), upload, then restart:
 
 ```shell
-base64 database-backup.sqlite | fly ssh console --app <your-app> -C "base64 -d > /data/database.sqlite.restore"
-fly ssh console --app <your-app> -C "mv /data/database.sqlite.restore /data/database.sqlite"
-fly machine start <id> --app <your-app>
+base64 database-backup.sqlite | fly ssh console --app society -C "base64 -d > /data/database.sqlite.restore"
+fly ssh console --app society -C "mv /data/database.sqlite.restore /data/database.sqlite"
+fly machine start <id> --app society
 ```
 
 Restoring requires the same `APP_KEY` that was active when the backup was taken.

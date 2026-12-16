@@ -5,13 +5,13 @@ go 1.27
 ignore ./node_modules
 
 require (
-	github.com/eslizn/telegram/panel v0.0.0
+	github.com/eslizn/society/panel v0.0.0
 	github.com/gotd/td v0.180.0
 	go.laravel.com v0.1.1
 	rsc.io/qr v0.2.0
 )
 
-replace github.com/eslizn/telegram/panel => ./panel
+replace github.com/eslizn/society/panel => ./panel
 
 require (
 	github.com/andybalholm/brotli v1.2.1 // indirect

@@ -4,7 +4,7 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/eslizn/telegram/panel"
+	"github.com/eslizn/society/panel"
 	"go.laravel.com/cookie"
 	"go.laravel.com/model"
 	"go.laravel.com/web"

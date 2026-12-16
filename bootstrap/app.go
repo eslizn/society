@@ -3,7 +3,7 @@ package bootstrap
 import (
 	"strings"
 
-	"github.com/eslizn/telegram/panel"
+	"github.com/eslizn/society/panel"
 	laravel "go.laravel.com"
 	"go.laravel.com/auth"
 	"go.laravel.com/config"
@@ -37,7 +37,10 @@ func Options() laravel.Options {
 	var trustedProxies []string
 
 	return laravel.Options{
-		Configure: func(_ *config.Config, env *config.Env) {
+		Configure: func(cfg *config.Config, env *config.Env) {
+			if strings.TrimSpace(env.String("APP_NAME", "")) == "" {
+				cfg.App.Name = "Society"
+			}
 			trustedProxies = splitCSV(env.String("TRUSTED_PROXIES", ""))
 		},
 		Packages: []laravel.Package{

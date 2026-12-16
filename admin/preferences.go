@@ -3,7 +3,7 @@ package admin
 import (
 	"net/http"
 
-	"github.com/eslizn/telegram/panel"
+	"github.com/eslizn/society/panel"
 	"go.laravel.com/inertia"
 	"go.laravel.com/web"
 

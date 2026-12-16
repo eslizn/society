@@ -183,7 +183,7 @@ const panelEn = {
     'dashboard.register_bot': 'Connect account',
     'dashboard.empty_heading': 'No accounts connected yet',
     'dashboard.empty_description':
-        'Connect a Telegram Bot, Personal session, or WeChat Official Account to manage targets, content publishing, and plugins.',
+        'Connect Telegram, WeChat, X, Instagram, or RPA accounts (Xiaohongshu, Douyin, Channels) to manage targets, content publishing, and plugins.',
     'dashboard.empty_action': 'Connect your first account',
     'dashboard.accounts_title': 'Your accounts',
     'dashboard.accounts_description': 'Jump directly into any account workspace.',
@@ -275,7 +275,8 @@ const panelZhCN: PanelMessages = {
     'dashboard.subheading': '查看你的 IM 与社媒托管账号、目标会话与插件运行概览。',
     'dashboard.register_bot': '接入账号',
     'dashboard.empty_heading': '尚未接入任何账号',
-    'dashboard.empty_description': '接入 Telegram Bot、个人账号或微信公众号，即可统一管理目标会话、内容分发与插件。',
+    'dashboard.empty_description':
+        '接入 Telegram、微信公众号、X、Instagram 或 RPA（小红书/抖音/视频号）账号，即可统一管理目标会话、内容分发与插件。',
     'dashboard.empty_action': '接入第一个账号',
     'dashboard.accounts_title': '我的账号',
     'dashboard.accounts_description': '点击任意账号直接进入其工作区。',

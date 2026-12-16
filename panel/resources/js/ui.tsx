@@ -689,13 +689,13 @@ export function LoginCard({ panel }: { panel: PanelShell }) {
                                     <div className="flex justify-center">
                                         <img
                                             alt={panel.brand}
-                                            src="/vendor/panel/logo-dark.svg"
+                                            src="/vendor/panel/logo-dark.svg?v=2"
                                             className="fi-logo fi-logo-light"
                                             style={{ height: '1.75rem' }}
                                         />
                                         <img
                                             alt=""
-                                            src="/vendor/panel/logo-primary.svg"
+                                            src="/vendor/panel/logo-primary.svg?v=2"
                                             className="fi-logo fi-logo-dark"
                                             style={{ height: '1.75rem' }}
                                         />
@@ -1080,13 +1080,13 @@ export function Shell({ children }: { children: ReactNode }) {
                                 <Link href={panel.path} aria-label={panel.brand} onClick={() => closeOnMobile(setOpen)}>
                                     <img
                                         alt=""
-                                        src="/vendor/panel/logo-dark.svg"
+                                        src="/vendor/panel/logo-dark.svg?v=2"
                                         className="fi-logo fi-logo-light"
                                         style={{ height: '1.5rem' }}
                                     />
                                     <img
                                         alt=""
-                                        src="/vendor/panel/logo-primary.svg"
+                                        src="/vendor/panel/logo-primary.svg?v=2"
                                         className="fi-logo fi-logo-dark"
                                         style={{ height: '1.5rem' }}
                                     />

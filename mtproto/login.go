@@ -581,7 +581,7 @@ func (gotdLoginDriver) Run(ctx context.Context, apiID int, apiHash, method, phon
 		SessionStorage: mem,
 		UpdateHandler:  dispatcher,
 		Device: gotd.DeviceConfig{
-			DeviceModel:   "Telegram Console",
+			DeviceModel:   "Society",
 			SystemVersion: "Linux",
 			AppVersion:    "2.0",
 		},
