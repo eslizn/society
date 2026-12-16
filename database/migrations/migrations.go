@@ -16,4 +16,5 @@ var All = []db.Migration{
 	{Name: "2026_12_17_000000_generalize_platform_tables", Run: generalizePlatformTables},
 	{Name: "2026_12_18_000000_create_publishing_and_media_tables", Run: createPublishingAndMediaTables},
 	{Name: "2026_12_19_000000_create_oauth_analytics_and_workflow_tables", Run: createOAuthAnalyticsAndWorkflowTables},
+	{Name: "2026_12_20_000000_create_executor_nodes_and_remote_sessions", Run: createExecutorNodesAndRemoteSessions},
 }

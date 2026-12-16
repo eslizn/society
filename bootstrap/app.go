@@ -15,6 +15,7 @@ import (
 	"app/admin"
 	"app/commands"
 	_ "app/connectors/instagram"
+	_ "app/connectors/remote"
 	_ "app/connectors/telegram"
 	_ "app/connectors/wechat_oa"
 	_ "app/connectors/x"

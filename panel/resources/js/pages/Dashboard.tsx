@@ -130,6 +130,25 @@ export default function Dashboard({ panel, stats }: { panel: PanelShell; stats?:
                                                                             : t('switcher.business')}
                                                                     </Badge>
                                                                 </>
+                                                            ) : account.platform === 'xiaohongshu' ? (
+                                                                <>
+                                                                    <Badge color="danger">
+                                                                        {t('switcher.xiaohongshu')}
+                                                                    </Badge>
+                                                                    <Badge color="warning">{t('switcher.rpa')}</Badge>
+                                                                </>
+                                                            ) : account.platform === 'douyin' ? (
+                                                                <>
+                                                                    <Badge color="gray">{t('switcher.douyin')}</Badge>
+                                                                    <Badge color="warning">{t('switcher.rpa')}</Badge>
+                                                                </>
+                                                            ) : account.platform === 'wechat_channels' ? (
+                                                                <>
+                                                                    <Badge color="success">
+                                                                        {t('switcher.wechat_channels')}
+                                                                    </Badge>
+                                                                    <Badge color="warning">{t('switcher.rpa')}</Badge>
+                                                                </>
                                                             ) : (
                                                                 <>
                                                                     <Badge

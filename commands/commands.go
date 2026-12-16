@@ -11,5 +11,6 @@ var All = []laravel.Command{
 	&AccountsTokensRefresh{},
 	&AnalyticsSync{},
 	&PlatformsPoll{},
+	&ExecutorsReclaim{},
 	&CreateUser{},
 }

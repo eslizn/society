@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"go.laravel.com/date"
 	"go.laravel.com/model"
 
 	"app/i18n"
@@ -88,6 +89,7 @@ type ResolveInput struct {
 	Locale           i18n.Locale
 	Account          models.Account
 	Target           *models.AccountTarget
+	ExecutorNode     *models.ExecutorNode
 	OwnerAccounts    []models.Account
 	OwnerTargets     []models.AccountTarget
 	MediaBridgeMaxMB int
@@ -133,6 +135,7 @@ type Context struct {
 	Platform         string
 	Account          models.Account
 	Target           *models.AccountTarget
+	ExecutorNode     *models.ExecutorNode
 	OwnerAccounts    []models.Account
 	OwnerBots        []models.Account
 	OwnerTargets     []models.AccountTarget
@@ -210,15 +213,7 @@ func ResolveForLocale(
 	ownerTargets []models.AccountTarget,
 	mediaBridgeMaxMB int,
 ) Context {
-	platform := account.EffectivePlatform()
-	ownerBots := make([]models.Account, 0, len(ownerAccounts))
-	for _, acc := range ownerAccounts {
-		if acc.IsBot() {
-			ownerBots = append(ownerBots, acc)
-		}
-	}
-
-	in := ResolveInput{
+	return ResolveWithInput(ResolveInput{
 		Locale:           locale,
 		Account:          account,
 		Target:           target,
@@ -226,6 +221,27 @@ func ResolveForLocale(
 		OwnerTargets:     ownerTargets,
 		MediaBridgeMaxMB: mediaBridgeMaxMB,
 		Now:              time.Now(),
+	})
+}
+
+// ResolveWithInput computes live capabilities using explicit ResolveInput fields
+// including optional ExecutorNode telemetry and caller timestamp.
+func ResolveWithInput(in ResolveInput) Context {
+	locale := in.Locale
+	if locale == "" {
+		locale = i18n.LocaleEN
+	}
+	in.Locale = locale
+	if in.Now.IsZero() {
+		in.Now = time.Now()
+	}
+
+	platform := in.Account.EffectivePlatform()
+	ownerBots := make([]models.Account, 0, len(in.OwnerAccounts))
+	for _, acc := range in.OwnerAccounts {
+		if acc.IsBot() {
+			ownerBots = append(ownerBots, acc)
+		}
 	}
 
 	var res Resolution
@@ -248,12 +264,12 @@ func ResolveForLocale(
 	}
 
 	// Enforce generic risk-control cooldown guardrail across all platforms.
-	if account.IsCoolingDown(in.Now) {
+	if in.Account.IsCoolingDown(in.Now) {
 		cooldownReason := i18n.TextL(locale, "Account is temporarily in risk-control cooldown; outbound actions are paused.")
 		for _, writeCap := range []Cap{
 			WriteMessage, WriteMedia, WriteForward, WriteDelete, WriteRestrict, WritePin,
 			PublishText, PublishImage, PublishGallery, PublishVideo, PublishArticleHTML, PublishDraft,
-			EngageReplyComment, EngageReplyDM, RelayDirectMedia,
+			EngageReplyComment, EngageReplyDM, EngageKeywordAutoReply, RelayDirectMedia,
 		} {
 			delete(res.Caps, writeCap)
 			res.MissingReasons[writeCap] = cooldownReason
@@ -264,12 +280,13 @@ func ResolveForLocale(
 	return Context{
 		Locale:           locale,
 		Platform:         platform,
-		Account:          account,
-		Target:           target,
-		OwnerAccounts:    ownerAccounts,
+		Account:          in.Account,
+		Target:           in.Target,
+		ExecutorNode:     in.ExecutorNode,
+		OwnerAccounts:    in.OwnerAccounts,
 		OwnerBots:        ownerBots,
-		OwnerTargets:     ownerTargets,
-		MediaBridgeMaxMB: mediaBridgeMaxMB,
+		OwnerTargets:     in.OwnerTargets,
+		MediaBridgeMaxMB: in.MediaBridgeMaxMB,
 		Caps:             res.Caps,
 		MissingReasons:   res.MissingReasons,
 		Notes:            res.Notes,
@@ -277,7 +294,7 @@ func ResolveForLocale(
 	}
 }
 
-// LoadContext loads the owner's accounts and targets and resolves live capabilities.
+// LoadContext loads the owner's accounts, targets, and bound executor node and resolves live capabilities.
 func LoadContext(ctx context.Context, account models.Account, target *models.AccountTarget) (Context, error) {
 	ownerAccounts, err := model.Query[models.Account]().
 		WhereEq("owner_user_id", account.OwnerUserID).
@@ -303,10 +320,33 @@ func LoadContext(ctx context.Context, account models.Account, target *models.Acc
 		}
 	}
 
+	var node *models.ExecutorNode
+	if account.ExecutorNodeID != nil && *account.ExecutorNodeID > 0 {
+		nodes, err := model.Query[models.ExecutorNode]().
+			WhereEq("id", *account.ExecutorNodeID).
+			WhereEq("owner_user_id", account.OwnerUserID).
+			Get(ctx)
+		if err != nil {
+			return Context{}, err
+		}
+		if len(nodes) > 0 {
+			node = &nodes[0]
+		}
+	}
+
 	maxMB := services.DefaultMediaBridgeMaxMB
 	if svc := services.From(ctx); svc != nil {
 		maxMB = svc.MediaBridgeMaxMB
 	}
 
-	return ResolveForLocale(i18n.From(ctx), account, target, ownerAccounts, ownerTargets, maxMB), nil
+	return ResolveWithInput(ResolveInput{
+		Locale:           i18n.From(ctx),
+		Account:          account,
+		Target:           target,
+		ExecutorNode:     node,
+		OwnerAccounts:    ownerAccounts,
+		OwnerTargets:     ownerTargets,
+		MediaBridgeMaxMB: maxMB,
+		Now:              date.Now(ctx),
+	}), nil
 }

@@ -23,6 +23,7 @@ func Register(p *panel.Panel) {
 	p.View("content", "Content hub", "news", 1, contentHubProps)
 	p.View("analytics", "Analytics", "chartBar", 2, analyticsProps)
 	p.View("plugins", "Plugins", "stack", 3, pluginsCatalogProps)
+	p.View("executors", "Executor nodes", "computer", 4, executorsProps)
 
 	p.ViewPageWithOptions("user_settings", "User settings", "user", 95, panel.PageOptions{
 		Hidden: true,
@@ -105,6 +106,10 @@ func Register(p *panel.Panel) {
 	p.Post("/accounts/wechat-oa", createWeChatOA)
 	p.Post("/accounts/x", connectXToken)
 	p.Post("/accounts/instagram", connectInstagramToken)
+	p.Post("/accounts/remote/cookie", connectRemoteCookie)
+	p.Post("/accounts/remote/auth/start", startRemoteQRAuth)
+	p.Get("/accounts/remote/auth/{session}", remoteQRAuthStatus)
+	p.Post("/accounts/remote/auth/{session}/cancel", cancelRemoteQRAuth)
 	p.Post("/accounts/personal/login", startPersonalLogin)
 	p.Get("/accounts/personal/login/{session}", personalLoginStatus)
 	p.Post("/accounts/personal/login/{session}/code", submitPersonalCode)
@@ -116,6 +121,7 @@ func Register(p *panel.Panel) {
 	p.Post("/accounts/{account}/wechat-oa", updateWeChatOA)
 	p.Post("/accounts/{account}/x", updateXAccount)
 	p.Post("/accounts/{account}/instagram", updateInstagramAccount)
+	p.Post("/accounts/{account}/remote", updateRemoteAccount)
 	p.Post("/accounts/{account}/enabled", setAccountEnabled)
 	p.Post("/accounts/{account}/write-enabled", setAccountWriteEnabled)
 	p.Post("/accounts/{account}/webhook", syncAccountWebhook)
@@ -128,6 +134,9 @@ func Register(p *panel.Panel) {
 	p.Post("/accounts/{account}/plugins", savePluginBinding)
 	p.Post("/accounts/{account}/analytics/sync", syncAccountAnalytics)
 	p.Post("/analytics/sync", syncAllAnalytics)
+	p.Post("/executors", createExecutorNode)
+	p.Post("/executors/{node}/rotate-token", rotateExecutorToken)
+	p.Post("/executors/{node}/delete", deleteExecutorNode)
 
 	// Media asset library & Content Hub routes.
 	p.Get("/media/{asset}/file", serveMediaFile)

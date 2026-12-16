@@ -155,10 +155,12 @@ func (p *Pacer) nextWait(now time.Time) time.Duration {
 
 func terminalValues(status, code string) db.Values {
 	return db.Values{
-		"status":          status,
-		"result_code":     code,
-		"next_attempt_at": nil,
-		"payload_json":    "{}",
+		"status":           status,
+		"result_code":      code,
+		"next_attempt_at":  nil,
+		"lease_owner":      nil,
+		"lease_expires_at": nil,
+		"payload_json":     "{}",
 	}
 }
 
@@ -173,6 +175,8 @@ func finishTask(ctx context.Context, task *models.DeliveryTask, status, code str
 	task.Status = status
 	task.ResultCode = new(code)
 	task.NextAttemptAt = nil
+	task.LeaseOwner = nil
+	task.LeaseExpiresAt = nil
 	task.ClearPayload()
 
 	return model.Save(pctx, task)
@@ -632,18 +636,19 @@ func recordRelayFingerprint(ctx context.Context, accountID, chatID, messageID in
 	_ = model.Create(pctx, &row)
 }
 
-// SweepStuckSending marks tasks left in sending state by a previous worker as
-// delivery_unknown; their sends were never confirmed.
+// SweepStuckSending marks native tasks left in sending state by a previous
+// worker as delivery_unknown; their sends were never confirmed.
 func SweepStuckSending(ctx context.Context) error {
 	_, err := model.Query[models.DeliveryTask]().
 		WhereEq("status", models.TaskSending).
+		WhereRaw("COALESCE(executor_kind, 'native') = ?", models.ExecutorKindNative).
 		Update(ctx, terminalValues(models.TaskDeliveryUnknown, "interrupted"))
 
 	return err
 }
 
 // Prune expires unfinished work after 24 hours, deletes terminal tasks after
-// 48 hours, and purges expired relay loop fingerprints.
+// 48 hours, and purges expired relay loop fingerprints and OAuth/remote leases.
 func Prune(ctx context.Context) error {
 	now := date.Now(ctx)
 
@@ -656,6 +661,7 @@ func Prune(ctx context.Context) error {
 
 	if _, err := model.Query[models.DeliveryTask]().
 		WhereEq("status", models.TaskSending).
+		WhereRaw("COALESCE(executor_kind, 'native') = ?", models.ExecutorKindNative).
 		Where("created_at", "<", now.Add(-24*time.Hour)).
 		Update(ctx, terminalValues(models.TaskDeliveryUnknown, "interrupted")); err != nil {
 		return err
@@ -676,6 +682,10 @@ func Prune(ctx context.Context) error {
 	if _, err := model.Query[models.RelayFingerprint]().
 		Where("expires_at", "<=", now).
 		Delete(ctx); err != nil {
+		return err
+	}
+
+	if _, _, err := SweepExecutorNodesAndLeases(ctx); err != nil {
 		return err
 	}
 

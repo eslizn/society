@@ -21,7 +21,8 @@ import {
     panelURL,
 } from '../../../../panel/resources/js/ui';
 import { PersonalLoginPanel } from '../../components/PersonalLoginPanel';
-import type { AccountSummary, PlatformCatalogItem } from '../../components/panelHelpers';
+import { RemoteLoginPanel } from '../../components/RemoteLoginPanel';
+import type { AccountSummary, ExecutorNodeSummary, PlatformCatalogItem } from '../../components/panelHelpers';
 import { AccountConnectionBadge, AccountKindBadge, PlatformBadge } from '../../components/panelHelpers';
 import { useT } from '../../i18n';
 
@@ -29,6 +30,7 @@ interface Props {
     panel: PanelShell;
     accounts: AccountSummary[];
     platforms?: PlatformCatalogItem[];
+    executor_nodes?: ExecutorNodeSummary[];
     personal_auth_configured: boolean;
     x_oauth_configured?: boolean;
     instagram_oauth_configured?: boolean;
@@ -36,13 +38,14 @@ interface Props {
     instagram_callback_url?: string;
 }
 
-type KindFilter = 'all' | 'bot' | 'personal' | 'wechat_oa' | 'x' | 'instagram';
-type ConnectTab = 'tg_bot' | 'tg_personal' | 'wechat_oa' | 'x' | 'instagram';
+type KindFilter = 'all' | 'bot' | 'personal' | 'wechat_oa' | 'x' | 'instagram' | 'rpa';
+type ConnectTab = 'tg_bot' | 'tg_personal' | 'wechat_oa' | 'x' | 'instagram' | 'rpa';
 
 export default function Accounts({
     panel,
     accounts,
     platforms = [],
+    executor_nodes: executorNodes = [],
     personal_auth_configured: personalAuthConfigured,
     x_oauth_configured: xOAuthConfigured = false,
     instagram_oauth_configured: igOAuthConfigured = false,
@@ -89,14 +92,19 @@ export default function Accounts({
         }
     }, []);
 
+    const isRPAPlatform = (p?: string) => p === 'xiaohongshu' || p === 'douyin' || p === 'wechat_channels';
+
     const counts = useMemo(() => {
         let bots = 0;
         let personal = 0;
         let wechat = 0;
         let xCount = 0;
         let igCount = 0;
+        let rpaCount = 0;
         for (const acc of accounts) {
-            if (acc.platform === 'wechat_oa') {
+            if (isRPAPlatform(acc.platform)) {
+                rpaCount++;
+            } else if (acc.platform === 'wechat_oa') {
                 wechat++;
             } else if (acc.platform === 'x') {
                 xCount++;
@@ -108,12 +116,23 @@ export default function Accounts({
                 personal++;
             }
         }
-        return { all: accounts.length, bot: bots, personal, wechat_oa: wechat, x: xCount, instagram: igCount };
+        return {
+            all: accounts.length,
+            bot: bots,
+            personal,
+            wechat_oa: wechat,
+            x: xCount,
+            instagram: igCount,
+            rpa: rpaCount,
+        };
     }, [accounts]);
 
     const filtered = useMemo(() => {
         if (filter === 'all') {
             return accounts;
+        }
+        if (filter === 'rpa') {
+            return accounts.filter((acc) => isRPAPlatform(acc.platform));
         }
         if (filter === 'wechat_oa' || filter === 'x' || filter === 'instagram') {
             return accounts.filter((acc) => acc.platform === filter);
@@ -163,6 +182,13 @@ export default function Accounts({
                             className={`fi-segmented-tab${connectTab === 'instagram' ? ' fi-segmented-tab-active' : ''}`}
                         >
                             <span>{t('accounts.tab_instagram')}</span>
+                        </button>
+                        <button
+                            type="button"
+                            onClick={() => setConnectTab('rpa')}
+                            className={`fi-segmented-tab${connectTab === 'rpa' ? ' fi-segmented-tab-active' : ''}`}
+                        >
+                            <span>{t('accounts.tab_rpa')}</span>
                         </button>
                     </div>
                 }
@@ -417,7 +443,7 @@ export default function Accounts({
                             </div>
                         </form>
                     </div>
-                ) : (
+                ) : connectTab === 'instagram' ? (
                     <div className="grid max-w-2xl gap-5">
                         <div className="fi-oauth-box">
                             <div className="min-w-0 flex-1">
@@ -534,6 +560,8 @@ export default function Accounts({
                             </div>
                         </form>
                     </div>
+                ) : (
+                    <RemoteLoginPanel nodes={executorNodes} prefix={prefix} panelPath={panel.path} />
                 )}
             </Section>
         </div>
@@ -546,6 +574,7 @@ export default function Accounts({
         { key: 'wechat_oa', label: t('accounts.filter_wechat'), count: counts.wechat_oa },
         { key: 'x', label: t('accounts.filter_x'), count: counts.x },
         { key: 'instagram', label: t('accounts.filter_instagram'), count: counts.instagram },
+        { key: 'rpa', label: t('accounts.filter_rpa'), count: counts.rpa },
     ];
 
     const listSection = (
@@ -656,6 +685,14 @@ export default function Accounts({
                                                         kind={account.account_type || account.kind}
                                                         writeEnabled={account.write_enabled}
                                                     />
+                                                    {isRPAPlatform(account.platform) && !account.write_enabled ? (
+                                                        <Badge color="warning">{t('badge.read_only')}</Badge>
+                                                    ) : null}
+                                                    {account.executor_node_name ? (
+                                                        <Badge color="info" icon="computer">
+                                                            {account.executor_node_name}
+                                                        </Badge>
+                                                    ) : null}
                                                     {account.api_tier ? (
                                                         <Badge color="gray">{account.api_tier.toUpperCase()}</Badge>
                                                     ) : null}

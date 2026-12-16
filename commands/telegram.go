@@ -178,6 +178,26 @@ func (*PlatformsPoll) Run(ctx context.Context, c *console.Console) error {
 	return nil
 }
 
+// ExecutorsReclaim marks stale RPA executor nodes offline and reclaims expired remote task leases.
+type ExecutorsReclaim struct{}
+
+func (*ExecutorsReclaim) Name() string { return "executors:reclaim" }
+func (*ExecutorsReclaim) Description() string {
+	return "Mark stale RPA executor nodes offline and reclaim expired remote task leases"
+}
+
+func (*ExecutorsReclaim) Run(ctx context.Context, c *console.Console) error {
+	offlined, reclaimed, err := actions.SweepExecutorNodesAndLeases(ctx)
+	if err != nil {
+		return err
+	}
+	if offlined > 0 || reclaimed > 0 {
+		c.Line(fmt.Sprintf("Marked %d stale executor node(s) offline and reclaimed %d lease(s).", offlined, reclaimed))
+	}
+
+	return nil
+}
+
 // TelegramMTProto supervises persistent MTProto sessions for enabled Personal
 // accounts, syncs dialogs, ingests live updates, and executes bounded media
 // re-uploads and Personal direct writes under a single-instance file lock.

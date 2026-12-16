@@ -257,7 +257,7 @@ func PublishContentItem(
 			if mode == models.PublishModePublish && !capCtx.HasAny(capabilities.PublishText, capabilities.PublishImage, capabilities.PublishVideo, capabilities.PublishArticleHTML) {
 				return errors.New(capCtx.Reason(capabilities.PublishText))
 			}
-			if acc.IsInstagram() && (item.CoverAssetID == nil || *item.CoverAssetID <= 0) && len(item.MediaAssetIDs()) == 0 {
+			if (acc.IsInstagram() || acc.IsRemoteRPA()) && (item.CoverAssetID == nil || *item.CoverAssetID <= 0) && len(item.MediaAssetIDs()) == 0 {
 				return errors.New(i18n.Format(ctx, "%s requires at least one image or video attachment.", acc.Label()))
 			}
 
@@ -498,9 +498,17 @@ func enqueuePublicationTask(
 		Silent:        cfg.Silent,
 	}
 
+	execKind := models.ExecutorKindNative
+	var execNodeID *int64
+	if acc.IsRemoteRPA() {
+		execKind = models.ExecutorKindRemote
+		execNodeID = acc.ExecutorNodeID
+	}
+
 	task := models.DeliveryTask{
 		Platform:          acc.EffectivePlatform(),
-		ExecutorKind:      models.ExecutorKindNative,
+		ExecutorKind:      execKind,
+		ExecutorNodeID:    execNodeID,
 		AccountID:         acc.ID,
 		ExecutorAccountID: acc.ID,
 		TargetID:          pub.TargetID,
@@ -755,6 +763,15 @@ func ListPublishDestinations(ctx context.Context, ownerID int64) ([]PublishDesti
 			case models.PlatformInstagram:
 				requiresMedia = true
 				specHint = i18n.TextL(locale, "Image or video required · Async workflow")
+			case models.PlatformXiaohongshu:
+				requiresMedia = true
+				specHint = i18n.TextL(locale, "Image carousel or video + note · Draft or Publish via RPA")
+			case models.PlatformDouyin:
+				requiresMedia = true
+				specHint = i18n.TextL(locale, "Short video or photo slides · Draft or Publish via RPA")
+			case models.PlatformWeChatChannels:
+				requiresMedia = true
+				specHint = i18n.TextL(locale, "Short video · Draft or Publish via RPA")
 			}
 			out = append(out, PublishDestinationSummary{
 				AccountID:     acc.ID,

@@ -17,6 +17,26 @@ export interface PlatformCatalogItem {
     integrated: boolean;
 }
 
+export interface ExecutorNodeSummary {
+    id: number;
+    name: string;
+    token_prefix: string;
+    platforms: string[];
+    region_tag: string;
+    max_concurrency: number;
+    status: string;
+    live: boolean;
+    last_heartbeat_at?: string;
+    worker_version?: string;
+    browser?: string;
+    active_jobs?: number;
+    host?: string;
+    last_error?: string;
+    account_count: number;
+    pending_tasks: number;
+    created_at?: string;
+}
+
 export interface AccountSummary {
     id: number;
     platform?: string;
@@ -30,6 +50,9 @@ export interface AccountSummary {
     telegram_id: string;
     api_tier?: string;
     token_expiring_soon?: boolean;
+    executor_node_id?: number | null;
+    executor_node_name?: string;
+    risk_cooldown_until?: string;
     enabled: boolean;
     write_enabled: boolean;
     status: string;
@@ -61,6 +84,10 @@ export interface AccountContext {
     token_expires_at?: string;
     token_expiring_soon?: boolean;
     has_refresh_token?: boolean;
+    executor_node_id?: number | null;
+    executor_node_name?: string;
+    executor_node_online?: boolean;
+    risk_cooldown_until?: string;
     metrics_synced_at?: string;
     webhook_url?: string;
     webhook_token?: string;

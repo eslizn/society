@@ -167,9 +167,24 @@ func enqueuePlannedAction(
 		destKind = models.TargetKindForChatType(destType)
 	}
 
+	execKind := models.ExecutorKindNative
+	var execNodeID *int64
+	if executorAcc, findErr := model.Find[models.Account](ctx, executorID); findErr == nil {
+		if platform == models.PlatformTelegram && executorAcc.EffectivePlatform() != "" {
+			platform = executorAcc.EffectivePlatform()
+		}
+		if executorAcc.IsRemoteRPA() {
+			execKind = models.ExecutorKindRemote
+			execNodeID = executorAcc.ExecutorNodeID
+		}
+	} else if models.IsRemotePlatform(platform) {
+		execKind = models.ExecutorKindRemote
+	}
+
 	task := models.DeliveryTask{
 		Platform:          platform,
-		ExecutorKind:      models.ExecutorKindNative,
+		ExecutorKind:      execKind,
+		ExecutorNodeID:    execNodeID,
 		AccountID:         accountID,
 		ExecutorAccountID: executorID,
 		TargetID:          targetID,

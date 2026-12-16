@@ -161,6 +161,34 @@ func (a *Account) IsInstagram() bool {
 	return a.EffectivePlatform() == PlatformInstagram
 }
 
+func (a *Account) IsXiaohongshu() bool {
+	return a.EffectivePlatform() == PlatformXiaohongshu
+}
+
+func (a *Account) IsDouyin() bool {
+	return a.EffectivePlatform() == PlatformDouyin
+}
+
+func (a *Account) IsWeChatChannels() bool {
+	return a.EffectivePlatform() == PlatformWeChatChannels
+}
+
+// IsRemotePlatform reports whether platform executes via an external RPA node.
+func IsRemotePlatform(platform string) bool {
+	switch strings.TrimSpace(strings.ToLower(platform)) {
+	case PlatformXiaohongshu, PlatformDouyin, PlatformWeChatChannels:
+		return true
+	default:
+		return false
+	}
+}
+
+func (a *Account) IsRemoteRPA() bool {
+	return IsRemotePlatform(a.EffectivePlatform()) ||
+		a.EffectiveAuthType() == AuthTypeCookieRPA ||
+		a.ExecutorNodeID != nil
+}
+
 func (a *Account) EffectiveAPITier() string {
 	tier := strings.ToLower(strings.TrimSpace(a.Meta().APITier))
 	switch tier {

@@ -17,18 +17,21 @@ import {
     Section,
     SelectField,
     Shell,
+    TextArea,
     TextInput,
     Toggle,
     buttonClass,
 } from '../../../../panel/resources/js/ui';
 import { PersonalLoginPanel } from '../../components/PersonalLoginPanel';
-import type { AccountContext } from '../../components/panelHelpers';
+import { RemoteLoginPanel } from '../../components/RemoteLoginPanel';
+import type { AccountContext, ExecutorNodeSummary } from '../../components/panelHelpers';
 import { AccountConnectionBadge, AccountKindBadge } from '../../components/panelHelpers';
 import { useT } from '../../i18n';
 
 interface Props {
     panel: PanelShell;
     account: AccountContext;
+    executor_nodes?: ExecutorNodeSummary[];
     personal_auth_configured: boolean;
     x_oauth_configured?: boolean;
     instagram_oauth_configured?: boolean;
@@ -37,6 +40,7 @@ interface Props {
 export default function AccountSettings({
     panel,
     account,
+    executor_nodes: executorNodes = [],
     personal_auth_configured: personalAuthConfigured,
     x_oauth_configured: xOAuthConfigured = false,
     instagram_oauth_configured: igOAuthConfigured = false,
@@ -75,6 +79,12 @@ export default function AccountSettings({
         access_token: '',
     });
     const writeForm = useForm({ write_enabled: !account.write_enabled });
+    const remoteForm = useForm({
+        display_name: account.display_name || '',
+        executor_node_id: account.executor_node_id ? String(account.executor_node_id) : '0',
+        cookies: '',
+    });
+    const cooldownForm = useForm({ clear_cooldown: true });
     const deleteForm = useForm({});
 
     function closeTokenModal() {
@@ -165,6 +175,30 @@ export default function AccountSettings({
         });
     }
 
+    function submitRemoteSettings(event: FormEvent<HTMLFormElement>) {
+        event.preventDefault();
+        const nodeId = Number(remoteForm.data.executor_node_id) || 0;
+        remoteForm.transform((d) => ({
+            display_name: d.display_name,
+            executor_node_id: nodeId,
+            cookies: d.cookies,
+        }));
+        remoteForm.post(`${prefix}/accounts/${account.id}/remote`, {
+            preserveScroll: true,
+            only: ['account', 'panel'],
+            onSuccess: () => {
+                remoteForm.setData('cookies', '');
+            },
+        });
+    }
+
+    function clearCooldown() {
+        cooldownForm.post(`${prefix}/accounts/${account.id}/remote`, {
+            preserveScroll: true,
+            only: ['account', 'panel'],
+        });
+    }
+
     function setWriteEnabled(next: boolean) {
         writeForm.transform(() => ({ write_enabled: next }));
         writeForm.post(`${prefix}/accounts/${account.id}/write-enabled`, {
@@ -198,6 +232,8 @@ export default function AccountSettings({
     const isWeChat = account.platform === 'wechat_oa';
     const isX = account.platform === 'x';
     const isInstagram = account.platform === 'instagram';
+    const isRemoteRPA =
+        account.platform === 'xiaohongshu' || account.platform === 'douyin' || account.platform === 'wechat_channels';
 
     return (
         <Shell>
@@ -713,8 +749,12 @@ export default function AccountSettings({
                         <>
                             <Section
                                 icon="shieldCheck"
-                                title={t('settings.guardrail_title')}
-                                description={t('settings.guardrail_description')}
+                                title={
+                                    isRemoteRPA ? t('settings.guardrail_title_generic') : t('settings.guardrail_title')
+                                }
+                                description={
+                                    isRemoteRPA ? t('settings.rpa_guardrail_desc') : t('settings.guardrail_description')
+                                }
                                 actions={
                                     account.write_enabled ? (
                                         <Button
@@ -754,8 +794,12 @@ export default function AccountSettings({
                                         }
                                         description={
                                             account.write_enabled
-                                                ? t('settings.active_write_callout_desc')
-                                                : t('settings.readonly_callout_desc')
+                                                ? isRemoteRPA
+                                                    ? t('settings.rpa_active_write_callout_desc')
+                                                    : t('settings.active_write_callout_desc')
+                                                : isRemoteRPA
+                                                  ? t('settings.rpa_readonly_callout_desc')
+                                                  : t('settings.readonly_callout_desc')
                                         }
                                     />
                                     <DescriptionList>
@@ -785,26 +829,125 @@ export default function AccountSettings({
                                 </div>
                             </Section>
 
-                            <Section
-                                icon="key"
-                                title={t('settings.mtproto_title')}
-                                description={t('settings.mtproto_description')}
-                            >
-                                <div className="grid gap-4">
-                                    {account.status_error ? (
-                                        <Callout
-                                            color="danger"
-                                            title={t('settings.session_attention_title')}
-                                            description={account.status_error}
+                            {isRemoteRPA ? (
+                                <>
+                                    <Section
+                                        icon="computer"
+                                        title={t('settings.rpa_node_title')}
+                                        description={t('settings.rpa_node_desc')}
+                                        actions={
+                                            account.risk_cooldown_until ? (
+                                                <Button
+                                                    type="button"
+                                                    size="sm"
+                                                    color="primary"
+                                                    icon="clock"
+                                                    loading={cooldownForm.processing}
+                                                    onClick={clearCooldown}
+                                                >
+                                                    {t('settings.rpa_clear_cooldown')}
+                                                </Button>
+                                            ) : undefined
+                                        }
+                                    >
+                                        <form onSubmit={submitRemoteSettings} className="grid max-w-2xl gap-4">
+                                            {account.status_error ? (
+                                                <Callout
+                                                    color="danger"
+                                                    title={t('settings.session_attention_title')}
+                                                    description={account.status_error}
+                                                />
+                                            ) : null}
+                                            <div className="grid grid-cols-1 items-start gap-4 sm:grid-cols-2">
+                                                <Field label={t('rpa.field_display_name')} htmlFor="edit-rpa-name">
+                                                    <TextInput
+                                                        id="edit-rpa-name"
+                                                        value={remoteForm.data.display_name}
+                                                        onChange={(e) =>
+                                                            remoteForm.setData('display_name', e.target.value)
+                                                        }
+                                                    />
+                                                </Field>
+                                                <Field label={t('rpa.field_node')} htmlFor="edit-rpa-node">
+                                                    <SelectField
+                                                        id="edit-rpa-node"
+                                                        searchable={false}
+                                                        value={remoteForm.data.executor_node_id}
+                                                        onChange={(val) =>
+                                                            remoteForm.setData(
+                                                                'executor_node_id',
+                                                                Array.isArray(val) ? (val[0] ?? '0') : val,
+                                                            )
+                                                        }
+                                                        options={[
+                                                            { value: '0', label: t('settings.rpa_unbound') },
+                                                            ...executorNodes.map((n) => ({
+                                                                value: String(n.id),
+                                                                label: `${n.name} (${n.live ? t('executors.status_online') : t('executors.status_offline')})`,
+                                                            })),
+                                                        ]}
+                                                    />
+                                                </Field>
+                                            </div>
+                                            <Field
+                                                label={t('rpa.field_cookies')}
+                                                htmlFor="edit-rpa-cookies"
+                                                hint={t('settings.rpa_cookies_hint')}
+                                            >
+                                                <TextArea
+                                                    id="edit-rpa-cookies"
+                                                    rows={3}
+                                                    value={remoteForm.data.cookies}
+                                                    onChange={(e) => remoteForm.setData('cookies', e.target.value)}
+                                                    placeholder='{"cookies":[...]}'
+                                                />
+                                            </Field>
+                                            <div>
+                                                <Button type="submit" icon="check" loading={remoteForm.processing}>
+                                                    {t('common.save_changes')}
+                                                </Button>
+                                            </div>
+                                        </form>
+                                    </Section>
+
+                                    <Section
+                                        icon="key"
+                                        title={t('settings.rpa_qr_title')}
+                                        description={t('settings.rpa_qr_desc')}
+                                    >
+                                        <RemoteLoginPanel
+                                            nodes={executorNodes}
+                                            prefix={prefix}
+                                            panelPath={panel.path}
+                                            fixedPlatform={account.platform}
+                                            fixedNodeId={account.executor_node_id}
+                                            reconnectAccountId={account.id}
+                                            qrOnly
                                         />
-                                    ) : null}
-                                    <PersonalLoginPanel
-                                        configured={personalAuthConfigured}
-                                        prefix={prefix}
-                                        panelPath={panel.path}
-                                    />
-                                </div>
-                            </Section>
+                                    </Section>
+                                </>
+                            ) : (
+                                <Section
+                                    icon="key"
+                                    title={t('settings.mtproto_title')}
+                                    description={t('settings.mtproto_description')}
+                                >
+                                    <div className="grid gap-4">
+                                        {account.status_error ? (
+                                            <Callout
+                                                color="danger"
+                                                title={t('settings.session_attention_title')}
+                                                description={account.status_error}
+                                            />
+                                        ) : null}
+                                        <PersonalLoginPanel
+                                            configured={personalAuthConfigured}
+                                            prefix={prefix}
+                                            panelPath={panel.path}
+                                        />
+                                    </div>
+                                </Section>
+                            )}
                         </>
                     )}
 

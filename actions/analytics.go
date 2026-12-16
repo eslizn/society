@@ -74,6 +74,16 @@ func SyncAccountMetrics(ctx context.Context, account *models.Account) (int, erro
 		return 0, err
 	}
 
+	return SaveMetricPoints(ctx, account, points, true)
+}
+
+// SaveMetricPoints upserts daily MetricSnapshot records for account (from a
+// MetricsDriver pull or a Remote Executor push) while honoring analytics_collector
+// scope filters when configured.
+func SaveMetricPoints(ctx context.Context, account *models.Account, points []connectors.MetricPoint, updateTimestamp bool) (int, error) {
+	if account == nil {
+		return 0, errors.New("account is required")
+	}
 	now := date.Now(ctx)
 	snapshotDate := now.UTC().Format("2006-01-02")
 
@@ -156,10 +166,12 @@ func SyncAccountMetrics(ctx context.Context, account *models.Account) (int, erro
 		saved++
 	}
 
-	meta := account.Meta()
-	meta.MetricsSyncedAt = now.UTC().Format(time.RFC3339)
-	account.SetMeta(meta)
-	_ = model.Save(ctx, account)
+	if updateTimestamp {
+		meta := account.Meta()
+		meta.MetricsSyncedAt = now.UTC().Format(time.RFC3339)
+		account.SetMeta(meta)
+		_ = model.Save(ctx, account)
+	}
 
 	return saved, nil
 }

@@ -299,15 +299,36 @@ func All() []Driver {
 	return out
 }
 
-// Catalog returns integrated platforms followed by planned platform entries so
-// the console can display the full multi-platform hosting matrix.
+var canonicalPlatformOrder = []string{
+	models.PlatformTelegram,
+	models.PlatformWeChatOA,
+	models.PlatformInstagram,
+	models.PlatformX,
+	models.PlatformXiaohongshu,
+	models.PlatformDouyin,
+	models.PlatformWeChatChannels,
+}
+
+// Catalog returns integrated platforms in canonical order followed by any
+// remaining planned platform entries so the console displays the full matrix deterministically.
 func Catalog() []PlatformMeta {
 	registryMu.RLock()
 	defer registryMu.RUnlock()
 
 	seen := map[string]bool{}
 	out := make([]PlatformMeta, 0, len(driverKeys)+len(planned))
+	for _, key := range canonicalPlatformOrder {
+		if drv, ok := drivers[key]; ok {
+			meta := drv.Meta()
+			meta.Integrated = true
+			seen[key] = true
+			out = append(out, meta)
+		}
+	}
 	for _, key := range driverKeys {
+		if seen[key] {
+			continue
+		}
 		meta := drivers[key].Meta()
 		meta.Integrated = true
 		seen[key] = true

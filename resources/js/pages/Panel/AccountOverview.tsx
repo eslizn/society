@@ -108,6 +108,9 @@ export default function AccountOverview({ panel, account, stats, plugins }: Prop
                 actions={
                     <div className="flex flex-wrap items-center gap-2">
                         {account.platform === 'instagram' ||
+                        account.platform === 'xiaohongshu' ||
+                        account.platform === 'douyin' ||
+                        account.platform === 'wechat_channels' ||
                         (account.platform === 'x' && account.api_tier && account.api_tier !== 'free') ||
                         (account.platform === 'wechat_oa' && account.verified) ? (
                             <Link
@@ -310,6 +313,27 @@ export default function AccountOverview({ panel, account, stats, plugins }: Prop
                             {account.metrics_synced_at ? (
                                 <DescriptionRow label={t('overview.row_metrics_synced')}>
                                     {account.metrics_synced_at.replace('T', ' ').slice(0, 16)} UTC
+                                </DescriptionRow>
+                            ) : null}
+                            {account.executor_node_id ? (
+                                <DescriptionRow label={t('overview.row_executor_node')}>
+                                    <div className="flex flex-wrap items-center gap-2">
+                                        <span className="font-medium">
+                                            {account.executor_node_name || `#${account.executor_node_id}`}
+                                        </span>
+                                        <Badge color={account.executor_node_online ? 'success' : 'danger'} dot>
+                                            {account.executor_node_online
+                                                ? t('executors.status_online')
+                                                : t('executors.status_offline')}
+                                        </Badge>
+                                    </div>
+                                </DescriptionRow>
+                            ) : null}
+                            {account.risk_cooldown_until ? (
+                                <DescriptionRow label={t('overview.row_cooldown')}>
+                                    <Badge color="warning" icon="clock">
+                                        {account.risk_cooldown_until}
+                                    </Badge>
                                 </DescriptionRow>
                             ) : null}
                             <DescriptionRow label={t('overview.row_state')}>

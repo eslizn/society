@@ -60,6 +60,9 @@ type accountSummaryView struct {
 	TelegramID        string  `json:"telegram_id"`
 	APITier           string  `json:"api_tier,omitempty"`
 	TokenExpiringSoon bool    `json:"token_expiring_soon,omitempty"`
+	ExecutorNodeID    *int64  `json:"executor_node_id,omitempty"`
+	ExecutorNodeName  string  `json:"executor_node_name,omitempty"`
+	RiskCooldownUntil string  `json:"risk_cooldown_until,omitempty"`
 	Enabled           bool    `json:"enabled"`
 	WriteEnabled      bool    `json:"write_enabled"`
 	Status            string  `json:"status"`
@@ -91,6 +94,10 @@ type accountContextView struct {
 	TokenExpiresAt          string                     `json:"token_expires_at,omitempty"`
 	TokenExpiringSoon       bool                       `json:"token_expiring_soon,omitempty"`
 	HasRefreshToken         bool                       `json:"has_refresh_token,omitempty"`
+	ExecutorNodeID          *int64                     `json:"executor_node_id,omitempty"`
+	ExecutorNodeName        string                     `json:"executor_node_name,omitempty"`
+	ExecutorNodeOnline      bool                       `json:"executor_node_online,omitempty"`
+	RiskCooldownUntil       string                     `json:"risk_cooldown_until,omitempty"`
 	MetricsSyncedAt         string                     `json:"metrics_synced_at,omitempty"`
 	WebhookURL              string                     `json:"webhook_url,omitempty"`
 	WebhookToken            string                     `json:"webhook_token,omitempty"`
@@ -318,11 +325,17 @@ func accountContextOf(acc models.Account, base string, capCtx capabilities.Conte
 		TokenExpiresAt:          formatTimeOptional(acc.TokenExpiresAt),
 		TokenExpiringSoon:       acc.TokenExpiringSoon(time.Now().UTC(), 48*time.Hour),
 		HasRefreshToken:         strings.TrimSpace(refreshTok) != "" || acc.IsInstagram(),
+		ExecutorNodeID:          acc.ExecutorNodeID,
+		RiskCooldownUntil:       formatTimeOptional(acc.RiskCooldownUntil),
 		MetricsSyncedAt:         meta.MetricsSyncedAt,
 		CanReadAllGroupMessages: meta.CanReadAllGroupMessages,
 		PhoneHint:               meta.PhoneHint,
 		LastDialogsSyncAt:       meta.LastDialogsSyncAt,
 		Capabilities:            capCtx.Summary(),
+	}
+	if capCtx.ExecutorNode != nil {
+		view.ExecutorNodeName = capCtx.ExecutorNode.Name
+		view.ExecutorNodeOnline = capCtx.ExecutorNode.IsLive(time.Now().UTC())
 	}
 	if acc.IsX() {
 		view.APITier = acc.EffectiveAPITier()
@@ -428,6 +441,8 @@ func accountsProps(r *web.Request) (string, inertia.Props, error) {
 		}
 	}
 
+	nodeViews, nodeByID, _ := executorNodeSummaries(r, user.ID)
+
 	now := date.Now(r)
 	views := make([]accountSummaryView, 0, len(accounts))
 	for _, acc := range accounts {
@@ -435,6 +450,12 @@ func accountsProps(r *web.Request) (string, inertia.Props, error) {
 		tier := ""
 		if acc.IsX() {
 			tier = acc.EffectiveAPITier()
+		}
+		nodeName := ""
+		if acc.ExecutorNodeID != nil {
+			if n, ok := nodeByID[*acc.ExecutorNodeID]; ok {
+				nodeName = n.Name
+			}
 		}
 		views = append(views, accountSummaryView{
 			ID:                acc.ID,
@@ -449,6 +470,9 @@ func accountsProps(r *web.Request) (string, inertia.Props, error) {
 			TelegramID:        acc.EffectiveExternalID(),
 			APITier:           tier,
 			TokenExpiringSoon: acc.TokenExpiringSoon(now, 48*time.Hour),
+			ExecutorNodeID:    acc.ExecutorNodeID,
+			ExecutorNodeName:  nodeName,
+			RiskCooldownUntil: formatTimeOptional(acc.RiskCooldownUntil),
 			Enabled:           acc.Enabled,
 			WriteEnabled:      acc.WriteEnabled,
 			Status:            acc.Status,
@@ -465,6 +489,7 @@ func accountsProps(r *web.Request) (string, inertia.Props, error) {
 	return "Panel/Accounts", inertia.Props{
 		"accounts":                   views,
 		"platforms":                  localizedPlatforms(r),
+		"executor_nodes":             nodeViews,
 		"personal_auth_configured":   svc.PersonalAuthConfigured(),
 		"x_oauth_configured":         svc.XOAuthConfigured(),
 		"instagram_oauth_configured": svc.InstagramOAuthConfigured(),
@@ -648,8 +673,11 @@ func accountSettingsPage(p *panel.Panel, r *web.Request) *web.Response {
 	}
 	svc := services.From(r)
 
+	nodeViews, _, _ := executorNodeSummaries(r, acc.OwnerUserID)
+
 	return p.Render(r, "Panel/AccountSettings", "Settings", inertia.Props{
 		"account":                    accountContextOf(*acc, webhookBaseOf(r), capCtx),
+		"executor_nodes":             nodeViews,
 		"personal_auth_configured":   svc.PersonalAuthConfigured(),
 		"x_oauth_configured":         svc.XOAuthConfigured(),
 		"instagram_oauth_configured": svc.InstagramOAuthConfigured(),

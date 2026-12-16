@@ -12,4 +12,5 @@ func Schedule(ctx context.Context, s *schedule.Schedule) {
 	s.Command("accounts:tokens:refresh").EveryFifteenMinutes()
 	s.Command("platforms:poll").EveryFiveMinutes()
 	s.Command("analytics:sync").Hourly()
+	s.Command("executors:reclaim").EveryMinute()
 }

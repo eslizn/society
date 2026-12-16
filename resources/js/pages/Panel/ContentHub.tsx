@@ -899,7 +899,9 @@ export default function ContentHub({ panel, items, media, destinations, max_uplo
                                                             ) : null}
                                                             {missingRequiredMedia ? (
                                                                 <p className="mt-1 text-xs font-medium text-amber-600 dark:text-amber-400">
-                                                                    {t('content.dest_media_required_warn')}
+                                                                    {t('content.dest_media_required_warn', {
+                                                                        platform: dest.platform_label || dest.platform,
+                                                                    })}
                                                                 </p>
                                                             ) : null}
                                                         </div>

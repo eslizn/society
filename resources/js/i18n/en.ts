@@ -608,7 +608,7 @@ export const en = {
     'content.media_attach': 'Attach to draft',
     'content.delete_draft_confirm': 'Delete draft "{title}"?',
     'content.delete_draft_desc': 'This permanently removes the draft and its publication history.',
-    'content.dest_media_required_warn': 'Attach an image or video before distributing to Instagram.',
+    'content.dest_media_required_warn': 'Attach an image or video before distributing to {platform}.',
 
     // Phase C: X & Instagram onboarding & settings
     'accounts.tab_x': 'X (Twitter)',
@@ -722,6 +722,109 @@ export const en = {
     'analytics.event_direct_message': 'Direct message',
     'analytics.event_member_joined': 'New follower',
     'analytics.event_message': 'Message',
+
+    // Phase D: Remote Executor Nodes & RPA Platforms
+    'accounts.tab_rpa': 'RPA (XHS / Douyin / Channels)',
+    'accounts.filter_rpa': 'RPA',
+    'overview.row_executor_node': 'Executor node',
+    'overview.row_cooldown': 'Risk cooldown until',
+    'settings.rpa_node_title': 'Executor node & session credentials',
+    'settings.rpa_node_desc':
+        'Bind this RPA account to an external Playwright executor node or update exported session cookies.',
+    'settings.rpa_clear_cooldown': 'Clear risk cooldown',
+    'settings.rpa_unbound': 'Unbound (no executor node)',
+    'settings.rpa_cookies_hint':
+        'Optional: paste an updated Cookie header or Playwright storageState JSON to refresh credentials immediately.',
+    'settings.rpa_qr_title': 'QR code session renewal',
+    'settings.rpa_qr_desc': 'Launch a live QR login session on the bound Playwright worker to refresh expired cookies.',
+    'settings.rpa_guardrail_desc':
+        'RPA accounts default to Read-only Safe Mode to avoid accidental publishing or automated replies before cookies and node health are verified.',
+    'settings.rpa_readonly_callout_desc':
+        'This account can collect analytics and poll engagement via its bound Playwright worker, while publishing and automated replies stay locked.',
+    'settings.rpa_active_write_callout_desc':
+        'The bound Playwright worker can execute drafts, publications, and automated replies for this account. Switch back to Read-only Safe Mode at any time.',
+
+    'executors.title': 'Executor nodes',
+    'executors.subheading':
+        'Manage isolated external Playwright / RPA workers that claim queued tasks for Xiaohongshu, Douyin, and WeChat Channels.',
+    'executors.connect_account_btn': 'Connect RPA account',
+    'executors.token_issued_title': 'Bearer token issued for {name}',
+    'executors.token_issued_desc':
+        'Copy this token now — for security it is hashed immediately and will not be shown again.',
+    'executors.copy_token': 'Copy token',
+    'executors.copy_cmd': 'Copy run command',
+    'executors.register_title': 'Register executor node',
+    'executors.register_desc':
+        'Create a dedicated bearer token for an external Playwright worker running on a workstation, home server, or container.',
+    'executors.field_name': 'Node name',
+    'executors.field_name_placeholder': 'e.g. mac-mini-rpa-01',
+    'executors.field_region': 'Region tag',
+    'executors.field_concurrency': 'Max concurrency',
+    'executors.field_platforms': 'Supported RPA platforms',
+    'executors.create_btn': 'Create executor node',
+    'executors.nodes_title': 'Registered nodes',
+    'executors.nodes_desc': 'Live heartbeat status, supported platforms, and queued task leases per worker node.',
+    'executors.empty_heading': 'No executor nodes registered yet',
+    'executors.empty_desc':
+        'Register an executor node above, start the standalone Playwright worker with the issued token, and bind Xiaohongshu, Douyin, or WeChat Channels accounts to it.',
+    'executors.col_node': 'Node',
+    'executors.col_status': 'Status',
+    'executors.col_platforms': 'Platforms',
+    'executors.col_telemetry': 'Worker & Browser',
+    'executors.col_load': 'Load',
+    'executors.status_online': 'Online',
+    'executors.status_degraded': 'Degraded',
+    'executors.status_offline': 'Offline',
+    'executors.never_connected': 'Never connected',
+    'executors.load_accounts': '{count} bound account(s)',
+    'executors.load_tasks': '{pending} active · max {max}',
+    'executors.rotate_token': 'Rotate token',
+    'executors.delete_btn': 'Delete',
+    'executors.tasks_title': 'Recent remote task queue',
+    'executors.tasks_desc': 'Latest publishing and engagement actions leased to external RPA nodes.',
+    'executors.tasks_empty': 'No remote RPA tasks queued yet.',
+    'executors.col_task': 'Task',
+    'executors.col_account': 'Account',
+    'executors.col_result': 'Result / Attempts',
+    'executors.protocol_title': 'Remote Executor API Protocol',
+    'executors.protocol_desc':
+        'Workers authenticate with Authorization: Bearer <token> against POST /api/executors/heartbeat, /tasks/claim, /tasks/{id}/report, /events, and /auth/{session}/update.',
+    'executors.delete_confirm_title': 'Delete executor node?',
+    'executors.delete_confirm_desc':
+        'Accounts bound to "{name}" will be unbound and pending tasks will stop executing until another node is assigned.',
+
+    'rpa.no_nodes_title': 'Register an executor node first',
+    'rpa.no_nodes_desc':
+        'Xiaohongshu, Douyin, and WeChat Channels execute through an isolated external Playwright worker rather than direct APIs. Create a node to get started.',
+    'rpa.go_to_executors': 'Open Executor nodes',
+    'rpa.readonly_title': 'Read-only safe mode enabled by default',
+    'rpa.readonly_desc':
+        'Newly connected RPA accounts start in Read-only Safe Mode (allows reading & analytics). Unlock active publishing and replies in Account Settings when ready.',
+    'rpa.mode_qr': 'Live QR Login (Worker)',
+    'rpa.mode_cookie': 'Cookie / StorageState JSON',
+    'rpa.field_platform': 'Platform',
+    'rpa.platform_xhs': 'Xiaohongshu (XHS)',
+    'rpa.platform_douyin': 'Douyin',
+    'rpa.platform_channels': 'WeChat Channels',
+    'rpa.field_node': 'Executor node',
+    'rpa.node_online_hint': 'Node heartbeat is live and ready for QR login.',
+    'rpa.node_offline_hint': 'Node is currently offline; start the worker before starting QR login.',
+    'rpa.qr_error_title': 'QR session error',
+    'rpa.field_display_name': 'Account display name (optional)',
+    'rpa.field_display_name_placeholder': 'e.g. Brand Official XHS',
+    'rpa.start_qr_btn': 'Start QR login session',
+    'rpa.retry_qr_btn': 'Restart QR login',
+    'rpa.qr_requires_online': 'Bound executor node must be online.',
+    'rpa.qr_waiting_worker': 'Waiting for the Playwright worker heartbeat to open the login page and capture QR…',
+    'rpa.qr_scan_hint': 'Scan this QR code with the mobile app, then wait for automatic sync.',
+    'rpa.qr_scanned_hint': 'QR scanned! Confirm login on your phone to save encrypted session cookies.',
+    'rpa.qr_start_failed': 'Could not start QR session on executor node.',
+    'rpa.field_external_id': 'Platform user ID (optional)',
+    'rpa.field_external_id_placeholder': 'Leave blank to auto-assign',
+    'rpa.field_cookies': 'Cookie header or Playwright storageState JSON',
+    'rpa.field_cookies_hint':
+        'Supports standard Cookie strings (a1=...; web_session=...) or exported Playwright storageState JSON.',
+    'rpa.connect_cookie_btn': 'Connect RPA account',
 } as const;
 
 export type AppMessageKey = keyof typeof en;
