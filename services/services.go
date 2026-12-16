@@ -9,10 +9,12 @@ import (
 
 	"app/mtproto"
 	"app/telegram"
+	"app/wechatoa"
 )
 
 type Services struct {
 	Telegram         *telegram.Client
+	WeChatOA         *wechatoa.Client
 	MediaBridgeMaxMB int
 	TelegramAPIID    int
 	TelegramAPIHash  string
@@ -34,6 +36,11 @@ func New(env *config.Env, app *laravel.App) Services {
 		client.BaseURL = base
 	}
 
+	wechatClient := wechatoa.New()
+	if base := strings.TrimSpace(env.String("WECHAT_OA_API_BASE_URL", "")); base != "" {
+		wechatClient.BaseURL = base
+	}
+
 	maxMB := env.Int("MEDIA_BRIDGE_MAX_MB", DefaultMediaBridgeMaxMB)
 	if maxMB < 0 {
 		maxMB = 0
@@ -47,6 +54,7 @@ func New(env *config.Env, app *laravel.App) Services {
 
 	return Services{
 		Telegram:         client,
+		WeChatOA:         wechatClient,
 		MediaBridgeMaxMB: maxMB,
 		TelegramAPIID:    apiID,
 		TelegramAPIHash:  apiHash,

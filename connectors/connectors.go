@@ -74,9 +74,19 @@ type Driver interface {
 	Execute(ctx context.Context, req ExecRequest) (ExecResult, error)
 }
 
+// WebhookOutcome carries the parsed inbound events and response builders for
+// one verified platform webhook request.
+type WebhookOutcome struct {
+	ImmediateResponse *web.Response
+	Events            []plugins.Event
+	DedupePrefix      string
+	AckResponse       *web.Response
+	ReplyBuilder      func(replyText string) *web.Response
+}
+
 // WebhookDriver is optionally implemented by platforms accepting inbound HTTP webhooks.
 type WebhookDriver interface {
-	HandleWebhook(r *web.Request, account models.Account) *web.Response
+	ParseWebhook(r *web.Request, account models.Account) WebhookOutcome
 }
 
 // AuthResult holds the normalized identity and encrypted credential bundle

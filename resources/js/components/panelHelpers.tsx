@@ -53,7 +53,10 @@ export interface AccountContext {
     write_enabled: boolean;
     status: string;
     status_error: string | null;
+    verified?: boolean;
     webhook_url?: string;
+    webhook_token?: string;
+    has_encoding_aes_key?: boolean;
     webhook_outdated: boolean;
     can_read_all_group_messages: boolean;
     phone_hint?: string;
@@ -306,13 +309,21 @@ export function ChatTypeBadge({ chatType }: { chatType: string }) {
     const t = useT();
     switch (chatType) {
         case 'channel':
+        case 'chat_channel':
             return <Badge color="primary">{t('badge.chat_channel')}</Badge>;
         case 'supergroup':
+        case 'chat_supergroup':
             return <Badge color="info">{t('badge.chat_supergroup')}</Badge>;
         case 'group':
+        case 'chat_group':
             return <Badge color="info">{t('badge.chat_group')}</Badge>;
         case 'private':
+        case 'chat_private':
             return <Badge color="gray">{t('badge.chat_private')}</Badge>;
+        case 'social_draft_box':
+            return <Badge color="warning">{t('badge.social_draft_box')}</Badge>;
+        case 'social_feed':
+            return <Badge color="success">{t('badge.social_feed')}</Badge>;
         default:
             return <Badge color="gray">{chatType}</Badge>;
     }
@@ -321,6 +332,7 @@ export function ChatTypeBadge({ chatType }: { chatType: string }) {
 export function RoleBadge({ role }: { role: string }) {
     const t = useT();
     switch (role) {
+        case 'owner':
         case 'creator':
             return <Badge color="primary">{t('badge.role_creator')}</Badge>;
         case 'administrator':
@@ -334,5 +346,89 @@ export function RoleBadge({ role }: { role: string }) {
             return <Badge color="danger">{role === 'kicked' ? t('badge.role_removed') : t('badge.role_left')}</Badge>;
         default:
             return <Badge color="gray">{role || t('badge.role_unknown')}</Badge>;
+    }
+}
+
+export function ContentStatusBadge({ status }: { status: string }) {
+    const t = useT();
+    switch (status) {
+        case 'published':
+            return (
+                <Badge color="success" dot>
+                    {t('badge.content_published')}
+                </Badge>
+            );
+        case 'publishing':
+            return (
+                <Badge color="info" dot>
+                    {t('badge.content_publishing')}
+                </Badge>
+            );
+        case 'scheduled':
+            return (
+                <Badge color="primary" icon="clock">
+                    {t('badge.content_scheduled')}
+                </Badge>
+            );
+        case 'partial_failed':
+            return (
+                <Badge color="warning" dot>
+                    {t('badge.content_partial_failed')}
+                </Badge>
+            );
+        case 'failed':
+            return (
+                <Badge color="danger" dot>
+                    {t('badge.content_failed')}
+                </Badge>
+            );
+        default:
+            return <Badge color="gray">{t('badge.content_draft')}</Badge>;
+    }
+}
+
+export function PublicationStatusBadge({ status }: { status: string }) {
+    const t = useT();
+    switch (status) {
+        case 'published':
+            return (
+                <Badge color="success" icon="checkCircle">
+                    {t('badge.pub_published')}
+                </Badge>
+            );
+        case 'draft_saved':
+            return (
+                <Badge color="success" icon="checkCircle">
+                    {t('badge.pub_draft_saved')}
+                </Badge>
+            );
+        case 'scheduled':
+            return (
+                <Badge color="primary" icon="clock">
+                    {t('badge.pub_scheduled')}
+                </Badge>
+            );
+        case 'queued':
+            return (
+                <Badge color="info" icon="clock">
+                    {t('badge.pub_queued')}
+                </Badge>
+            );
+        case 'publishing':
+            return (
+                <Badge color="info" dot>
+                    {t('badge.pub_publishing')}
+                </Badge>
+            );
+        case 'failed':
+            return (
+                <Badge color="danger" icon="xCircle">
+                    {t('badge.pub_failed')}
+                </Badge>
+            );
+        case 'cancelled':
+            return <Badge color="gray">{t('badge.pub_cancelled')}</Badge>;
+        default:
+            return <Badge color="gray">{t('badge.pub_pending')}</Badge>;
     }
 }

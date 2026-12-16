@@ -139,7 +139,7 @@ func TestDynamicSidebarHidesUnsupportedPluginsAndKeepsDegradedBindingsVisible(t 
 		AssertProp("panel.navigation.1.items.3.key", "account_settings").
 		AssertPropMissing("panel.navigation.1.items.4")
 
-	// Unlock active write: File reply, Message relay, and Chat guard all appear dynamically.
+	// Unlock active write: all 5 supported plugins appear dynamically before Settings.
 	if _, err := model.Query[models.Account]().WhereEq("id", personal.ID).Update(ctx, db.Values{"write_enabled": true}); err != nil {
 		t.Fatal(err)
 	}
@@ -148,7 +148,9 @@ func TestDynamicSidebarHidesUnsupportedPluginsAndKeepsDegradedBindingsVisible(t 
 		AssertProp("panel.navigation.1.items.2.key", "plugin_file_reply").
 		AssertProp("panel.navigation.1.items.3.key", "plugin_message_relay").
 		AssertProp("panel.navigation.1.items.4.key", "plugin_chat_guard").
-		AssertProp("panel.navigation.1.items.5.key", "account_settings")
+		AssertProp("panel.navigation.1.items.5.key", "plugin_cross_publisher").
+		AssertProp("panel.navigation.1.items.6.key", "plugin_comment_dm_responder").
+		AssertProp("panel.navigation.1.items.7.key", "account_settings")
 
 	// Enable file_reply while active write is on, then lock back to read-only:
 	// the now-degraded plugin stays visible in sidebar with a "Degraded" badge so the operator can inspect/disable it.
@@ -212,7 +214,7 @@ func TestPluginsCatalogMatrixPageDisplaysAllPluginsAccountsAndPlatforms(t *testi
 		AssertProp("platforms.0.key", models.PlatformTelegram).
 		AssertProp("platforms.0.integrated", true).
 		AssertProp("platforms.1.key", models.PlatformWeChatOA).
-		AssertProp("platforms.1.integrated", false)
+		AssertProp("platforms.1.integrated", true)
 
 	// Chinese locale localizes catalog page title, nav, plugins, and platform descriptions.
 	zhUser := client.Create(factories.User, func(u *models.User) {
@@ -222,7 +224,8 @@ func TestPluginsCatalogMatrixPageDisplaysAllPluginsAccountsAndPlatforms(t *testi
 		AssertOK().
 		AssertSee(`<html lang="zh-CN"`).
 		AssertInertia("Panel/Plugins").
-		AssertProp("panel.navigation.0.items.2.label", "插件中心").
+		AssertProp("panel.navigation.0.items.2.label", "内容中心").
+		AssertProp("panel.navigation.0.items.3.label", "插件中心").
 		AssertProp("plugins.0.label", "文件原样回复").
 		AssertProp("platforms.1.label", "微信公众号")
 }

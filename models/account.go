@@ -143,6 +143,10 @@ func (a *Account) IsPersonal() bool {
 	return a.IsTelegram() && a.EffectiveAccountType() == AccountKindPersonal
 }
 
+func (a *Account) IsWeChatOA() bool {
+	return a.EffectivePlatform() == PlatformWeChatOA
+}
+
 func (a *Account) IsCoolingDown(now time.Time) bool {
 	return a.RiskCooldownUntil != nil && a.RiskCooldownUntil.After(now)
 }

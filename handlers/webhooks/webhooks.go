@@ -17,7 +17,8 @@ import (
 
 const maxWebhookBodyBytes = 1 << 20
 
-// Platform dispatches inbound webhooks for any integrated platform connector.
+// Platform dispatches inbound webhooks (GET verification and POST events) for
+// any integrated platform connector.
 func Platform(r *web.Request) *web.Response {
 	platform := r.PathValue("platform")
 	publicID := r.PathValue("account")
@@ -25,6 +26,9 @@ func Platform(r *web.Request) *web.Response {
 		return web.Abort(http.StatusNotFound)
 	}
 	if platform == models.PlatformTelegram {
+		if r.Method != http.MethodPost {
+			return web.Abort(http.StatusMethodNotAllowed)
+		}
 		return handleTelegramWebhook(r, publicID)
 	}
 
@@ -47,8 +51,31 @@ func Platform(r *web.Request) *web.Response {
 	if len(accounts) == 0 {
 		return web.Abort(http.StatusNotFound)
 	}
+	account := accounts[0]
 
-	return webhookDriver.HandleWebhook(r, accounts[0])
+	outcome := webhookDriver.ParseWebhook(r, account)
+	if outcome.ImmediateResponse != nil {
+		return outcome.ImmediateResponse
+	}
+	if !account.Enabled {
+		if outcome.AckResponse != nil {
+			return outcome.AckResponse
+		}
+		return web.JSON(map[string]bool{"ok": true})
+	}
+
+	passiveReply, err := actions.IngestPlatformEvents(r, &account, outcome.DedupePrefix, outcome.Events)
+	if err != nil {
+		return web.Abort(http.StatusInternalServerError)
+	}
+	if passiveReply != "" && outcome.ReplyBuilder != nil {
+		return outcome.ReplyBuilder(passiveReply)
+	}
+	if outcome.AckResponse != nil {
+		return outcome.AckResponse
+	}
+
+	return web.JSON(map[string]bool{"ok": true})
 }
 
 // Telegram stores one verified webhook update in the durable delivery queue

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Form, Link } from '@inertiajs/react';
+import { Form, Link, useForm } from '@inertiajs/react';
 
 import { Icon, iconFor, icons } from '../../../../panel/resources/js/icons';
 import type { PanelShell } from '../../../../panel/resources/js/types';
@@ -11,8 +11,10 @@ import {
     Field,
     Page,
     Section,
+    SelectField,
     Shell,
     TextInput,
+    Toggle,
     buttonClass,
     panelURL,
 } from '../../../../panel/resources/js/ui';
@@ -28,7 +30,8 @@ interface Props {
     personal_auth_configured: boolean;
 }
 
-type KindFilter = 'all' | 'bot' | 'personal';
+type KindFilter = 'all' | 'bot' | 'personal' | 'wechat_oa';
+type ConnectTab = 'tg_bot' | 'tg_personal' | 'wechat_oa';
 
 export default function Accounts({
     panel,
@@ -40,6 +43,17 @@ export default function Accounts({
     const prefix = panel.path === '/' ? '' : panel.path;
     const tokenInput = useRef<HTMLInputElement>(null);
     const [filter, setFilter] = useState<KindFilter>('all');
+    const [connectTab, setConnectTab] = useState<ConnectTab>('tg_bot');
+
+    const wechatForm = useForm({
+        display_name: '',
+        account_type: 'service_account',
+        verified: true,
+        app_id: '',
+        app_secret: '',
+        webhook_token: '',
+        encoding_aes_key: '',
+    });
 
     const focusRegister = () => {
         document.getElementById('register')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -55,72 +69,212 @@ export default function Accounts({
     const counts = useMemo(() => {
         let bots = 0;
         let personal = 0;
+        let wechat = 0;
         for (const acc of accounts) {
-            if (acc.kind === 'bot') {
+            if (acc.platform === 'wechat_oa') {
+                wechat++;
+            } else if (acc.kind === 'bot') {
                 bots++;
             } else {
                 personal++;
             }
         }
-        return { all: accounts.length, bot: bots, personal };
+        return { all: accounts.length, bot: bots, personal, wechat_oa: wechat };
     }, [accounts]);
 
     const filtered = useMemo(() => {
         if (filter === 'all') {
             return accounts;
         }
-        return accounts.filter((acc) => acc.kind === filter);
+        if (filter === 'wechat_oa') {
+            return accounts.filter((acc) => acc.platform === 'wechat_oa');
+        }
+        return accounts.filter((acc) => (acc.platform || 'telegram') === 'telegram' && acc.kind === filter);
     }, [accounts, filter]);
 
-    const registerSection = (
+    const connectSection = (
         <div id="register" className="min-w-0">
             <Section
                 icon="plus"
-                title={t('accounts.register_section_title')}
-                description={t('accounts.register_section_description')}
+                title={t('accounts.connect_title')}
+                description={t('accounts.connect_desc')}
+                actions={
+                    <div className="fi-segmented-tabs">
+                        <button
+                            type="button"
+                            onClick={() => setConnectTab('tg_bot')}
+                            className={`fi-segmented-tab${connectTab === 'tg_bot' ? ' fi-segmented-tab-active' : ''}`}
+                        >
+                            <span>{t('accounts.tab_tg_bot')}</span>
+                        </button>
+                        <button
+                            type="button"
+                            onClick={() => setConnectTab('tg_personal')}
+                            className={`fi-segmented-tab${connectTab === 'tg_personal' ? ' fi-segmented-tab-active' : ''}`}
+                        >
+                            <span>{t('accounts.tab_tg_personal')}</span>
+                        </button>
+                        <button
+                            type="button"
+                            onClick={() => setConnectTab('wechat_oa')}
+                            className={`fi-segmented-tab${connectTab === 'wechat_oa' ? ' fi-segmented-tab-active' : ''}`}
+                        >
+                            <span>{t('accounts.tab_wechat_oa')}</span>
+                        </button>
+                    </div>
+                }
             >
-                <Form action={`${prefix}/accounts/bots`} method="post">
-                    {({ processing, errors }) => (
-                        <div className="grid max-w-xl gap-4">
+                {connectTab === 'tg_bot' ? (
+                    <Form action={`${prefix}/accounts/bots`} method="post">
+                        {({ processing, errors }) => (
+                            <div className="grid max-w-xl gap-4">
+                                <Field
+                                    label={t('accounts.bot_token')}
+                                    htmlFor="register-bot-token"
+                                    required
+                                    hint={t('accounts.bot_token_hint')}
+                                    error={errors.token}
+                                >
+                                    <TextInput
+                                        id="register-bot-token"
+                                        inputRef={tokenInput}
+                                        name="token"
+                                        type="password"
+                                        revealable
+                                        required
+                                        autoComplete="off"
+                                        placeholder="123456789:AA…"
+                                        invalid={Boolean(errors.token)}
+                                    />
+                                </Field>
+                                <div>
+                                    <Button type="submit" loading={processing} icon="paperAirplane">
+                                        {processing ? t('accounts.registering') : t('accounts.register_bot')}
+                                    </Button>
+                                </div>
+                            </div>
+                        )}
+                    </Form>
+                ) : connectTab === 'tg_personal' ? (
+                    <PersonalLoginPanel configured={personalAuthConfigured} prefix={prefix} panelPath={panel.path} />
+                ) : (
+                    <form
+                        onSubmit={(e) => {
+                            e.preventDefault();
+                            wechatForm.post(`${prefix}/accounts/wechat-oa`, { preserveScroll: true });
+                        }}
+                        className="grid max-w-2xl gap-4"
+                    >
+                        <div className="grid grid-cols-1 items-start gap-4 sm:grid-cols-2">
                             <Field
-                                label={t('accounts.bot_token')}
-                                htmlFor="register-bot-token"
-                                required
-                                hint={t('accounts.bot_token_hint')}
-                                error={errors.token}
+                                label={t('accounts.wechat_name')}
+                                htmlFor="wechat-display-name"
+                                error={wechatForm.errors.display_name}
                             >
                                 <TextInput
-                                    id="register-bot-token"
-                                    inputRef={tokenInput}
-                                    name="token"
-                                    type="password"
-                                    revealable
-                                    required
-                                    autoComplete="off"
-                                    placeholder="123456789:AA…"
-                                    invalid={Boolean(errors.token)}
+                                    id="wechat-display-name"
+                                    value={wechatForm.data.display_name}
+                                    onChange={(e) => wechatForm.setData('display_name', e.target.value)}
+                                    placeholder={t('accounts.wechat_name_placeholder')}
                                 />
                             </Field>
-                            <div>
-                                <Button type="submit" loading={processing} icon="paperAirplane">
-                                    {processing ? t('accounts.registering') : t('accounts.register_bot')}
-                                </Button>
-                            </div>
+                            <Field label={t('accounts.wechat_account_type')} htmlFor="wechat-account-type">
+                                <SelectField
+                                    id="wechat-account-type"
+                                    searchable={false}
+                                    value={wechatForm.data.account_type}
+                                    onChange={(val) =>
+                                        wechatForm.setData('account_type', Array.isArray(val) ? (val[0] ?? '') : val)
+                                    }
+                                    options={[
+                                        { value: 'service_account', label: t('accounts.wechat_type_service') },
+                                        { value: 'subscription', label: t('accounts.wechat_type_subscription') },
+                                    ]}
+                                />
+                            </Field>
                         </div>
-                    )}
-                </Form>
-            </Section>
-        </div>
-    );
 
-    const personalSection = (
-        <div id="personal" className="min-w-0">
-            <Section
-                icon="shieldCheck"
-                title={t('accounts.personal_section_title')}
-                description={t('accounts.personal_section_description')}
-            >
-                <PersonalLoginPanel configured={personalAuthConfigured} prefix={prefix} panelPath={panel.path} />
+                        <div className="grid grid-cols-1 items-start gap-4 sm:grid-cols-2">
+                            <Field
+                                label={t('accounts.wechat_app_id')}
+                                htmlFor="wechat-app-id"
+                                required
+                                error={wechatForm.errors.app_id}
+                            >
+                                <TextInput
+                                    id="wechat-app-id"
+                                    value={wechatForm.data.app_id}
+                                    onChange={(e) => wechatForm.setData('app_id', e.target.value)}
+                                    placeholder="wx1234567890abcdef"
+                                    required
+                                    autoComplete="off"
+                                    invalid={Boolean(wechatForm.errors.app_id)}
+                                />
+                            </Field>
+                            <Field
+                                label={t('accounts.wechat_app_secret')}
+                                htmlFor="wechat-app-secret"
+                                required
+                                hint={t('accounts.wechat_app_secret_hint')}
+                                error={wechatForm.errors.app_secret}
+                            >
+                                <TextInput
+                                    id="wechat-app-secret"
+                                    type="password"
+                                    revealable
+                                    value={wechatForm.data.app_secret}
+                                    onChange={(e) => wechatForm.setData('app_secret', e.target.value)}
+                                    required
+                                    autoComplete="off"
+                                    invalid={Boolean(wechatForm.errors.app_secret)}
+                                />
+                            </Field>
+                        </div>
+
+                        <div className="grid grid-cols-1 items-start gap-4 sm:grid-cols-2">
+                            <Field
+                                label={t('accounts.wechat_webhook_token')}
+                                htmlFor="wechat-webhook-token"
+                                hint={t('accounts.wechat_webhook_token_hint')}
+                            >
+                                <TextInput
+                                    id="wechat-webhook-token"
+                                    value={wechatForm.data.webhook_token}
+                                    onChange={(e) => wechatForm.setData('webhook_token', e.target.value)}
+                                    autoComplete="off"
+                                />
+                            </Field>
+                            <Field
+                                label={t('accounts.wechat_aes_key')}
+                                htmlFor="wechat-aes-key"
+                                hint={t('accounts.wechat_aes_key_hint')}
+                            >
+                                <TextInput
+                                    id="wechat-aes-key"
+                                    type="password"
+                                    revealable
+                                    value={wechatForm.data.encoding_aes_key}
+                                    onChange={(e) => wechatForm.setData('encoding_aes_key', e.target.value)}
+                                    autoComplete="off"
+                                />
+                            </Field>
+                        </div>
+
+                        <Field label={t('accounts.wechat_verified')} hint={t('accounts.wechat_verified_hint')}>
+                            <Toggle
+                                checked={wechatForm.data.verified}
+                                onChange={(checked) => wechatForm.setData('verified', checked)}
+                                label={t('accounts.wechat_verified')}
+                            />
+                        </Field>
+
+                        <div>
+                            <Button type="submit" loading={wechatForm.processing} icon="megaphone">
+                                {wechatForm.processing ? t('accounts.wechat_connecting') : t('accounts.wechat_connect')}
+                            </Button>
+                        </div>
+                    </form>
+                )}
             </Section>
         </div>
     );
@@ -129,6 +283,7 @@ export default function Accounts({
         { key: 'all', label: t('accounts.filter_all'), count: counts.all },
         { key: 'bot', label: t('accounts.filter_bots'), count: counts.bot },
         { key: 'personal', label: t('accounts.filter_personal'), count: counts.personal },
+        { key: 'wechat_oa', label: t('accounts.filter_wechat'), count: counts.wechat_oa },
     ];
 
     const listSection = (
@@ -171,7 +326,9 @@ export default function Accounts({
                             ? t('accounts.empty_heading')
                             : filter === 'bot'
                               ? t('accounts.empty_filtered_bot')
-                              : t('accounts.empty_filtered_personal')
+                              : filter === 'wechat_oa'
+                                ? t('accounts.empty_filtered_wechat')
+                                : t('accounts.empty_filtered_personal')
                     }
                     description={
                         accounts.length === 0
@@ -352,7 +509,7 @@ export default function Accounts({
                 actions={
                     accounts.length > 0 ? (
                         <Button type="button" icon="plus" onClick={focusRegister}>
-                            {t('accounts.register_bot')}
+                            {t('accounts.connect_title')}
                         </Button>
                     ) : undefined
                 }
@@ -360,16 +517,14 @@ export default function Accounts({
                 <div className="grid min-w-0 grid-cols-1 gap-6">
                     {accounts.length === 0 ? (
                         <>
-                            {registerSection}
+                            {connectSection}
                             {listSection}
-                            {personalSection}
                             {platformsSection}
                         </>
                     ) : (
                         <>
                             {listSection}
-                            {registerSection}
-                            {personalSection}
+                            {connectSection}
                             {platformsSection}
                         </>
                     )}

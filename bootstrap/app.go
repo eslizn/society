@@ -15,6 +15,7 @@ import (
 	"app/admin"
 	"app/commands"
 	_ "app/connectors/telegram"
+	_ "app/connectors/wechat_oa"
 	"app/database/migrations"
 	"app/database/schema"
 	"app/database/seeders"

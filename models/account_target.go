@@ -129,6 +129,14 @@ func (t *AccountTarget) IsSocialContainer() bool {
 	}
 }
 
+func (t *AccountTarget) IsSocialDraftBox() bool {
+	return t.EffectiveTargetKind() == TargetKindSocialDraftBox
+}
+
+func (t *AccountTarget) IsSocialFeed() bool {
+	return t.EffectiveTargetKind() == TargetKindSocialFeed
+}
+
 func (t *AccountTarget) IsAdmin() bool {
 	return t.Role == RoleAdministrator || t.Role == RoleCreator || t.Role == RoleOwner
 }

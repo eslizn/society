@@ -178,9 +178,27 @@ func finishTask(ctx context.Context, task *models.DeliveryTask, status, code str
 	return model.Save(pctx, task)
 }
 
+func finishTaskWithOutcome(
+	ctx context.Context,
+	task *models.DeliveryTask,
+	publicationID int64,
+	status, code string,
+	res *connectors.ExecResult,
+	errMsg string,
+) error {
+	actionType := task.ActionType
+	err := finishTask(ctx, task, status, code)
+	if publicationID > 0 {
+		SyncPublicationOutcome(ctx, publicationID, actionType, status, res, code, errMsg)
+	}
+
+	return err
+}
+
 func deferTask(ctx context.Context, task *models.DeliveryTask, retryAfter time.Duration) error {
 	if task.Attempts >= maxAttempts {
-		return finishTask(ctx, task, models.TaskFailed, "rate_limited")
+		pubID := task.Payload().PublicationID
+		return finishTaskWithOutcome(ctx, task, pubID, models.TaskFailed, "rate_limited", nil, "rate_limited")
 	}
 
 	pctx, cancel := persistContext(ctx)
@@ -357,26 +375,29 @@ func PrepareAndClaimTask(ctx context.Context, claimed models.DeliveryTask) (*Cla
 		return nil, nil
 	}
 
+	payload := task.Payload()
+	pubID := payload.PublicationID
+
 	sourceAccount, err := model.Find[models.Account](ctx, task.AccountID)
 	if err != nil {
-		return nil, finishTask(ctx, &task, models.TaskCancelled, "account_missing")
+		return nil, finishTaskWithOutcome(ctx, &task, pubID, models.TaskCancelled, "account_missing", nil, "account_missing")
 	}
 	if !sourceAccount.Enabled {
-		return nil, finishTask(ctx, &task, models.TaskCancelled, "account_disabled")
+		return nil, finishTaskWithOutcome(ctx, &task, pubID, models.TaskCancelled, "account_disabled", nil, "account_disabled")
 	}
 
 	executor := sourceAccount
 	if task.ExecutorAccountID != sourceAccount.ID {
 		executor, err = model.Find[models.Account](ctx, task.ExecutorAccountID)
 		if err != nil {
-			return nil, finishTask(ctx, &task, models.TaskCancelled, "executor_missing")
+			return nil, finishTaskWithOutcome(ctx, &task, pubID, models.TaskCancelled, "executor_missing", nil, "executor_missing")
 		}
 		if !executor.Enabled {
-			return nil, finishTask(ctx, &task, models.TaskCancelled, "executor_disabled")
+			return nil, finishTaskWithOutcome(ctx, &task, pubID, models.TaskCancelled, "executor_disabled", nil, "executor_disabled")
 		}
 	}
 	if !executor.WriteEnabled {
-		return nil, finishTask(ctx, &task, models.TaskCancelled, "write_disabled")
+		return nil, finishTaskWithOutcome(ctx, &task, pubID, models.TaskCancelled, "write_disabled", nil, "write_disabled")
 	}
 	if executor.IsCoolingDown(date.Now(ctx)) {
 		return nil, nil
@@ -386,31 +407,34 @@ func PrepareAndClaimTask(ctx context.Context, claimed models.DeliveryTask) (*Cla
 	if task.TargetID != nil {
 		found, err := model.Find[models.AccountTarget](ctx, *task.TargetID)
 		if err != nil {
-			return nil, finishTask(ctx, &task, models.TaskCancelled, "target_missing")
+			return nil, finishTaskWithOutcome(ctx, &task, pubID, models.TaskCancelled, "target_missing", nil, "target_missing")
 		}
 		if !found.Managed || !found.IsActiveMembership() {
-			return nil, finishTask(ctx, &task, models.TaskCancelled, "target_unmanaged")
+			return nil, finishTaskWithOutcome(ctx, &task, pubID, models.TaskCancelled, "target_unmanaged", nil, "target_unmanaged")
 		}
 		target = &found
 	}
 
 	plugin, ok := plugins.Lookup(task.PluginKey)
 	if !ok {
-		return nil, finishTask(ctx, &task, models.TaskCancelled, "plugin_missing")
-	}
-	binding, enabled, err := ResolveEffectiveBinding(ctx, sourceAccount.ID, target, plugin)
-	if err != nil {
-		return nil, err
-	}
-	if !enabled || binding == nil {
-		return nil, finishTask(ctx, &task, models.TaskCancelled, "plugin_disabled")
+		return nil, finishTaskWithOutcome(ctx, &task, pubID, models.TaskCancelled, "plugin_missing", nil, "plugin_missing")
 	}
 
-	payload := task.Payload()
+	var binding *models.PluginBinding
+	if !(pubID > 0 && task.PluginKey == plugins.CrossPublisherKey) {
+		var enabled bool
+		binding, enabled, err = ResolveEffectiveBinding(ctx, sourceAccount.ID, target, plugin)
+		if err != nil {
+			return nil, err
+		}
+		if !enabled || binding == nil {
+			return nil, finishTaskWithOutcome(ctx, &task, pubID, models.TaskCancelled, "plugin_disabled", nil, "plugin_disabled")
+		}
+	}
 
 	// Re-check file_reply allowlist & media-kind config right before sending so
 	// revocations or config edits take effect immediately for queued items.
-	if task.PluginKey == plugins.FileReplyKey {
+	if task.PluginKey == plugins.FileReplyKey && binding != nil {
 		cfg := plugins.DecodeFileReplyConfig(json.RawMessage(binding.ConfigJSON))
 		if task.ActionType == models.TaskActionSendAttachment && payload.MediaKind != "" {
 			allowed := false
@@ -492,10 +516,11 @@ func processTask(ctx context.Context, claimed models.DeliveryTask) (bool, string
 	task := ct.Task
 	executor := ct.Executor
 	payload := ct.Payload
+	pubID := payload.PublicationID
 
 	driver, ok := connectors.Lookup(executor.EffectivePlatform())
 	if !ok {
-		return false, executor.EffectiveAccountType(), finishTask(ctx, &task, models.TaskFailed, "driver_missing")
+		return false, executor.EffectiveAccountType(), finishTaskWithOutcome(ctx, &task, pubID, models.TaskFailed, "driver_missing", nil, "driver_missing")
 	}
 
 	res, execErr := driver.Execute(ctx, connectors.ExecRequest{
@@ -516,7 +541,7 @@ func processTask(ctx context.Context, claimed models.DeliveryTask) (bool, string
 			code = "delivered"
 		}
 
-		return res.Contacted, executor.EffectiveAccountType(), finishTask(ctx, &task, models.TaskDone, code)
+		return res.Contacted, executor.EffectiveAccountType(), finishTaskWithOutcome(ctx, &task, pubID, models.TaskDone, code, &res, "")
 	}
 
 	if retryAfter, ok := connectors.IsRateLimit(execErr); ok {
@@ -537,7 +562,7 @@ func processTask(ctx context.Context, claimed models.DeliveryTask) (bool, string
 	if code, ok := connectors.IsAuthExpired(execErr); ok {
 		markAccountAuthExpired(ctx, executor.ID, execErr.Error())
 
-		return res.Contacted, executor.EffectiveAccountType(), finishTask(ctx, &task, models.TaskFailed, code)
+		return res.Contacted, executor.EffectiveAccountType(), finishTaskWithOutcome(ctx, &task, pubID, models.TaskFailed, code, &res, execErr.Error())
 	}
 
 	if rc, ok := connectors.IsRiskChallenge(execErr); ok {
@@ -551,18 +576,18 @@ func processTask(ctx context.Context, claimed models.DeliveryTask) (bool, string
 			code = "risk_challenge"
 		}
 
-		return res.Contacted, executor.EffectiveAccountType(), finishTask(ctx, &task, models.TaskFailed, code)
+		return res.Contacted, executor.EffectiveAccountType(), finishTaskWithOutcome(ctx, &task, pubID, models.TaskFailed, code, &res, execErr.Error())
 	}
 
 	if code, ok := connectors.IsPermanent(execErr); ok {
-		return res.Contacted, executor.EffectiveAccountType(), finishTask(ctx, &task, models.TaskFailed, code)
+		return res.Contacted, executor.EffectiveAccountType(), finishTaskWithOutcome(ctx, &task, pubID, models.TaskFailed, code, &res, execErr.Error())
 	}
 
 	if code, ok := connectors.IsInconclusive(execErr); ok {
-		return res.Contacted, executor.EffectiveAccountType(), finishTask(ctx, &task, models.TaskDeliveryUnknown, code)
+		return res.Contacted, executor.EffectiveAccountType(), finishTaskWithOutcome(ctx, &task, pubID, models.TaskDeliveryUnknown, code, &res, execErr.Error())
 	}
 
-	return res.Contacted, executor.EffectiveAccountType(), finishTask(ctx, &task, models.TaskDeliveryUnknown, "delivery_unknown")
+	return res.Contacted, executor.EffectiveAccountType(), finishTaskWithOutcome(ctx, &task, pubID, models.TaskDeliveryUnknown, "delivery_unknown", &res, execErr.Error())
 }
 
 func markAccountAuthExpired(ctx context.Context, accountID int64, msg string) {

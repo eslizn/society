@@ -14,12 +14,14 @@ import {
     Modal,
     Page,
     Section,
+    SelectField,
     Shell,
     TextInput,
+    Toggle,
 } from '../../../../panel/resources/js/ui';
 import { PersonalLoginPanel } from '../../components/PersonalLoginPanel';
 import type { AccountContext } from '../../components/panelHelpers';
-import { AccountConnectionBadge } from '../../components/panelHelpers';
+import { AccountConnectionBadge, AccountKindBadge } from '../../components/panelHelpers';
 import { useT } from '../../i18n';
 
 interface Props {
@@ -32,11 +34,21 @@ export default function AccountSettings({ panel, account, personal_auth_configur
     const t = useT();
     const prefix = panel.path === '/' ? '' : panel.path;
     const [replacing, setReplacing] = useState(false);
+    const [editingWeChat, setEditingWeChat] = useState(false);
     const [deleting, setDeleting] = useState(false);
     const [confirmingActiveWrite, setConfirmingActiveWrite] = useState(false);
 
     const webhookForm = useForm({});
     const tokenForm = useForm({ token: '' });
+    const wechatForm = useForm({
+        display_name: account.display_name || '',
+        account_type: account.account_type || 'service_account',
+        verified: Boolean(account.verified),
+        app_secret: '',
+        webhook_token: account.webhook_token || '',
+        encoding_aes_key: '',
+        clear_aes_key: false,
+    });
     const writeForm = useForm({ write_enabled: !account.write_enabled });
     const deleteForm = useForm({});
 
@@ -61,6 +73,23 @@ export default function AccountSettings({ panel, account, personal_auth_configur
                     setReplacing(false);
                     tokenForm.setDefaults('token', '');
                     tokenForm.setData('token', '');
+                }
+            },
+        });
+    }
+
+    function submitWeChatCreds(event: FormEvent<HTMLFormElement>) {
+        event.preventDefault();
+        wechatForm.post(`${prefix}/accounts/${account.id}/wechat-oa`, {
+            preserveScroll: true,
+            only: ['account', 'panel'],
+            onSuccess: (page) => {
+                const notice = page.flash?.notification as { status?: string } | undefined;
+                if (notice?.status !== 'danger') {
+                    setEditingWeChat(false);
+                    wechatForm.setData('app_secret', '');
+                    wechatForm.setData('encoding_aes_key', '');
+                    wechatForm.setData('clear_aes_key', false);
                 }
             },
         });
@@ -103,11 +132,148 @@ export default function AccountSettings({ panel, account, personal_auth_configur
             ? t('settings.webhook_retry')
             : t('settings.webhook_register');
 
+    const isWeChat = account.platform === 'wechat_oa';
+
     return (
         <Shell>
             <Page title={t('settings.title')} subheading={account.label}>
                 <div className="grid min-w-0 grid-cols-1 gap-6">
-                    {account.kind === 'bot' ? (
+                    {isWeChat ? (
+                        <>
+                            <Section
+                                icon="globe"
+                                title={t('settings.wechat_webhook_title')}
+                                description={t('settings.wechat_webhook_desc')}
+                            >
+                                <div className="grid gap-4">
+                                    {account.status_error ? (
+                                        <Callout
+                                            color="danger"
+                                            title={t('overview.connection_issue')}
+                                            description={account.status_error}
+                                        />
+                                    ) : null}
+                                    <DescriptionList>
+                                        <DescriptionRow label={t('settings.row_status')}>
+                                            <AccountConnectionBadge kind={account.kind} status={account.status} />
+                                        </DescriptionRow>
+                                        {account.webhook_url ? (
+                                            <DescriptionRow label={t('settings.row_endpoint')}>
+                                                <span className="fi-mono break-all text-end">
+                                                    {account.webhook_url}
+                                                </span>
+                                                <CopyButton
+                                                    value={account.webhook_url}
+                                                    label={t('overview.copy_webhook_url')}
+                                                />
+                                            </DescriptionRow>
+                                        ) : null}
+                                        {account.webhook_token ? (
+                                            <DescriptionRow label={t('settings.wechat_token_label')}>
+                                                <span className="fi-mono break-all text-end">
+                                                    {account.webhook_token}
+                                                </span>
+                                                <CopyButton
+                                                    value={account.webhook_token}
+                                                    label={t('settings.wechat_copy_token')}
+                                                />
+                                            </DescriptionRow>
+                                        ) : null}
+                                        <DescriptionRow label={t('settings.wechat_encryption_label')}>
+                                            <Badge color={account.has_encoding_aes_key ? 'success' : 'gray'}>
+                                                {account.has_encoding_aes_key
+                                                    ? t('settings.wechat_safe_mode')
+                                                    : t('settings.wechat_plaintext_mode')}
+                                            </Badge>
+                                        </DescriptionRow>
+                                    </DescriptionList>
+                                </div>
+                            </Section>
+
+                            <Section
+                                icon="key"
+                                title={t('settings.wechat_creds_title')}
+                                description={t('settings.wechat_creds_desc')}
+                                actions={
+                                    <Button
+                                        color="gray"
+                                        size="sm"
+                                        type="button"
+                                        icon="key"
+                                        onClick={() => setEditingWeChat(true)}
+                                    >
+                                        {t('settings.wechat_edit_creds')}
+                                    </Button>
+                                }
+                            >
+                                <DescriptionList>
+                                    <DescriptionRow label={t('accounts.wechat_app_id')}>
+                                        <span className="fi-mono">{account.external_id}</span>
+                                    </DescriptionRow>
+                                    <DescriptionRow label={t('overview.row_account_type')}>
+                                        <AccountKindBadge
+                                            kind={account.account_type || account.kind}
+                                            writeEnabled={account.write_enabled}
+                                        />
+                                    </DescriptionRow>
+                                    <DescriptionRow label={t('overview.row_verification')}>
+                                        <Badge color={account.verified ? 'success' : 'warning'}>
+                                            {account.verified ? t('badge.verified') : t('badge.unverified')}
+                                        </Badge>
+                                    </DescriptionRow>
+                                    <DescriptionRow label={t('settings.row_credential')}>
+                                        <Badge color="success" icon="shieldCheck">
+                                            {t('settings.configured')}
+                                        </Badge>
+                                        <span className="text-xs font-normal text-gray-500 dark:text-gray-400">
+                                            {t('settings.encrypted_in_db')}
+                                        </span>
+                                    </DescriptionRow>
+                                </DescriptionList>
+                            </Section>
+
+                            <Section
+                                icon="shieldCheck"
+                                title={t('settings.guardrail_title_generic')}
+                                description={t('settings.guardrail_desc_generic')}
+                                actions={
+                                    account.write_enabled ? (
+                                        <Button
+                                            color="gray"
+                                            size="sm"
+                                            type="button"
+                                            icon="shieldCheck"
+                                            loading={writeForm.processing}
+                                            onClick={() => setWriteEnabled(false)}
+                                        >
+                                            {t('settings.switch_readonly')}
+                                        </Button>
+                                    ) : (
+                                        <Button
+                                            color="primary"
+                                            size="sm"
+                                            type="button"
+                                            icon="check"
+                                            loading={writeForm.processing}
+                                            onClick={() => setWriteEnabled(true)}
+                                        >
+                                            {t('settings.enable_active_write')}
+                                        </Button>
+                                    )
+                                }
+                            >
+                                <DescriptionList>
+                                    <DescriptionRow label={t('settings.row_write_mode')}>
+                                        <Badge color={account.write_enabled ? 'success' : 'warning'}>
+                                            {account.write_enabled
+                                                ? t('badge.active_write')
+                                                : t('badge.read_only_safe_mode')}
+                                        </Badge>
+                                    </DescriptionRow>
+                                </DescriptionList>
+                            </Section>
+                        </>
+                    ) : account.kind === 'bot' ? (
                         <>
                             <Section
                                 icon="globe"
@@ -394,6 +560,105 @@ export default function AccountSettings({ panel, account, personal_auth_configur
                             onClick={() => setWriteEnabled(true)}
                         >
                             {writeForm.processing ? t('overview.enabling') : t('settings.confirm_enable_write')}
+                        </Button>
+                    </Modal>
+                ) : null}
+
+                {editingWeChat ? (
+                    <Modal
+                        icon="key"
+                        color="primary"
+                        title={t('settings.wechat_modal_title')}
+                        description={t('settings.wechat_modal_desc')}
+                        onClose={() => {
+                            if (!wechatForm.processing) {
+                                setEditingWeChat(false);
+                            }
+                        }}
+                        body={
+                            <form id="update-wechat-form" onSubmit={submitWeChatCreds} className="grid gap-3.5">
+                                <Field label={t('accounts.wechat_name')} htmlFor="edit-wechat-name">
+                                    <TextInput
+                                        id="edit-wechat-name"
+                                        value={wechatForm.data.display_name}
+                                        onChange={(e) => wechatForm.setData('display_name', e.target.value)}
+                                    />
+                                </Field>
+                                <Field label={t('accounts.wechat_account_type')} htmlFor="edit-wechat-type">
+                                    <SelectField
+                                        id="edit-wechat-type"
+                                        searchable={false}
+                                        value={wechatForm.data.account_type}
+                                        onChange={(val) =>
+                                            wechatForm.setData(
+                                                'account_type',
+                                                Array.isArray(val) ? (val[0] ?? '') : val,
+                                            )
+                                        }
+                                        options={[
+                                            { value: 'service_account', label: t('accounts.wechat_type_service') },
+                                            { value: 'subscription', label: t('accounts.wechat_type_subscription') },
+                                        ]}
+                                    />
+                                </Field>
+                                <Field label={t('accounts.wechat_app_secret')} htmlFor="edit-wechat-secret">
+                                    <TextInput
+                                        id="edit-wechat-secret"
+                                        type="password"
+                                        revealable
+                                        autoComplete="off"
+                                        placeholder={t('settings.wechat_new_secret_placeholder')}
+                                        value={wechatForm.data.app_secret}
+                                        onChange={(e) => wechatForm.setData('app_secret', e.target.value)}
+                                    />
+                                </Field>
+                                <Field label={t('settings.wechat_token_label')} htmlFor="edit-wechat-token">
+                                    <TextInput
+                                        id="edit-wechat-token"
+                                        autoComplete="off"
+                                        value={wechatForm.data.webhook_token}
+                                        onChange={(e) => wechatForm.setData('webhook_token', e.target.value)}
+                                    />
+                                </Field>
+                                <Field label={t('accounts.wechat_aes_key')} htmlFor="edit-wechat-aes">
+                                    <TextInput
+                                        id="edit-wechat-aes"
+                                        type="password"
+                                        revealable
+                                        autoComplete="off"
+                                        value={wechatForm.data.encoding_aes_key}
+                                        onChange={(e) => wechatForm.setData('encoding_aes_key', e.target.value)}
+                                    />
+                                </Field>
+                                <Field label={t('accounts.wechat_verified')}>
+                                    <Toggle
+                                        checked={wechatForm.data.verified}
+                                        onChange={(checked) => wechatForm.setData('verified', checked)}
+                                        label={t('accounts.wechat_verified')}
+                                    />
+                                </Field>
+                                {account.has_encoding_aes_key ? (
+                                    <Field label={t('settings.wechat_clear_aes')}>
+                                        <Toggle
+                                            checked={wechatForm.data.clear_aes_key}
+                                            onChange={(checked) => wechatForm.setData('clear_aes_key', checked)}
+                                            label={t('settings.wechat_clear_aes')}
+                                        />
+                                    </Field>
+                                ) : null}
+                            </form>
+                        }
+                    >
+                        <Button
+                            color="gray"
+                            type="button"
+                            disabled={wechatForm.processing}
+                            onClick={() => setEditingWeChat(false)}
+                        >
+                            {t('common.cancel')}
+                        </Button>
+                        <Button type="submit" form="update-wechat-form" loading={wechatForm.processing}>
+                            {wechatForm.processing ? t('settings.updating') : t('settings.wechat_save_creds')}
                         </Button>
                     </Modal>
                 ) : null}

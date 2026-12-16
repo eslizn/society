@@ -84,7 +84,16 @@ export default function AccountOverview({ panel, account, stats, plugins }: Prop
                 badge={
                     <span className="inline-flex flex-wrap items-center gap-1.5">
                         <BotStateBadge enabled={account.enabled} />
-                        <AccountKindBadge kind={account.kind} writeEnabled={account.write_enabled} />
+                        <PlatformBadge platform={account.platform} label={account.platform_label} />
+                        <AccountKindBadge
+                            kind={account.account_type || account.kind}
+                            writeEnabled={account.write_enabled}
+                        />
+                        {account.platform === 'wechat_oa' ? (
+                            <Badge color={account.verified ? 'success' : 'warning'}>
+                                {account.verified ? t('badge.verified') : t('badge.unverified')}
+                            </Badge>
+                        ) : null}
                     </span>
                 }
                 widgets={<StatsGrid stats={stats} />}
@@ -206,7 +215,13 @@ export default function AccountOverview({ panel, account, stats, plugins }: Prop
                             <DescriptionRow label={t('overview.row_display_name')}>
                                 {account.display_name || '—'}
                             </DescriptionRow>
-                            <DescriptionRow label={t('overview.row_telegram_id')}>
+                            <DescriptionRow
+                                label={
+                                    account.platform === 'wechat_oa'
+                                        ? t('overview.row_external_id')
+                                        : t('overview.row_telegram_id')
+                                }
+                            >
                                 <span className="fi-mono">{account.external_id || account.telegram_id}</span>
                                 <CopyButton
                                     value={account.external_id || account.telegram_id}
@@ -219,6 +234,13 @@ export default function AccountOverview({ panel, account, stats, plugins }: Prop
                                     writeEnabled={account.write_enabled}
                                 />
                             </DescriptionRow>
+                            {account.platform === 'wechat_oa' ? (
+                                <DescriptionRow label={t('overview.row_verification')}>
+                                    <Badge color={account.verified ? 'success' : 'warning'}>
+                                        {account.verified ? t('badge.verified') : t('badge.unverified')}
+                                    </Badge>
+                                </DescriptionRow>
+                            ) : null}
                             <DescriptionRow label={t('overview.row_state')}>
                                 <BotStateBadge enabled={account.enabled} />
                             </DescriptionRow>

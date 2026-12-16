@@ -20,7 +20,8 @@ func Register(p *panel.Panel) {
 	p.AccountSwitcher(accountSwitcherData)
 
 	p.View("accounts", "Accounts", "paperAirplane", 0, accountsProps)
-	p.View("plugins", "Plugins", "stack", 1, pluginsCatalogProps)
+	p.View("content", "Content hub", "news", 1, contentHubProps)
+	p.View("plugins", "Plugins", "stack", 2, pluginsCatalogProps)
 
 	p.ViewPageWithOptions("user_settings", "User settings", "user", 95, panel.PageOptions{
 		Hidden: true,
@@ -89,6 +90,7 @@ func Register(p *panel.Panel) {
 	// Write actions (including legacy /bots POST aliases where appropriate).
 	p.Post("/accounts/bots", createBot)
 	p.Post("/bots", createBot)
+	p.Post("/accounts/wechat-oa", createWeChatOA)
 	p.Post("/accounts/personal/login", startPersonalLogin)
 	p.Get("/accounts/personal/login/{session}", personalLoginStatus)
 	p.Post("/accounts/personal/login/{session}/code", submitPersonalCode)
@@ -96,6 +98,7 @@ func Register(p *panel.Panel) {
 	p.Post("/accounts/personal/login/{session}/cancel", cancelPersonalLogin)
 	p.Post("/accounts/{account}/dialogs/sync", requestPersonalDialogsSync)
 	p.Post("/accounts/{account}/token", updateBotToken)
+	p.Post("/accounts/{account}/wechat-oa", updateWeChatOA)
 	p.Post("/accounts/{account}/enabled", setAccountEnabled)
 	p.Post("/accounts/{account}/write-enabled", setAccountWriteEnabled)
 	p.Post("/accounts/{account}/webhook", syncAccountWebhook)
@@ -106,6 +109,16 @@ func Register(p *panel.Panel) {
 	p.Post("/accounts/{account}/targets/{target}/refresh", refreshTarget)
 	p.Post("/accounts/{account}/targets/{target}/managed", setTargetManaged)
 	p.Post("/accounts/{account}/plugins", savePluginBinding)
+
+	// Media asset library & Content Hub routes.
+	p.Get("/media/{asset}/file", serveMediaFile)
+	p.Post("/media", uploadMediaAsset)
+	p.Post("/media/{asset}/delete", deleteMediaAsset)
+	p.Post("/content", createContentItem)
+	p.Post("/content/{item}", updateContentItem)
+	p.Post("/content/{item}/delete", deleteContentItem)
+	p.Post("/content/{item}/publish", publishContentItem)
+	p.Post("/publications/{publication}/retry", retryPublication)
 }
 
 func redirectLegacyScoped(targetPage string) func(*web.Request) *web.Response {

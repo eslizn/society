@@ -14,4 +14,5 @@ var All = []db.Migration{
 	{Name: "2026_12_16_120000_create_multi_account_platform_tables", Run: createMultiAccountPlatformTables},
 	{Name: "2026_12_16_180000_add_locale_to_users_table", Run: addLocaleToUsersTable},
 	{Name: "2026_12_17_000000_generalize_platform_tables", Run: generalizePlatformTables},
+	{Name: "2026_12_18_000000_create_publishing_and_media_tables", Run: createPublishingAndMediaTables},
 }

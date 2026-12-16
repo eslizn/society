@@ -44,7 +44,9 @@ func TestAccountWorkspaceSelectionAndNavigation(t *testing.T) {
 		AssertProp("panel.navigation.1.items.3.label", "File reply").
 		AssertProp("panel.navigation.1.items.4.label", "Message relay").
 		AssertProp("panel.navigation.1.items.5.label", "Chat guard").
-		AssertProp("panel.navigation.1.items.6.label", "Settings")
+		AssertProp("panel.navigation.1.items.6.label", "Cross publisher").
+		AssertProp("panel.navigation.1.items.7.label", "Comment & DM responder").
+		AssertProp("panel.navigation.1.items.8.label", "Settings")
 
 	// Personal account in read-only mode hides Members and unsupported plugins (File reply, Chat guard)
 	// while dynamically showing Message relay (partial support via the owner's enabled Bot).
@@ -135,7 +137,7 @@ func TestGlobalSearchMatchesUsernameWithAtPrefixAndDisplayName(t *testing.T) {
 		AssertOK().
 		AssertJSONCount("", 1).
 		AssertJSONPath("0.title", "@file_echo_bot").
-		AssertJSONPath("0.detail", "Archive Helper · Bot · Enabled").
+		AssertJSONPath("0.detail", "Archive Helper · Telegram · Bot · Enabled").
 		AssertJSONPath("0.href", wantHref)
 
 	client.ActingAs(&owner).GetJSON("/search?q=Archive").

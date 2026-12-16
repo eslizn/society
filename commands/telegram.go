@@ -85,8 +85,12 @@ func (*TelegramSchedulesDispatch) Run(ctx context.Context, c *console.Console) e
 	if err != nil {
 		return err
 	}
-	if count > 0 {
-		c.Line(fmt.Sprintf("Dispatched %d scheduled posts.", count))
+	pubCount, err := actions.DispatchDuePublications(ctx)
+	if err != nil {
+		return err
+	}
+	if count > 0 || pubCount > 0 {
+		c.Line(fmt.Sprintf("Dispatched %d scheduled posts and %d scheduled publications.", count, pubCount))
 	}
 
 	return nil

@@ -81,7 +81,10 @@ type accountContextView struct {
 	WriteEnabled            bool                       `json:"write_enabled"`
 	Status                  string                     `json:"status"`
 	StatusError             *string                    `json:"status_error"`
+	Verified                bool                       `json:"verified"`
 	WebhookURL              string                     `json:"webhook_url,omitempty"`
+	WebhookToken            string                     `json:"webhook_token,omitempty"`
+	HasEncodingAESKey       bool                       `json:"has_encoding_aes_key,omitempty"`
 	WebhookOutdated         bool                       `json:"webhook_outdated"`
 	CanReadAllGroupMessages bool                       `json:"can_read_all_group_messages"`
 	PhoneHint               string                     `json:"phone_hint,omitempty"`
@@ -295,6 +298,7 @@ func accountContextOf(acc models.Account, base string, capCtx capabilities.Conte
 		WriteEnabled:            acc.WriteEnabled,
 		Status:                  acc.Status,
 		StatusError:             acc.StatusError,
+		Verified:                meta.Verified,
 		CanReadAllGroupMessages: meta.CanReadAllGroupMessages,
 		PhoneHint:               meta.PhoneHint,
 		LastDialogsSyncAt:       meta.LastDialogsSyncAt,
@@ -304,6 +308,20 @@ func accountContextOf(acc models.Account, base string, capCtx capabilities.Conte
 		view.WebhookURL = actions.WebhookURL(base, acc.PublicIDValue())
 		view.WebhookOutdated = acc.Status == models.AccountStatusOK &&
 			meta.WebhookUpdatesVersion < telegram.CurrentWebhookUpdatesVersion
+	}
+	if acc.IsWeChatOA() {
+		if acc.PublicIDValue() != "" {
+			view.WebhookURL = actions.PlatformWebhookURL(base, models.PlatformWeChatOA, acc.PublicIDValue())
+		}
+		creds := acc.CredentialsMap()
+		if tok, ok := creds["webhook_token"].(string); ok && strings.TrimSpace(tok) != "" {
+			view.WebhookToken = tok
+		} else {
+			view.WebhookToken = acc.WebhookSecretValue()
+		}
+		if aesKey, ok := creds["encoding_aes_key"].(string); ok && strings.TrimSpace(aesKey) != "" {
+			view.HasEncodingAESKey = true
+		}
 	}
 
 	return view
@@ -639,7 +657,7 @@ func overview(ctx context.Context) ([]panel.Stat, error) {
 	}
 
 	return []panel.Stat{
-		{Label: i18n.Text(ctx, "Accounts"), Value: strconv.Itoa(len(accounts)), Hint: i18n.Text(ctx, "Connected bots & personal accounts"), Icon: "paperAirplane"},
+		{Label: i18n.Text(ctx, "Accounts"), Value: strconv.Itoa(len(accounts)), Hint: i18n.Text(ctx, "Connected IM & social accounts"), Icon: "paperAirplane"},
 		{Label: i18n.Text(ctx, "Enabled"), Value: strconv.Itoa(enabled), Hint: i18n.Text(ctx, "Accepting live updates"), Icon: "checkCircle", Color: enabledColor},
 		{Label: i18n.Text(ctx, "Managed targets"), Value: strconv.Itoa(targets), Hint: i18n.Text(ctx, "Active groups, channels & chats"), Icon: "megaphone"},
 		{Label: i18n.Text(ctx, "Pending deliveries"), Value: strconv.Itoa(pending), Hint: i18n.Text(ctx, "Waiting in the queue"), Icon: "clock", Color: pendingColor},
@@ -661,7 +679,9 @@ func searchAccounts(ctx context.Context, query string) ([]panel.SearchHit, error
 	accounts, err := model.Query[models.Account]().
 		WhereEq("owner_user_id", user.ID).
 		WhereGroup(func(q *model.Builder[models.Account]) *model.Builder[models.Account] {
-			return q.WhereLike("username", pattern, false).OrWhereLike("display_name", pattern, false)
+			return q.WhereLike("username", pattern, false).
+				OrWhereLike("display_name", pattern, false).
+				OrWhereLike("external_id", pattern, false)
 		}).
 		OrderBy("id").
 		Get(ctx)
@@ -675,12 +695,20 @@ func searchAccounts(ctx context.Context, query string) ([]panel.SearchHit, error
 		if acc.Enabled {
 			state = i18n.Text(ctx, "Enabled")
 		}
-		kindLabel := i18n.Text(ctx, "Bot")
-		if acc.IsPersonal() {
+		var kindLabel string
+		switch acc.EffectiveAccountType() {
+		case models.AccountKindPersonal:
 			kindLabel = i18n.Text(ctx, "Personal")
+		case models.AccountTypeService:
+			kindLabel = i18n.Text(ctx, "Service Account")
+		case models.AccountTypeSubscription:
+			kindLabel = i18n.Text(ctx, "Subscription Account")
+		default:
+			kindLabel = i18n.Text(ctx, "Bot")
 		}
-		detail := kindLabel + " · " + state
-		if acc.DisplayName != "" {
+		platformLabel := i18n.Text(ctx, connectors.PlatformLabel(acc.EffectivePlatform()))
+		detail := platformLabel + " · " + kindLabel + " · " + state
+		if acc.DisplayName != "" && acc.DisplayName != acc.Label() {
 			detail = acc.DisplayName + " · " + detail
 		}
 		hits = append(hits, panel.SearchHit{
@@ -807,6 +835,98 @@ func updateBotToken(r *web.Request) *web.Response {
 	}
 
 	return backWith(r, fallback, i18n.Text(r, "Token updated"))
+}
+
+type weChatOAForm struct {
+	AppID          string `json:"app_id"`
+	AppSecret      string `json:"app_secret"`
+	DisplayName    string `json:"display_name"`
+	AccountType    string `json:"account_type"`
+	Verified       bool   `json:"verified"`
+	WebhookToken   string `json:"webhook_token"`
+	EncodingAESKey string `json:"encoding_aes_key"`
+}
+
+func (f *weChatOAForm) Rules() validation.Rules {
+	return validation.For(f,
+		rule.Field(&f.AppID, rule.Required, rule.Max(128)),
+		rule.Field(&f.AppSecret, rule.Required, rule.Max(255)),
+		rule.Field(&f.DisplayName, rule.Max(128)),
+		rule.Field(&f.WebhookToken, rule.Max(128)),
+		rule.Field(&f.EncodingAESKey, rule.Max(64)),
+	)
+}
+
+func createWeChatOA(r *web.Request) *web.Response {
+	form, err := r.Validate[weChatOAForm]()
+	if err != nil {
+		return web.Fail(err)
+	}
+
+	user := models.CurrentUser(r)
+	acc, err := actions.RegisterWeChatOA(r, user.ID, actions.RegisterWeChatOAInput{
+		AppID:          form.AppID,
+		AppSecret:      form.AppSecret,
+		DisplayName:    form.DisplayName,
+		AccountType:    form.AccountType,
+		Verified:       form.Verified,
+		WebhookToken:   form.WebhookToken,
+		EncodingAESKey: form.EncodingAESKey,
+	})
+	if errors.Is(err, actions.ErrAccountAlreadyRegistered) {
+		return backError(r, "/accounts", i18n.Text(r, "WeChat Official Account already registered"), i18n.Text(r, "An account with this AppID is already registered."))
+	}
+	if err != nil {
+		return backError(r, "/accounts", i18n.Text(r, "Could not connect WeChat Official Account"), i18n.Format(r, "WeChat rejected these credentials: %s", err.Error()))
+	}
+
+	panel.FlashNotification(r, panel.Notification{
+		Status: "success",
+		Title:  i18n.Text(r, "WeChat Official Account registered"),
+		Body:   i18n.Text(r, "Configure the Webhook URL and Token in WeChat MP Console, then enable the account."),
+	})
+
+	return web.Redirect(accountPageURL("account_overview", acc.ID))
+}
+
+type updateWeChatOAForm struct {
+	DisplayName    string `json:"display_name"`
+	AccountType    string `json:"account_type"`
+	Verified       bool   `json:"verified"`
+	AppSecret      string `json:"app_secret"`
+	WebhookToken   string `json:"webhook_token"`
+	EncodingAESKey string `json:"encoding_aes_key"`
+	ClearAESKey    bool   `json:"clear_aes_key"`
+}
+
+func updateWeChatOA(r *web.Request) *web.Response {
+	acc, denied := ownedAccount(r)
+	if denied != nil {
+		return denied
+	}
+	if !acc.IsWeChatOA() {
+		return web.Abort(404)
+	}
+	fallback := accountPageURL("account_settings", acc.ID)
+
+	form, err := r.Bind[updateWeChatOAForm]()
+	if err != nil {
+		return web.Fail(err)
+	}
+
+	if err := actions.UpdateWeChatOA(r, acc, actions.UpdateWeChatOAInput{
+		DisplayName:    form.DisplayName,
+		AccountType:    form.AccountType,
+		Verified:       form.Verified,
+		AppSecret:      form.AppSecret,
+		WebhookToken:   form.WebhookToken,
+		EncodingAESKey: form.EncodingAESKey,
+		ClearAESKey:    form.ClearAESKey,
+	}); err != nil {
+		return backError(r, fallback, i18n.Text(r, "WeChat settings not updated"), err.Error())
+	}
+
+	return backWith(r, fallback, i18n.Text(r, "WeChat settings updated"))
 }
 
 type enabledForm struct {

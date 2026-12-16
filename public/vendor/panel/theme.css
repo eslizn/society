@@ -791,3 +791,104 @@ html.fi {
     color: var(--gray-400);
 }
 
+.fi-content-card {
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+    padding: 1rem 1.125rem;
+    border-radius: var(--radius-xl);
+    border: 1px solid var(--gray-200);
+    background-color: var(--color-white);
+    color: var(--gray-950);
+}
+
+.fi-content-card:where(.dark, .dark *) {
+    border-color: color-mix(in oklab, var(--color-white) 10%, transparent);
+    background-color: color-mix(in oklab, var(--color-white) 3%, transparent);
+    color: var(--color-white);
+}
+
+.fi-media-card {
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    overflow: hidden;
+    border-radius: var(--radius-xl);
+    border: 1px solid var(--gray-200);
+    background-color: var(--color-white);
+    color: var(--gray-950);
+}
+
+.fi-media-card:where(.dark, .dark *) {
+    border-color: color-mix(in oklab, var(--color-white) 10%, transparent);
+    background-color: color-mix(in oklab, var(--color-white) 3%, transparent);
+    color: var(--color-white);
+}
+
+.fi-media-thumb {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+    aspect-ratio: 16 / 10;
+    overflow: hidden;
+    background-color: var(--gray-100);
+    color: var(--gray-500);
+}
+
+.fi-media-thumb:where(.dark, .dark *) {
+    background-color: color-mix(in oklab, var(--color-white) 5%, transparent);
+    color: var(--gray-400);
+}
+
+.fi-media-thumb img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+}
+
+.fi-pub-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    padding: 0.5rem 0.75rem;
+    border-radius: var(--radius-lg);
+    border: 1px solid var(--gray-200);
+    background-color: color-mix(in oklab, var(--gray-50) 75%, var(--color-white));
+}
+
+.fi-pub-row:where(.dark, .dark *) {
+    border-color: color-mix(in oklab, var(--color-white) 10%, transparent);
+    background-color: color-mix(in oklab, var(--color-white) 4%, transparent);
+}
+
+.fi-dest-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    padding: 0.75rem 0.875rem;
+    border-radius: var(--radius-lg);
+    border: 1px solid var(--gray-200);
+    background-color: var(--color-white);
+}
+
+.fi-dest-row:where(.dark, .dark *) {
+    border-color: color-mix(in oklab, var(--color-white) 10%, transparent);
+    background-color: color-mix(in oklab, var(--color-white) 3%, transparent);
+}
+
+.fi-dest-row-selected {
+    border-color: var(--primary-500);
+    background-color: color-mix(in oklab, var(--primary-500) 6%, var(--color-white));
+}
+
+.fi-dest-row-selected:where(.dark, .dark *) {
+    border-color: var(--primary-400);
+    background-color: color-mix(in oklab, var(--primary-500) 12%, transparent);
+}
+
+

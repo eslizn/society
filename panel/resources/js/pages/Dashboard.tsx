@@ -106,14 +106,36 @@ export default function Dashboard({ panel, stats }: { panel: PanelShell; stats?:
                                                 <td className="fi-ta-cell">
                                                     <div className="fi-ta-col">
                                                         <div className="fi-ta-text flex flex-wrap gap-1.5">
-                                                            <Badge color={account.kind === 'bot' ? 'info' : 'primary'}>
-                                                                {account.kind === 'bot'
-                                                                    ? t('switcher.bot')
-                                                                    : t('switcher.personal')}
-                                                            </Badge>
-                                                            {account.kind === 'personal' && !account.write_enabled ? (
-                                                                <Badge color="warning">{t('switcher.read_only')}</Badge>
-                                                            ) : null}
+                                                            {account.platform === 'wechat_oa' ? (
+                                                                <>
+                                                                    <Badge color="success">
+                                                                        {t('switcher.wechat_oa')}
+                                                                    </Badge>
+                                                                    <Badge color="info">
+                                                                        {account.kind === 'subscription'
+                                                                            ? t('switcher.subscription')
+                                                                            : t('switcher.service')}
+                                                                    </Badge>
+                                                                </>
+                                                            ) : (
+                                                                <>
+                                                                    <Badge
+                                                                        color={
+                                                                            account.kind === 'bot' ? 'info' : 'primary'
+                                                                        }
+                                                                    >
+                                                                        {account.kind === 'bot'
+                                                                            ? t('switcher.bot')
+                                                                            : t('switcher.personal')}
+                                                                    </Badge>
+                                                                    {account.kind === 'personal' &&
+                                                                    !account.write_enabled ? (
+                                                                        <Badge color="warning">
+                                                                            {t('switcher.read_only')}
+                                                                        </Badge>
+                                                                    ) : null}
+                                                                </>
+                                                            )}
                                                         </div>
                                                     </div>
                                                 </td>

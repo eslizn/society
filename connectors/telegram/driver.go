@@ -8,6 +8,9 @@ import (
 	"strings"
 	"time"
 
+	"go.laravel.com/model"
+	"go.laravel.com/storage"
+
 	"app/capabilities"
 	"app/connectors"
 	"app/i18n"
@@ -352,17 +355,21 @@ func (Driver) Execute(ctx context.Context, req connectors.ExecRequest) (connecto
 	case models.TaskActionSendSourceLink:
 		return sendSourceLink(ctx, client, token, task, payload, req.MaxAttempts)
 
-	case models.TaskActionSendText:
+	case models.TaskActionSendText, models.TaskActionSendDM:
 		sentID, err := client.SendMessageWithID(ctx, token, task.DestChatID, payload.Text, payload.ReplyToID, payload.Silent)
 		if err == nil {
 			return connectors.ExecResult{
 				Contacted:       true,
 				ResultCode:      "sent_text",
 				SentMessageID:   sentID,
+				RemotePostID:    strconv.FormatInt(sentID, 10),
 				RecordRelayLoop: payload.RecordRelayLoop && sentID > 0,
 			}, nil
 		}
 		return connectors.ExecResult{Contacted: true}, classifyTelegramError(err, "rejected")
+
+	case models.TaskActionPublishPost:
+		return publishToTelegram(ctx, client, token, executor, task, payload)
 
 	case models.TaskActionCopyMessage:
 		sentID, err := client.CopyMessage(ctx, token, task.DestChatID, payload.FromChatID, payload.MessageID, payload.Silent)
@@ -401,6 +408,121 @@ func (Driver) Execute(ctx context.Context, req connectors.ExecRequest) (connecto
 	default:
 		return connectors.ExecResult{Contacted: false}, &connectors.PermanentError{Code: "unknown_action"}
 	}
+}
+
+func publishToTelegram(
+	ctx context.Context,
+	client *tgclient.Client,
+	token string,
+	executor models.Account,
+	task *models.DeliveryTask,
+	payload models.TaskPayload,
+) (connectors.ExecResult, error) {
+	destChatID := task.DestChatID
+	if destChatID == 0 {
+		if parsed, err := strconv.ParseInt(task.EffectiveDestExternalID(), 10, 64); err == nil {
+			destChatID = parsed
+		}
+	}
+	if destChatID == 0 {
+		return connectors.ExecResult{Contacted: false}, &connectors.PermanentError{Code: "missing_destination"}
+	}
+
+	text := formatTelegramPostText(payload)
+	primaryAssetID := payload.CoverAssetID
+	if primaryAssetID == 0 && len(payload.MediaAssetIDs) > 0 {
+		primaryAssetID = payload.MediaAssetIDs[0]
+	}
+
+	if primaryAssetID > 0 {
+		rows, err := model.Query[models.MediaAsset]().
+			WhereEq("id", primaryAssetID).
+			WhereEq("owner_user_id", executor.OwnerUserID).
+			Get(ctx)
+		if err == nil && len(rows) > 0 {
+			asset := rows[0]
+			disk := storage.From(ctx)
+			if asset.Disk != "" {
+				disk = disk.Disk(asset.Disk)
+			}
+			stream, openErr := disk.ReadStream(ctx, asset.Path)
+			if openErr == nil {
+				defer stream.Close()
+
+				tgKind := "document"
+				switch asset.MediaKind {
+				case models.MediaKindImage:
+					tgKind = "photo"
+				case models.MediaKindVideo:
+					tgKind = "video"
+				case models.MediaKindAudio:
+					tgKind = "audio"
+				}
+
+				caption := truncateRunes(text, 1024)
+				sentID, sendErr := client.SendMediaStream(ctx, token, destChatID, tgKind, asset.OriginalName, stream, caption, payload.Silent)
+				if sendErr == nil {
+					return connectors.ExecResult{
+						Contacted:     true,
+						ResultCode:    "published",
+						SentMessageID: sentID,
+						RemotePostID:  strconv.FormatInt(sentID, 10),
+					}, nil
+				}
+				return connectors.ExecResult{Contacted: true}, classifyTelegramError(sendErr, "publish_rejected")
+			}
+		}
+	}
+
+	sentID, err := client.SendMessageWithID(ctx, token, destChatID, truncateRunes(text, 4096), 0, payload.Silent)
+	if err == nil {
+		return connectors.ExecResult{
+			Contacted:     true,
+			ResultCode:    "published",
+			SentMessageID: sentID,
+			RemotePostID:  strconv.FormatInt(sentID, 10),
+		}, nil
+	}
+
+	return connectors.ExecResult{Contacted: true}, classifyTelegramError(err, "publish_rejected")
+}
+
+func formatTelegramPostText(payload models.TaskPayload) string {
+	var parts []string
+	if title := strings.TrimSpace(payload.Title); title != "" {
+		parts = append(parts, title)
+	}
+	if body := strings.TrimSpace(payload.Text); body != "" {
+		parts = append(parts, body)
+	} else if summary := strings.TrimSpace(payload.Summary); summary != "" {
+		parts = append(parts, summary)
+	}
+	if len(payload.Tags) > 0 {
+		tags := make([]string, 0, len(payload.Tags))
+		for _, tag := range payload.Tags {
+			tag = strings.TrimSpace(strings.TrimPrefix(tag, "#"))
+			if tag != "" {
+				tags = append(tags, "#"+tag)
+			}
+		}
+		if len(tags) > 0 {
+			parts = append(parts, strings.Join(tags, " "))
+		}
+	}
+
+	return strings.Join(parts, "\n\n")
+}
+
+func truncateRunes(s string, max int) string {
+	runes := []rune(s)
+	if max <= 0 || len(runes) <= max {
+		return s
+	}
+	if max <= 1 {
+		return string(runes[:max])
+	}
+
+	return string(runes[:max-1]) + "…"
 }
 
 func classifyTelegramError(err error, rejectedCode string) error {

@@ -441,3 +441,70 @@ func IngestPersonalEvent(ctx context.Context, account *models.Account, evt plugi
 
 	return dispatchEventToPlugins(ctx, *account, target, baseDedupe, evt)
 }
+
+// IngestPlatformEvents processes normalized inbound events from any non-Telegram
+// WebhookDriver (such as WeChat Official Account). When an enabled plugin plans
+// a synchronous passive reply (PublishMode=="passive"), the first reply text is
+// returned directly for the webhook HTTP response while async actions are queued.
+func IngestPlatformEvents(ctx context.Context, account *models.Account, dedupePrefix string, events []plugins.Event) (string, error) {
+	if account == nil || !account.Enabled || len(events) == 0 {
+		return "", nil
+	}
+
+	var passiveReply string
+	for idx, evt := range events {
+		evt.AccountID = account.ID
+		if evt.Platform == "" {
+			evt.Platform = account.EffectivePlatform()
+		}
+
+		capCtx, err := capabilities.LoadContext(ctx, *account, evt.Target)
+		if err != nil {
+			return "", err
+		}
+
+		baseDedupe := dedupePrefix
+		if baseDedupe == "" {
+			baseDedupe = fmt.Sprintf("%s:%d", evt.Platform, date.Now(ctx).UnixNano())
+		}
+		if len(events) > 1 {
+			baseDedupe = fmt.Sprintf("%s:%d", baseDedupe, idx)
+		}
+
+		for _, plugin := range plugins.All() {
+			binding, enabled, err := ResolveEffectiveBinding(ctx, account.ID, evt.Target, plugin)
+			if err != nil {
+				return "", err
+			}
+			if !enabled || binding == nil {
+				continue
+			}
+
+			planned, err := plugin.Plan(ctx, evt, json.RawMessage(binding.ConfigJSON), capCtx)
+			if err != nil {
+				return "", err
+			}
+			for _, action := range planned {
+				if action.Payload.PublishMode == "passive" && action.Payload.Text != "" {
+					if passiveReply == "" {
+						passiveReply = action.Payload.Text
+					}
+					continue
+				}
+				var targetID *int64
+				if evt.Target != nil {
+					targetID = new(evt.Target.ID)
+				}
+				dedupe := baseDedupe
+				if action.DedupeSuffix != "" {
+					dedupe += ":" + action.DedupeSuffix
+				}
+				if err := enqueuePlannedAction(ctx, account.ID, targetID, plugin.Key(), dedupe, evt.SenderID, action); err != nil {
+					return "", err
+				}
+			}
+		}
+	}
+
+	return passiveReply, nil
+}

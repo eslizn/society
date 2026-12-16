@@ -38,6 +38,8 @@ const (
 
 // TaskPayload holds the minimized execution fields for a DeliveryTask.
 type TaskPayload struct {
+	PublicationID   int64    `json:"publication_id,omitempty"`
+	PublishMode     string   `json:"publish_mode,omitempty"`
 	MessageID       int64    `json:"message_id,omitempty"`
 	ReplyToID       int64    `json:"reply_to_id,omitempty"`
 	FromChatID      int64    `json:"from_chat_id,omitempty"`
@@ -45,7 +47,11 @@ type TaskPayload struct {
 	FileID          string   `json:"file_id,omitempty"`
 	Text            string   `json:"text,omitempty"`
 	Title           string   `json:"title,omitempty"`
+	Summary         string   `json:"summary,omitempty"`
+	BodyHTML        string   `json:"body_html,omitempty"`
+	Author          string   `json:"author,omitempty"`
 	Tags            []string `json:"tags,omitempty"`
+	CoverAssetID    int64    `json:"cover_asset_id,omitempty"`
 	MediaAssetIDs   []int64  `json:"media_asset_ids,omitempty"`
 	ExternalReplyTo string   `json:"external_reply_to,omitempty"`
 	Silent          bool     `json:"silent,omitempty"`
