@@ -464,3 +464,22 @@ func (c *Client) SendCustomText(ctx context.Context, accessToken, openID, text s
 		"text":    map[string]string{"content": text},
 	}, nil)
 }
+
+// UserCumulateItem holds one day's cumulative follower count from datacube/getusercumulate.
+type UserCumulateItem struct {
+	RefDate      string `json:"ref_date"`
+	CumulateUser int64  `json:"cumulate_user"`
+}
+
+// GetUserCumulate queries cumulative Official Account follower statistics for [beginDate, endDate] (YYYY-MM-DD).
+func (c *Client) GetUserCumulate(ctx context.Context, accessToken, beginDate, endDate string) ([]UserCumulateItem, error) {
+	var out struct {
+		List []UserCumulateItem `json:"list"`
+	}
+	err := c.postJSON(ctx, "/datacube/getusercumulate", accessToken, map[string]string{
+		"begin_date": beginDate,
+		"end_date":   endDate,
+	}, &out)
+
+	return out.List, err
+}

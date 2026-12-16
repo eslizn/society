@@ -7,6 +7,8 @@ import {
     Badge,
     BotStateBadge,
     Button,
+    Callout,
+    CopyButton,
     EmptyState,
     Field,
     Page,
@@ -28,16 +30,24 @@ interface Props {
     accounts: AccountSummary[];
     platforms?: PlatformCatalogItem[];
     personal_auth_configured: boolean;
+    x_oauth_configured?: boolean;
+    instagram_oauth_configured?: boolean;
+    x_callback_url?: string;
+    instagram_callback_url?: string;
 }
 
-type KindFilter = 'all' | 'bot' | 'personal' | 'wechat_oa';
-type ConnectTab = 'tg_bot' | 'tg_personal' | 'wechat_oa';
+type KindFilter = 'all' | 'bot' | 'personal' | 'wechat_oa' | 'x' | 'instagram';
+type ConnectTab = 'tg_bot' | 'tg_personal' | 'wechat_oa' | 'x' | 'instagram';
 
 export default function Accounts({
     panel,
     accounts,
     platforms = [],
     personal_auth_configured: personalAuthConfigured,
+    x_oauth_configured: xOAuthConfigured = false,
+    instagram_oauth_configured: igOAuthConfigured = false,
+    x_callback_url: xCallbackUrl = '',
+    instagram_callback_url: igCallbackUrl = '',
 }: Props) {
     const t = useT();
     const prefix = panel.path === '/' ? '' : panel.path;
@@ -55,6 +65,19 @@ export default function Accounts({
         encoding_aes_key: '',
     });
 
+    const xForm = useForm({
+        api_tier: 'free',
+        access_token: '',
+        refresh_token: '',
+    });
+
+    const igForm = useForm({
+        account_type: 'business',
+        access_token: '',
+        ig_user_id: '',
+        webhook_token: '',
+    });
+
     const focusRegister = () => {
         document.getElementById('register')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
         window.setTimeout(() => tokenInput.current?.focus(), 200);
@@ -70,24 +93,30 @@ export default function Accounts({
         let bots = 0;
         let personal = 0;
         let wechat = 0;
+        let xCount = 0;
+        let igCount = 0;
         for (const acc of accounts) {
             if (acc.platform === 'wechat_oa') {
                 wechat++;
+            } else if (acc.platform === 'x') {
+                xCount++;
+            } else if (acc.platform === 'instagram') {
+                igCount++;
             } else if (acc.kind === 'bot') {
                 bots++;
             } else {
                 personal++;
             }
         }
-        return { all: accounts.length, bot: bots, personal, wechat_oa: wechat };
+        return { all: accounts.length, bot: bots, personal, wechat_oa: wechat, x: xCount, instagram: igCount };
     }, [accounts]);
 
     const filtered = useMemo(() => {
         if (filter === 'all') {
             return accounts;
         }
-        if (filter === 'wechat_oa') {
-            return accounts.filter((acc) => acc.platform === 'wechat_oa');
+        if (filter === 'wechat_oa' || filter === 'x' || filter === 'instagram') {
+            return accounts.filter((acc) => acc.platform === filter);
         }
         return accounts.filter((acc) => (acc.platform || 'telegram') === 'telegram' && acc.kind === filter);
     }, [accounts, filter]);
@@ -99,7 +128,7 @@ export default function Accounts({
                 title={t('accounts.connect_title')}
                 description={t('accounts.connect_desc')}
                 actions={
-                    <div className="fi-segmented-tabs">
+                    <div className="fi-segmented-tabs flex-wrap">
                         <button
                             type="button"
                             onClick={() => setConnectTab('tg_bot')}
@@ -120,6 +149,20 @@ export default function Accounts({
                             className={`fi-segmented-tab${connectTab === 'wechat_oa' ? ' fi-segmented-tab-active' : ''}`}
                         >
                             <span>{t('accounts.tab_wechat_oa')}</span>
+                        </button>
+                        <button
+                            type="button"
+                            onClick={() => setConnectTab('x')}
+                            className={`fi-segmented-tab${connectTab === 'x' ? ' fi-segmented-tab-active' : ''}`}
+                        >
+                            <span>{t('accounts.tab_x')}</span>
+                        </button>
+                        <button
+                            type="button"
+                            onClick={() => setConnectTab('instagram')}
+                            className={`fi-segmented-tab${connectTab === 'instagram' ? ' fi-segmented-tab-active' : ''}`}
+                        >
+                            <span>{t('accounts.tab_instagram')}</span>
                         </button>
                     </div>
                 }
@@ -157,7 +200,7 @@ export default function Accounts({
                     </Form>
                 ) : connectTab === 'tg_personal' ? (
                     <PersonalLoginPanel configured={personalAuthConfigured} prefix={prefix} panelPath={panel.path} />
-                ) : (
+                ) : connectTab === 'wechat_oa' ? (
                     <form
                         onSubmit={(e) => {
                             e.preventDefault();
@@ -274,6 +317,223 @@ export default function Accounts({
                             </Button>
                         </div>
                     </form>
+                ) : connectTab === 'x' ? (
+                    <div className="grid max-w-2xl gap-5">
+                        <div className="fi-oauth-box">
+                            <div className="min-w-0 flex-1">
+                                <div className="flex flex-wrap items-center gap-2">
+                                    <span className="text-sm font-semibold">{t('accounts.oauth_connect_x')}</span>
+                                    {xOAuthConfigured ? (
+                                        <Badge color="success" dot>
+                                            {t('accounts.oauth_ready')}
+                                        </Badge>
+                                    ) : null}
+                                </div>
+                                {xCallbackUrl ? (
+                                    <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-gray-500 dark:text-gray-400">
+                                        <span>{t('accounts.oauth_callback_url')}:</span>
+                                        <span className="fi-mono break-all">{xCallbackUrl}</span>
+                                        <CopyButton value={xCallbackUrl} label={t('accounts.oauth_copy_callback')} />
+                                    </div>
+                                ) : null}
+                            </div>
+                            {xOAuthConfigured ? (
+                                <a
+                                    href={`${prefix}/oauth/x/start?api_tier=${encodeURIComponent(xForm.data.api_tier)}`}
+                                    className={buttonClass.primary}
+                                >
+                                    <Icon d={icons.paperAirplane} className="fi-size-sm" />
+                                    {t('accounts.oauth_connect_x')}
+                                </a>
+                            ) : null}
+                        </div>
+
+                        {!xOAuthConfigured ? (
+                            <Callout
+                                color="info"
+                                title={t('accounts.oauth_not_configured_title')}
+                                description={t('accounts.oauth_not_configured_x')}
+                            />
+                        ) : null}
+
+                        <form
+                            onSubmit={(e) => {
+                                e.preventDefault();
+                                xForm.post(`${prefix}/accounts/x`, { preserveScroll: true });
+                            }}
+                            className="grid gap-4"
+                        >
+                            <p className="text-xs font-semibold uppercase tracking-wide text-gray-500 dark:text-gray-400">
+                                {t('accounts.token_fallback_title')}
+                            </p>
+                            <Field label={t('accounts.x_api_tier')} htmlFor="x-api-tier">
+                                <SelectField
+                                    id="x-api-tier"
+                                    searchable={false}
+                                    value={xForm.data.api_tier}
+                                    onChange={(val) =>
+                                        xForm.setData('api_tier', Array.isArray(val) ? (val[0] ?? 'free') : val)
+                                    }
+                                    options={[
+                                        { value: 'free', label: t('accounts.x_tier_free') },
+                                        { value: 'basic', label: t('accounts.x_tier_basic') },
+                                        { value: 'pro', label: t('accounts.x_tier_pro') },
+                                    ]}
+                                />
+                            </Field>
+                            <div className="grid grid-cols-1 items-start gap-4 sm:grid-cols-2">
+                                <Field
+                                    label={t('accounts.x_access_token')}
+                                    htmlFor="x-access-token"
+                                    required
+                                    error={xForm.errors.access_token}
+                                >
+                                    <TextInput
+                                        id="x-access-token"
+                                        type="password"
+                                        revealable
+                                        required
+                                        autoComplete="off"
+                                        value={xForm.data.access_token}
+                                        onChange={(e) => xForm.setData('access_token', e.target.value)}
+                                        invalid={Boolean(xForm.errors.access_token)}
+                                    />
+                                </Field>
+                                <Field label={t('accounts.x_refresh_token')} htmlFor="x-refresh-token">
+                                    <TextInput
+                                        id="x-refresh-token"
+                                        type="password"
+                                        revealable
+                                        autoComplete="off"
+                                        value={xForm.data.refresh_token}
+                                        onChange={(e) => xForm.setData('refresh_token', e.target.value)}
+                                    />
+                                </Field>
+                            </div>
+                            <div>
+                                <Button type="submit" loading={xForm.processing} icon="paperAirplane">
+                                    {xForm.processing ? t('accounts.wechat_connecting') : t('accounts.x_connect_btn')}
+                                </Button>
+                            </div>
+                        </form>
+                    </div>
+                ) : (
+                    <div className="grid max-w-2xl gap-5">
+                        <div className="fi-oauth-box">
+                            <div className="min-w-0 flex-1">
+                                <div className="flex flex-wrap items-center gap-2">
+                                    <span className="text-sm font-semibold">{t('accounts.oauth_connect_ig')}</span>
+                                    {igOAuthConfigured ? (
+                                        <Badge color="success" dot>
+                                            {t('accounts.oauth_ready')}
+                                        </Badge>
+                                    ) : null}
+                                </div>
+                                <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                                    {t('accounts.ig_prereq_note')}
+                                </p>
+                                {igCallbackUrl ? (
+                                    <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-gray-500 dark:text-gray-400">
+                                        <span>{t('accounts.oauth_callback_url')}:</span>
+                                        <span className="fi-mono break-all">{igCallbackUrl}</span>
+                                        <CopyButton value={igCallbackUrl} label={t('accounts.oauth_copy_callback')} />
+                                    </div>
+                                ) : null}
+                            </div>
+                            {igOAuthConfigured ? (
+                                <a
+                                    href={`${prefix}/oauth/instagram/start?account_type=${encodeURIComponent(igForm.data.account_type)}`}
+                                    className={buttonClass.primary}
+                                >
+                                    <Icon d={icons.photo} className="fi-size-sm" />
+                                    {t('accounts.oauth_connect_ig')}
+                                </a>
+                            ) : null}
+                        </div>
+
+                        {!igOAuthConfigured ? (
+                            <Callout
+                                color="info"
+                                title={t('accounts.oauth_not_configured_title')}
+                                description={t('accounts.oauth_not_configured_ig')}
+                            />
+                        ) : null}
+
+                        <form
+                            onSubmit={(e) => {
+                                e.preventDefault();
+                                igForm.post(`${prefix}/accounts/instagram`, { preserveScroll: true });
+                            }}
+                            className="grid gap-4"
+                        >
+                            <p className="text-xs font-semibold uppercase tracking-wide text-gray-500 dark:text-gray-400">
+                                {t('accounts.token_fallback_title')}
+                            </p>
+                            <div className="grid grid-cols-1 items-start gap-4 sm:grid-cols-2">
+                                <Field label={t('accounts.ig_account_type')} htmlFor="ig-account-type">
+                                    <SelectField
+                                        id="ig-account-type"
+                                        searchable={false}
+                                        value={igForm.data.account_type}
+                                        onChange={(val) =>
+                                            igForm.setData(
+                                                'account_type',
+                                                Array.isArray(val) ? (val[0] ?? 'business') : val,
+                                            )
+                                        }
+                                        options={[
+                                            { value: 'business', label: t('accounts.ig_type_business') },
+                                            { value: 'creator', label: t('accounts.ig_type_creator') },
+                                        ]}
+                                    />
+                                </Field>
+                                <Field
+                                    label={t('accounts.ig_access_token')}
+                                    htmlFor="ig-access-token"
+                                    required
+                                    error={igForm.errors.access_token}
+                                >
+                                    <TextInput
+                                        id="ig-access-token"
+                                        type="password"
+                                        revealable
+                                        required
+                                        autoComplete="off"
+                                        value={igForm.data.access_token}
+                                        onChange={(e) => igForm.setData('access_token', e.target.value)}
+                                        invalid={Boolean(igForm.errors.access_token)}
+                                    />
+                                </Field>
+                            </div>
+                            <div className="grid grid-cols-1 items-start gap-4 sm:grid-cols-2">
+                                <Field
+                                    label={t('accounts.ig_user_id')}
+                                    htmlFor="ig-user-id"
+                                    hint={t('accounts.ig_user_id_hint')}
+                                >
+                                    <TextInput
+                                        id="ig-user-id"
+                                        autoComplete="off"
+                                        value={igForm.data.ig_user_id}
+                                        onChange={(e) => igForm.setData('ig_user_id', e.target.value)}
+                                    />
+                                </Field>
+                                <Field label={t('accounts.ig_webhook_token')} htmlFor="ig-webhook-token">
+                                    <TextInput
+                                        id="ig-webhook-token"
+                                        autoComplete="off"
+                                        value={igForm.data.webhook_token}
+                                        onChange={(e) => igForm.setData('webhook_token', e.target.value)}
+                                    />
+                                </Field>
+                            </div>
+                            <div>
+                                <Button type="submit" loading={igForm.processing} icon="photo">
+                                    {igForm.processing ? t('accounts.wechat_connecting') : t('accounts.ig_connect_btn')}
+                                </Button>
+                            </div>
+                        </form>
+                    </div>
                 )}
             </Section>
         </div>
@@ -284,6 +544,8 @@ export default function Accounts({
         { key: 'bot', label: t('accounts.filter_bots'), count: counts.bot },
         { key: 'personal', label: t('accounts.filter_personal'), count: counts.personal },
         { key: 'wechat_oa', label: t('accounts.filter_wechat'), count: counts.wechat_oa },
+        { key: 'x', label: t('accounts.filter_x'), count: counts.x },
+        { key: 'instagram', label: t('accounts.filter_instagram'), count: counts.instagram },
     ];
 
     const listSection = (
@@ -298,7 +560,7 @@ export default function Accounts({
             }
             actions={
                 accounts.length > 0 ? (
-                    <div className="fi-segmented-tabs">
+                    <div className="fi-segmented-tabs flex-wrap">
                         {filterTabs.map((tab) => {
                             const active = filter === tab.key;
                             return (
@@ -394,6 +656,14 @@ export default function Accounts({
                                                         kind={account.account_type || account.kind}
                                                         writeEnabled={account.write_enabled}
                                                     />
+                                                    {account.api_tier ? (
+                                                        <Badge color="gray">{account.api_tier.toUpperCase()}</Badge>
+                                                    ) : null}
+                                                    {account.token_expiring_soon ? (
+                                                        <Badge color="warning" icon="clock">
+                                                            {t('accounts.token_expiring_badge')}
+                                                        </Badge>
+                                                    ) : null}
                                                 </div>
                                             </div>
                                         </td>

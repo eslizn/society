@@ -2,6 +2,7 @@ import type { FormEvent } from 'react';
 import { useState } from 'react';
 import { useForm } from '@inertiajs/react';
 
+import { Icon, icons } from '../../../../panel/resources/js/icons';
 import type { PanelShell } from '../../../../panel/resources/js/types';
 import {
     Badge,
@@ -18,6 +19,7 @@ import {
     Shell,
     TextInput,
     Toggle,
+    buttonClass,
 } from '../../../../panel/resources/js/ui';
 import { PersonalLoginPanel } from '../../components/PersonalLoginPanel';
 import type { AccountContext } from '../../components/panelHelpers';
@@ -28,17 +30,28 @@ interface Props {
     panel: PanelShell;
     account: AccountContext;
     personal_auth_configured: boolean;
+    x_oauth_configured?: boolean;
+    instagram_oauth_configured?: boolean;
 }
 
-export default function AccountSettings({ panel, account, personal_auth_configured: personalAuthConfigured }: Props) {
+export default function AccountSettings({
+    panel,
+    account,
+    personal_auth_configured: personalAuthConfigured,
+    x_oauth_configured: xOAuthConfigured = false,
+    instagram_oauth_configured: igOAuthConfigured = false,
+}: Props) {
     const t = useT();
     const prefix = panel.path === '/' ? '' : panel.path;
     const [replacing, setReplacing] = useState(false);
     const [editingWeChat, setEditingWeChat] = useState(false);
+    const [editingX, setEditingX] = useState(false);
+    const [editingInstagram, setEditingInstagram] = useState(false);
     const [deleting, setDeleting] = useState(false);
     const [confirmingActiveWrite, setConfirmingActiveWrite] = useState(false);
 
     const webhookForm = useForm({});
+    const refreshForm = useForm({});
     const tokenForm = useForm({ token: '' });
     const wechatForm = useForm({
         display_name: account.display_name || '',
@@ -48,6 +61,18 @@ export default function AccountSettings({ panel, account, personal_auth_configur
         webhook_token: account.webhook_token || '',
         encoding_aes_key: '',
         clear_aes_key: false,
+    });
+    const xForm = useForm({
+        display_name: account.display_name || '',
+        api_tier: account.api_tier || 'free',
+        access_token: '',
+        refresh_token: '',
+    });
+    const igForm = useForm({
+        display_name: account.display_name || '',
+        account_type: account.account_type || 'business',
+        webhook_token: account.webhook_token || '',
+        access_token: '',
     });
     const writeForm = useForm({ write_enabled: !account.write_enabled });
     const deleteForm = useForm({});
@@ -95,6 +120,44 @@ export default function AccountSettings({ panel, account, personal_auth_configur
         });
     }
 
+    function submitXSettings(event: FormEvent<HTMLFormElement>) {
+        event.preventDefault();
+        xForm.post(`${prefix}/accounts/${account.id}/x`, {
+            preserveScroll: true,
+            only: ['account', 'panel'],
+            onSuccess: (page) => {
+                const notice = page.flash?.notification as { status?: string } | undefined;
+                if (notice?.status !== 'danger') {
+                    setEditingX(false);
+                    xForm.setData('access_token', '');
+                    xForm.setData('refresh_token', '');
+                }
+            },
+        });
+    }
+
+    function submitInstagramSettings(event: FormEvent<HTMLFormElement>) {
+        event.preventDefault();
+        igForm.post(`${prefix}/accounts/${account.id}/instagram`, {
+            preserveScroll: true,
+            only: ['account', 'panel'],
+            onSuccess: (page) => {
+                const notice = page.flash?.notification as { status?: string } | undefined;
+                if (notice?.status !== 'danger') {
+                    setEditingInstagram(false);
+                    igForm.setData('access_token', '');
+                }
+            },
+        });
+    }
+
+    function refreshOAuthToken() {
+        refreshForm.post(`${prefix}/accounts/${account.id}/token/refresh`, {
+            preserveScroll: true,
+            only: ['account', 'panel'],
+        });
+    }
+
     function syncWebhook() {
         webhookForm.post(`${prefix}/accounts/${account.id}/webhook`, {
             preserveScroll: true,
@@ -133,6 +196,8 @@ export default function AccountSettings({ panel, account, personal_auth_configur
             : t('settings.webhook_register');
 
     const isWeChat = account.platform === 'wechat_oa';
+    const isX = account.platform === 'x';
+    const isInstagram = account.platform === 'instagram';
 
     return (
         <Shell>
@@ -230,6 +295,282 @@ export default function AccountSettings({ panel, account, personal_auth_configur
                                         </span>
                                     </DescriptionRow>
                                 </DescriptionList>
+                            </Section>
+
+                            <Section
+                                icon="shieldCheck"
+                                title={t('settings.guardrail_title_generic')}
+                                description={t('settings.guardrail_desc_generic')}
+                                actions={
+                                    account.write_enabled ? (
+                                        <Button
+                                            color="gray"
+                                            size="sm"
+                                            type="button"
+                                            icon="shieldCheck"
+                                            loading={writeForm.processing}
+                                            onClick={() => setWriteEnabled(false)}
+                                        >
+                                            {t('settings.switch_readonly')}
+                                        </Button>
+                                    ) : (
+                                        <Button
+                                            color="primary"
+                                            size="sm"
+                                            type="button"
+                                            icon="check"
+                                            loading={writeForm.processing}
+                                            onClick={() => setWriteEnabled(true)}
+                                        >
+                                            {t('settings.enable_active_write')}
+                                        </Button>
+                                    )
+                                }
+                            >
+                                <DescriptionList>
+                                    <DescriptionRow label={t('settings.row_write_mode')}>
+                                        <Badge color={account.write_enabled ? 'success' : 'warning'}>
+                                            {account.write_enabled
+                                                ? t('badge.active_write')
+                                                : t('badge.read_only_safe_mode')}
+                                        </Badge>
+                                    </DescriptionRow>
+                                </DescriptionList>
+                            </Section>
+                        </>
+                    ) : isX ? (
+                        <>
+                            <Section
+                                icon="paperAirplane"
+                                title={t('settings.x_title')}
+                                description={t('settings.x_desc')}
+                                actions={
+                                    <div className="flex flex-wrap items-center gap-2">
+                                        {account.has_refresh_token ? (
+                                            <Button
+                                                color="gray"
+                                                size="sm"
+                                                type="button"
+                                                icon="refresh"
+                                                loading={refreshForm.processing}
+                                                onClick={refreshOAuthToken}
+                                            >
+                                                {refreshForm.processing
+                                                    ? t('settings.oauth_refreshing')
+                                                    : t('settings.oauth_refresh_btn')}
+                                            </Button>
+                                        ) : null}
+                                        {xOAuthConfigured ? (
+                                            <a
+                                                href={`${prefix}/oauth/x/start?account_id=${account.id}&api_tier=${encodeURIComponent(account.api_tier || 'free')}`}
+                                                className={buttonClass.gray.replace('fi-size-md', 'fi-size-sm')}
+                                            >
+                                                <Icon d={icons.key} className="fi-size-sm" />
+                                                {t('settings.oauth_reconnect_btn')}
+                                            </a>
+                                        ) : null}
+                                        <Button
+                                            color="primary"
+                                            size="sm"
+                                            type="button"
+                                            icon="pencil"
+                                            onClick={() => setEditingX(true)}
+                                        >
+                                            {t('settings.x_edit_btn')}
+                                        </Button>
+                                    </div>
+                                }
+                            >
+                                <div className="grid gap-4">
+                                    {account.status_error ? (
+                                        <Callout
+                                            color="danger"
+                                            title={t('overview.connection_issue')}
+                                            description={account.status_error}
+                                        />
+                                    ) : account.token_expiring_soon ? (
+                                        <Callout
+                                            color="warning"
+                                            title={t('settings.token_expiring_warn_title')}
+                                            description={t('settings.token_expiring_warn_desc')}
+                                        />
+                                    ) : null}
+                                    <DescriptionList>
+                                        <DescriptionRow label={t('settings.row_status')}>
+                                            <AccountConnectionBadge kind={account.kind} status={account.status} />
+                                        </DescriptionRow>
+                                        <DescriptionRow label={t('overview.row_api_tier')}>
+                                            <Badge
+                                                color={
+                                                    account.api_tier === 'pro'
+                                                        ? 'primary'
+                                                        : account.api_tier === 'basic'
+                                                          ? 'success'
+                                                          : 'gray'
+                                                }
+                                            >
+                                                {(account.api_tier || 'free').toUpperCase()}
+                                            </Badge>
+                                        </DescriptionRow>
+                                        {account.token_expires_at ? (
+                                            <DescriptionRow label={t('settings.token_expires_label')}>
+                                                <span className="fi-mono">{account.token_expires_at}</span>
+                                            </DescriptionRow>
+                                        ) : null}
+                                        <DescriptionRow label={t('settings.row_credential')}>
+                                            <Badge color="success" icon="shieldCheck">
+                                                {t('settings.configured')}
+                                            </Badge>
+                                            <span className="text-xs font-normal text-gray-500 dark:text-gray-400">
+                                                {t('settings.encrypted_in_db')}
+                                            </span>
+                                        </DescriptionRow>
+                                    </DescriptionList>
+                                </div>
+                            </Section>
+
+                            <Section
+                                icon="shieldCheck"
+                                title={t('settings.guardrail_title_generic')}
+                                description={t('settings.guardrail_desc_generic')}
+                                actions={
+                                    account.write_enabled ? (
+                                        <Button
+                                            color="gray"
+                                            size="sm"
+                                            type="button"
+                                            icon="shieldCheck"
+                                            loading={writeForm.processing}
+                                            onClick={() => setWriteEnabled(false)}
+                                        >
+                                            {t('settings.switch_readonly')}
+                                        </Button>
+                                    ) : (
+                                        <Button
+                                            color="primary"
+                                            size="sm"
+                                            type="button"
+                                            icon="check"
+                                            loading={writeForm.processing}
+                                            onClick={() => setWriteEnabled(true)}
+                                        >
+                                            {t('settings.enable_active_write')}
+                                        </Button>
+                                    )
+                                }
+                            >
+                                <DescriptionList>
+                                    <DescriptionRow label={t('settings.row_write_mode')}>
+                                        <Badge color={account.write_enabled ? 'success' : 'warning'}>
+                                            {account.write_enabled
+                                                ? t('badge.active_write')
+                                                : t('badge.read_only_safe_mode')}
+                                        </Badge>
+                                    </DescriptionRow>
+                                </DescriptionList>
+                            </Section>
+                        </>
+                    ) : isInstagram ? (
+                        <>
+                            <Section
+                                icon="photo"
+                                title={t('settings.ig_title')}
+                                description={t('settings.ig_desc')}
+                                actions={
+                                    <div className="flex flex-wrap items-center gap-2">
+                                        {igOAuthConfigured ? (
+                                            <>
+                                                <Button
+                                                    color="gray"
+                                                    size="sm"
+                                                    type="button"
+                                                    icon="refresh"
+                                                    loading={refreshForm.processing}
+                                                    onClick={refreshOAuthToken}
+                                                >
+                                                    {refreshForm.processing
+                                                        ? t('settings.oauth_refreshing')
+                                                        : t('settings.oauth_refresh_btn')}
+                                                </Button>
+                                                <a
+                                                    href={`${prefix}/oauth/instagram/start?account_id=${account.id}&account_type=${encodeURIComponent(account.account_type || 'business')}`}
+                                                    className={buttonClass.gray.replace('fi-size-md', 'fi-size-sm')}
+                                                >
+                                                    <Icon d={icons.key} className="fi-size-sm" />
+                                                    {t('settings.oauth_reconnect_btn')}
+                                                </a>
+                                            </>
+                                        ) : null}
+                                        <Button
+                                            color="primary"
+                                            size="sm"
+                                            type="button"
+                                            icon="pencil"
+                                            onClick={() => setEditingInstagram(true)}
+                                        >
+                                            {t('settings.ig_edit_btn')}
+                                        </Button>
+                                    </div>
+                                }
+                            >
+                                <div className="grid gap-4">
+                                    {account.status_error ? (
+                                        <Callout
+                                            color="danger"
+                                            title={t('overview.connection_issue')}
+                                            description={account.status_error}
+                                        />
+                                    ) : account.token_expiring_soon ? (
+                                        <Callout
+                                            color="warning"
+                                            title={t('settings.token_expiring_warn_title')}
+                                            description={t('settings.token_expiring_warn_desc')}
+                                        />
+                                    ) : null}
+                                    <DescriptionList>
+                                        <DescriptionRow label={t('settings.row_status')}>
+                                            <AccountConnectionBadge kind={account.kind} status={account.status} />
+                                        </DescriptionRow>
+                                        <DescriptionRow label={t('overview.row_account_type')}>
+                                            <AccountKindBadge
+                                                kind={account.account_type || account.kind}
+                                                writeEnabled={account.write_enabled}
+                                            />
+                                        </DescriptionRow>
+                                        {account.instagram_page_name ? (
+                                            <DescriptionRow label={t('overview.row_ig_page')}>
+                                                {account.instagram_page_name}
+                                            </DescriptionRow>
+                                        ) : null}
+                                        {account.token_expires_at ? (
+                                            <DescriptionRow label={t('settings.token_expires_label')}>
+                                                <span className="fi-mono">{account.token_expires_at}</span>
+                                            </DescriptionRow>
+                                        ) : null}
+                                        {account.webhook_url ? (
+                                            <DescriptionRow label={t('settings.row_endpoint')}>
+                                                <span className="fi-mono break-all text-end">
+                                                    {account.webhook_url}
+                                                </span>
+                                                <CopyButton
+                                                    value={account.webhook_url}
+                                                    label={t('overview.copy_webhook_url')}
+                                                />
+                                            </DescriptionRow>
+                                        ) : null}
+                                        {account.webhook_token ? (
+                                            <DescriptionRow label={t('settings.wechat_token_label')}>
+                                                <span className="fi-mono break-all text-end">
+                                                    {account.webhook_token}
+                                                </span>
+                                                <CopyButton
+                                                    value={account.webhook_token}
+                                                    label={t('settings.wechat_copy_token')}
+                                                />
+                                            </DescriptionRow>
+                                        ) : null}
+                                    </DescriptionList>
+                                </div>
                             </Section>
 
                             <Section
@@ -659,6 +1000,150 @@ export default function AccountSettings({ panel, account, personal_auth_configur
                         </Button>
                         <Button type="submit" form="update-wechat-form" loading={wechatForm.processing}>
                             {wechatForm.processing ? t('settings.updating') : t('settings.wechat_save_creds')}
+                        </Button>
+                    </Modal>
+                ) : null}
+
+                {editingX ? (
+                    <Modal
+                        icon="paperAirplane"
+                        color="primary"
+                        title={t('settings.x_modal_title')}
+                        description={t('settings.x_desc')}
+                        onClose={() => {
+                            if (!xForm.processing) {
+                                setEditingX(false);
+                            }
+                        }}
+                        body={
+                            <form id="update-x-form" onSubmit={submitXSettings} className="grid gap-4">
+                                <Field label={t('overview.row_display_name')} htmlFor="edit-x-name">
+                                    <TextInput
+                                        id="edit-x-name"
+                                        value={xForm.data.display_name}
+                                        onChange={(e) => xForm.setData('display_name', e.target.value)}
+                                    />
+                                </Field>
+                                <Field label={t('accounts.x_api_tier')} htmlFor="edit-x-tier">
+                                    <SelectField
+                                        id="edit-x-tier"
+                                        searchable={false}
+                                        value={xForm.data.api_tier}
+                                        onChange={(val) =>
+                                            xForm.setData('api_tier', Array.isArray(val) ? (val[0] ?? 'free') : val)
+                                        }
+                                        options={[
+                                            { value: 'free', label: t('accounts.x_tier_free') },
+                                            { value: 'basic', label: t('accounts.x_tier_basic') },
+                                            { value: 'pro', label: t('accounts.x_tier_pro') },
+                                        ]}
+                                    />
+                                </Field>
+                                <Field label={t('settings.optional_new_token')} htmlFor="edit-x-token">
+                                    <TextInput
+                                        id="edit-x-token"
+                                        type="password"
+                                        revealable
+                                        autoComplete="off"
+                                        value={xForm.data.access_token}
+                                        onChange={(e) => xForm.setData('access_token', e.target.value)}
+                                    />
+                                </Field>
+                                <Field label={t('settings.optional_new_refresh')} htmlFor="edit-x-refresh">
+                                    <TextInput
+                                        id="edit-x-refresh"
+                                        type="password"
+                                        revealable
+                                        autoComplete="off"
+                                        value={xForm.data.refresh_token}
+                                        onChange={(e) => xForm.setData('refresh_token', e.target.value)}
+                                    />
+                                </Field>
+                            </form>
+                        }
+                    >
+                        <Button
+                            color="gray"
+                            type="button"
+                            disabled={xForm.processing}
+                            onClick={() => setEditingX(false)}
+                        >
+                            {t('common.cancel')}
+                        </Button>
+                        <Button type="submit" form="update-x-form" loading={xForm.processing}>
+                            {xForm.processing ? t('settings.updating') : t('settings.x_save_btn')}
+                        </Button>
+                    </Modal>
+                ) : null}
+
+                {editingInstagram ? (
+                    <Modal
+                        icon="photo"
+                        color="primary"
+                        title={t('settings.ig_modal_title')}
+                        description={t('settings.ig_desc')}
+                        onClose={() => {
+                            if (!igForm.processing) {
+                                setEditingInstagram(false);
+                            }
+                        }}
+                        body={
+                            <form id="update-ig-form" onSubmit={submitInstagramSettings} className="grid gap-4">
+                                <Field label={t('overview.row_display_name')} htmlFor="edit-ig-name">
+                                    <TextInput
+                                        id="edit-ig-name"
+                                        value={igForm.data.display_name}
+                                        onChange={(e) => igForm.setData('display_name', e.target.value)}
+                                    />
+                                </Field>
+                                <Field label={t('accounts.ig_account_type')} htmlFor="edit-ig-type">
+                                    <SelectField
+                                        id="edit-ig-type"
+                                        searchable={false}
+                                        value={igForm.data.account_type}
+                                        onChange={(val) =>
+                                            igForm.setData(
+                                                'account_type',
+                                                Array.isArray(val) ? (val[0] ?? 'business') : val,
+                                            )
+                                        }
+                                        options={[
+                                            { value: 'business', label: t('accounts.ig_type_business') },
+                                            { value: 'creator', label: t('accounts.ig_type_creator') },
+                                        ]}
+                                    />
+                                </Field>
+                                <Field label={t('settings.wechat_token_label')} htmlFor="edit-ig-webhook-token">
+                                    <TextInput
+                                        id="edit-ig-webhook-token"
+                                        autoComplete="off"
+                                        value={igForm.data.webhook_token}
+                                        onChange={(e) => igForm.setData('webhook_token', e.target.value)}
+                                    />
+                                </Field>
+                                <Field label={t('settings.optional_new_token')} htmlFor="edit-ig-token">
+                                    <TextInput
+                                        id="edit-ig-token"
+                                        type="password"
+                                        revealable
+                                        autoComplete="off"
+                                        value={igForm.data.access_token}
+                                        onChange={(e) => igForm.setData('access_token', e.target.value)}
+                                    />
+                                </Field>
+                            </form>
+                        }
+                    >
+                        <Button
+                            color="gray"
+                            type="button"
+                            disabled={igForm.processing}
+                            onClick={() => setEditingInstagram(false)}
+                        >
+                            {t('common.cancel')}
+                        </Button>
+                        <Button type="submit" form="update-ig-form" loading={igForm.processing}>
+                            {igForm.processing ? t('settings.updating') : t('settings.ig_save_btn')}
                         </Button>
                     </Modal>
                 ) : null}

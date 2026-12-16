@@ -280,7 +280,7 @@ func (commentDMResponderPlugin) Plan(_ context.Context, evt Event, rawCfg json.R
 	}
 
 	isPrivateIM := evt.Kind == EventMessage && evt.ChatType == models.ChatTypePrivate && evt.SenderAuthorized
-	isDirectOrComment := evt.Kind == EventDirectMessage || evt.Kind == EventComment
+	isDirectOrComment := evt.Kind == EventDirectMessage || evt.Kind == EventComment || evt.Kind == EventMention
 	if !isDirectOrComment && !isPrivateIM {
 		return nil, nil
 	}
@@ -294,7 +294,7 @@ func (commentDMResponderPlugin) Plan(_ context.Context, evt Event, rawCfg json.R
 		}
 	}
 
-	if cfg.FallbackEnabled && strings.TrimSpace(cfg.FallbackText) != "" && evt.Kind != EventComment {
+	if cfg.FallbackEnabled && strings.TrimSpace(cfg.FallbackText) != "" && evt.Kind != EventComment && evt.Kind != EventMention {
 		return buildResponderAction(platform, evt, capCtx, cfg.FallbackText, ReplyModeAuto, "fallback"), nil
 	}
 
@@ -307,7 +307,7 @@ func buildResponderAction(platform string, evt Event, capCtx capabilities.Contex
 		return nil
 	}
 
-	if evt.Kind == EventComment {
+	if evt.Kind == EventComment || evt.Kind == EventMention {
 		if !capCtx.Has(capabilities.EngageReplyComment) {
 			return nil
 		}

@@ -117,6 +117,67 @@ func (*TelegramWebhooksSync) Run(ctx context.Context, c *console.Console) error 
 	return nil
 }
 
+// AccountsTokensRefresh proactively rotates expiring OAuth2 tokens (X, Instagram).
+type AccountsTokensRefresh struct{}
+
+func (*AccountsTokensRefresh) Name() string { return "accounts:tokens:refresh" }
+func (*AccountsTokensRefresh) Description() string {
+	return "Refresh expiring OAuth2 access tokens across connected social accounts"
+}
+
+func (*AccountsTokensRefresh) Run(ctx context.Context, c *console.Console) error {
+	refreshed, failed, err := actions.RefreshExpiringTokens(ctx)
+	if err != nil {
+		return err
+	}
+	if refreshed > 0 || failed > 0 {
+		c.Line(fmt.Sprintf("Refreshed %d OAuth token(s), %d failed.", refreshed, failed))
+	}
+
+	return nil
+}
+
+// AnalyticsSync collects due account and post metric snapshots for accounts with
+// the analytics_collector plugin enabled.
+type AnalyticsSync struct{}
+
+func (*AnalyticsSync) Name() string { return "analytics:sync" }
+func (*AnalyticsSync) Description() string {
+	return "Sync scheduled follower and engagement metric snapshots"
+}
+
+func (*AnalyticsSync) Run(ctx context.Context, c *console.Console) error {
+	synced, failed, err := actions.SyncDueAnalytics(ctx)
+	if err != nil {
+		return err
+	}
+	if synced > 0 || failed > 0 {
+		c.Line(fmt.Sprintf("Synced analytics for %d account(s), %d failed.", synced, failed))
+	}
+
+	return nil
+}
+
+// PlatformsPoll pulls mentions and comments for polling-based platforms (e.g. X Basic/Pro).
+type PlatformsPoll struct{}
+
+func (*PlatformsPoll) Name() string { return "platforms:poll" }
+func (*PlatformsPoll) Description() string {
+	return "Poll inbound mentions and comments for polling-based platforms"
+}
+
+func (*PlatformsPoll) Run(ctx context.Context, c *console.Console) error {
+	count, err := actions.PollPlatformEvents(ctx)
+	if err != nil {
+		return err
+	}
+	if count > 0 {
+		c.Line(fmt.Sprintf("Polled and ingested %d inbound platform event(s).", count))
+	}
+
+	return nil
+}
+
 // TelegramMTProto supervises persistent MTProto sessions for enabled Personal
 // accounts, syncs dialogs, ingests live updates, and executes bounded media
 // re-uploads and Personal direct writes under a single-instance file lock.

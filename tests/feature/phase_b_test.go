@@ -162,7 +162,7 @@ func TestWeChatOAOnboardingDynamicSidebarAndSettingsUpdate(t *testing.T) {
 		"app_secret":   "valid_secret_1",
 	}).AssertRedirect("/accounts")
 
-	// WeChat OA sidebar dynamically shows ONLY Cross publisher + Comment & DM responder (Telegram plugins hidden).
+	// Verified WeChat OA sidebar dynamically shows Analytics + Cross publisher + Comment & DM responder + Analytics collector (Telegram plugins hidden).
 	client.ActingAs(&owner).Get("/account_overview?account=1").
 		AssertOK().
 		AssertInertia("Panel/AccountOverview").
@@ -170,10 +170,12 @@ func TestWeChatOAOnboardingDynamicSidebarAndSettingsUpdate(t *testing.T) {
 		AssertProp("account.verified", true).
 		AssertProp("panel.navigation.1.items.0.key", "account_overview").
 		AssertProp("panel.navigation.1.items.1.key", "account_targets").
-		AssertProp("panel.navigation.1.items.2.key", "plugin_cross_publisher").
-		AssertProp("panel.navigation.1.items.3.key", "plugin_comment_dm_responder").
-		AssertProp("panel.navigation.1.items.4.key", "account_settings").
-		AssertPropMissing("panel.navigation.1.items.5")
+		AssertProp("panel.navigation.1.items.2.key", "account_analytics").
+		AssertProp("panel.navigation.1.items.3.key", "plugin_cross_publisher").
+		AssertProp("panel.navigation.1.items.4.key", "plugin_comment_dm_responder").
+		AssertProp("panel.navigation.1.items.5.key", "plugin_analytics_collector").
+		AssertProp("panel.navigation.1.items.6.key", "account_settings").
+		AssertPropMissing("panel.navigation.1.items.7")
 
 	// Unverified subscription account evaluates Comment & DM responder as partial (passive works, 48h CS locked).
 	client.ActingAs(&owner).Get("/plugins").

@@ -6,9 +6,11 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/eslizn/telegram/panel"
 	"go.laravel.com/config"
+	"go.laravel.com/date"
 	"go.laravel.com/db"
 	"go.laravel.com/inertia"
 	"go.laravel.com/model"
@@ -46,23 +48,25 @@ type pluginSummaryView struct {
 }
 
 type accountSummaryView struct {
-	ID            int64   `json:"id"`
-	Platform      string  `json:"platform"`
-	PlatformLabel string  `json:"platform_label"`
-	Kind          string  `json:"kind"`
-	AccountType   string  `json:"account_type"`
-	AuthType      string  `json:"auth_type"`
-	ExternalID    string  `json:"external_id"`
-	Username      string  `json:"username"`
-	DisplayName   string  `json:"display_name"`
-	TelegramID    string  `json:"telegram_id"`
-	Enabled       bool    `json:"enabled"`
-	WriteEnabled  bool    `json:"write_enabled"`
-	Status        string  `json:"status"`
-	StatusError   *string `json:"status_error"`
-	MemberCount   int     `json:"member_count"`
-	TargetCount   int     `json:"target_count"`
-	ManagedCount  int     `json:"managed_count"`
+	ID                int64   `json:"id"`
+	Platform          string  `json:"platform"`
+	PlatformLabel     string  `json:"platform_label"`
+	Kind              string  `json:"kind"`
+	AccountType       string  `json:"account_type"`
+	AuthType          string  `json:"auth_type"`
+	ExternalID        string  `json:"external_id"`
+	Username          string  `json:"username"`
+	DisplayName       string  `json:"display_name"`
+	TelegramID        string  `json:"telegram_id"`
+	APITier           string  `json:"api_tier,omitempty"`
+	TokenExpiringSoon bool    `json:"token_expiring_soon,omitempty"`
+	Enabled           bool    `json:"enabled"`
+	WriteEnabled      bool    `json:"write_enabled"`
+	Status            string  `json:"status"`
+	StatusError       *string `json:"status_error"`
+	MemberCount       int     `json:"member_count"`
+	TargetCount       int     `json:"target_count"`
+	ManagedCount      int     `json:"managed_count"`
 }
 
 type accountContextView struct {
@@ -82,6 +86,12 @@ type accountContextView struct {
 	Status                  string                     `json:"status"`
 	StatusError             *string                    `json:"status_error"`
 	Verified                bool                       `json:"verified"`
+	APITier                 string                     `json:"api_tier,omitempty"`
+	InstagramPageName       string                     `json:"instagram_page_name,omitempty"`
+	TokenExpiresAt          string                     `json:"token_expires_at,omitempty"`
+	TokenExpiringSoon       bool                       `json:"token_expiring_soon,omitempty"`
+	HasRefreshToken         bool                       `json:"has_refresh_token,omitempty"`
+	MetricsSyncedAt         string                     `json:"metrics_synced_at,omitempty"`
 	WebhookURL              string                     `json:"webhook_url,omitempty"`
 	WebhookToken            string                     `json:"webhook_token,omitempty"`
 	HasEncodingAESKey       bool                       `json:"has_encoding_aes_key,omitempty"`
@@ -208,7 +218,10 @@ func settingsNavBadge(r *web.Request) string {
 		(acc.Status == models.AccountStatusOK && acc.Meta().WebhookUpdatesVersion < telegram.CurrentWebhookUpdatesVersion)) {
 		return "!"
 	}
-	if acc.IsPersonal() && (acc.Status == models.AccountStatusRevoked || acc.Status == models.AccountStatusAuthRequired) {
+	if acc.Status == models.AccountStatusRevoked || acc.Status == models.AccountStatusAuthRequired || acc.Status == models.AccountStatusCooldown {
+		return "!"
+	}
+	if acc.TokenExpiringSoon(date.Now(r), 48*time.Hour) {
 		return "!"
 	}
 
@@ -282,6 +295,8 @@ func ownedAccount(r *web.Request) (*models.Account, *web.Response) {
 func accountContextOf(acc models.Account, base string, capCtx capabilities.Context) accountContextView {
 	meta := acc.Meta()
 	platform := acc.EffectivePlatform()
+	creds := acc.CredentialsMap()
+	refreshTok, _ := creds["refresh_token"].(string)
 	view := accountContextView{
 		ID:                      acc.ID,
 		Platform:                platform,
@@ -299,10 +314,18 @@ func accountContextOf(acc models.Account, base string, capCtx capabilities.Conte
 		Status:                  acc.Status,
 		StatusError:             acc.StatusError,
 		Verified:                meta.Verified,
+		InstagramPageName:       meta.InstagramPageName,
+		TokenExpiresAt:          formatTimeOptional(acc.TokenExpiresAt),
+		TokenExpiringSoon:       acc.TokenExpiringSoon(time.Now().UTC(), 48*time.Hour),
+		HasRefreshToken:         strings.TrimSpace(refreshTok) != "" || acc.IsInstagram(),
+		MetricsSyncedAt:         meta.MetricsSyncedAt,
 		CanReadAllGroupMessages: meta.CanReadAllGroupMessages,
 		PhoneHint:               meta.PhoneHint,
 		LastDialogsSyncAt:       meta.LastDialogsSyncAt,
 		Capabilities:            capCtx.Summary(),
+	}
+	if acc.IsX() {
+		view.APITier = acc.EffectiveAPITier()
 	}
 	if acc.IsBot() && acc.PublicIDValue() != "" {
 		view.WebhookURL = actions.WebhookURL(base, acc.PublicIDValue())
@@ -313,7 +336,6 @@ func accountContextOf(acc models.Account, base string, capCtx capabilities.Conte
 		if acc.PublicIDValue() != "" {
 			view.WebhookURL = actions.PlatformWebhookURL(base, models.PlatformWeChatOA, acc.PublicIDValue())
 		}
-		creds := acc.CredentialsMap()
 		if tok, ok := creds["webhook_token"].(string); ok && strings.TrimSpace(tok) != "" {
 			view.WebhookToken = tok
 		} else {
@@ -321,6 +343,16 @@ func accountContextOf(acc models.Account, base string, capCtx capabilities.Conte
 		}
 		if aesKey, ok := creds["encoding_aes_key"].(string); ok && strings.TrimSpace(aesKey) != "" {
 			view.HasEncodingAESKey = true
+		}
+	}
+	if acc.IsInstagram() {
+		if acc.PublicIDValue() != "" {
+			view.WebhookURL = actions.PlatformWebhookURL(base, models.PlatformInstagram, acc.PublicIDValue())
+		}
+		if tok, ok := creds["webhook_token"].(string); ok && strings.TrimSpace(tok) != "" {
+			view.WebhookToken = tok
+		} else {
+			view.WebhookToken = acc.WebhookSecretValue()
 		}
 	}
 
@@ -396,37 +428,49 @@ func accountsProps(r *web.Request) (string, inertia.Props, error) {
 		}
 	}
 
+	now := date.Now(r)
 	views := make([]accountSummaryView, 0, len(accounts))
 	for _, acc := range accounts {
 		platform := acc.EffectivePlatform()
+		tier := ""
+		if acc.IsX() {
+			tier = acc.EffectiveAPITier()
+		}
 		views = append(views, accountSummaryView{
-			ID:            acc.ID,
-			Platform:      platform,
-			PlatformLabel: i18n.Text(r, connectors.PlatformLabel(platform)),
-			Kind:          acc.Kind,
-			AccountType:   acc.EffectiveAccountType(),
-			AuthType:      acc.EffectiveAuthType(),
-			ExternalID:    acc.EffectiveExternalID(),
-			Username:      acc.Username,
-			DisplayName:   acc.DisplayName,
-			TelegramID:    acc.EffectiveExternalID(),
-			Enabled:       acc.Enabled,
-			WriteEnabled:  acc.WriteEnabled,
-			Status:        acc.Status,
-			StatusError:   acc.StatusError,
-			MemberCount:   memberCounts[acc.ID],
-			TargetCount:   targetCounts[acc.ID],
-			ManagedCount:  managedCounts[acc.ID],
+			ID:                acc.ID,
+			Platform:          platform,
+			PlatformLabel:     i18n.Text(r, connectors.PlatformLabel(platform)),
+			Kind:              acc.Kind,
+			AccountType:       acc.EffectiveAccountType(),
+			AuthType:          acc.EffectiveAuthType(),
+			ExternalID:        acc.EffectiveExternalID(),
+			Username:          acc.Username,
+			DisplayName:       acc.DisplayName,
+			TelegramID:        acc.EffectiveExternalID(),
+			APITier:           tier,
+			TokenExpiringSoon: acc.TokenExpiringSoon(now, 48*time.Hour),
+			Enabled:           acc.Enabled,
+			WriteEnabled:      acc.WriteEnabled,
+			Status:            acc.Status,
+			StatusError:       acc.StatusError,
+			MemberCount:       memberCounts[acc.ID],
+			TargetCount:       targetCounts[acc.ID],
+			ManagedCount:      managedCounts[acc.ID],
 		})
 	}
 
 	svc := services.From(r)
+	base := webhookBaseOf(r)
 
 	return "Panel/Accounts", inertia.Props{
-		"accounts":                 views,
-		"platforms":                localizedPlatforms(r),
-		"personal_auth_configured": svc.PersonalAuthConfigured(),
-		"media_bridge_max_mb":      svc.MediaBridgeMaxMB,
+		"accounts":                   views,
+		"platforms":                  localizedPlatforms(r),
+		"personal_auth_configured":   svc.PersonalAuthConfigured(),
+		"x_oauth_configured":         svc.XOAuthConfigured(),
+		"instagram_oauth_configured": svc.InstagramOAuthConfigured(),
+		"x_callback_url":             actions.OAuthCallbackURL(base, models.PlatformX),
+		"instagram_callback_url":     actions.OAuthCallbackURL(base, models.PlatformInstagram),
+		"media_bridge_max_mb":        svc.MediaBridgeMaxMB,
 	}, nil
 }
 
@@ -602,10 +646,13 @@ func accountSettingsPage(p *panel.Panel, r *web.Request) *web.Response {
 	if err != nil {
 		return web.Fail(err)
 	}
+	svc := services.From(r)
 
 	return p.Render(r, "Panel/AccountSettings", "Settings", inertia.Props{
-		"account":                  accountContextOf(*acc, webhookBaseOf(r), capCtx),
-		"personal_auth_configured": services.From(r).PersonalAuthConfigured(),
+		"account":                    accountContextOf(*acc, webhookBaseOf(r), capCtx),
+		"personal_auth_configured":   svc.PersonalAuthConfigured(),
+		"x_oauth_configured":         svc.XOAuthConfigured(),
+		"instagram_oauth_configured": svc.InstagramOAuthConfigured(),
 	})
 }
 
@@ -620,16 +667,22 @@ func overview(ctx context.Context) ([]panel.Stat, error) {
 		return nil, err
 	}
 
-	enabled := 0
+	now := date.Now(ctx)
+	enabled, attention := 0, 0
 	ids := make([]int64, 0, len(accounts))
 	for _, acc := range accounts {
 		if acc.Enabled {
 			enabled++
 		}
+		if acc.Status == models.AccountStatusAuthRequired || acc.Status == models.AccountStatusRevoked ||
+			acc.Status == models.AccountStatusFailed || acc.Status == models.AccountStatusCooldown ||
+			acc.TokenExpiringSoon(now, 48*time.Hour) {
+			attention++
+		}
 		ids = append(ids, acc.ID)
 	}
 
-	targets, pending := 0, 0
+	targets, pending, scheduledPubs := 0, 0, 0
 	if len(ids) > 0 {
 		targets, err = model.Query[models.AccountTarget]().
 			WhereIn("account_id", ids).
@@ -645,6 +698,13 @@ func overview(ctx context.Context) ([]panel.Stat, error) {
 		if err != nil {
 			return nil, err
 		}
+		scheduledPubs, err = model.Query[models.ContentPublication]().
+			WhereIn("account_id", ids).
+			WhereEq("status", models.PublicationStatusScheduled).
+			Count(ctx)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	enabledColor := ""
@@ -652,15 +712,26 @@ func overview(ctx context.Context) ([]panel.Stat, error) {
 		enabledColor = "success"
 	}
 	pendingColor := ""
-	if pending > 0 {
+	if pending > 0 || scheduledPubs > 0 {
 		pendingColor = "warning"
+	}
+	if attention > 0 {
+		enabledColor = "warning"
+	}
+	enabledHint := i18n.Text(ctx, "Accepting live updates")
+	if attention > 0 {
+		enabledHint = i18n.Format(ctx, "%d account(s) need attention", attention)
+	}
+	queueHint := i18n.Text(ctx, "Waiting in the queue")
+	if scheduledPubs > 0 {
+		queueHint = i18n.Format(ctx, "%d scheduled publication(s)", scheduledPubs)
 	}
 
 	return []panel.Stat{
 		{Label: i18n.Text(ctx, "Accounts"), Value: strconv.Itoa(len(accounts)), Hint: i18n.Text(ctx, "Connected IM & social accounts"), Icon: "paperAirplane"},
-		{Label: i18n.Text(ctx, "Enabled"), Value: strconv.Itoa(enabled), Hint: i18n.Text(ctx, "Accepting live updates"), Icon: "checkCircle", Color: enabledColor},
-		{Label: i18n.Text(ctx, "Managed targets"), Value: strconv.Itoa(targets), Hint: i18n.Text(ctx, "Active groups, channels & chats"), Icon: "megaphone"},
-		{Label: i18n.Text(ctx, "Pending deliveries"), Value: strconv.Itoa(pending), Hint: i18n.Text(ctx, "Waiting in the queue"), Icon: "clock", Color: pendingColor},
+		{Label: i18n.Text(ctx, "Enabled"), Value: strconv.Itoa(enabled), Hint: enabledHint, Icon: "checkCircle", Color: enabledColor},
+		{Label: i18n.Text(ctx, "Managed targets"), Value: strconv.Itoa(targets), Hint: i18n.Text(ctx, "Active groups, channels & feeds"), Icon: "megaphone"},
+		{Label: i18n.Text(ctx, "Pending deliveries"), Value: strconv.Itoa(pending), Hint: queueHint, Icon: "clock", Color: pendingColor},
 	}, nil
 }
 
@@ -703,6 +774,12 @@ func searchAccounts(ctx context.Context, query string) ([]panel.SearchHit, error
 			kindLabel = i18n.Text(ctx, "Service Account")
 		case models.AccountTypeSubscription:
 			kindLabel = i18n.Text(ctx, "Subscription Account")
+		case models.AccountTypeBusiness:
+			kindLabel = i18n.Text(ctx, "Business")
+		case models.AccountTypeCreator:
+			kindLabel = i18n.Text(ctx, "Creator")
+		case models.AccountTypeStandard:
+			kindLabel = i18n.Text(ctx, "Standard")
 		default:
 			kindLabel = i18n.Text(ctx, "Bot")
 		}

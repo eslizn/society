@@ -65,6 +65,8 @@ type ExecResult struct {
 	RemotePostID    string
 	RemoteURL       string
 	RecordRelayLoop bool
+	AsyncWorkflow   bool
+	WorkflowRunID   string
 }
 
 // Driver is the minimal core interface every integrated platform implements.
@@ -101,10 +103,31 @@ type AuthResult struct {
 	Meta           models.AccountMeta
 }
 
+// OAuthStartInput supplies state, callback URI, PKCE challenge, and options
+// when initiating an OAuth2 redirect.
+type OAuthStartInput struct {
+	State         string
+	RedirectURI   string
+	CodeChallenge string
+	AccountType   string
+	Extra         map[string]string
+}
+
+// OAuthExchangeInput supplies the callback authorization code, PKCE verifier,
+// and state options when finishing an OAuth2 redirect.
+type OAuthExchangeInput struct {
+	Code         string
+	RedirectURI  string
+	CodeVerifier string
+	AccountType  string
+	Extra        map[string]string
+}
+
 // OAuthDriver is optionally implemented by platforms using OAuth2 / OAuth2 PKCE.
 type OAuthDriver interface {
-	AuthURL(ctx context.Context, state, accountType string) (string, error)
-	ExchangeCode(ctx context.Context, code string) (*AuthResult, error)
+	OAuthConfigured(ctx context.Context) bool
+	AuthURL(ctx context.Context, in OAuthStartInput) (string, error)
+	ExchangeCode(ctx context.Context, in OAuthExchangeInput) (*AuthResult, error)
 	RefreshToken(ctx context.Context, account models.Account) (*AuthResult, error)
 }
 
@@ -128,8 +151,12 @@ type TargetSyncDriver interface {
 
 // MetricPoint is one normalized analytics measurement returned by MetricsDriver.
 type MetricPoint struct {
+	Scope            string // "account" | "post"
 	ExternalObjectID string
+	ObjectTitle      string
 	Followers        int64
+	Following        int64
+	PostsCount       int64
 	Views            int64
 	Likes            int64
 	Comments         int64

@@ -19,6 +19,7 @@ const (
 	ChatGuardKey          = "chat_guard"
 	CrossPublisherKey     = "cross_publisher"
 	CommentDMResponderKey = "comment_dm_responder"
+	AnalyticsCollectorKey = "analytics_collector"
 )
 
 type Scope string
@@ -141,6 +142,7 @@ var registry = []Plugin{
 	chatGuardPlugin{},
 	crossPublisherPlugin{},
 	commentDMResponderPlugin{},
+	analyticsCollectorPlugin{},
 }
 
 // All returns every registered plugin in display order.

@@ -50,14 +50,20 @@ const (
 
 // AccountMeta holds non-sensitive runtime metadata serialized in Account.MetaJSON.
 type AccountMeta struct {
-	WebhookUpdatesVersion   int    `json:"webhook_updates_version,omitempty"`
-	CanJoinGroups           bool   `json:"can_join_groups,omitempty"`
-	CanReadAllGroupMessages bool   `json:"can_read_all_group_messages,omitempty"`
-	PhoneHint               string `json:"phone_hint,omitempty"`
-	LastDialogsSyncAt       string `json:"last_dialogs_sync_at,omitempty"`
-	SyncRequestedAt         string `json:"sync_requested_at,omitempty"`
-	APITier                 string `json:"api_tier,omitempty"`
-	Verified                bool   `json:"verified,omitempty"`
+	WebhookUpdatesVersion   int      `json:"webhook_updates_version,omitempty"`
+	CanJoinGroups           bool     `json:"can_join_groups,omitempty"`
+	CanReadAllGroupMessages bool     `json:"can_read_all_group_messages,omitempty"`
+	PhoneHint               string   `json:"phone_hint,omitempty"`
+	LastDialogsSyncAt       string   `json:"last_dialogs_sync_at,omitempty"`
+	SyncRequestedAt         string   `json:"sync_requested_at,omitempty"`
+	APITier                 string   `json:"api_tier,omitempty"`
+	Verified                bool     `json:"verified,omitempty"`
+	OAuthScopes             []string `json:"oauth_scopes,omitempty"`
+	InstagramPageID         string   `json:"instagram_page_id,omitempty"`
+	InstagramPageName       string   `json:"instagram_page_name,omitempty"`
+	PollCursor              string   `json:"poll_cursor,omitempty"`
+	LastPolledAt            string   `json:"last_polled_at,omitempty"`
+	MetricsSyncedAt         string   `json:"metrics_synced_at,omitempty"`
 }
 
 // Account is an IM or social account identity hosted under a web operator.
@@ -145,6 +151,28 @@ func (a *Account) IsPersonal() bool {
 
 func (a *Account) IsWeChatOA() bool {
 	return a.EffectivePlatform() == PlatformWeChatOA
+}
+
+func (a *Account) IsX() bool {
+	return a.EffectivePlatform() == PlatformX
+}
+
+func (a *Account) IsInstagram() bool {
+	return a.EffectivePlatform() == PlatformInstagram
+}
+
+func (a *Account) EffectiveAPITier() string {
+	tier := strings.ToLower(strings.TrimSpace(a.Meta().APITier))
+	switch tier {
+	case "basic", "pro":
+		return tier
+	default:
+		return "free"
+	}
+}
+
+func (a *Account) TokenExpiringSoon(now time.Time, within time.Duration) bool {
+	return a.TokenExpiresAt != nil && !a.TokenExpiresAt.After(now.Add(within))
 }
 
 func (a *Account) IsCoolingDown(now time.Time) bool {

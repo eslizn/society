@@ -21,7 +21,8 @@ func Register(p *panel.Panel) {
 
 	p.View("accounts", "Accounts", "paperAirplane", 0, accountsProps)
 	p.View("content", "Content hub", "news", 1, contentHubProps)
-	p.View("plugins", "Plugins", "stack", 2, pluginsCatalogProps)
+	p.View("analytics", "Analytics", "chartBar", 2, analyticsProps)
+	p.View("plugins", "Plugins", "stack", 3, pluginsCatalogProps)
 
 	p.ViewPageWithOptions("user_settings", "User settings", "user", 95, panel.PageOptions{
 		Hidden: true,
@@ -47,6 +48,13 @@ func Register(p *panel.Panel) {
 		Visible: isBotAccountRequest,
 	}, func(r *web.Request) *web.Response {
 		return accountMembersPage(p, r)
+	})
+
+	p.ViewPageWithOptions("account_analytics", "Analytics", "chartBar", 3, panel.PageOptions{
+		Scoped:  true,
+		Visible: accountHasAnalytics,
+	}, func(r *web.Request) *web.Response {
+		return accountAnalyticsPage(p, r)
 	})
 
 	for i, plugin := range plugins.All() {
@@ -87,10 +95,16 @@ func Register(p *panel.Panel) {
 	p.Get("/bot_settings", redirectLegacyScoped("account_settings"))
 	p.Get("/module_file_reply", redirectLegacyScoped("plugin_file_reply"))
 
+	// Unified OAuth2 start & callback endpoints (X, Instagram, and future OAuth platforms).
+	p.Get("/oauth/{platform}/start", startOAuth)
+	p.Get("/oauth/{platform}/callback", oauthCallback)
+
 	// Write actions (including legacy /bots POST aliases where appropriate).
 	p.Post("/accounts/bots", createBot)
 	p.Post("/bots", createBot)
 	p.Post("/accounts/wechat-oa", createWeChatOA)
+	p.Post("/accounts/x", connectXToken)
+	p.Post("/accounts/instagram", connectInstagramToken)
 	p.Post("/accounts/personal/login", startPersonalLogin)
 	p.Get("/accounts/personal/login/{session}", personalLoginStatus)
 	p.Post("/accounts/personal/login/{session}/code", submitPersonalCode)
@@ -98,7 +112,10 @@ func Register(p *panel.Panel) {
 	p.Post("/accounts/personal/login/{session}/cancel", cancelPersonalLogin)
 	p.Post("/accounts/{account}/dialogs/sync", requestPersonalDialogsSync)
 	p.Post("/accounts/{account}/token", updateBotToken)
+	p.Post("/accounts/{account}/token/refresh", refreshAccountToken)
 	p.Post("/accounts/{account}/wechat-oa", updateWeChatOA)
+	p.Post("/accounts/{account}/x", updateXAccount)
+	p.Post("/accounts/{account}/instagram", updateInstagramAccount)
 	p.Post("/accounts/{account}/enabled", setAccountEnabled)
 	p.Post("/accounts/{account}/write-enabled", setAccountWriteEnabled)
 	p.Post("/accounts/{account}/webhook", syncAccountWebhook)
@@ -109,6 +126,8 @@ func Register(p *panel.Panel) {
 	p.Post("/accounts/{account}/targets/{target}/refresh", refreshTarget)
 	p.Post("/accounts/{account}/targets/{target}/managed", setTargetManaged)
 	p.Post("/accounts/{account}/plugins", savePluginBinding)
+	p.Post("/accounts/{account}/analytics/sync", syncAccountAnalytics)
+	p.Post("/analytics/sync", syncAllAnalytics)
 
 	// Media asset library & Content Hub routes.
 	p.Get("/media/{asset}/file", serveMediaFile)

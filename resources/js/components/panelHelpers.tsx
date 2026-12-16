@@ -28,6 +28,8 @@ export interface AccountSummary {
     username: string;
     display_name: string;
     telegram_id: string;
+    api_tier?: string;
+    token_expiring_soon?: boolean;
     enabled: boolean;
     write_enabled: boolean;
     status: string;
@@ -54,6 +56,12 @@ export interface AccountContext {
     status: string;
     status_error: string | null;
     verified?: boolean;
+    api_tier?: string;
+    instagram_page_name?: string;
+    token_expires_at?: string;
+    token_expiring_soon?: boolean;
+    has_refresh_token?: boolean;
+    metrics_synced_at?: string;
     webhook_url?: string;
     webhook_token?: string;
     has_encoding_aes_key?: boolean;

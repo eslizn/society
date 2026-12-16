@@ -22,7 +22,7 @@ const assets = [
         href: 'https://fonts.bunny.net/css?family=albert-sans:400,500,600,700&display=swap',
     },
     { id: 'filament-stock', href: '/vendor/panel/filament.css' },
-    { id: 'filament-theme', href: '/vendor/panel/theme.css?v=18' },
+    { id: 'filament-theme', href: '/vendor/panel/theme.css?v=19' },
 ];
 
 function mountFilamentAssets() {
@@ -927,11 +927,15 @@ function AccountSwitcher({ panel, url, onNavigate }: { panel: PanelShell; url: s
                                         <span className="text-[11px] font-medium uppercase tracking-wide text-gray-400 dark:text-gray-500">
                                             {account.platform === 'wechat_oa'
                                                 ? t('switcher.wechat_oa')
-                                                : account.kind === 'personal'
-                                                  ? account.write_enabled
-                                                      ? t('switcher.personal')
-                                                      : t('switcher.read_only')
-                                                  : t('switcher.bot')}
+                                                : account.platform === 'x'
+                                                  ? t('switcher.x')
+                                                  : account.platform === 'instagram'
+                                                    ? t('switcher.instagram')
+                                                    : account.kind === 'personal'
+                                                      ? account.write_enabled
+                                                          ? t('switcher.personal')
+                                                          : t('switcher.read_only')
+                                                      : t('switcher.bot')}
                                         </span>
                                         {active ? (
                                             <Icon

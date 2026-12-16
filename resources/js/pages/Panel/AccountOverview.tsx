@@ -94,11 +94,30 @@ export default function AccountOverview({ panel, account, stats, plugins }: Prop
                                 {account.verified ? t('badge.verified') : t('badge.unverified')}
                             </Badge>
                         ) : null}
+                        {account.platform === 'x' && account.api_tier ? (
+                            <Badge color="gray">{`X ${account.api_tier.toUpperCase()}`}</Badge>
+                        ) : null}
+                        {account.token_expiring_soon ? (
+                            <Badge color="warning" icon="clock">
+                                {t('accounts.token_expiring_badge')}
+                            </Badge>
+                        ) : null}
                     </span>
                 }
                 widgets={<StatsGrid stats={stats} />}
                 actions={
                     <div className="flex flex-wrap items-center gap-2">
+                        {account.platform === 'instagram' ||
+                        (account.platform === 'x' && account.api_tier && account.api_tier !== 'free') ||
+                        (account.platform === 'wechat_oa' && account.verified) ? (
+                            <Link
+                                href={panelURL(panel.path, `account_analytics?account=${account.id}`)}
+                                className={buttonClass.gray}
+                            >
+                                <Icon d={icons.chartBar} className="fi-size-sm" />
+                                {t('overview.open_analytics')}
+                            </Link>
+                        ) : null}
                         <Link
                             href={panelURL(panel.path, `account_settings?account=${account.id}`)}
                             className={buttonClass.gray}
@@ -163,6 +182,20 @@ export default function AccountOverview({ panel, account, stats, plugins }: Prop
                                 )
                             }
                         />
+                    ) : account.token_expiring_soon ? (
+                        <Callout
+                            color="warning"
+                            title={t('settings.token_expiring_warn_title')}
+                            description={t('settings.token_expiring_warn_desc')}
+                            actions={
+                                <Link
+                                    href={panelURL(panel.path, `account_settings?account=${account.id}`)}
+                                    className={buttonClass.gray.replace('fi-size-md', 'fi-size-sm')}
+                                >
+                                    {t('overview.open_settings')}
+                                </Link>
+                            }
+                        />
                     ) : account.kind === 'bot' && account.webhook_outdated ? (
                         <Callout
                             color="warning"
@@ -217,7 +250,7 @@ export default function AccountOverview({ panel, account, stats, plugins }: Prop
                             </DescriptionRow>
                             <DescriptionRow
                                 label={
-                                    account.platform === 'wechat_oa'
+                                    account.platform && account.platform !== 'telegram'
                                         ? t('overview.row_external_id')
                                         : t('overview.row_telegram_id')
                                 }
@@ -239,6 +272,44 @@ export default function AccountOverview({ panel, account, stats, plugins }: Prop
                                     <Badge color={account.verified ? 'success' : 'warning'}>
                                         {account.verified ? t('badge.verified') : t('badge.unverified')}
                                     </Badge>
+                                </DescriptionRow>
+                            ) : null}
+                            {account.platform === 'x' && account.api_tier ? (
+                                <DescriptionRow label={t('overview.row_api_tier')}>
+                                    <Badge
+                                        color={
+                                            account.api_tier === 'pro'
+                                                ? 'primary'
+                                                : account.api_tier === 'basic'
+                                                  ? 'success'
+                                                  : 'gray'
+                                        }
+                                    >
+                                        {account.api_tier.toUpperCase()}
+                                    </Badge>
+                                </DescriptionRow>
+                            ) : null}
+                            {account.instagram_page_name ? (
+                                <DescriptionRow label={t('overview.row_ig_page')}>
+                                    {account.instagram_page_name}
+                                </DescriptionRow>
+                            ) : null}
+                            {account.token_expires_at ? (
+                                <DescriptionRow label={t('overview.row_token_expires')}>
+                                    <span
+                                        className={
+                                            account.token_expiring_soon
+                                                ? 'font-medium text-amber-600 dark:text-amber-400'
+                                                : ''
+                                        }
+                                    >
+                                        {account.token_expires_at}
+                                    </span>
+                                </DescriptionRow>
+                            ) : null}
+                            {account.metrics_synced_at ? (
+                                <DescriptionRow label={t('overview.row_metrics_synced')}>
+                                    {account.metrics_synced_at.replace('T', ' ').slice(0, 16)} UTC
                                 </DescriptionRow>
                             ) : null}
                             <DescriptionRow label={t('overview.row_state')}>

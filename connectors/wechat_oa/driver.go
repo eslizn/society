@@ -639,3 +639,40 @@ func toPluginEvent(account models.Account, msg wxclient.InboundMessage) (plugins
 
 	return plugins.Event{}, false
 }
+
+// FetchMetrics pulls cumulative follower statistics for verified WeChat Official Accounts.
+func (Driver) FetchMetrics(ctx context.Context, account models.Account) ([]connectors.MetricPoint, error) {
+	if !account.Meta().Verified {
+		return nil, nil
+	}
+	appID, appSecret, _, _ := credentialsOf(account)
+	if appID == "" || appSecret == "" {
+		return nil, &connectors.AuthExpiredError{Code: "credentials_missing", Err: errors.New("WeChat OA credentials are missing")}
+	}
+	client := services.From(ctx).WeChatOA
+	yesterday := time.Now().UTC().AddDate(0, 0, -1).Format("2006-01-02")
+
+	var items []wxclient.UserCumulateItem
+	err := withFreshToken(ctx, client, appID, appSecret, func(token string) error {
+		var callErr error
+		items, callErr = client.GetUserCumulate(ctx, token, yesterday, yesterday)
+		return callErr
+	})
+	if err != nil {
+		return nil, classifyWeChatError(err, "metrics_cumulate_failed")
+	}
+
+	var followers int64
+	if len(items) > 0 {
+		followers = items[len(items)-1].CumulateUser
+	}
+
+	return []connectors.MetricPoint{
+		{
+			Scope:            models.MetricScopeAccount,
+			ExternalObjectID: appID,
+			ObjectTitle:      account.Label(),
+			Followers:        followers,
+		},
+	}, nil
+}

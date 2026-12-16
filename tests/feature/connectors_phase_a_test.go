@@ -225,7 +225,8 @@ func TestPluginsCatalogMatrixPageDisplaysAllPluginsAccountsAndPlatforms(t *testi
 		AssertSee(`<html lang="zh-CN"`).
 		AssertInertia("Panel/Plugins").
 		AssertProp("panel.navigation.0.items.2.label", "内容中心").
-		AssertProp("panel.navigation.0.items.3.label", "插件中心").
+		AssertProp("panel.navigation.0.items.3.label", "数据洞察").
+		AssertProp("panel.navigation.0.items.4.label", "插件中心").
 		AssertProp("plugins.0.label", "文件原样回复").
 		AssertProp("platforms.1.label", "微信公众号")
 }

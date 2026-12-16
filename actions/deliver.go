@@ -540,6 +540,9 @@ func processTask(ctx context.Context, claimed models.DeliveryTask) (bool, string
 		if code == "" {
 			code = "delivered"
 		}
+		if res.AsyncWorkflow {
+			return res.Contacted, executor.EffectiveAccountType(), finishTask(ctx, &task, models.TaskDone, code)
+		}
 
 		return res.Contacted, executor.EffectiveAccountType(), finishTaskWithOutcome(ctx, &task, pubID, models.TaskDone, code, &res, "")
 	}
@@ -670,9 +673,11 @@ func Prune(ctx context.Context) error {
 		return err
 	}
 
-	_, err := model.Query[models.RelayFingerprint]().
+	if _, err := model.Query[models.RelayFingerprint]().
 		Where("expires_at", "<=", now).
-		Delete(ctx)
+		Delete(ctx); err != nil {
+		return err
+	}
 
-	return err
+	return PruneOAuthStates(ctx)
 }

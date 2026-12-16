@@ -257,6 +257,9 @@ func PublishContentItem(
 			if mode == models.PublishModePublish && !capCtx.HasAny(capabilities.PublishText, capabilities.PublishImage, capabilities.PublishVideo, capabilities.PublishArticleHTML) {
 				return errors.New(capCtx.Reason(capabilities.PublishText))
 			}
+			if acc.IsInstagram() && (item.CoverAssetID == nil || *item.CoverAssetID <= 0) && len(item.MediaAssetIDs()) == 0 {
+				return errors.New(i18n.Format(ctx, "%s requires at least one image or video attachment.", acc.Label()))
+			}
 
 			pub := models.ContentPublication{
 				ContentItemID: item.ID,
@@ -649,6 +652,8 @@ type PublishDestinationSummary struct {
 	WriteEnabled  bool                  `json:"write_enabled"`
 	CanDraft      bool                  `json:"can_draft"`
 	CanPublish    bool                  `json:"can_publish"`
+	RequiresMedia bool                  `json:"requires_media"`
+	SpecHint      string                `json:"spec_hint,omitempty"`
 	DefaultMode   string                `json:"default_mode"`
 	PluginEnabled bool                  `json:"plugin_enabled"`
 	Support       plugins.SupportReport `json:"support"`
@@ -722,6 +727,7 @@ func ListPublishDestinations(ctx context.Context, ownerID int64) ([]PublishDesti
 				WriteEnabled:  acc.WriteEnabled,
 				CanDraft:      capCtx.Has(capabilities.PublishDraft),
 				CanPublish:    capCtx.HasAny(capabilities.PublishArticleHTML, capabilities.PublishText),
+				SpecHint:      i18n.TextL(locale, "Rich HTML article · Draft Box or FreePublish"),
 				DefaultMode:   mode,
 				PluginEnabled: enabled,
 				Support:       report,
@@ -741,6 +747,15 @@ func ListPublishDestinations(ctx context.Context, ownerID int64) ([]PublishDesti
 			if binding != nil {
 				cfg = plugins.DecodeCrossPublisherConfig(json.RawMessage(binding.ConfigJSON))
 			}
+			var specHint string
+			requiresMedia := false
+			switch platform {
+			case models.PlatformX:
+				specHint = i18n.TextL(locale, "280 chars · Auto-thread · Up to 4 images")
+			case models.PlatformInstagram:
+				requiresMedia = true
+				specHint = i18n.TextL(locale, "Image or video required · Async workflow")
+			}
 			out = append(out, PublishDestinationSummary{
 				AccountID:     acc.ID,
 				TargetID:      new(t.ID),
@@ -753,6 +768,8 @@ func ListPublishDestinations(ctx context.Context, ownerID int64) ([]PublishDesti
 				WriteEnabled:  acc.WriteEnabled,
 				CanDraft:      capCtx.Has(capabilities.PublishDraft),
 				CanPublish:    capCtx.HasAny(capabilities.PublishText, capabilities.PublishImage, capabilities.PublishVideo),
+				RequiresMedia: requiresMedia,
+				SpecHint:      specHint,
 				DefaultMode:   cfg.DefaultMode,
 				PluginEnabled: enabled,
 				Support:       report,

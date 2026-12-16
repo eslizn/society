@@ -8,5 +8,8 @@ var All = []laravel.Command{
 	&TelegramPrune{},
 	&TelegramSchedulesDispatch{},
 	&TelegramWebhooksSync{},
+	&AccountsTokensRefresh{},
+	&AnalyticsSync{},
+	&PlatformsPoll{},
 	&CreateUser{},
 }

@@ -81,6 +81,8 @@ interface PublishDestination {
     write_enabled: boolean;
     can_draft: boolean;
     can_publish: boolean;
+    requires_media?: boolean;
+    spec_hint?: string;
     default_mode: string;
     plugin_enabled: boolean;
     support: SupportReport;
@@ -832,10 +834,15 @@ export default function ContentHub({ panel, items, media, destinations, max_uplo
                                         {destinations.map((dest) => {
                                             const key = destinationKey(dest);
                                             const checked = key in selectedDests;
+                                            const hasDraftMedia =
+                                                Boolean(distributingItem.cover_asset_id) ||
+                                                distributingItem.media_asset_ids.length > 0;
+                                            const missingRequiredMedia = Boolean(dest.requires_media) && !hasDraftMedia;
                                             const unavailable =
                                                 !dest.enabled ||
                                                 !dest.write_enabled ||
-                                                dest.support.level === 'unsupported';
+                                                dest.support.level === 'unsupported' ||
+                                                missingRequiredMedia;
                                             const mode =
                                                 selectedDests[key] ??
                                                 dest.default_mode ??
@@ -885,6 +892,16 @@ export default function ContentHub({ panel, items, media, destinations, max_uplo
                                                                     </Badge>
                                                                 ) : null}
                                                             </div>
+                                                            {dest.spec_hint ? (
+                                                                <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                                                                    {dest.spec_hint}
+                                                                </p>
+                                                            ) : null}
+                                                            {missingRequiredMedia ? (
+                                                                <p className="mt-1 text-xs font-medium text-amber-600 dark:text-amber-400">
+                                                                    {t('content.dest_media_required_warn')}
+                                                                </p>
+                                                            ) : null}
                                                         </div>
                                                     </label>
 

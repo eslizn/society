@@ -457,6 +457,7 @@ func IngestPlatformEvents(ctx context.Context, account *models.Account, dedupePr
 		if evt.Platform == "" {
 			evt.Platform = account.EffectivePlatform()
 		}
+		RecordInboundEvent(ctx, *account, evt)
 
 		capCtx, err := capabilities.LoadContext(ctx, *account, evt.Target)
 		if err != nil {
@@ -467,7 +468,9 @@ func IngestPlatformEvents(ctx context.Context, account *models.Account, dedupePr
 		if baseDedupe == "" {
 			baseDedupe = fmt.Sprintf("%s:%d", evt.Platform, date.Now(ctx).UnixNano())
 		}
-		if len(events) > 1 {
+		if evt.ExternalMessageID != "" {
+			baseDedupe = fmt.Sprintf("%s:%s", baseDedupe, evt.ExternalMessageID)
+		} else if len(events) > 1 {
 			baseDedupe = fmt.Sprintf("%s:%d", baseDedupe, idx)
 		}
 

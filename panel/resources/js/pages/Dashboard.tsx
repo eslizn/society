@@ -117,6 +117,19 @@ export default function Dashboard({ panel, stats }: { panel: PanelShell; stats?:
                                                                             : t('switcher.service')}
                                                                     </Badge>
                                                                 </>
+                                                            ) : account.platform === 'x' ? (
+                                                                <Badge color="gray">{t('switcher.x')}</Badge>
+                                                            ) : account.platform === 'instagram' ? (
+                                                                <>
+                                                                    <Badge color="danger">
+                                                                        {t('switcher.instagram')}
+                                                                    </Badge>
+                                                                    <Badge color="primary">
+                                                                        {account.kind === 'creator'
+                                                                            ? t('switcher.creator')
+                                                                            : t('switcher.business')}
+                                                                    </Badge>
+                                                                </>
                                                             ) : (
                                                                 <>
                                                                     <Badge
