@@ -1,62 +1,70 @@
-# Telegram Bots
+# Telegram Console
 
-A multi-bot Telegram platform built on Laravel for Go. Each web user manages
-their own bots, authorizes Telegram users per bot, and enables source-registered
-modules per bot from the web panel. The first module (`file_reply`) echoes a
-private-chat attachment back as a Telegram file using the bot-scoped `file_id`;
-file contents never pass through this application, so attachments larger than
-the Bot API download limit still work.
+A multi-account, multi-target Telegram automation platform built on Laravel for Go.
+Each web user manages their own **Bot** accounts (Bot API + Webhook) and **Personal**
+accounts (pure-Go `gotd/td` MTProto), discovers and opts into **Private chats, Groups,
+and Channels** as targets, and configures capability-aware dynamic plugins (`file_reply`,
+`message_relay`, `chat_guard`) rendered straight from live server-computed schemas.
 
 Design and acceptance criteria live in
-[`specs/telegram-bot-mvp/`](specs/telegram-bot-mvp/).
+[`specs/multi-account-plugins/`](specs/multi-account-plugins/) (and original MVP spec in
+[`specs/telegram-bot-mvp/`](specs/telegram-bot-mvp/)).
 
 ## How it works
 
-- One image runs the web server, a `telegram:work` delivery worker, and the
-  scheduler (hourly inbox pruning) under supervisord.
-- SQLite on the Fly volume stores accounts, bots (tokens encrypted with
-  `APP_KEY`), allowlists, module config, and a durable inbox of minimized
-  webhook events. The inbox doubles as the queue — no Redis required.
-- Each bot gets `POST /api/hooks/telegram/{public_id}` with its own
-  `secret_token`. Only allowlisted senders in private chats with an enabled
-  module are stored; delivery rechecks authorization before sending.
-- If Telegram explicitly rejects a file resend and the forwarded source is a
-  verifiable public channel message, the worker replies with its `t.me` link.
-  Unconfirmed sends are marked `delivery_unknown` and never resent
-  automatically.
+- One container image runs four processes under `supervisord`:
+  1. `web` — Inertia + React + Filament-style console & Bot webhooks (`/api/hooks/telegram/{public_id}`).
+  2. `telegram-worker` (`telegram:work`) — Bot API delivery worker with chat-type-aware pacing (1s private, 3s group/channel).
+  3. `telegram-mtproto` (`telegram:mtproto`) — Single-instance locked MTProto supervisor for Personal accounts, dialog sync, live update ingestion, Personal direct writes (2s/chat, 15/min cap), and bounded single-concurrency streaming media bridging (`reupload_media`).
+  4. `scheduler` (`schedule:work`) — Per-minute recurring announcements (`telegram:schedules:dispatch`) and hourly pruning (`telegram:prune`).
+- SQLite (WAL mode) on the persistent volume stores accounts (Bot tokens, webhook secrets, and MTProto sessions encrypted with `APP_KEY`), targets, allowlists, plugin bindings, schedules, anti-loop fingerprints, and the durable delivery queue — no Redis required.
+- Personal accounts default to **Read-only Safe Mode** (`write_enabled = false`), enabling safe **Personal read + Bot write** relaying without risking personal-account anti-spam blocks.
 
 ## Local development
 
 ```shell
 cp .env.example .env
-go run . key:generate   # writes APP_KEY into .env
+go run . key:generate      # writes APP_KEY into .env
 go run . migrate
-go run . db:seed        # optional: creates test@example.com / password
+go run . db:seed           # optional: creates test@example.com / password
 npm ci && npm run build
-go run .                  # web server
-go run . telegram:work    # delivery worker, in another terminal
+go run .                   # web server
+go run . telegram:work     # Bot delivery worker, in another terminal
+go run . telegram:mtproto  # optional: Personal MTProto supervisor
 ```
 
-Create web users with `go run . user:create <email> <password> [name]`.
-There is no public registration; the operator provisions accounts.
+Optional environment variables:
+
+- `TELEGRAM_API_ID` & `TELEGRAM_API_HASH` (from https://my.telegram.org/apps): required to enable Personal account QR / phone login and `telegram:mtproto`. Leave empty for Bot-only deployments.
+- `MEDIA_BRIDGE_MAX_MB` (default `20`, hard cap `50`, set `0` to disable): maximum file size for cross-account `reupload_media` relay streaming. Streamed to an immediately-deleted temp file and never stored persistently; `has_protected_content` sources are always rejected.
+
+Useful operator commands:
+
+- `go run . user:create <email> <password> [name]` — provision a web user (no public signup).
+- `go run . telegram:webhooks:sync` — re-register enabled Bot webhooks on older `allowed_updates` versions.
 
 ## Deploying to Fly.io
 
-Single-machine deployment: SQLite lives on a `data` volume at
-`/data/database.sqlite`. Volumes attach to one Machine, so the app must stay
-at one Machine; brief downtime during deploys is accepted for this release.
+Single-machine deployment: SQLite lives on a `data` volume at `/data/database.sqlite`.
+Volumes attach to one Machine, so keep `--ha=false` (1 Machine).
+
+**Sizing note for Personal MTProto accounts**: a 512 MB Fly Machine comfortably runs up
+to **~5 active Personal accounts** with `MEDIA_BRIDGE_MAX_MB=20`. Scale to 1 GB RAM if
+running more concurrent MTProto sessions or raising `MEDIA_BRIDGE_MAX_MB` up to 50 MB.
 
 ```shell
 # In fly.toml, set app = '<your-app>' and APP_URL to match.
 fly apps create <your-app>
 fly volumes create data --region sin --size 1 --app <your-app>
 fly secrets set APP_KEY="$(go run . key:generate --show)" --app <your-app>
+# Optional: enable Personal MTProto login
+fly secrets set TELEGRAM_API_ID="<id>" TELEGRAM_API_HASH="<hash>" MEDIA_BRIDGE_MAX_MB="20" --app <your-app>
 fly deploy --app <your-app> --ha=false
 fly ssh console --app <your-app> -C "/app/app user:create you@example.com '<password>'"
 ```
 
-Migrations run automatically at container start. Keep the `APP_KEY` secret
-safe and unchanged: bot tokens in the database are encrypted with it.
+Migrations run automatically at container start. Keep `APP_KEY` safe and unchanged:
+Bot tokens, webhook secrets, and Personal MTProto sessions in SQLite are encrypted with it.
 
 ### Backups and restore
 
@@ -71,8 +79,7 @@ fly ssh console --app <your-app> -C "base64 /tmp/database-backup.sqlite" > datab
 base64 -d database-backup.b64 > database-backup.sqlite
 ```
 
-To restore, stop the app (`fly machine stop <id> --app <your-app>` or scale
-to zero briefly), upload, then restart:
+To restore, stop the app (`fly machine stop <id> --app <your-app>`), upload, then restart:
 
 ```shell
 base64 database-backup.sqlite | fly ssh console --app <your-app> -C "base64 -d > /data/database.sqlite.restore"
@@ -80,13 +87,4 @@ fly ssh console --app <your-app> -C "mv /data/database.sqlite.restore /data/data
 fly machine start <id> --app <your-app>
 ```
 
-Restoring requires the same `APP_KEY` that was active when the backup was
-taken, or stored bot tokens cannot be decrypted.
-
-## First real-bot check
-
-Before relying on production bots, verify the core path with a test bot:
-authorize your Telegram user ID on a registered bot, enable the File reply
-module, then forward it a document larger than 20 MB in a private chat. The
-bot should reply with the same file, and the worker log should show no
-`getFile` call.
+Restoring requires the same `APP_KEY` that was active when the backup was taken.

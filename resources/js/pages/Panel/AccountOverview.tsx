@@ -129,7 +129,14 @@ export default function AccountOverview({ panel, account, stats, plugins }: Prop
                                     >
                                         {webhookForm.processing ? 'Registering…' : 'Retry webhook'}
                                     </Button>
-                                ) : undefined
+                                ) : (
+                                    <Link
+                                        href={panelURL(panel.path, `account_settings?account=${account.id}`)}
+                                        className={buttonClass.gray.replace('fi-size-md', 'fi-size-sm')}
+                                    >
+                                        Open Settings
+                                    </Link>
+                                )
                             }
                         />
                     ) : account.kind === 'bot' && account.webhook_outdated ? (
@@ -199,6 +206,14 @@ export default function AccountOverview({ panel, account, stats, plugins }: Prop
                                             ? 'Privacy mode off (reads all group messages)'
                                             : 'Privacy mode on (admin or mentions/replies only)'}
                                     </Badge>
+                                </DescriptionRow>
+                            ) : null}
+                            {account.kind === 'personal' && account.phone_hint ? (
+                                <DescriptionRow label="Phone">{account.phone_hint}</DescriptionRow>
+                            ) : null}
+                            {account.kind === 'personal' && account.last_dialogs_sync_at ? (
+                                <DescriptionRow label="Last dialogs sync">
+                                    {account.last_dialogs_sync_at.slice(0, 16).replace('T', ' ')} UTC
                                 </DescriptionRow>
                             ) : null}
                             {account.webhook_url ? (

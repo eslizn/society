@@ -7,7 +7,6 @@ import {
     Badge,
     BotStateBadge,
     Button,
-    Callout,
     EmptyState,
     Field,
     Page,
@@ -17,17 +16,19 @@ import {
     buttonClass,
     panelURL,
 } from '../../../../panel/resources/js/ui';
+import { PersonalLoginPanel } from '../../components/PersonalLoginPanel';
 import type { AccountSummary } from '../../components/panelHelpers';
 import { AccountConnectionBadge, AccountKindBadge } from '../../components/panelHelpers';
 
 interface Props {
     panel: PanelShell;
     accounts: AccountSummary[];
+    personal_auth_configured: boolean;
 }
 
 type KindFilter = 'all' | 'bot' | 'personal';
 
-export default function Accounts({ panel, accounts }: Props) {
+export default function Accounts({ panel, accounts, personal_auth_configured: personalAuthConfigured }: Props) {
     const prefix = panel.path === '/' ? '' : panel.path;
     const tokenInput = useRef<HTMLInputElement>(null);
     const [filter, setFilter] = useState<KindFilter>('all');
@@ -105,17 +106,15 @@ export default function Accounts({ panel, accounts }: Props) {
     );
 
     const personalSection = (
-        <Section
-            icon="shieldCheck"
-            title="Personal accounts (MTProto)"
-            description="Monitor private channels and groups using a Telegram user session."
-        >
-            <Callout
-                color="info"
-                title="Phase 2 roadmap"
-                description="The unified account model, live capability engine, read-only safe mode guardrail, and relay plugins already support personal accounts. Interactive MTProto phone/2FA login and persistent session workers will land in Phase 2."
-            />
-        </Section>
+        <div id="personal" className="min-w-0">
+            <Section
+                icon="shieldCheck"
+                title="Connect a personal account (MTProto)"
+                description="Monitor channels, groups, and chats using an encrypted MTProto user session (Read-only Safe Mode by default)."
+            >
+                <PersonalLoginPanel configured={personalAuthConfigured} prefix={prefix} panelPath={panel.path} />
+            </Section>
+        </div>
     );
 
     const filterTabs: { key: KindFilter; label: string; count: number }[] = [

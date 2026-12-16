@@ -256,12 +256,16 @@ func ProcessNext(ctx context.Context) (bool, error) {
 	return processed, err
 }
 
-// ProcessNextWithPacer claims the oldest due pending task whose executor chat
-// is not currently cooling down.
+// ProcessNextWithPacer claims the oldest due pending Bot-executable task whose
+// executor chat is not currently cooling down. Tasks requiring an active
+// Personal MTProto session (reupload_media or Personal-executor writes) are
+// handled exclusively by telegram:mtproto.
 func ProcessNextWithPacer(ctx context.Context, pacer *Pacer) (bool, time.Duration, error) {
 	now := date.Now(ctx)
 	q := model.Query[models.DeliveryTask]().
 		WhereEq("status", models.TaskPending).
+		Where("action_type", "!=", models.TaskActionReuploadMedia).
+		WhereRaw("executor_account_id IN (SELECT id FROM accounts WHERE kind = ?)", models.AccountKindBot).
 		WhereGroup(func(q *model.Builder[models.DeliveryTask]) *model.Builder[models.DeliveryTask] {
 			return q.WhereNull("next_attempt_at").OrWhere("next_attempt_at", "<=", now)
 		})
@@ -270,9 +274,6 @@ func ProcessNextWithPacer(ctx context.Context, pacer *Pacer) (bool, time.Duratio
 		pacer.prune(now)
 		for key := range pacer.until {
 			q = q.WhereRaw("NOT (executor_account_id = ? AND dest_chat_id = ?)", key.accountID, key.chatID)
-		}
-		if throttled := pacer.throttledPersonalAccounts(); len(throttled) > 0 {
-			q = q.WhereNotIn("executor_account_id", throttled)
 		}
 	}
 
@@ -295,66 +296,109 @@ func ProcessNextWithPacer(ctx context.Context, pacer *Pacer) (bool, time.Duratio
 	return true, 0, nil
 }
 
-// ProcessTask delivers one delivery_tasks row atomically.
-func ProcessTask(ctx context.Context, claimed models.DeliveryTask) error {
-	_, _, err := processTask(ctx, claimed)
+// NextPendingMTProtoTask returns the next due delivery task that requires
+// personalAccountID's live MTProto connection: either a cross-account
+// reupload_media bridge originating from personalAccountID, or a direct write
+// task whose executor_account_id == personalAccountID.
+func NextPendingMTProtoTask(ctx context.Context, personalAccountID int64, pacer *Pacer) (*models.DeliveryTask, time.Duration, error) {
+	now := date.Now(ctx)
+	q := model.Query[models.DeliveryTask]().
+		WhereEq("status", models.TaskPending).
+		WhereGroup(func(q *model.Builder[models.DeliveryTask]) *model.Builder[models.DeliveryTask] {
+			return q.WhereNull("next_attempt_at").OrWhere("next_attempt_at", "<=", now)
+		}).
+		WhereGroup(func(q *model.Builder[models.DeliveryTask]) *model.Builder[models.DeliveryTask] {
+			return q.WhereRaw("(account_id = ? AND action_type = ?)", personalAccountID, models.TaskActionReuploadMedia).
+				OrWhere("executor_account_id", "=", personalAccountID)
+		})
 
-	return err
+	if pacer != nil {
+		pacer.prune(now)
+		for key := range pacer.until {
+			q = q.WhereRaw("NOT (executor_account_id = ? AND dest_chat_id = ?)", key.accountID, key.chatID)
+		}
+		if throttled := pacer.throttledPersonalAccounts(); len(throttled) > 0 {
+			q = q.WhereNotIn("executor_account_id", throttled)
+		}
+	}
+
+	rows, err := q.OrderBy("id").Limit(1).Get(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
+	if len(rows) == 0 {
+		return nil, pacer.nextWait(now), nil
+	}
+
+	return &rows[0], 0, nil
 }
 
-func processTask(ctx context.Context, claimed models.DeliveryTask) (bool, string, error) {
+// ClaimedTask carries the validated accounts, target, and atomically claimed
+// delivery task ready for transport execution.
+type ClaimedTask struct {
+	Task          models.DeliveryTask
+	SourceAccount models.Account
+	Executor      models.Account
+	Target        *models.AccountTarget
+	Payload       models.TaskPayload
+}
+
+// PrepareAndClaimTask rechecks account/target/plugin authorization and
+// atomically transitions the task from pending -> sending. If nil is returned
+// with nil error, the task was already claimed or cancelled cleanly.
+func PrepareAndClaimTask(ctx context.Context, claimed models.DeliveryTask) (*ClaimedTask, error) {
 	task, err := model.Find[models.DeliveryTask](ctx, claimed.ID)
 	if err != nil {
-		return false, "", err
+		return nil, err
 	}
 	if task.Status != models.TaskPending {
-		return false, "", nil
+		return nil, nil
 	}
 
 	sourceAccount, err := model.Find[models.Account](ctx, task.AccountID)
 	if err != nil {
-		return false, "", finishTask(ctx, &task, models.TaskCancelled, "account_missing")
+		return nil, finishTask(ctx, &task, models.TaskCancelled, "account_missing")
 	}
 	if !sourceAccount.Enabled {
-		return false, "", finishTask(ctx, &task, models.TaskCancelled, "account_disabled")
+		return nil, finishTask(ctx, &task, models.TaskCancelled, "account_disabled")
 	}
 
 	executor := sourceAccount
 	if task.ExecutorAccountID != sourceAccount.ID {
 		executor, err = model.Find[models.Account](ctx, task.ExecutorAccountID)
 		if err != nil {
-			return false, "", finishTask(ctx, &task, models.TaskCancelled, "executor_missing")
+			return nil, finishTask(ctx, &task, models.TaskCancelled, "executor_missing")
 		}
 		if !executor.Enabled {
-			return false, "", finishTask(ctx, &task, models.TaskCancelled, "executor_disabled")
+			return nil, finishTask(ctx, &task, models.TaskCancelled, "executor_disabled")
 		}
 	}
 	if !executor.WriteEnabled {
-		return false, executor.Kind, finishTask(ctx, &task, models.TaskCancelled, "write_disabled")
+		return nil, finishTask(ctx, &task, models.TaskCancelled, "write_disabled")
 	}
 
 	var target *models.AccountTarget
 	if task.TargetID != nil {
 		found, err := model.Find[models.AccountTarget](ctx, *task.TargetID)
 		if err != nil {
-			return false, executor.Kind, finishTask(ctx, &task, models.TaskCancelled, "target_missing")
+			return nil, finishTask(ctx, &task, models.TaskCancelled, "target_missing")
 		}
 		if !found.Managed || !found.IsActiveMembership() {
-			return false, executor.Kind, finishTask(ctx, &task, models.TaskCancelled, "target_unmanaged")
+			return nil, finishTask(ctx, &task, models.TaskCancelled, "target_unmanaged")
 		}
 		target = &found
 	}
 
 	plugin, ok := plugins.Lookup(task.PluginKey)
 	if !ok {
-		return false, executor.Kind, finishTask(ctx, &task, models.TaskCancelled, "plugin_missing")
+		return nil, finishTask(ctx, &task, models.TaskCancelled, "plugin_missing")
 	}
 	binding, enabled, err := ResolveEffectiveBinding(ctx, sourceAccount.ID, target, plugin)
 	if err != nil {
-		return false, executor.Kind, err
+		return nil, err
 	}
 	if !enabled || binding == nil {
-		return false, executor.Kind, finishTask(ctx, &task, models.TaskCancelled, "plugin_disabled")
+		return nil, finishTask(ctx, &task, models.TaskCancelled, "plugin_disabled")
 	}
 
 	payload := task.Payload()
@@ -372,7 +416,7 @@ func processTask(ctx context.Context, claimed models.DeliveryTask) (bool, string
 				}
 			}
 			if !allowed {
-				return false, executor.Kind, finishTask(ctx, &task, models.TaskCancelled, "plugin_disabled")
+				return nil, finishTask(ctx, &task, models.TaskCancelled, "plugin_disabled")
 			}
 		}
 		payload.Silent = cfg.Silent
@@ -380,10 +424,10 @@ func processTask(ctx context.Context, claimed models.DeliveryTask) (bool, string
 		if task.DestChatType == models.ChatTypePrivate && task.TelegramUserID != 0 {
 			member, err := memberExists(ctx, sourceAccount.ID, task.TelegramUserID)
 			if err != nil {
-				return false, executor.Kind, err
+				return nil, err
 			}
 			if !member {
-				return false, executor.Kind, finishTask(ctx, &task, models.TaskCancelled, "member_revoked")
+				return nil, finishTask(ctx, &task, models.TaskCancelled, "member_revoked")
 			}
 		}
 	}
@@ -396,13 +440,53 @@ func processTask(ctx context.Context, claimed models.DeliveryTask) (bool, string
 			"attempts": task.Attempts + 1,
 		})
 	if err != nil {
-		return false, executor.Kind, err
+		return nil, err
 	}
 	if affected == 0 {
-		return false, executor.Kind, nil
+		return nil, nil
 	}
 	task.Attempts++
 	task.Status = models.TaskSending
+
+	return &ClaimedTask{
+		Task:          task,
+		SourceAccount: sourceAccount,
+		Executor:      executor,
+		Target:        target,
+		Payload:       payload,
+	}, nil
+}
+
+// FinishTask marks a claimed task terminal and clears its minimized payload.
+func FinishTask(ctx context.Context, task *models.DeliveryTask, status, code string) error {
+	return finishTask(ctx, task, status, code)
+}
+
+// DeferTask reschedules a rate-limited task or fails it once maxAttempts is hit.
+func DeferTask(ctx context.Context, task *models.DeliveryTask, retryAfter time.Duration) error {
+	return deferTask(ctx, task, retryAfter)
+}
+
+// RecordRelayFingerprint stores a 24-hour anti-loop fingerprint for a sent relay message.
+func RecordRelayFingerprint(ctx context.Context, accountID, chatID, messageID int64) {
+	recordRelayFingerprint(ctx, accountID, chatID, messageID)
+}
+
+// ProcessTask delivers one Bot-executable delivery_tasks row atomically.
+func ProcessTask(ctx context.Context, claimed models.DeliveryTask) error {
+	_, _, err := processTask(ctx, claimed)
+
+	return err
+}
+
+func processTask(ctx context.Context, claimed models.DeliveryTask) (bool, string, error) {
+	ct, err := PrepareAndClaimTask(ctx, claimed)
+	if err != nil || ct == nil {
+		return false, "", err
+	}
+	task := ct.Task
+	executor := ct.Executor
+	payload := ct.Payload
 
 	if !executor.IsBot() {
 		return false, executor.Kind, finishTask(ctx, &task, models.TaskFailed, "mtproto_unavailable")

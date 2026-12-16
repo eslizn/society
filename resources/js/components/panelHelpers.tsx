@@ -35,6 +35,8 @@ export interface AccountContext {
     webhook_url?: string;
     webhook_outdated: boolean;
     can_read_all_group_messages: boolean;
+    phone_hint?: string;
+    last_dialogs_sync_at?: string;
     capabilities: CapabilityChip[];
 }
 
@@ -156,7 +158,21 @@ export function AccountConnectionBadge({ kind, status }: { kind: string; status:
                     Connected
                 </Badge>
             );
+        case 'ready':
+            return (
+                <Badge color="info" icon="clock">
+                    Ready
+                </Badge>
+            );
+        case 'connecting':
+            return (
+                <Badge color="warning" icon="clock">
+                    Connecting
+                </Badge>
+            );
+        case 'revoked':
         case 'reauth_required':
+        case 'auth_required':
             return (
                 <Badge color="danger" icon="exclamationTriangle">
                     Re-auth required

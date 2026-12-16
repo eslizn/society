@@ -3,6 +3,7 @@ package feature_test
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -101,7 +102,29 @@ func (f *telegramFake) handle(w http.ResponseWriter, r *http.Request) {
 	method := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
 
 	body := map[string]any{}
-	_ = json.NewDecoder(r.Body).Decode(&body)
+	if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
+		if err := r.ParseMultipartForm(8 << 20); err == nil && r.MultipartForm != nil {
+			for k, vals := range r.MultipartForm.Value {
+				if len(vals) > 0 {
+					body[k] = vals[0]
+				}
+			}
+			for field, files := range r.MultipartForm.File {
+				if len(files) > 0 {
+					body["file_field"] = field
+					body["filename"] = files[0].Filename
+					if fh, err := files[0].Open(); err == nil {
+						var buf strings.Builder
+						_, _ = io.Copy(&buf, fh)
+						_ = fh.Close()
+						body["file_content"] = buf.String()
+					}
+				}
+			}
+		}
+	} else {
+		_ = json.NewDecoder(r.Body).Decode(&body)
+	}
 
 	f.mu.Lock()
 	f.calls = append(f.calls, telegramCall{Method: method, Body: body})

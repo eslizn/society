@@ -10,7 +10,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -399,4 +401,126 @@ func (c *Client) DeleteMessage(ctx context.Context, token string, chatID, messag
 		"chat_id":    chatID,
 		"message_id": messageID,
 	}, nil)
+}
+
+func (c *Client) uploadHTTPClient() *http.Client {
+	if c.HTTP != nil {
+		return c.HTTP
+	}
+
+	return &http.Client{
+		Timeout:       2 * time.Minute,
+		CheckRedirect: noRedirect,
+	}
+}
+
+// SendMediaStream uploads a bounded media stream through the Bot API using
+// multipart/form-data. Only used for explicit reupload_media relay routes.
+func (c *Client) SendMediaStream(
+	ctx context.Context,
+	token string,
+	chatID int64,
+	mediaKind string,
+	filename string,
+	content io.Reader,
+	caption string,
+	silent bool,
+) (int64, error) {
+	target, ok := sendMethods[mediaKind]
+	if !ok {
+		target = sendMethods["document"]
+	}
+	if strings.TrimSpace(filename) == "" {
+		filename = "attachment.bin"
+	}
+
+	pr, pw := io.Pipe()
+	mw := multipart.NewWriter(pw)
+	contentType := mw.FormDataContentType()
+
+	go func() {
+		var writeErr error
+		defer func() {
+			if closeErr := mw.Close(); closeErr != nil && writeErr == nil {
+				writeErr = closeErr
+			}
+			_ = pw.CloseWithError(writeErr)
+		}()
+
+		if err := mw.WriteField("chat_id", strconv.FormatInt(chatID, 10)); err != nil {
+			writeErr = err
+			return
+		}
+		if caption != "" {
+			if err := mw.WriteField("caption", caption); err != nil {
+				writeErr = err
+				return
+			}
+		}
+		if silent {
+			if err := mw.WriteField("disable_notification", "true"); err != nil {
+				writeErr = err
+				return
+			}
+		}
+		part, err := mw.CreateFormFile(target[1], filename)
+		if err != nil {
+			writeErr = err
+			return
+		}
+		if _, err := io.Copy(part, content); err != nil {
+			writeErr = err
+			return
+		}
+	}()
+
+	endpoint := c.baseURL() + "/bot" + token + "/" + target[0]
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, pr)
+	if err != nil {
+		_ = pr.Close()
+		return 0, fmt.Errorf("telegram %s: build request", target[0])
+	}
+	req.Header.Set("Content-Type", contentType)
+
+	resp, err := c.uploadHTTPClient().Do(req)
+	if err != nil {
+		_ = pr.Close()
+		return 0, fmt.Errorf("telegram %s: request failed", target[0])
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return 0, fmt.Errorf("telegram %s: unexpected redirect", target[0])
+	}
+
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return 0, fmt.Errorf("telegram %s: request failed", target[0])
+	}
+
+	var env envelope
+	if err := json.Unmarshal(data, &env); err != nil {
+		return 0, fmt.Errorf("telegram %s: unexpected response", target[0])
+	}
+	if !env.OK {
+		code := env.ErrorCode
+		if code == 0 {
+			code = resp.StatusCode
+		}
+		retryAfter := 0
+		if env.Parameters != nil {
+			retryAfter = env.Parameters.RetryAfter
+		}
+
+		return 0, &APIError{Code: code, Description: env.Description, RetryAfter: retryAfter}
+	}
+
+	var res messageIDResult
+	if len(env.Result) > 0 {
+		if err := json.Unmarshal(env.Result, &res); err != nil {
+			return 0, fmt.Errorf("telegram %s: decode result: %w", target[0], err)
+		}
+	}
+
+	return res.MessageID, nil
 }

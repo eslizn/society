@@ -20,6 +20,7 @@ import (
 	"app/capabilities"
 	"app/models"
 	"app/plugins"
+	"app/services"
 	"app/telegram"
 )
 
@@ -69,6 +70,8 @@ type accountContextView struct {
 	WebhookURL              string                     `json:"webhook_url,omitempty"`
 	WebhookOutdated         bool                       `json:"webhook_outdated"`
 	CanReadAllGroupMessages bool                       `json:"can_read_all_group_messages"`
+	PhoneHint               string                     `json:"phone_hint,omitempty"`
+	LastDialogsSyncAt       string                     `json:"last_dialogs_sync_at,omitempty"`
 	Capabilities            []capabilities.SummaryChip `json:"capabilities"`
 }
 
@@ -187,6 +190,9 @@ func settingsNavBadge(r *web.Request) string {
 		(acc.Status == models.AccountStatusOK && acc.Meta().WebhookUpdatesVersion < telegram.CurrentWebhookUpdatesVersion)) {
 		return "!"
 	}
+	if acc.IsPersonal() && (acc.Status == models.AccountStatusRevoked || acc.Status == models.AccountStatusAuthRequired) {
+		return "!"
+	}
 
 	return ""
 }
@@ -269,6 +275,8 @@ func accountContextOf(acc models.Account, base string, capCtx capabilities.Conte
 		Status:                  acc.Status,
 		StatusError:             acc.StatusError,
 		CanReadAllGroupMessages: meta.CanReadAllGroupMessages,
+		PhoneHint:               meta.PhoneHint,
+		LastDialogsSyncAt:       meta.LastDialogsSyncAt,
 		Capabilities:            capCtx.Summary(),
 	}
 	if acc.IsBot() && acc.PublicIDValue() != "" {
@@ -367,7 +375,13 @@ func accountsProps(r *web.Request) (string, inertia.Props, error) {
 		})
 	}
 
-	return "Panel/Accounts", inertia.Props{"accounts": views}, nil
+	svc := services.From(r)
+
+	return "Panel/Accounts", inertia.Props{
+		"accounts":                 views,
+		"personal_auth_configured": svc.PersonalAuthConfigured(),
+		"media_bridge_max_mb":      svc.MediaBridgeMaxMB,
+	}, nil
 }
 
 func accountOverviewPage(p *panel.Panel, r *web.Request) *web.Response {
@@ -536,7 +550,8 @@ func accountSettingsPage(p *panel.Panel, r *web.Request) *web.Response {
 	}
 
 	return p.Render(r, "Panel/AccountSettings", "Settings", inertia.Props{
-		"account": accountContextOf(*acc, webhookBaseOf(r), capCtx),
+		"account":                  accountContextOf(*acc, webhookBaseOf(r), capCtx),
+		"personal_auth_configured": services.From(r).PersonalAuthConfigured(),
 	})
 }
 

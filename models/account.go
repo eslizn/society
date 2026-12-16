@@ -1,6 +1,7 @@
 package models
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"strings"
 	"time"
@@ -31,6 +32,7 @@ type AccountMeta struct {
 	CanReadAllGroupMessages bool   `json:"can_read_all_group_messages,omitempty"`
 	PhoneHint               string `json:"phone_hint,omitempty"`
 	LastDialogsSyncAt       string `json:"last_dialogs_sync_at,omitempty"`
+	SyncRequestedAt         string `json:"sync_requested_at,omitempty"`
 }
 
 // Account is a Telegram identity (Bot or Personal) owned by a web user.
@@ -92,6 +94,24 @@ func (a *Account) SessionValue() string {
 	}
 
 	return a.Session.Value
+}
+
+func (a *Account) SessionBytes() ([]byte, error) {
+	encoded := strings.TrimSpace(a.SessionValue())
+	if encoded == "" {
+		return nil, nil
+	}
+
+	return base64.StdEncoding.DecodeString(encoded)
+}
+
+func (a *Account) SetSessionBytes(data []byte) {
+	if len(data) == 0 {
+		a.Session = nil
+		return
+	}
+	enc := crypt.NewEncrypted(base64.StdEncoding.EncodeToString(data))
+	a.Session = &enc
 }
 
 func (a *Account) Label() string {

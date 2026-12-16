@@ -7,18 +7,26 @@ import (
 	laravel "go.laravel.com"
 	"go.laravel.com/config"
 
+	"app/mtproto"
 	"app/telegram"
 )
 
 type Services struct {
 	Telegram         *telegram.Client
 	MediaBridgeMaxMB int
+	TelegramAPIID    int
+	TelegramAPIHash  string
+	MTProto          *mtproto.LoginManager
 }
 
 const (
 	DefaultMediaBridgeMaxMB = 20
 	HardMaxMediaBridgeMB    = 50
 )
+
+func (s *Services) PersonalAuthConfigured() bool {
+	return s != nil && s.MTProto != nil && s.MTProto.Configured()
+}
 
 func New(env *config.Env, app *laravel.App) Services {
 	client := telegram.New()
@@ -34,9 +42,15 @@ func New(env *config.Env, app *laravel.App) Services {
 		maxMB = HardMaxMediaBridgeMB
 	}
 
+	apiID := env.Int("TELEGRAM_API_ID", 0)
+	apiHash := strings.TrimSpace(env.String("TELEGRAM_API_HASH", ""))
+
 	return Services{
 		Telegram:         client,
 		MediaBridgeMaxMB: maxMB,
+		TelegramAPIID:    apiID,
+		TelegramAPIHash:  apiHash,
+		MTProto:          mtproto.NewLoginManager(apiID, apiHash),
 	}
 }
 

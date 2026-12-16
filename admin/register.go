@@ -79,6 +79,12 @@ func Register(p *panel.Panel) {
 	// Write actions (including legacy /bots POST aliases where appropriate).
 	p.Post("/accounts/bots", createBot)
 	p.Post("/bots", createBot)
+	p.Post("/accounts/personal/login", startPersonalLogin)
+	p.Get("/accounts/personal/login/{session}", personalLoginStatus)
+	p.Post("/accounts/personal/login/{session}/code", submitPersonalCode)
+	p.Post("/accounts/personal/login/{session}/password", submitPersonalPassword)
+	p.Post("/accounts/personal/login/{session}/cancel", cancelPersonalLogin)
+	p.Post("/accounts/{account}/dialogs/sync", requestPersonalDialogsSync)
 	p.Post("/accounts/{account}/token", updateBotToken)
 	p.Post("/accounts/{account}/enabled", setAccountEnabled)
 	p.Post("/accounts/{account}/write-enabled", setAccountWriteEnabled)

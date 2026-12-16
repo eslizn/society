@@ -3,6 +3,7 @@ package commands
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 
 	"app/actions"
 	"app/models"
+	"app/mtproto"
 )
 
 // TelegramWork delivers inbox updates until the process is stopped. A
@@ -109,6 +111,32 @@ func (*TelegramWebhooksSync) Run(ctx context.Context, c *console.Console) error 
 	c.Line(fmt.Sprintf("Synced %d webhook(s), %d failed.", synced, failed))
 
 	return nil
+}
+
+// TelegramMTProto supervises persistent MTProto sessions for enabled Personal
+// accounts, syncs dialogs, ingests live updates, and executes bounded media
+// re-uploads and Personal direct writes under a single-instance file lock.
+type TelegramMTProto struct{}
+
+func (*TelegramMTProto) Name() string { return "telegram:mtproto" }
+func (*TelegramMTProto) Description() string {
+	return "Run persistent Personal MTProto sessions and bounded media bridge"
+}
+
+func (*TelegramMTProto) Run(ctx context.Context, c *console.Console) error {
+	lockPath := actions.DefaultMTProtoLockPath(os.Getenv("DATABASE_URL"))
+	release, err := mtproto.AcquireLock(lockPath)
+	if err != nil {
+		return err
+	}
+	defer release()
+
+	c.Line("Starting Telegram MTProto supervisor...")
+	runner := actions.NewMTProtoRunner(ctx, func(format string, args ...any) {
+		c.Line(fmt.Sprintf(format, args...))
+	})
+
+	return runner.Run(ctx)
 }
 
 // CreateUser provisions a web login account for the deployment operator.

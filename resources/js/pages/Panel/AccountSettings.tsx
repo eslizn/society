@@ -17,15 +17,17 @@ import {
     Shell,
     TextInput,
 } from '../../../../panel/resources/js/ui';
+import { PersonalLoginPanel } from '../../components/PersonalLoginPanel';
 import type { AccountContext } from '../../components/panelHelpers';
 import { AccountConnectionBadge } from '../../components/panelHelpers';
 
 interface Props {
     panel: PanelShell;
     account: AccountContext;
+    personal_auth_configured: boolean;
 }
 
-export default function AccountSettings({ panel, account }: Props) {
+export default function AccountSettings({ panel, account, personal_auth_configured: personalAuthConfigured }: Props) {
     const prefix = panel.path === '/' ? '' : panel.path;
     const [replacing, setReplacing] = useState(false);
     const [deleting, setDeleting] = useState(false);
@@ -194,63 +196,94 @@ export default function AccountSettings({ panel, account }: Props) {
                             </Section>
                         </>
                     ) : (
-                        <Section
-                            icon="shieldCheck"
-                            title="Personal account safety guardrail"
-                            description="Personal accounts default to Read-only Safe Mode to protect against Telegram flood limits and anti-spam restrictions."
-                            actions={
-                                account.write_enabled ? (
-                                    <Button
-                                        color="gray"
-                                        size="sm"
-                                        type="button"
-                                        icon="shieldCheck"
-                                        loading={writeForm.processing}
-                                        onClick={() => setWriteEnabled(false)}
-                                    >
-                                        Switch to read-only safe mode
-                                    </Button>
-                                ) : (
-                                    <Button
-                                        color="danger"
-                                        outlined
-                                        size="sm"
-                                        type="button"
-                                        icon="exclamationTriangle"
-                                        loading={writeForm.processing}
-                                        onClick={() => setConfirmingActiveWrite(true)}
-                                    >
-                                        Enable active write mode
-                                    </Button>
-                                )
-                            }
-                        >
-                            <div className="grid gap-4">
-                                <Callout
-                                    color={account.write_enabled ? 'warning' : 'info'}
-                                    title={
-                                        account.write_enabled
-                                            ? 'Active sending is enabled on this personal account'
-                                            : 'Read-only Safe Mode is active'
-                                    }
-                                    description={
-                                        account.write_enabled
-                                            ? 'Plugins can send messages directly using this personal account (rate-limited to 1 message / 2s and max 15/min). You can switch back to Read-only Safe Mode at any time.'
-                                            : 'This account can read channels and groups and relay content via a connected Bot, while direct sending from your personal account is locked.'
-                                    }
-                                />
-                                <DescriptionList>
-                                    <DescriptionRow label="Write mode">
-                                        <Badge color={account.write_enabled ? 'warning' : 'success'}>
-                                            {account.write_enabled ? 'Active write' : 'Read-only safe mode'}
-                                        </Badge>
-                                    </DescriptionRow>
-                                    <DescriptionRow label="Session status">
-                                        <AccountConnectionBadge kind={account.kind} status={account.status} />
-                                    </DescriptionRow>
-                                </DescriptionList>
-                            </div>
-                        </Section>
+                        <>
+                            <Section
+                                icon="shieldCheck"
+                                title="Personal account safety guardrail"
+                                description="Personal accounts default to Read-only Safe Mode to protect against Telegram flood limits and anti-spam restrictions."
+                                actions={
+                                    account.write_enabled ? (
+                                        <Button
+                                            color="gray"
+                                            size="sm"
+                                            type="button"
+                                            icon="shieldCheck"
+                                            loading={writeForm.processing}
+                                            onClick={() => setWriteEnabled(false)}
+                                        >
+                                            Switch to read-only safe mode
+                                        </Button>
+                                    ) : (
+                                        <Button
+                                            color="danger"
+                                            outlined
+                                            size="sm"
+                                            type="button"
+                                            icon="exclamationTriangle"
+                                            loading={writeForm.processing}
+                                            onClick={() => setConfirmingActiveWrite(true)}
+                                        >
+                                            Enable active write mode
+                                        </Button>
+                                    )
+                                }
+                            >
+                                <div className="grid gap-4">
+                                    <Callout
+                                        color={account.write_enabled ? 'warning' : 'info'}
+                                        title={
+                                            account.write_enabled
+                                                ? 'Active sending is enabled on this personal account'
+                                                : 'Read-only Safe Mode is active'
+                                        }
+                                        description={
+                                            account.write_enabled
+                                                ? 'Plugins can send messages directly using this personal account (rate-limited to 1 message / 2s and max 15/min). You can switch back to Read-only Safe Mode at any time.'
+                                                : 'This account can read channels and groups and relay content via a connected Bot, while direct sending from your personal account is locked.'
+                                        }
+                                    />
+                                    <DescriptionList>
+                                        <DescriptionRow label="Write mode">
+                                            <Badge color={account.write_enabled ? 'warning' : 'success'}>
+                                                {account.write_enabled ? 'Active write' : 'Read-only safe mode'}
+                                            </Badge>
+                                        </DescriptionRow>
+                                        <DescriptionRow label="Session status">
+                                            <AccountConnectionBadge kind={account.kind} status={account.status} />
+                                        </DescriptionRow>
+                                        {account.phone_hint ? (
+                                            <DescriptionRow label="Phone">{account.phone_hint}</DescriptionRow>
+                                        ) : null}
+                                        {account.last_dialogs_sync_at ? (
+                                            <DescriptionRow label="Last dialogs sync">
+                                                {account.last_dialogs_sync_at.slice(0, 16).replace('T', ' ')} UTC
+                                            </DescriptionRow>
+                                        ) : null}
+                                    </DescriptionList>
+                                </div>
+                            </Section>
+
+                            <Section
+                                icon="key"
+                                title="MTProto session"
+                                description="Stored encrypted at rest. Re-authenticate below if the session was revoked from Telegram Devices."
+                            >
+                                <div className="grid gap-4">
+                                    {account.status_error ? (
+                                        <Callout
+                                            color="danger"
+                                            title="Session requires attention"
+                                            description={account.status_error}
+                                        />
+                                    ) : null}
+                                    <PersonalLoginPanel
+                                        configured={personalAuthConfigured}
+                                        prefix={prefix}
+                                        panelPath={panel.path}
+                                    />
+                                </div>
+                            </Section>
+                        </>
                     )}
 
                     <Section

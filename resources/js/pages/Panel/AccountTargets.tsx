@@ -94,6 +94,14 @@ export default function AccountTargets({ panel, account, targets }: Props) {
     const [busyTargetId, setBusyTargetId] = useState<number | null>(null);
 
     const syncForm = useForm({ chat_ref: '' });
+    const dialogSyncForm = useForm({});
+
+    function requestDialogSync() {
+        dialogSyncForm.post(`${prefix}/accounts/${account.id}/dialogs/sync`, {
+            preserveScroll: true,
+            only: ['targets', 'account', 'panel'],
+        });
+    }
 
     const counts = useMemo(() => {
         let group = 0;
@@ -186,7 +194,11 @@ export default function AccountTargets({ panel, account, targets }: Props) {
         <Shell>
             <Page
                 title="Targets"
-                subheading={account.label}
+                subheading={
+                    account.last_dialogs_sync_at
+                        ? `${account.label} · Last synced ${account.last_dialogs_sync_at.slice(0, 16).replace('T', ' ')} UTC`
+                        : account.label
+                }
                 badge={
                     <Badge color={counts.managed > 0 ? 'success' : 'gray'}>
                         {counts.managed} managed · {counts.all} total
@@ -197,7 +209,16 @@ export default function AccountTargets({ panel, account, targets }: Props) {
                         <Button type="button" icon="plus" onClick={() => setSyncOpen(true)}>
                             Sync target
                         </Button>
-                    ) : undefined
+                    ) : (
+                        <Button
+                            type="button"
+                            icon="refresh"
+                            loading={dialogSyncForm.processing}
+                            onClick={requestDialogSync}
+                        >
+                            {dialogSyncForm.processing ? 'Requesting…' : 'Sync dialogs'}
+                        </Button>
+                    )
                 }
             >
                 <div className="grid min-w-0 grid-cols-1 gap-6">
@@ -243,14 +264,27 @@ export default function AccountTargets({ panel, account, targets }: Props) {
                                 heading={targets.length === 0 ? 'No targets discovered yet' : `No ${filter} targets`}
                                 description={
                                     targets.length === 0
-                                        ? 'Add this bot to a group or channel to discover it automatically via Telegram webhook, or click "Sync target" with a @username or numeric chat ID.'
+                                        ? account.kind === 'bot'
+                                            ? 'Add this bot to a group or channel to discover it automatically via Telegram webhook, or click "Sync target" with a @username or numeric chat ID.'
+                                            : 'Connected Personal accounts sync joined channels, groups, and chats automatically via telegram:mtproto. Click "Sync dialogs" above to trigger a fresh sync.'
                                         : 'Try another filter tab above.'
                                 }
                                 action={
-                                    targets.length === 0 && account.kind === 'bot' ? (
-                                        <Button type="button" icon="plus" onClick={() => setSyncOpen(true)}>
-                                            Sync target
-                                        </Button>
+                                    targets.length === 0 ? (
+                                        account.kind === 'bot' ? (
+                                            <Button type="button" icon="plus" onClick={() => setSyncOpen(true)}>
+                                                Sync target
+                                            </Button>
+                                        ) : (
+                                            <Button
+                                                type="button"
+                                                icon="refresh"
+                                                loading={dialogSyncForm.processing}
+                                                onClick={requestDialogSync}
+                                            >
+                                                Sync dialogs
+                                            </Button>
+                                        )
                                     ) : undefined
                                 }
                             />

@@ -37,17 +37,26 @@ func pendingCountForAccount(ctx context.Context, accountID int64) (int, error) {
 		Count(ctx)
 }
 
-func isRelayLoop(ctx context.Context, accountID, chatID, messageID int64) (bool, error) {
+func isRelayLoop(ctx context.Context, ownerUserID, accountID, chatID, messageID int64) (bool, error) {
 	if messageID == 0 {
 		return false, nil
 	}
 	now := date.Now(ctx)
-	count, err := model.Query[models.RelayFingerprint]().
-		WhereEq("account_id", accountID).
+	q := model.Query[models.RelayFingerprint]().
 		WhereEq("chat_id", chatID).
 		WhereEq("message_id", messageID).
-		Where("expires_at", ">", now).
-		Count(ctx)
+		Where("expires_at", ">", now)
+
+	// Shared group/channel message IDs are global within the chat, so match
+	// fingerprints across all accounts owned by the same operator to prevent
+	// cross-account relay loops (e.g. Personal watches what Bot just relayed).
+	if chatID < 0 && ownerUserID > 0 {
+		q = q.WhereRaw("account_id IN (SELECT id FROM accounts WHERE owner_user_id = ?)", ownerUserID)
+	} else {
+		q = q.WhereEq("account_id", accountID)
+	}
+
+	count, err := q.Count(ctx)
 
 	return count > 0, err
 }
@@ -243,7 +252,7 @@ func IngestBotUpdate(ctx context.Context, account *models.Account, update telegr
 		}
 	}
 
-	loop, err := isRelayLoop(ctx, account.ID, msg.Chat.ID, msg.MessageID)
+	loop, err := isRelayLoop(ctx, account.OwnerUserID, account.ID, msg.Chat.ID, msg.MessageID)
 	if err != nil {
 		return err
 	}
@@ -334,8 +343,8 @@ func dispatchEventToPlugins(
 		}
 
 		// Lazily check group sender admin status only when file_reply actually
-		// requires it, avoiding an unnecessary Telegram API round-trip otherwise.
-		if !adminChecked && plugin.Key() == plugins.FileReplyKey && target != nil && target.IsGroup() && evt.SenderID != 0 {
+		// requires it on a Bot account, avoiding an unnecessary Telegram API round-trip.
+		if account.IsBot() && !adminChecked && plugin.Key() == plugins.FileReplyKey && target != nil && target.IsGroup() && evt.SenderID != 0 {
 			cfg := plugins.DecodeFileReplyConfig(json.RawMessage(binding.ConfigJSON))
 			if cfg.GroupTrigger == plugins.GroupTriggerAdmins {
 				adminChecked = true
@@ -379,4 +388,38 @@ func dispatchEventToPlugins(
 	}
 
 	return nil
+}
+
+// IngestPersonalEvent processes one normalized MTProto message or join event
+// for an enabled Personal account. Only explicitly managed, active targets
+// trigger plugins to prevent unintended actions across all user dialogs.
+func IngestPersonalEvent(ctx context.Context, account *models.Account, evt plugins.Event) error {
+	if account == nil || !account.IsPersonal() || !account.Enabled {
+		return nil
+	}
+
+	target, err := targetByChatID(ctx, account.ID, evt.ChatID)
+	if err != nil || target == nil || !target.Managed || !target.IsActiveMembership() {
+		return err
+	}
+
+	loop, err := isRelayLoop(ctx, account.OwnerUserID, account.ID, evt.ChatID, evt.MessageID)
+	if err != nil {
+		return err
+	}
+
+	evt.AccountID = account.ID
+	evt.Target = target
+	evt.ChatType = target.ChatType
+	evt.IsRelayLoop = loop
+	if target.Permissions().HasProtectedContent {
+		evt.HasProtectedContent = true
+	}
+
+	baseDedupe := fmt.Sprintf("mtproto:%d:%d", evt.ChatID, evt.MessageID)
+	if evt.Kind == plugins.EventMemberJoined {
+		baseDedupe += ":join"
+	}
+
+	return dispatchEventToPlugins(ctx, *account, target, baseDedupe, evt)
 }
