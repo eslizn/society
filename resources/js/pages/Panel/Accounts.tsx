@@ -19,6 +19,7 @@ import {
 import { PersonalLoginPanel } from '../../components/PersonalLoginPanel';
 import type { AccountSummary } from '../../components/panelHelpers';
 import { AccountConnectionBadge, AccountKindBadge } from '../../components/panelHelpers';
+import { useT } from '../../i18n';
 
 interface Props {
     panel: PanelShell;
@@ -29,6 +30,7 @@ interface Props {
 type KindFilter = 'all' | 'bot' | 'personal';
 
 export default function Accounts({ panel, accounts, personal_auth_configured: personalAuthConfigured }: Props) {
+    const t = useT();
     const prefix = panel.path === '/' ? '' : panel.path;
     const tokenInput = useRef<HTMLInputElement>(null);
     const [filter, setFilter] = useState<KindFilter>('all');
@@ -68,17 +70,17 @@ export default function Accounts({ panel, accounts, personal_auth_configured: pe
         <div id="register" className="min-w-0">
             <Section
                 icon="plus"
-                title="Register a bot"
-                description="Paste a token from @BotFather. The token is stored encrypted and its webhook is configured automatically for private chats, groups, and channels."
+                title={t('accounts.register_section_title')}
+                description={t('accounts.register_section_description')}
             >
                 <Form action={`${prefix}/accounts/bots`} method="post">
                     {({ processing, errors }) => (
                         <div className="grid max-w-xl gap-4">
                             <Field
-                                label="Bot token"
+                                label={t('accounts.bot_token')}
                                 htmlFor="register-bot-token"
                                 required
-                                hint="Create or retrieve a bot token by messaging @BotFather on Telegram."
+                                hint={t('accounts.bot_token_hint')}
                                 error={errors.token}
                             >
                                 <TextInput
@@ -95,7 +97,7 @@ export default function Accounts({ panel, accounts, personal_auth_configured: pe
                             </Field>
                             <div>
                                 <Button type="submit" loading={processing} icon="paperAirplane">
-                                    {processing ? 'Registering…' : 'Register bot'}
+                                    {processing ? t('accounts.registering') : t('accounts.register_bot')}
                                 </Button>
                             </div>
                         </div>
@@ -109,8 +111,8 @@ export default function Accounts({ panel, accounts, personal_auth_configured: pe
         <div id="personal" className="min-w-0">
             <Section
                 icon="shieldCheck"
-                title="Connect a personal account (MTProto)"
-                description="Monitor channels, groups, and chats using an encrypted MTProto user session (Read-only Safe Mode by default)."
+                title={t('accounts.personal_section_title')}
+                description={t('accounts.personal_section_description')}
             >
                 <PersonalLoginPanel configured={personalAuthConfigured} prefix={prefix} panelPath={panel.path} />
             </Section>
@@ -118,18 +120,20 @@ export default function Accounts({ panel, accounts, personal_auth_configured: pe
     );
 
     const filterTabs: { key: KindFilter; label: string; count: number }[] = [
-        { key: 'all', label: 'All', count: counts.all },
-        { key: 'bot', label: 'Bots', count: counts.bot },
-        { key: 'personal', label: 'Personal', count: counts.personal },
+        { key: 'all', label: t('accounts.filter_all'), count: counts.all },
+        { key: 'bot', label: t('accounts.filter_bots'), count: counts.bot },
+        { key: 'personal', label: t('accounts.filter_personal'), count: counts.personal },
     ];
 
     const listSection = (
         <Section
-            title="Your accounts"
+            title={t('accounts.list_title')}
             description={
                 accounts.length === 0
-                    ? 'Registered Telegram accounts will appear here.'
-                    : `${accounts.length} account${accounts.length === 1 ? '' : 's'} managed under your workspace.`
+                    ? t('accounts.list_empty_description')
+                    : accounts.length === 1
+                      ? t('accounts.list_count_one', { count: accounts.length })
+                      : t('accounts.list_count_other', { count: accounts.length })
             }
             actions={
                 accounts.length > 0 ? (
@@ -156,11 +160,17 @@ export default function Accounts({ panel, accounts, personal_auth_configured: pe
             {filtered.length === 0 ? (
                 <EmptyState
                     icon="paperAirplane"
-                    heading={accounts.length === 0 ? 'No accounts registered yet' : `No ${filter} accounts`}
+                    heading={
+                        accounts.length === 0
+                            ? t('accounts.empty_heading')
+                            : filter === 'bot'
+                              ? t('accounts.empty_filtered_bot')
+                              : t('accounts.empty_filtered_personal')
+                    }
                     description={
                         accounts.length === 0
-                            ? 'Register your first Telegram bot above to manage targets, authorized users, and plugins.'
-                            : 'Switch filters above or register a new account below.'
+                            ? t('accounts.empty_description')
+                            : t('accounts.empty_filtered_description')
                     }
                 />
             ) : (
@@ -168,12 +178,12 @@ export default function Accounts({ panel, accounts, personal_auth_configured: pe
                     <table className="fi-ta-table">
                         <thead>
                             <tr>
-                                <th className="fi-ta-header-cell">Account</th>
-                                <th className="fi-ta-header-cell">Type</th>
-                                <th className="fi-ta-header-cell">State</th>
-                                <th className="fi-ta-header-cell">Connection</th>
-                                <th className="fi-ta-header-cell">Targets</th>
-                                <th className="fi-ta-header-cell">Members</th>
+                                <th className="fi-ta-header-cell">{t('accounts.col_account')}</th>
+                                <th className="fi-ta-header-cell">{t('accounts.col_type')}</th>
+                                <th className="fi-ta-header-cell">{t('accounts.col_state')}</th>
+                                <th className="fi-ta-header-cell">{t('accounts.col_connection')}</th>
+                                <th className="fi-ta-header-cell">{t('accounts.col_targets')}</th>
+                                <th className="fi-ta-header-cell">{t('accounts.col_members')}</th>
                                 <th className="fi-ta-header-cell" />
                             </tr>
                         </thead>
@@ -181,7 +191,7 @@ export default function Accounts({ panel, accounts, personal_auth_configured: pe
                             {filtered.map((account) => {
                                 const label = account.username
                                     ? `@${account.username}`
-                                    : account.display_name || `Account #${account.id}`;
+                                    : account.display_name || t('accounts.account_fallback', { id: account.id });
                                 return (
                                     <tr key={account.id} className="fi-ta-row">
                                         <td className="fi-ta-cell">
@@ -262,7 +272,7 @@ export default function Accounts({ panel, accounts, personal_auth_configured: pe
                                                     )}
                                                     className={buttonClass.gray.replace('fi-size-md', 'fi-size-sm')}
                                                 >
-                                                    Open
+                                                    {t('common.open')}
                                                     <Icon d={icons.arrowRight} className="fi-size-sm" />
                                                 </Link>
                                             </div>
@@ -280,12 +290,12 @@ export default function Accounts({ panel, accounts, personal_auth_configured: pe
     return (
         <Shell>
             <Page
-                title="Accounts"
-                subheading="Manage Telegram bots and personal accounts across private chats, groups, and channels."
+                title={t('accounts.title')}
+                subheading={t('accounts.subheading')}
                 actions={
                     accounts.length > 0 ? (
                         <Button type="button" icon="plus" onClick={focusRegister}>
-                            Register bot
+                            {t('accounts.register_bot')}
                         </Button>
                     ) : undefined
                 }

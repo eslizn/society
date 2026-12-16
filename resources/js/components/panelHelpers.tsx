@@ -1,5 +1,6 @@
 import type { BadgeColor } from '../../../panel/resources/js/ui';
 import { Badge, WebhookBadge } from '../../../panel/resources/js/ui';
+import { useT } from '../i18n';
 
 export interface CapabilityChip {
     label: string;
@@ -134,12 +135,15 @@ export function badgeColor(color?: string): BadgeColor {
 }
 
 export function AccountKindBadge({ kind, writeEnabled }: { kind: string; writeEnabled: boolean }) {
+    const t = useT();
     return (
         <span className="inline-flex flex-wrap items-center gap-1.5">
-            <Badge color={kind === 'bot' ? 'info' : 'primary'}>{kind === 'bot' ? 'Bot' : 'Personal'}</Badge>
+            <Badge color={kind === 'bot' ? 'info' : 'primary'}>
+                {kind === 'bot' ? t('badge.bot') : t('badge.personal')}
+            </Badge>
             {kind === 'personal' ? (
                 <Badge color={writeEnabled ? 'success' : 'warning'}>
-                    {writeEnabled ? 'Active write' : 'Read-only'}
+                    {writeEnabled ? t('badge.active_write') : t('badge.read_only')}
                 </Badge>
             ) : null}
         </span>
@@ -147,6 +151,7 @@ export function AccountKindBadge({ kind, writeEnabled }: { kind: string; writeEn
 }
 
 export function AccountConnectionBadge({ kind, status }: { kind: string; status: string }) {
+    const t = useT();
     if (kind === 'bot') {
         return <WebhookBadge status={status} />;
     }
@@ -155,19 +160,19 @@ export function AccountConnectionBadge({ kind, status }: { kind: string; status:
         case 'ok':
             return (
                 <Badge color="success" icon="checkCircle">
-                    Connected
+                    {t('badge.connected')}
                 </Badge>
             );
         case 'ready':
             return (
                 <Badge color="info" icon="clock">
-                    Ready
+                    {t('badge.ready')}
                 </Badge>
             );
         case 'connecting':
             return (
                 <Badge color="warning" icon="clock">
-                    Connecting
+                    {t('badge.connecting')}
                 </Badge>
             );
         case 'revoked':
@@ -175,68 +180,71 @@ export function AccountConnectionBadge({ kind, status }: { kind: string; status:
         case 'auth_required':
             return (
                 <Badge color="danger" icon="exclamationTriangle">
-                    Re-auth required
+                    {t('badge.reauth_required')}
                 </Badge>
             );
         case 'disconnected':
-            return <Badge color="gray">Disconnected</Badge>;
+            return <Badge color="gray">{t('badge.disconnected')}</Badge>;
         default:
             return <WebhookBadge status={status} />;
     }
 }
 
 export function SupportLevelBadge({ level }: { level: SupportLevel }) {
+    const t = useT();
     switch (level) {
         case 'full':
             return (
                 <Badge color="success" icon="checkCircle">
-                    Full support
+                    {t('badge.support_full')}
                 </Badge>
             );
         case 'partial':
             return (
                 <Badge color="warning" icon="exclamationTriangle">
-                    Partial support
+                    {t('badge.support_partial')}
                 </Badge>
             );
         default:
             return (
                 <Badge color="danger" icon="xCircle">
-                    Unsupported
+                    {t('badge.support_unsupported')}
                 </Badge>
             );
     }
 }
 
 export function ChatTypeBadge({ chatType }: { chatType: string }) {
+    const t = useT();
     switch (chatType) {
         case 'channel':
-            return <Badge color="primary">Channel</Badge>;
+            return <Badge color="primary">{t('badge.chat_channel')}</Badge>;
         case 'supergroup':
-            return <Badge color="info">Supergroup</Badge>;
+            return <Badge color="info">{t('badge.chat_supergroup')}</Badge>;
         case 'group':
-            return <Badge color="info">Group</Badge>;
+            return <Badge color="info">{t('badge.chat_group')}</Badge>;
         case 'private':
-            return <Badge color="gray">Private</Badge>;
+            return <Badge color="gray">{t('badge.chat_private')}</Badge>;
         default:
             return <Badge color="gray">{chatType}</Badge>;
     }
 }
 
 export function RoleBadge({ role }: { role: string }) {
+    const t = useT();
     switch (role) {
         case 'creator':
-            return <Badge color="primary">Creator</Badge>;
+            return <Badge color="primary">{t('badge.role_creator')}</Badge>;
         case 'administrator':
-            return <Badge color="success">Admin</Badge>;
+            return <Badge color="success">{t('badge.role_admin')}</Badge>;
         case 'member':
-            return <Badge color="gray">Member</Badge>;
+            return <Badge color="gray">{t('badge.role_member')}</Badge>;
         case 'restricted':
-            return <Badge color="warning">Restricted</Badge>;
+            return <Badge color="warning">{t('badge.role_restricted')}</Badge>;
         case 'left':
         case 'kicked':
-            return <Badge color="danger">{role === 'kicked' ? 'Removed' : 'Left'}</Badge>;
+            return <Badge color="danger">{role === 'kicked' ? t('badge.role_removed') : t('badge.role_left')}</Badge>;
         default:
-            return <Badge color="gray">{role || 'Unknown'}</Badge>;
+            return <Badge color="gray">{role || t('badge.role_unknown')}</Badge>;
     }
 }

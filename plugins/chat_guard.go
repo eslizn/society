@@ -3,12 +3,14 @@ package plugins
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"time"
 
 	"app/capabilities"
+	"app/i18n"
 	"app/models"
 	"app/schemaform"
 )
@@ -66,17 +68,18 @@ func (chatGuardPlugin) SupportedScopes() []Scope { return []Scope{ScopeTarget} }
 func (chatGuardPlugin) CustomComponent() string  { return "" }
 
 func (chatGuardPlugin) Evaluate(capCtx capabilities.Context) SupportReport {
+	tr := func(s string) string { return i18n.TextL(capCtx.Locale, s) }
 	if capCtx.Target != nil && capCtx.Target.IsPrivate() {
 		return SupportReport{
 			Level:   SupportUnsupported,
-			Summary: "Chat guard only applies to groups, supergroups, and channels.",
-			Missing: []string{"Select a managed group or channel target to configure Chat guard."},
+			Summary: tr("Chat guard only applies to groups, supergroups, and channels."),
+			Missing: []string{tr("Select a managed group or channel target to configure Chat guard.")},
 		}
 	}
 	if !capCtx.Has(capabilities.WriteMessage) {
 		return SupportReport{
 			Level:   SupportUnsupported,
-			Summary: "Cannot post replies or announcements in this target.",
+			Summary: tr("Cannot post replies or announcements in this target."),
 			Missing: []string{capCtx.Reason(capabilities.WriteMessage)},
 		}
 	}
@@ -90,18 +93,19 @@ func (chatGuardPlugin) Evaluate(capCtx capabilities.Context) SupportReport {
 	if len(limitations) > 0 {
 		return SupportReport{
 			Level:       SupportPartial,
-			Summary:     "Replies and scheduled posts are available; some moderation actions require extra admin rights.",
+			Summary:     tr("Replies and scheduled posts are available; some moderation actions require extra admin rights."),
 			Limitations: limitations,
 		}
 	}
 
 	return SupportReport{
 		Level:   SupportFull,
-		Summary: "All moderation replies, triggers, and scheduled announcements are available.",
+		Summary: tr("All moderation replies, triggers, and scheduled announcements are available."),
 	}
 }
 
 func (chatGuardPlugin) Schema(capCtx capabilities.Context) schemaform.Schema {
+	tr := func(s string) string { return i18n.TextL(capCtx.Locale, s) }
 	canDelete := capCtx.Has(capabilities.WriteDelete)
 	maxKeywordRules := 20
 	maxKeywordsPerRule := 10
@@ -115,23 +119,23 @@ func (chatGuardPlugin) Schema(capCtx capabilities.Context) schemaform.Schema {
 	if capCtx.Target == nil || capCtx.Target.IsGroup() {
 		sections = append(sections, schemaform.Section{
 			Key:         "welcome",
-			Title:       "Welcome message",
-			Description: "Greet newly joined members in this group. Large groups use Telegram chat_member updates.",
+			Title:       tr("Welcome message"),
+			Description: tr("Greet newly joined members in this group. Large groups use Telegram chat_member updates."),
 			Icon:        "users",
 			Fields: []schemaform.Field{
 				{
 					Key:         "welcome_enabled",
 					Type:        schemaform.FieldToggle,
-					Label:       "Send welcome message",
-					Description: "Automatically post a greeting when a new member joins the group.",
+					Label:       tr("Send welcome message"),
+					Description: tr("Automatically post a greeting when a new member joins the group."),
 					Default:     false,
 				},
 				{
 					Key:         "welcome_text",
 					Type:        schemaform.FieldTextarea,
-					Label:       "Welcome template",
-					Description: "Use {name} to insert the joined member's display name.",
-					Placeholder: "Welcome to the group, {name}!",
+					Label:       tr("Welcome template"),
+					Description: tr("Use {name} to insert the joined member's display name."),
+					Placeholder: tr("Welcome to the group, {name}!"),
 					Required:    true,
 					Max:         &maxReplyLen,
 					VisibleWhen: &schemaform.Condition{Field: "welcome_enabled", Equals: true},
@@ -143,50 +147,50 @@ func (chatGuardPlugin) Schema(capCtx capabilities.Context) schemaform.Schema {
 	sections = append(sections,
 		schemaform.Section{
 			Key:         "keywords",
-			Title:       "Keyword auto-reply",
-			Description: "Reply automatically when incoming messages match any configured keyword rule (first match wins).",
+			Title:       tr("Keyword auto-reply"),
+			Description: tr("Reply automatically when incoming messages match any configured keyword rule (first match wins)."),
 			Icon:        "chatBubbleLeftRight",
 			Fields: []schemaform.Field{
 				{
 					Key:       "keyword_rules",
 					Type:      schemaform.FieldRepeater,
-					Label:     "Keyword rules",
-					ItemLabel: "Add keyword rule",
+					Label:     tr("Keyword rules"),
+					ItemLabel: tr("Add keyword rule"),
 					MaxItems:  &maxKeywordRules,
 					ItemFields: []schemaform.Field{
 						{
 							Key:         "keywords",
 							Type:        schemaform.FieldTags,
-							Label:       "Trigger keywords",
-							Description: "Case-insensitive trigger phrases.",
-							Placeholder: "Add keyword and press Enter",
+							Label:       tr("Trigger keywords"),
+							Description: tr("Case-insensitive trigger phrases."),
+							Placeholder: tr("Add keyword and press Enter"),
 							Required:    true,
 							MaxItems:    &maxKeywordsPerRule,
 						},
 						{
 							Key:      "match_mode",
 							Type:     schemaform.FieldSelect,
-							Label:    "Match mode",
+							Label:    tr("Match mode"),
 							Default:  MatchContains,
 							Required: true,
 							Options: []schemaform.Option{
-								{Value: MatchContains, Label: "Contains phrase"},
-								{Value: MatchExact, Label: "Exact message match"},
+								{Value: MatchContains, Label: tr("Contains phrase")},
+								{Value: MatchExact, Label: tr("Exact message match")},
 							},
 						},
 						{
 							Key:         "reply_text",
 							Type:        schemaform.FieldTextarea,
-							Label:       "Reply text",
-							Placeholder: "Type the automatic reply…",
+							Label:       tr("Reply text"),
+							Placeholder: tr("Type the automatic reply…"),
 							Required:    true,
 							Max:         &maxReplyLen,
 						},
 						{
 							Key:            "delete_trigger",
 							Type:           schemaform.FieldToggle,
-							Label:          "Delete trigger message",
-							Description:    "Remove the triggering message after replying.",
+							Label:          tr("Delete trigger message"),
+							Description:    tr("Remove the triggering message after replying."),
 							Default:        false,
 							Disabled:       !canDelete,
 							DisabledReason: capCtx.Reason(capabilities.WriteDelete),
@@ -194,7 +198,7 @@ func (chatGuardPlugin) Schema(capCtx capabilities.Context) schemaform.Schema {
 						{
 							Key:     "silent",
 							Type:    schemaform.FieldToggle,
-							Label:   "Silent reply",
+							Label:   tr("Silent reply"),
 							Default: false,
 						},
 					},
@@ -203,53 +207,53 @@ func (chatGuardPlugin) Schema(capCtx capabilities.Context) schemaform.Schema {
 		},
 		schemaform.Section{
 			Key:         "schedules",
-			Title:       "Scheduled announcements",
-			Description: "Post recurring notices on a 5-field cron schedule (minimum 15 minutes between runs).",
+			Title:       tr("Scheduled announcements"),
+			Description: tr("Post recurring notices on a 5-field cron schedule (minimum 15 minutes between runs)."),
 			Icon:        "clock",
 			Fields: []schemaform.Field{
 				{
 					Key:       "schedules",
 					Type:      schemaform.FieldRepeater,
-					Label:     "Scheduled posts",
-					ItemLabel: "Add schedule",
+					Label:     tr("Scheduled posts"),
+					ItemLabel: tr("Add schedule"),
 					MaxItems:  &maxSchedules,
 					ItemFields: []schemaform.Field{
 						{
 							Key:         "name",
 							Type:        schemaform.FieldText,
-							Label:       "Label",
-							Placeholder: "Daily digest reminder",
+							Label:       tr("Label"),
+							Placeholder: tr("Daily digest reminder"),
 							Required:    true,
 							Max:         &maxScheduleName,
 						},
 						{
 							Key:         "cron",
 							Type:        schemaform.FieldText,
-							Label:       "Cron schedule",
-							Description: "Standard 5-field crontab (min hour dom month dow), at least 15 minutes apart.",
+							Label:       tr("Cron schedule"),
+							Description: tr("Standard 5-field crontab (min hour dom month dow), at least 15 minutes apart."),
 							Placeholder: "0 9 * * *",
 							Required:    true,
 						},
 						{
 							Key:         "timezone",
 							Type:        schemaform.FieldText,
-							Label:       "Time zone",
-							Description: "IANA time zone name such as UTC or Asia/Shanghai.",
+							Label:       tr("Time zone"),
+							Description: tr("IANA time zone name such as UTC or Asia/Shanghai."),
 							Default:     "UTC",
 							Required:    true,
 						},
 						{
 							Key:         "message_text",
 							Type:        schemaform.FieldTextarea,
-							Label:       "Announcement text",
-							Placeholder: "Write the recurring announcement…",
+							Label:       tr("Announcement text"),
+							Placeholder: tr("Write the recurring announcement…"),
 							Required:    true,
 							Max:         &maxScheduleText,
 						},
 						{
 							Key:     "silent",
 							Type:    schemaform.FieldToggle,
-							Label:   "Silent post",
+							Label:   tr("Silent post"),
 							Default: false,
 						},
 					},
@@ -262,7 +266,7 @@ func (chatGuardPlugin) Schema(capCtx capabilities.Context) schemaform.Schema {
 }
 
 func (p chatGuardPlugin) Validate(capCtx capabilities.Context, raw, prev json.RawMessage) (json.RawMessage, error) {
-	cleaned, err := schemaform.Validate(p.Schema(capCtx), raw, prev)
+	cleaned, err := schemaform.ValidateForLocale(capCtx.Locale, p.Schema(capCtx), raw, prev)
 	if err != nil {
 		return nil, err
 	}
@@ -270,10 +274,10 @@ func (p chatGuardPlugin) Validate(capCtx capabilities.Context, raw, prev json.Ra
 	cfg := DecodeChatGuardConfig(cleaned)
 	for i, sched := range cfg.Schedules {
 		if _, err := time.LoadLocation(sched.Timezone); err != nil {
-			return nil, fmt.Errorf("scheduled post #%d: invalid timezone %q", i+1, sched.Timezone)
+			return nil, errors.New(i18n.FormatL(capCtx.Locale, "scheduled post #%d: invalid timezone %q", i+1, sched.Timezone))
 		}
-		if err := schemaform.ValidateMinInterval(sched.Cron, MinScheduleInterval); err != nil {
-			return nil, fmt.Errorf("scheduled post #%d: %w", i+1, err)
+		if err := schemaform.ValidateMinIntervalForLocale(capCtx.Locale, sched.Cron, MinScheduleInterval); err != nil {
+			return nil, errors.New(i18n.FormatL(capCtx.Locale, "scheduled post #%d: %v", i+1, err))
 		}
 	}
 

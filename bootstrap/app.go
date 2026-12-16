@@ -17,8 +17,10 @@ import (
 	"app/database/migrations"
 	"app/database/schema"
 	"app/database/seeders"
+	"app/i18n"
 	"app/jobs"
 	"app/listeners"
+	appmiddleware "app/middleware"
 	"app/models"
 	"app/resources"
 	"app/routes"
@@ -47,11 +49,13 @@ func Options() laravel.Options {
 			}
 
 			m.Web.Append(auth.Session[models.User]{})
+			m.Web.Append(appmiddleware.Locale{})
 
 			m.Web.Append(inertia.Middleware{
 				Share:     share,
 				ErrorPage: "Error",
 			})
+			m.Web.Append(appmiddleware.LocaleViewData{})
 		},
 		Views: resources.Views,
 
@@ -84,5 +88,6 @@ func share(r *web.Request) (inertia.Props, error) {
 	return inertia.Props{
 		"name":   config.From(r).App.Name,
 		"status": r.Session().Get("status"),
+		"i18n":   i18n.StateFrom(r),
 	}, nil
 }

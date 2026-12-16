@@ -13,6 +13,7 @@ import (
 
 	"app/actions"
 	"app/capabilities"
+	"app/i18n"
 	"app/models"
 	"app/plugins"
 )
@@ -110,7 +111,7 @@ func accountTargetsPage(p *panel.Panel, r *web.Request) *web.Response {
 	views := make([]targetView, 0, len(targets))
 	for i := range targets {
 		target := targets[i]
-		targetCapCtx := capabilities.Resolve(*acc, &target, baseCapCtx.OwnerBots, baseCapCtx.OwnerTargets, baseCapCtx.MediaBridgeMaxMB)
+		targetCapCtx := capabilities.ResolveForLocale(baseCapCtx.Locale, *acc, &target, baseCapCtx.OwnerBots, baseCapCtx.OwnerTargets, baseCapCtx.MediaBridgeMaxMB)
 
 		pluginStatuses := make([]targetPluginStatusView, 0, len(allPlugins))
 		for _, plugin := range allPlugins {
@@ -133,7 +134,7 @@ func accountTargetsPage(p *panel.Panel, r *web.Request) *web.Response {
 
 			pluginStatuses = append(pluginStatuses, targetPluginStatusView{
 				Key:     plugin.Key(),
-				Label:   plugin.Label(),
+				Label:   i18n.Text(r, plugin.Label()),
 				Enabled: enabled,
 				Mode:    mode,
 				Support: report.Level,
@@ -215,10 +216,10 @@ func syncTarget(r *web.Request) *web.Response {
 
 	target, err := actions.SyncBotTarget(r, acc, strings.TrimSpace(form.ChatRef))
 	if err != nil {
-		return backError(r, fallback, "Could not sync target", err.Error())
+		return backError(r, fallback, i18n.Text(r, "Could not sync target"), err.Error())
 	}
 
-	return backWith(r, fallback, "Synced "+target.Label())
+	return backWith(r, fallback, i18n.Format(r, "Synced %s", target.Label()))
 }
 
 func refreshTarget(r *web.Request) *web.Response {
@@ -229,10 +230,10 @@ func refreshTarget(r *web.Request) *web.Response {
 	fallback := accountPageURL("account_targets", acc.ID)
 
 	if err := actions.RefreshBotTarget(r, acc, target); err != nil {
-		return backError(r, fallback, "Could not refresh target", err.Error())
+		return backError(r, fallback, i18n.Text(r, "Could not refresh target"), err.Error())
 	}
 
-	return backWith(r, fallback, "Permissions refreshed")
+	return backWith(r, fallback, i18n.Text(r, "Permissions refreshed"))
 }
 
 type managedForm struct {
@@ -252,11 +253,11 @@ func setTargetManaged(r *web.Request) *web.Response {
 	}
 
 	if err := actions.SetTargetManaged(r, target, form.Managed); err != nil {
-		return backError(r, fallback, "Target state unchanged", err.Error())
+		return backError(r, fallback, i18n.Text(r, "Target state unchanged"), err.Error())
 	}
 	if form.Managed {
-		return backWith(r, fallback, "Target enabled for plugins")
+		return backWith(r, fallback, i18n.Text(r, "Target enabled for plugins"))
 	}
 
-	return backWith(r, fallback, "Target paused")
+	return backWith(r, fallback, i18n.Text(r, "Target paused"))
 }

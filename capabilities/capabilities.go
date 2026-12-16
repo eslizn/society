@@ -7,6 +7,7 @@ import (
 
 	"go.laravel.com/model"
 
+	"app/i18n"
 	"app/models"
 	"app/services"
 )
@@ -49,6 +50,7 @@ type SummaryChip struct {
 // Context carries the resolved account, optional target, owner-scoped choices,
 // active capabilities, and human-readable reasons for missing capabilities.
 type Context struct {
+	Locale           i18n.Locale
 	Account          models.Account
 	Target           *models.AccountTarget
 	OwnerBots        []models.Account
@@ -68,34 +70,35 @@ func (c Context) Reason(cap Cap) string {
 		return reason
 	}
 
-	return "This account or target does not currently have the required permission."
+	return i18n.TextL(c.Locale, "This account or target does not currently have the required permission.")
 }
 
 // Summary produces concise capability chips for overview pages.
 func (c Context) Summary() []SummaryChip {
+	tr := func(s string) string { return i18n.TextL(c.Locale, s) }
 	chips := []SummaryChip{}
 	if c.Has(RuntimeBotAPI) {
-		chips = append(chips, SummaryChip{Label: "Bot API", Color: "info"})
+		chips = append(chips, SummaryChip{Label: tr("Bot API"), Color: "info"})
 	}
 	if c.Has(RuntimeMTProto) {
-		chips = append(chips, SummaryChip{Label: "MTProto", Color: "primary"})
+		chips = append(chips, SummaryChip{Label: tr("MTProto"), Color: "primary"})
 	}
 	if c.Account.IsPersonal() && !c.Account.WriteEnabled {
-		chips = append(chips, SummaryChip{Label: "Read-only safe mode", Color: "warning"})
+		chips = append(chips, SummaryChip{Label: tr("Read-only safe mode"), Color: "warning"})
 	} else if c.Has(WriteMessage) {
-		chips = append(chips, SummaryChip{Label: "Active write", Color: "success"})
+		chips = append(chips, SummaryChip{Label: tr("Active write"), Color: "success"})
 	}
 	if c.Has(WriteDelete) {
-		chips = append(chips, SummaryChip{Label: "Can delete messages", Color: "success"})
+		chips = append(chips, SummaryChip{Label: tr("Can delete messages"), Color: "success"})
 	}
 	if c.Has(RelayViaBotText) {
-		chips = append(chips, SummaryChip{Label: "Bot relay ready", Color: "info"})
+		chips = append(chips, SummaryChip{Label: tr("Bot relay ready"), Color: "info"})
 	}
 
 	return chips
 }
 
-// Resolve computes capabilities purely from in-memory domain objects.
+// Resolve computes capabilities purely from in-memory domain objects (English fallback).
 func Resolve(
 	account models.Account,
 	target *models.AccountTarget,
@@ -103,6 +106,19 @@ func Resolve(
 	ownerTargets []models.AccountTarget,
 	mediaBridgeMaxMB int,
 ) Context {
+	return ResolveForLocale(i18n.LocaleEN, account, target, ownerBots, ownerTargets, mediaBridgeMaxMB)
+}
+
+// ResolveForLocale computes capabilities purely from in-memory domain objects for locale.
+func ResolveForLocale(
+	locale i18n.Locale,
+	account models.Account,
+	target *models.AccountTarget,
+	ownerBots []models.Account,
+	ownerTargets []models.AccountTarget,
+	mediaBridgeMaxMB int,
+) Context {
+	tr := func(s string) string { return i18n.TextL(locale, s) }
 	caps := Set{}
 	missing := map[Cap]string{}
 	notes := []string{}
@@ -155,7 +171,7 @@ func Resolve(
 					caps[WriteForward] = true
 					caps[RelayDirectMedia] = true
 				} else {
-					reason := "Promote the bot to channel administrator with Post Messages permission."
+					reason := tr("Promote the bot to channel administrator with Post Messages permission.")
 					missing[WriteMessage] = reason
 					missing[WriteMedia] = reason
 					missing[WriteForward] = reason
@@ -164,14 +180,14 @@ func Resolve(
 				if target.IsAdmin() && perms.CanDeleteMessages {
 					caps[WriteDelete] = true
 				} else {
-					missing[WriteDelete] = "Grant the bot Delete Messages permission in this channel."
+					missing[WriteDelete] = tr("Grant the bot Delete Messages permission in this channel.")
 				}
 				if target.IsAdmin() && perms.CanPinMessages {
 					caps[WritePin] = true
 				}
 			case target.IsGroup():
 				if !target.IsActiveMembership() {
-					reason := "The bot is no longer an active member of this group."
+					reason := tr("The bot is no longer an active member of this group.")
 					missing[WriteMessage] = reason
 					missing[WriteMedia] = reason
 					missing[WriteForward] = reason
@@ -182,31 +198,31 @@ func Resolve(
 						caps[WriteMessage] = true
 						caps[WriteForward] = true
 					} else {
-						missing[WriteMessage] = "Allow the bot to send messages in this group."
-						missing[WriteForward] = "Allow the bot to send messages in this group."
+						missing[WriteMessage] = tr("Allow the bot to send messages in this group.")
+						missing[WriteForward] = tr("Allow the bot to send messages in this group.")
 					}
 					if target.IsAdmin() || perms.CanSendMedia {
 						caps[WriteMedia] = true
 						caps[RelayDirectMedia] = true
 					} else {
-						missing[WriteMedia] = "Allow the bot to send media in this group."
-						missing[RelayDirectMedia] = "Allow the bot to send media in this group."
+						missing[WriteMedia] = tr("Allow the bot to send media in this group.")
+						missing[RelayDirectMedia] = tr("Allow the bot to send media in this group.")
 					}
 					if target.IsAdmin() && perms.CanDeleteMessages {
 						caps[WriteDelete] = true
 					} else {
-						missing[WriteDelete] = "Promote the bot to group administrator with Delete Messages permission."
+						missing[WriteDelete] = tr("Promote the bot to group administrator with Delete Messages permission.")
 					}
 					if target.IsAdmin() && perms.CanRestrictMembers {
 						caps[WriteRestrict] = true
 					} else {
-						missing[WriteRestrict] = "Promote the bot to group administrator with Ban Users permission."
+						missing[WriteRestrict] = tr("Promote the bot to group administrator with Ban Users permission.")
 					}
 					if target.IsAdmin() && perms.CanPinMessages {
 						caps[WritePin] = true
 					}
 					if !target.IsAdmin() && !account.Meta().CanReadAllGroupMessages {
-						notes = append(notes, "Bot Group Privacy is enabled; non-admin bots only receive commands, replies to the bot, and service messages.")
+						notes = append(notes, tr("Bot Group Privacy is enabled; non-admin bots only receive commands, replies to the bot, and service messages."))
 					}
 				}
 			}
@@ -214,7 +230,7 @@ func Resolve(
 			if hasEnabledBot {
 				caps[RelayViaBotText] = true
 			} else {
-				missing[RelayViaBotText] = "Enable at least one Bot account to relay messages via Bot."
+				missing[RelayViaBotText] = tr("Enable at least one Bot account to relay messages via Bot.")
 			}
 		}
 	} else if account.IsPersonal() {
@@ -225,7 +241,7 @@ func Resolve(
 		caps[ReadHistory] = true
 
 		if !account.WriteEnabled {
-			reason := "Personal account is in Read-only Safe Mode. Enable active sending in Settings, or relay through a Bot."
+			reason := tr("Personal account is in Read-only Safe Mode. Enable active sending in Settings, or relay through a Bot.")
 			missing[WriteMessage] = reason
 			missing[WriteMedia] = reason
 			missing[WriteForward] = reason
@@ -247,7 +263,7 @@ func Resolve(
 						caps[WriteForward] = true
 						caps[RelayDirectMedia] = true
 					} else {
-						reason := "This personal account cannot post to this channel."
+						reason := tr("This personal account cannot post to this channel.")
 						missing[WriteMessage] = reason
 						missing[WriteMedia] = reason
 						missing[WriteForward] = reason
@@ -266,12 +282,12 @@ func Resolve(
 				if target.IsAdmin() && perms.CanDeleteMessages {
 					caps[WriteDelete] = true
 				} else {
-					missing[WriteDelete] = "Administrator permission to delete messages is required."
+					missing[WriteDelete] = tr("Administrator permission to delete messages is required.")
 				}
 				if target.IsAdmin() && perms.CanRestrictMembers {
 					caps[WriteRestrict] = true
 				} else {
-					missing[WriteRestrict] = "Administrator permission to restrict members is required."
+					missing[WriteRestrict] = tr("Administrator permission to restrict members is required.")
 				}
 			}
 		}
@@ -280,20 +296,21 @@ func Resolve(
 			caps[RelayViaBotText] = true
 			switch {
 			case mediaBridgeMaxMB <= 0:
-				missing[RelayReuploadMedia] = "Media bridge re-upload is disabled by server configuration (MEDIA_BRIDGE_MAX_MB=0)."
+				missing[RelayReuploadMedia] = tr("Media bridge re-upload is disabled by server configuration (MEDIA_BRIDGE_MAX_MB=0).")
 			case target != nil && target.Permissions().HasProtectedContent:
-				missing[RelayReuploadMedia] = "Source chat has protected content enabled; media download and re-upload are forbidden."
+				missing[RelayReuploadMedia] = tr("Source chat has protected content enabled; media download and re-upload are forbidden.")
 			default:
 				caps[RelayReuploadMedia] = true
 			}
 		} else {
-			reason := "Enable at least one Bot account to relay messages via Bot."
+			reason := tr("Enable at least one Bot account to relay messages via Bot.")
 			missing[RelayViaBotText] = reason
 			missing[RelayReuploadMedia] = reason
 		}
 	}
 
 	return Context{
+		Locale:           locale,
 		Account:          account,
 		Target:           target,
 		OwnerBots:        ownerBots,
@@ -340,5 +357,5 @@ func LoadContext(ctx context.Context, account models.Account, target *models.Acc
 		maxMB = svc.MediaBridgeMaxMB
 	}
 
-	return Resolve(account, target, ownerBots, ownerTargets, maxMB), nil
+	return ResolveForLocale(i18n.From(ctx), account, target, ownerBots, ownerTargets, maxMB), nil
 }

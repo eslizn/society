@@ -12,4 +12,5 @@ var All = []db.Migration{
 	{Name: "2026_12_11_120300_create_telegram_updates_table", Run: createTelegramUpdatesTable},
 	{Name: "2026_12_16_000000_add_bot_and_update_indexes", Run: addBotAndUpdateIndexes},
 	{Name: "2026_12_16_120000_create_multi_account_platform_tables", Run: createMultiAccountPlatformTables},
+	{Name: "2026_12_16_180000_add_locale_to_users_table", Run: addLocaleToUsersTable},
 }

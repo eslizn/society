@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en"{{if index .Data "filament"}} class="fi"{{end}}>
+<html lang="{{or (index .Data "lang") "en"}}"{{if index .Data "filament"}} class="fi"{{end}}>
     <head>
         <meta charset="utf-8">
         <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -18,7 +18,7 @@
         {{if index .Data "filament"}}
             <link id="filament-font" rel="stylesheet" href="https://fonts.bunny.net/css?family=albert-sans:400,500,600,700&display=swap">
             <link id="filament-stock" rel="stylesheet" href="/vendor/panel/filament.css">
-            <link id="filament-theme" rel="stylesheet" href="/vendor/panel/theme.css?v=15">
+            <link id="filament-theme" rel="stylesheet" href="/vendor/panel/theme.css?v=16">
         {{end}}
         {{.Head}}
     </head>

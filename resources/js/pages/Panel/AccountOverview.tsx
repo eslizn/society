@@ -22,6 +22,7 @@ import {
 } from '../../../../panel/resources/js/ui';
 import type { AccountContext, SupportReport } from '../../components/panelHelpers';
 import { AccountConnectionBadge, AccountKindBadge, SupportLevelBadge, badgeColor } from '../../components/panelHelpers';
+import { useT } from '../../i18n';
 
 interface PluginSummary {
     key: string;
@@ -43,6 +44,7 @@ interface Props {
 }
 
 export default function AccountOverview({ panel, account, stats, plugins }: Props) {
+    const t = useT();
     const prefix = panel.path === '/' ? '' : panel.path;
     const [confirmingDisable, setConfirmingDisable] = useState(false);
 
@@ -84,7 +86,7 @@ export default function AccountOverview({ panel, account, stats, plugins }: Prop
                             className={buttonClass.gray}
                         >
                             <Icon d={icons.cog} className="fi-size-sm" />
-                            Settings
+                            {t('common.settings')}
                         </Link>
                         {account.enabled ? (
                             <Button
@@ -95,7 +97,7 @@ export default function AccountOverview({ panel, account, stats, plugins }: Prop
                                 loading={toggleForm.processing}
                                 onClick={() => setConfirmingDisable(true)}
                             >
-                                Disable
+                                {t('overview.disable')}
                             </Button>
                         ) : (
                             <Button
@@ -105,7 +107,7 @@ export default function AccountOverview({ panel, account, stats, plugins }: Prop
                                 loading={toggleForm.processing}
                                 onClick={() => setAccountState(true)}
                             >
-                                {toggleForm.processing ? 'Enabling…' : 'Enable'}
+                                {toggleForm.processing ? t('overview.enabling') : t('overview.enable')}
                             </Button>
                         )}
                     </div>
@@ -115,7 +117,9 @@ export default function AccountOverview({ panel, account, stats, plugins }: Prop
                     {account.status_error ? (
                         <Callout
                             color="danger"
-                            title={account.kind === 'bot' ? 'Webhook delivery issue' : 'Account connection issue'}
+                            title={
+                                account.kind === 'bot' ? t('overview.webhook_issue') : t('overview.connection_issue')
+                            }
                             description={account.status_error}
                             actions={
                                 account.kind === 'bot' ? (
@@ -127,14 +131,16 @@ export default function AccountOverview({ panel, account, stats, plugins }: Prop
                                         loading={webhookForm.processing}
                                         onClick={syncWebhook}
                                     >
-                                        {webhookForm.processing ? 'Registering…' : 'Retry webhook'}
+                                        {webhookForm.processing
+                                            ? t('overview.registering')
+                                            : t('overview.retry_webhook')}
                                     </Button>
                                 ) : (
                                     <Link
                                         href={panelURL(panel.path, `account_settings?account=${account.id}`)}
                                         className={buttonClass.gray.replace('fi-size-md', 'fi-size-sm')}
                                     >
-                                        Open Settings
+                                        {t('overview.open_settings')}
                                     </Link>
                                 )
                             }
@@ -142,8 +148,8 @@ export default function AccountOverview({ panel, account, stats, plugins }: Prop
                     ) : account.kind === 'bot' && account.webhook_outdated ? (
                         <Callout
                             color="warning"
-                            title="Webhook update subscription is outdated"
-                            description="Re-register this bot's webhook to subscribe to channel posts and membership events (my_chat_member / chat_member) needed for automatic target discovery and Chat Guard."
+                            title={t('overview.webhook_outdated_title')}
+                            description={t('overview.webhook_outdated_description')}
                             actions={
                                 <Button
                                     color="primary"
@@ -153,7 +159,7 @@ export default function AccountOverview({ panel, account, stats, plugins }: Prop
                                     loading={webhookForm.processing}
                                     onClick={syncWebhook}
                                 >
-                                    {webhookForm.processing ? 'Upgrading…' : 'Upgrade webhook'}
+                                    {webhookForm.processing ? t('overview.upgrading') : t('overview.upgrade_webhook')}
                                 </Button>
                             }
                         />
@@ -161,8 +167,8 @@ export default function AccountOverview({ panel, account, stats, plugins }: Prop
 
                     <Section
                         icon="globe"
-                        title="Account details"
-                        description="Telegram identity, runtime capabilities, and connection details."
+                        title={t('overview.details_title')}
+                        description={t('overview.details_description')}
                         actions={
                             <div className="flex flex-wrap items-center gap-2">
                                 <Link
@@ -170,7 +176,7 @@ export default function AccountOverview({ panel, account, stats, plugins }: Prop
                                     className={buttonClass.gray.replace('fi-size-md', 'fi-size-sm')}
                                 >
                                     <Icon d={icons.megaphone} className="fi-size-sm" />
-                                    Targets
+                                    {t('common.targets')}
                                 </Link>
                                 {account.kind === 'bot' ? (
                                     <Link
@@ -178,52 +184,56 @@ export default function AccountOverview({ panel, account, stats, plugins }: Prop
                                         className={buttonClass.gray.replace('fi-size-md', 'fi-size-sm')}
                                     >
                                         <Icon d={icons.users} className="fi-size-sm" />
-                                        Members
+                                        {t('common.members')}
                                     </Link>
                                 ) : null}
                             </div>
                         }
                     >
                         <DescriptionList>
-                            <DescriptionRow label="Display name">{account.display_name || '—'}</DescriptionRow>
-                            <DescriptionRow label="Telegram ID">
-                                <span className="fi-mono">{account.telegram_id}</span>
-                                <CopyButton value={account.telegram_id} label="Copy Telegram ID" />
+                            <DescriptionRow label={t('overview.row_display_name')}>
+                                {account.display_name || '—'}
                             </DescriptionRow>
-                            <DescriptionRow label="Account type">
+                            <DescriptionRow label={t('overview.row_telegram_id')}>
+                                <span className="fi-mono">{account.telegram_id}</span>
+                                <CopyButton value={account.telegram_id} label={t('overview.copy_telegram_id')} />
+                            </DescriptionRow>
+                            <DescriptionRow label={t('overview.row_account_type')}>
                                 <AccountKindBadge kind={account.kind} writeEnabled={account.write_enabled} />
                             </DescriptionRow>
-                            <DescriptionRow label="State">
+                            <DescriptionRow label={t('overview.row_state')}>
                                 <BotStateBadge enabled={account.enabled} />
                             </DescriptionRow>
-                            <DescriptionRow label="Connection">
+                            <DescriptionRow label={t('overview.row_connection')}>
                                 <AccountConnectionBadge kind={account.kind} status={account.status} />
                             </DescriptionRow>
                             {account.kind === 'bot' ? (
-                                <DescriptionRow label="Group message visibility">
+                                <DescriptionRow label={t('overview.row_group_visibility')}>
                                     <Badge color={account.can_read_all_group_messages ? 'success' : 'warning'}>
                                         {account.can_read_all_group_messages
-                                            ? 'Privacy mode off (reads all group messages)'
-                                            : 'Privacy mode on (admin or mentions/replies only)'}
+                                            ? t('overview.privacy_off')
+                                            : t('overview.privacy_on')}
                                     </Badge>
                                 </DescriptionRow>
                             ) : null}
                             {account.kind === 'personal' && account.phone_hint ? (
-                                <DescriptionRow label="Phone">{account.phone_hint}</DescriptionRow>
+                                <DescriptionRow label={t('overview.row_phone')}>{account.phone_hint}</DescriptionRow>
                             ) : null}
                             {account.kind === 'personal' && account.last_dialogs_sync_at ? (
-                                <DescriptionRow label="Last dialogs sync">
-                                    {account.last_dialogs_sync_at.slice(0, 16).replace('T', ' ')} UTC
+                                <DescriptionRow label={t('overview.row_last_sync')}>
+                                    {t('common.utc_time', {
+                                        time: account.last_dialogs_sync_at.slice(0, 16).replace('T', ' '),
+                                    })}
                                 </DescriptionRow>
                             ) : null}
                             {account.webhook_url ? (
-                                <DescriptionRow label="Webhook URL">
+                                <DescriptionRow label={t('overview.row_webhook_url')}>
                                     <span className="fi-mono break-all text-end">{account.webhook_url}</span>
-                                    <CopyButton value={account.webhook_url} label="Copy webhook URL" />
+                                    <CopyButton value={account.webhook_url} label={t('overview.copy_webhook_url')} />
                                 </DescriptionRow>
                             ) : null}
                             {account.capabilities.length > 0 ? (
-                                <DescriptionRow label="Live capabilities">
+                                <DescriptionRow label={t('overview.row_capabilities')}>
                                     <div className="flex flex-wrap justify-end gap-1.5">
                                         {account.capabilities.map((chip) => (
                                             <Badge key={chip.label} color={badgeColor(chip.color)}>
@@ -238,25 +248,25 @@ export default function AccountOverview({ panel, account, stats, plugins }: Prop
 
                     <Section
                         icon="paperClip"
-                        title="Plugins"
-                        description="Live capability evaluation and dynamic configuration for this account."
+                        title={t('overview.plugins_title')}
+                        description={t('overview.plugins_description')}
                         flush
                     >
                         {plugins.length === 0 ? (
                             <EmptyState
                                 icon="paperClip"
-                                heading="No plugins registered"
-                                description="Plugins registered in Go will appear here automatically."
+                                heading={t('overview.plugins_empty_heading')}
+                                description={t('overview.plugins_empty_description')}
                             />
                         ) : (
                             <div className="fi-ta-content">
                                 <table className="fi-ta-table">
                                     <thead>
                                         <tr>
-                                            <th className="fi-ta-header-cell">Plugin</th>
-                                            <th className="fi-ta-header-cell">Scope</th>
-                                            <th className="fi-ta-header-cell">Support</th>
-                                            <th className="fi-ta-header-cell">State</th>
+                                            <th className="fi-ta-header-cell">{t('overview.col_plugin')}</th>
+                                            <th className="fi-ta-header-cell">{t('overview.col_scope')}</th>
+                                            <th className="fi-ta-header-cell">{t('overview.col_support')}</th>
+                                            <th className="fi-ta-header-cell">{t('overview.col_state')}</th>
                                             <th className="fi-ta-header-cell" />
                                         </tr>
                                     </thead>
@@ -284,7 +294,9 @@ export default function AccountOverview({ panel, account, stats, plugins }: Prop
                                                         <div className="fi-ta-text flex flex-wrap gap-1">
                                                             {plugin.scopes.map((scope) => (
                                                                 <Badge key={scope} color="gray">
-                                                                    {scope === 'account' ? 'Account' : 'Target'}
+                                                                    {scope === 'account'
+                                                                        ? t('badge.scope_account')
+                                                                        : t('badge.scope_target')}
                                                                 </Badge>
                                                             ))}
                                                         </div>
@@ -307,10 +319,16 @@ export default function AccountOverview({ panel, account, stats, plugins }: Prop
                                                         <div className="fi-ta-text">
                                                             <Badge color={plugin.enabled ? 'success' : 'gray'} dot>
                                                                 {plugin.active_count > 0
-                                                                    ? `${plugin.active_count} target${plugin.active_count === 1 ? '' : 's'}`
+                                                                    ? plugin.active_count === 1
+                                                                        ? t('overview.active_targets_one', {
+                                                                              count: plugin.active_count,
+                                                                          })
+                                                                        : t('overview.active_targets_other', {
+                                                                              count: plugin.active_count,
+                                                                          })
                                                                     : plugin.enabled
-                                                                      ? 'Enabled'
-                                                                      : 'Disabled'}
+                                                                      ? t('common.enabled')
+                                                                      : t('common.disabled')}
                                                             </Badge>
                                                         </div>
                                                     </div>
@@ -327,7 +345,7 @@ export default function AccountOverview({ panel, account, stats, plugins }: Prop
                                                                 'fi-size-sm',
                                                             )}
                                                         >
-                                                            Configure
+                                                            {t('common.configure')}
                                                             <Icon d={icons.chevronRight} className="fi-size-sm" />
                                                         </Link>
                                                     </div>
@@ -345,11 +363,11 @@ export default function AccountOverview({ panel, account, stats, plugins }: Prop
                     <Modal
                         icon="exclamationTriangle"
                         color="danger"
-                        title={`Disable ${account.label}?`}
+                        title={t('overview.disable_modal_title', { label: account.label })}
                         description={
                             account.kind === 'bot'
-                                ? 'Incoming Telegram updates will stop immediately, pending deliveries will be cancelled, and the webhook will be removed from Telegram.'
-                                : 'Plugin automation and pending deliveries for this personal account will be paused immediately.'
+                                ? t('overview.disable_modal_bot_desc')
+                                : t('overview.disable_modal_personal_desc')
                         }
                         onClose={() => {
                             if (!toggleForm.processing) {
@@ -363,7 +381,7 @@ export default function AccountOverview({ panel, account, stats, plugins }: Prop
                             disabled={toggleForm.processing}
                             onClick={() => setConfirmingDisable(false)}
                         >
-                            Cancel
+                            {t('common.cancel')}
                         </Button>
                         <Button
                             color="danger"
@@ -371,7 +389,7 @@ export default function AccountOverview({ panel, account, stats, plugins }: Prop
                             loading={toggleForm.processing}
                             onClick={() => setAccountState(false)}
                         >
-                            {toggleForm.processing ? 'Disabling…' : 'Disable account'}
+                            {toggleForm.processing ? t('overview.disabling') : t('overview.disable_account')}
                         </Button>
                     </Modal>
                 ) : null}

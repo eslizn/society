@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"app/capabilities"
+	"app/i18n"
 	"app/models"
 	"app/modules"
 	"app/schemaform"
@@ -62,53 +63,55 @@ func (fileReplyPlugin) SupportedScopes() []Scope {
 func (fileReplyPlugin) CustomComponent() string { return "" }
 
 func (fileReplyPlugin) Evaluate(capCtx capabilities.Context) SupportReport {
+	tr := func(s string) string { return i18n.TextL(capCtx.Locale, s) }
 	if !capCtx.Has(capabilities.WriteMedia) {
 		return SupportReport{
 			Level:   SupportUnsupported,
-			Summary: "Cannot send media replies with this account or target.",
+			Summary: tr("Cannot send media replies with this account or target."),
 			Missing: []string{capCtx.Reason(capabilities.WriteMedia)},
 		}
 	}
 
 	if capCtx.Target != nil && capCtx.Target.IsGroup() {
 		limitations := []string{
-			"Group replies require a trigger guard to avoid echoing every group member's uploads.",
+			tr("Group replies require a trigger guard to avoid echoing every group member's uploads."),
 		}
 		limitations = append(limitations, capCtx.Notes...)
 
 		return SupportReport{
 			Level:       SupportPartial,
-			Summary:     "Supported in groups with trigger guardrails.",
+			Summary:     tr("Supported in groups with trigger guardrails."),
 			Limitations: limitations,
 		}
 	}
 
 	return SupportReport{
 		Level:   SupportFull,
-		Summary: "All native attachment reply capabilities are available.",
+		Summary: tr("All native attachment reply capabilities are available."),
 	}
 }
 
 func (fileReplyPlugin) Schema(capCtx capabilities.Context) schemaform.Schema {
+	tr := func(s string) string { return i18n.TextL(capCtx.Locale, s) }
 	fields := []schemaform.Field{
 		{
 			Key:         "kinds",
 			Type:        schemaform.FieldCheckboxCards,
-			Label:       "Attachment types",
-			Description: "Choose which single-file media kinds are echoed back via Telegram file_id.",
+			Label:       tr("Attachment types"),
+			Description: tr("Choose which single-file media kinds are echoed back via Telegram file_id."),
 			Default:     modules.MediaKinds(),
 			Options: []schemaform.Option{
-				{Value: modules.KindDocument, Label: "Documents", Description: "PDFs, archives, and general files", Icon: "document"},
-				{Value: modules.KindPhoto, Label: "Photos", Description: "Compressed Telegram images", Icon: "photo"},
-				{Value: modules.KindVideo, Label: "Videos", Description: "Video clips and recordings", Icon: "film"},
-				{Value: modules.KindAudio, Label: "Audio", Description: "Music tracks and audio files", Icon: "musicalNote"},
+				{Value: modules.KindDocument, Label: tr("Documents"), Description: tr("PDFs, archives, and general files"), Icon: "document"},
+				{Value: modules.KindPhoto, Label: tr("Photos"), Description: tr("Compressed Telegram images"), Icon: "photo"},
+				{Value: modules.KindVideo, Label: tr("Videos"), Description: tr("Video clips and recordings"), Icon: "film"},
+				{Value: modules.KindAudio, Label: tr("Audio"), Description: tr("Music tracks and audio files"), Icon: "musicalNote"},
 			},
 		},
 		{
 			Key:         "silent",
 			Type:        schemaform.FieldToggle,
-			Label:       "Silent replies",
-			Description: "Send echoed files without triggering a notification sound on the recipient's device.",
+			Label:       tr("Silent replies"),
+			Description: tr("Send echoed files without triggering a notification sound on the recipient's device."),
 			Default:     false,
 		},
 	}
@@ -117,13 +120,13 @@ func (fileReplyPlugin) Schema(capCtx capabilities.Context) schemaform.Schema {
 		fields = append(fields, schemaform.Field{
 			Key:         "group_trigger",
 			Type:        schemaform.FieldSelect,
-			Label:       "Group trigger guard",
-			Description: "Restrict who can trigger attachment echoes in managed groups so strangers cannot spam the chat.",
+			Label:       tr("Group trigger guard"),
+			Description: tr("Restrict who can trigger attachment echoes in managed groups so strangers cannot spam the chat."),
 			Default:     GroupTriggerAuthorized,
 			Options: []schemaform.Option{
-				{Value: GroupTriggerAuthorized, Label: "Authorized members only", Description: "Only Telegram user IDs on this account's Members allowlist."},
-				{Value: GroupTriggerAdmins, Label: "Group administrators only", Description: "Only administrators or the creator of the group."},
-				{Value: GroupTriggerReplyToBot, Label: "Replies to this bot", Description: "Any attachment sent directly as a reply to one of this bot's messages."},
+				{Value: GroupTriggerAuthorized, Label: tr("Authorized members only"), Description: tr("Only Telegram user IDs on this account's Members allowlist.")},
+				{Value: GroupTriggerAdmins, Label: tr("Group administrators only"), Description: tr("Only administrators or the creator of the group.")},
+				{Value: GroupTriggerReplyToBot, Label: tr("Replies to this bot"), Description: tr("Any attachment sent directly as a reply to one of this bot's messages.")},
 			},
 		})
 	}
@@ -132,8 +135,8 @@ func (fileReplyPlugin) Schema(capCtx capabilities.Context) schemaform.Schema {
 		Sections: []schemaform.Section{
 			{
 				Key:         "delivery",
-				Title:       "Attachment echo",
-				Description: "File bodies never enter this application; only Telegram file_id references are echoed.",
+				Title:       tr("Attachment echo"),
+				Description: tr("File bodies never enter this application; only Telegram file_id references are echoed."),
 				Icon:        "paperClip",
 				Fields:      fields,
 			},
@@ -142,7 +145,7 @@ func (fileReplyPlugin) Schema(capCtx capabilities.Context) schemaform.Schema {
 }
 
 func (p fileReplyPlugin) Validate(capCtx capabilities.Context, raw, prev json.RawMessage) (json.RawMessage, error) {
-	return schemaform.Validate(p.Schema(capCtx), raw, prev)
+	return schemaform.ValidateForLocale(capCtx.Locale, p.Schema(capCtx), raw, prev)
 }
 
 func (fileReplyPlugin) Plan(_ context.Context, evt Event, raw json.RawMessage, capCtx capabilities.Context) ([]PlannedAction, error) {

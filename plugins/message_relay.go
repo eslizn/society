@@ -3,12 +3,14 @@ package plugins
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
 	"strings"
 
 	"app/capabilities"
+	"app/i18n"
 	"app/models"
 	"app/modules"
 	"app/schemaform"
@@ -65,13 +67,14 @@ func (messageRelayPlugin) SupportedScopes() []Scope { return []Scope{ScopeTarget
 func (messageRelayPlugin) CustomComponent() string  { return "" }
 
 func (messageRelayPlugin) Evaluate(capCtx capabilities.Context) SupportReport {
+	tr := func(s string) string { return i18n.TextL(capCtx.Locale, s) }
 	canDirect := capCtx.Has(capabilities.WriteForward) && capCtx.Has(capabilities.RelayDirectMedia)
 	canRelay := capCtx.Has(capabilities.RelayViaBotText)
 
 	if !canDirect && !canRelay {
 		return SupportReport{
 			Level:   SupportUnsupported,
-			Summary: "Neither direct forwarding nor Bot relay is available for this target.",
+			Summary: tr("Neither direct forwarding nor Bot relay is available for this target."),
 			Missing: []string{
 				capCtx.Reason(capabilities.WriteForward),
 				capCtx.Reason(capabilities.RelayViaBotText),
@@ -82,37 +85,37 @@ func (messageRelayPlugin) Evaluate(capCtx capabilities.Context) SupportReport {
 	destOptions := relayDestinationOptions(capCtx)
 	if !canDirect && canRelay {
 		limitations := []string{
-			"Direct forwarding is disabled; routes will deliver through one of your enabled Bot accounts.",
+			tr("Direct forwarding is disabled; routes will deliver through one of your enabled Bot accounts."),
 		}
 		if !capCtx.Has(capabilities.RelayReuploadMedia) {
 			limitations = append(limitations, capCtx.Reason(capabilities.RelayReuploadMedia))
 		}
 		if len(destOptions) == 0 {
-			limitations = append(limitations, "Add or sync at least one other destination target before configuring routes.")
+			limitations = append(limitations, tr("Add or sync at least one other destination target before configuring routes."))
 		}
 
 		return SupportReport{
 			Level:       SupportPartial,
-			Summary:     "Bot relay mode active (read-only source).",
+			Summary:     tr("Bot relay mode active (read-only source)."),
 			Limitations: limitations,
 		}
 	}
 
 	limitations := slices.Clone(capCtx.Notes)
 	if len(destOptions) == 0 {
-		limitations = append(limitations, "Sync at least one additional destination target under any of your accounts to pick a relay destination.")
+		limitations = append(limitations, tr("Sync at least one additional destination target under any of your accounts to pick a relay destination."))
 	}
 	if len(limitations) > 0 {
 		return SupportReport{
 			Level:       SupportPartial,
-			Summary:     "Relay available with minor constraints.",
+			Summary:     tr("Relay available with minor constraints."),
 			Limitations: limitations,
 		}
 	}
 
 	return SupportReport{
 		Level:   SupportFull,
-		Summary: "Direct forwarding and Bot relay are available.",
+		Summary: tr("Direct forwarding and Bot relay are available."),
 	}
 }
 
@@ -127,14 +130,15 @@ func relayDestinationOptions(capCtx capabilities.Context) []schemaform.Option {
 		if target.ID == currentID || !target.IsActiveMembership() {
 			continue
 		}
-		label := fmt.Sprintf("%s (%s)", target.Label(), target.ChatType)
+		chatTypeLabel := i18n.TextL(capCtx.Locale, target.ChatType)
+		label := fmt.Sprintf("%s (%s)", target.Label(), chatTypeLabel)
 		if target.Username != "" && target.Title != "" {
-			label = fmt.Sprintf("%s (@%s · %s)", target.Title, target.Username, target.ChatType)
+			label = fmt.Sprintf("%s (@%s · %s)", target.Title, target.Username, chatTypeLabel)
 		}
 		options = append(options, schemaform.Option{
 			Value:       strconv.FormatInt(target.ID, 10),
 			Label:       label,
-			Description: fmt.Sprintf("Chat %d", target.TelegramChatID),
+			Description: i18n.FormatL(capCtx.Locale, "Chat %d", target.TelegramChatID),
 		})
 	}
 
@@ -153,7 +157,7 @@ func relayBotOptions(capCtx capabilities.Context) []schemaform.Option {
 		}
 		if !bot.Enabled {
 			opt.Disabled = true
-			opt.DisabledReason = "Enable this Bot account first to use it for relay delivery."
+			opt.DisabledReason = i18n.TextL(capCtx.Locale, "Enable this Bot account first to use it for relay delivery.")
 		}
 		options = append(options, opt)
 	}
@@ -162,6 +166,7 @@ func relayBotOptions(capCtx capabilities.Context) []schemaform.Option {
 }
 
 func (messageRelayPlugin) Schema(capCtx capabilities.Context) schemaform.Schema {
+	tr := func(s string) string { return i18n.TextL(capCtx.Locale, s) }
 	canDirect := capCtx.Has(capabilities.WriteForward) && capCtx.Has(capabilities.RelayDirectMedia)
 	canRelay := capCtx.Has(capabilities.RelayViaBotText)
 	canReupload := capCtx.Has(capabilities.RelayReuploadMedia)
@@ -175,52 +180,52 @@ func (messageRelayPlugin) Schema(capCtx capabilities.Context) schemaform.Schema 
 	maxKeywords := 20
 	maxNameLen := 60
 
-	reuploadLabel := "Re-upload media via Bot"
+	reuploadLabel := tr("Re-upload media via Bot")
 	if capCtx.MediaBridgeMaxMB > 0 {
-		reuploadLabel = fmt.Sprintf("Re-upload media via Bot (up to %d MB)", capCtx.MediaBridgeMaxMB)
+		reuploadLabel = i18n.FormatL(capCtx.Locale, "Re-upload media via Bot (up to %d MB)", capCtx.MediaBridgeMaxMB)
 	}
 
 	return schemaform.Schema{
 		Sections: []schemaform.Section{
 			{
 				Key:         "routes",
-				Title:       "Relay routes",
-				Description: "Define up to 10 forwarding rules for messages received in this target.",
+				Title:       tr("Relay routes"),
+				Description: tr("Define up to 10 forwarding rules for messages received in this target."),
 				Icon:        "paperAirplane",
 				Fields: []schemaform.Field{
 					{
 						Key:       "routes",
 						Type:      schemaform.FieldRepeater,
-						Label:     "Routing rules",
-						ItemLabel: "Add route",
+						Label:     tr("Routing rules"),
+						ItemLabel: tr("Add route"),
 						MaxItems:  &maxRoutes,
 						ItemFields: []schemaform.Field{
 							{
 								Key:         "name",
 								Type:        schemaform.FieldText,
-								Label:       "Rule name",
-								Placeholder: "Forward announcements",
+								Label:       tr("Rule name"),
+								Placeholder: tr("Forward announcements"),
 								Required:    true,
 								Max:         &maxNameLen,
 							},
 							{
 								Key:      "delivery_mode",
 								Type:     schemaform.FieldSelect,
-								Label:    "Delivery channel",
+								Label:    tr("Delivery channel"),
 								Default:  defaultMode,
 								Required: true,
 								Options: []schemaform.Option{
 									{
 										Value:          RelayModeDirect,
-										Label:          "Direct (zero-copy copyMessage / forward)",
-										Description:    "Forwards using the current account without downloading file bodies.",
+										Label:          tr("Direct (zero-copy copyMessage / forward)"),
+										Description:    tr("Forwards using the current account without downloading file bodies."),
 										Disabled:       !canDirect,
 										DisabledReason: capCtx.Reason(capabilities.WriteForward),
 									},
 									{
 										Value:          RelayModeBot,
-										Label:          "Relay via Bot account",
-										Description:    "Delivers through one of your enabled Bots (ideal for read-only Personal listening).",
+										Label:          tr("Relay via Bot account"),
+										Description:    tr("Delivers through one of your enabled Bots (ideal for read-only Personal listening)."),
 										Disabled:       !canRelay,
 										DisabledReason: capCtx.Reason(capabilities.RelayViaBotText),
 									},
@@ -229,8 +234,8 @@ func (messageRelayPlugin) Schema(capCtx capabilities.Context) schemaform.Schema 
 							{
 								Key:         "relay_bot_id",
 								Type:        schemaform.FieldAccountPicker,
-								Label:       "Relay Bot",
-								Description: "Bot account that sends the relayed message to the destination target.",
+								Label:       tr("Relay Bot"),
+								Description: tr("Bot account that sends the relayed message to the destination target."),
 								Required:    true,
 								Options:     relayBotOptions(capCtx),
 								VisibleWhen: &schemaform.Condition{Field: "delivery_mode", Equals: RelayModeBot},
@@ -238,65 +243,65 @@ func (messageRelayPlugin) Schema(capCtx capabilities.Context) schemaform.Schema 
 							{
 								Key:         "dest_target_id",
 								Type:        schemaform.FieldTargetPicker,
-								Label:       "Destination target",
-								Description: "Where matching messages are delivered. Self-loops are excluded automatically.",
+								Label:       tr("Destination target"),
+								Description: tr("Where matching messages are delivered. Self-loops are excluded automatically."),
 								Required:    true,
 								Options:     relayDestinationOptions(capCtx),
 							},
 							{
 								Key:         "media_strategy",
 								Type:        schemaform.FieldSelect,
-								Label:       "Media handling",
-								Description: "Choose how attachments are handled when relaying via a separate Bot.",
+								Label:       tr("Media handling"),
+								Description: tr("Choose how attachments are handled when relaying via a separate Bot."),
 								Default:     MediaStrategyTextAndLink,
 								VisibleWhen: &schemaform.Condition{Field: "delivery_mode", Equals: RelayModeBot},
 								Options: []schemaform.Option{
 									{
 										Value:       MediaStrategyTextAndLink,
-										Label:       "Text & public source link (zero download)",
-										Description: "Sends caption/text plus a verified t.me link for public channels.",
+										Label:       tr("Text & public source link (zero download)"),
+										Description: tr("Sends caption/text plus a verified t.me link for public channels."),
 									},
 									{
 										Value:          MediaStrategyReuploadMedia,
 										Label:          reuploadLabel,
-										Description:    "Streams media within server limits and uploads via Bot without persistent storage.",
+										Description:    tr("Streams media within server limits and uploads via Bot without persistent storage."),
 										Disabled:       !canReupload,
 										DisabledReason: capCtx.Reason(capabilities.RelayReuploadMedia),
 									},
 									{
 										Value:       MediaStrategySkipMedia,
-										Label:       "Skip media (text only)",
-										Description: "Ignore attachments and relay only text content.",
+										Label:       tr("Skip media (text only)"),
+										Description: tr("Ignore attachments and relay only text content."),
 									},
 								},
 							},
 							{
 								Key:         "kinds",
 								Type:        schemaform.FieldMultiSelect,
-								Label:       "Content filter",
-								Description: "Leave empty to match all supported content types.",
+								Label:       tr("Content filter"),
+								Description: tr("Leave empty to match all supported content types."),
 								Default:     []string{},
 								Options: []schemaform.Option{
-									{Value: KindText, Label: "Text messages"},
-									{Value: modules.KindDocument, Label: "Documents"},
-									{Value: modules.KindPhoto, Label: "Photos"},
-									{Value: modules.KindVideo, Label: "Videos"},
-									{Value: modules.KindAudio, Label: "Audio"},
+									{Value: KindText, Label: tr("Text messages")},
+									{Value: modules.KindDocument, Label: tr("Documents")},
+									{Value: modules.KindPhoto, Label: tr("Photos")},
+									{Value: modules.KindVideo, Label: tr("Videos")},
+									{Value: modules.KindAudio, Label: tr("Audio")},
 								},
 							},
 							{
 								Key:         "include_keywords",
 								Type:        schemaform.FieldTags,
-								Label:       "Required keywords",
-								Description: "Optional case-insensitive keywords. Leave empty to match any text.",
-								Placeholder: "Add keyword and press Enter",
+								Label:       tr("Required keywords"),
+								Description: tr("Optional case-insensitive keywords. Leave empty to match any text."),
+								Placeholder: tr("Add keyword and press Enter"),
 								MaxItems:    &maxKeywords,
 							},
 							{
 								Key:         "silent",
 								Type:        schemaform.FieldToggle,
-								Label:       "Silent delivery",
-								Description: "Send relayed messages without notification sound.",
+								Label:       tr("Silent delivery"),
+								Description: tr("Send relayed messages without notification sound."),
 								Default:     false,
 							},
 						},
@@ -308,7 +313,7 @@ func (messageRelayPlugin) Schema(capCtx capabilities.Context) schemaform.Schema 
 }
 
 func (p messageRelayPlugin) Validate(capCtx capabilities.Context, raw, prev json.RawMessage) (json.RawMessage, error) {
-	cleaned, err := schemaform.Validate(p.Schema(capCtx), raw, prev)
+	cleaned, err := schemaform.ValidateForLocale(capCtx.Locale, p.Schema(capCtx), raw, prev)
 	if err != nil {
 		return nil, err
 	}
@@ -326,25 +331,25 @@ func (p messageRelayPlugin) Validate(capCtx capabilities.Context, raw, prev json
 	for i, route := range cfg.Routes {
 		destID, err := strconv.ParseInt(route.DestTargetID, 10, 64)
 		if err != nil || destID <= 0 {
-			return nil, fmt.Errorf("route #%d: invalid destination target", i+1)
+			return nil, errors.New(i18n.FormatL(capCtx.Locale, "route #%d: invalid destination target", i+1))
 		}
 		if sourceID != 0 && destID == sourceID {
-			return nil, fmt.Errorf("route #%d: destination cannot be the same as the source target", i+1)
+			return nil, errors.New(i18n.FormatL(capCtx.Locale, "route #%d: destination cannot be the same as the source target", i+1))
 		}
 		dest, ok := targetByID[destID]
 		if !ok {
-			return nil, fmt.Errorf("route #%d: destination target is not owned by this account", i+1)
+			return nil, errors.New(i18n.FormatL(capCtx.Locale, "route #%d: destination target is not owned by this account", i+1))
 		}
 		if route.DeliveryMode == RelayModeDirect && dest.AccountID != capCtx.Account.ID {
-			return nil, fmt.Errorf("route #%d: direct forwarding requires a destination target on the same account; choose Relay via Bot for cross-account delivery", i+1)
+			return nil, errors.New(i18n.FormatL(capCtx.Locale, "route #%d: direct forwarding requires a destination target on the same account; choose Relay via Bot for cross-account delivery", i+1))
 		}
 		if route.DeliveryMode == RelayModeBot {
 			botID, err := strconv.ParseInt(route.RelayBotID, 10, 64)
 			if err != nil || botID <= 0 {
-				return nil, fmt.Errorf("route #%d: select a valid relay Bot", i+1)
+				return nil, errors.New(i18n.FormatL(capCtx.Locale, "route #%d: select a valid relay Bot", i+1))
 			}
 			if dest.AccountID != botID {
-				return nil, fmt.Errorf("route #%d: destination target must belong to the selected relay Bot", i+1)
+				return nil, errors.New(i18n.FormatL(capCtx.Locale, "route #%d: destination target must belong to the selected relay Bot", i+1))
 			}
 		}
 	}

@@ -6,11 +6,14 @@ package schemaform
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"slices"
 	"strconv"
 	"strings"
+
+	"app/i18n"
 )
 
 type FieldType string
@@ -209,7 +212,7 @@ func normalizeHydrated(field Field, value any) any {
 			return n
 		}
 	case FieldMultiSelect, FieldCheckboxCards, FieldTags:
-		if list, err := toStringSlice(value); err == nil {
+		if list, err := toStringSlice(i18n.LocaleEN, value); err == nil {
 			return list
 		}
 	}
@@ -221,9 +224,14 @@ func normalizeHydrated(field Field, value any) any {
 // enforcing unknown-field rejection, option allowlists, repeater bounds,
 // conditional visibility, and anti-tamper guards on disabled fields/options.
 func Validate(schema Schema, raw, prev json.RawMessage) (json.RawMessage, error) {
+	return ValidateForLocale(i18n.LocaleEN, schema, raw, prev)
+}
+
+// ValidateForLocale validates raw JSON against schema and returns localized error messages.
+func ValidateForLocale(locale i18n.Locale, schema Schema, raw, prev json.RawMessage) (json.RawMessage, error) {
 	input, err := decodeObject(raw)
 	if err != nil {
-		return nil, fmt.Errorf("invalid configuration JSON: %w", err)
+		return nil, errors.New(i18n.FormatL(locale, "invalid configuration JSON: %v", err))
 	}
 
 	var prevMap map[string]any
@@ -231,7 +239,7 @@ func Validate(schema Schema, raw, prev json.RawMessage) (json.RawMessage, error)
 		prevMap, _ = decodeObject(prev)
 	}
 
-	cleaned, err := validateObject(schema.allFields(), input, prevMap, false)
+	cleaned, err := validateObject(locale, schema.allFields(), input, prevMap, false)
 	if err != nil {
 		return nil, err
 	}
@@ -244,18 +252,18 @@ func Validate(schema Schema, raw, prev json.RawMessage) (json.RawMessage, error)
 	return encoded, nil
 }
 
-func validateObject(fields []Field, input, prev map[string]any, nested bool) (map[string]any, error) {
+func validateObject(locale i18n.Locale, fields []Field, input, prev map[string]any, nested bool) (map[string]any, error) {
 	known := make(map[string]Field, len(fields))
 	for _, field := range fields {
 		if nested && field.Type == FieldRepeater {
-			return nil, fmt.Errorf("nested repeater fields are not supported (%s)", field.Key)
+			return nil, errors.New(i18n.FormatL(locale, "nested repeater fields are not supported (%s)", field.Key))
 		}
 		known[field.Key] = field
 	}
 
 	for key := range input {
 		if _, ok := known[key]; !ok {
-			return nil, fmt.Errorf("unknown configuration field %q", key)
+			return nil, errors.New(i18n.FormatL(locale, "unknown configuration field %q", key))
 		}
 	}
 
@@ -283,22 +291,22 @@ func validateObject(fields []Field, input, prev map[string]any, nested bool) (ma
 		if field.Disabled {
 			safeVal := defVal
 			if hasPrev && prevVal != nil {
-				if normalized, err := coerceFieldValue(field, prevVal, false); err == nil {
+				if normalized, err := coerceFieldValue(locale, field, prevVal, false); err == nil {
 					safeVal = normalized
 				}
 			}
 			if present && rawVal != nil {
-				submitted, err := coerceFieldValue(field, rawVal, false)
+				submitted, err := coerceFieldValue(locale, field, rawVal, false)
 				if err != nil {
 					return nil, fmt.Errorf("%s: %w", field.Label, err)
 				}
 				if !valuesEqual(submitted, safeVal) && !valuesEqual(submitted, defVal) {
 					reason := field.DisabledReason
 					if reason == "" {
-						reason = "disabled by current account permissions"
+						reason = i18n.TextL(locale, "disabled by current account permissions")
 					}
 
-					return nil, fmt.Errorf("%s cannot be modified: %s", field.Label, reason)
+					return nil, errors.New(i18n.FormatL(locale, "%s cannot be modified: %s", field.Label, reason))
 				}
 			}
 			result[field.Key] = safeVal
@@ -312,14 +320,14 @@ func validateObject(fields []Field, input, prev map[string]any, nested bool) (ma
 
 		if !present || rawVal == nil {
 			if field.Required {
-				return nil, fmt.Errorf("%s is required", field.Label)
+				return nil, errors.New(i18n.FormatL(locale, "%s is required", field.Label))
 			}
 			result[field.Key] = defVal
 			continue
 		}
 
 		if field.Type == FieldRepeater {
-			items, err := validateRepeater(field, rawVal)
+			items, err := validateRepeater(locale, field, rawVal)
 			if err != nil {
 				return nil, err
 			}
@@ -327,15 +335,15 @@ func validateObject(fields []Field, input, prev map[string]any, nested bool) (ma
 			continue
 		}
 
-		normalized, err := coerceFieldValue(field, rawVal, true)
+		normalized, err := coerceFieldValue(locale, field, rawVal, true)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", field.Label, err)
 		}
 
 		if field.Required && isEmptyValue(normalized) {
-			return nil, fmt.Errorf("%s is required", field.Label)
+			return nil, errors.New(i18n.FormatL(locale, "%s is required", field.Label))
 		}
-		if err := validateBounds(field, normalized); err != nil {
+		if err := validateBounds(locale, field, normalized); err != nil {
 			return nil, fmt.Errorf("%s: %w", field.Label, err)
 		}
 
@@ -345,27 +353,27 @@ func validateObject(fields []Field, input, prev map[string]any, nested bool) (ma
 	return result, nil
 }
 
-func validateRepeater(field Field, rawVal any) ([]map[string]any, error) {
+func validateRepeater(locale i18n.Locale, field Field, rawVal any) ([]map[string]any, error) {
 	list, ok := rawVal.([]any)
 	if !ok {
-		return nil, fmt.Errorf("%s must be a list", field.Label)
+		return nil, errors.New(i18n.FormatL(locale, "%s must be a list", field.Label))
 	}
 	if field.MaxItems != nil && len(list) > *field.MaxItems {
-		return nil, fmt.Errorf("%s supports at most %d items", field.Label, *field.MaxItems)
+		return nil, errors.New(i18n.FormatL(locale, "%s supports at most %d items", field.Label, *field.MaxItems))
 	}
 	if field.Required && len(list) == 0 {
-		return nil, fmt.Errorf("%s requires at least one item", field.Label)
+		return nil, errors.New(i18n.FormatL(locale, "%s requires at least one item", field.Label))
 	}
 
 	cleaned := make([]map[string]any, 0, len(list))
 	for i, rawItem := range list {
 		obj, ok := rawItem.(map[string]any)
 		if !ok {
-			return nil, fmt.Errorf("%s item #%d must be an object", field.Label, i+1)
+			return nil, errors.New(i18n.FormatL(locale, "%s item #%d must be an object", field.Label, i+1))
 		}
-		item, err := validateObject(field.ItemFields, obj, nil, true)
+		item, err := validateObject(locale, field.ItemFields, obj, nil, true)
 		if err != nil {
-			return nil, fmt.Errorf("%s item #%d: %w", field.Label, i+1, err)
+			return nil, errors.New(i18n.FormatL(locale, "%s item #%d: %v", field.Label, i+1, err))
 		}
 		cleaned = append(cleaned, item)
 	}
@@ -373,42 +381,42 @@ func validateRepeater(field Field, rawVal any) ([]map[string]any, error) {
 	return cleaned, nil
 }
 
-func coerceFieldValue(field Field, raw any, checkOptions bool) (any, error) {
+func coerceFieldValue(locale i18n.Locale, field Field, raw any, checkOptions bool) (any, error) {
 	switch field.Type {
 	case FieldToggle:
 		b, ok := raw.(bool)
 		if !ok {
-			return nil, fmt.Errorf("must be a boolean")
+			return nil, errors.New(i18n.TextL(locale, "must be a boolean"))
 		}
 
 		return b, nil
 	case FieldText, FieldTextarea:
 		s, ok := raw.(string)
 		if !ok {
-			return nil, fmt.Errorf("must be a string")
+			return nil, errors.New(i18n.TextL(locale, "must be a string"))
 		}
 
 		return strings.TrimSpace(s), nil
 	case FieldNumber:
-		return toInt(raw)
+		return toIntLocale(locale, raw)
 	case FieldSelect, FieldTargetPicker, FieldAccountPicker:
 		s, ok := raw.(string)
 		if !ok {
-			return nil, fmt.Errorf("must be a string")
+			return nil, errors.New(i18n.TextL(locale, "must be a string"))
 		}
 		s = strings.TrimSpace(s)
 		if s == "" {
 			return "", nil
 		}
 		if checkOptions {
-			if err := checkOptionAllowed(field.Options, s); err != nil {
+			if err := checkOptionAllowed(locale, field.Options, s); err != nil {
 				return nil, err
 			}
 		}
 
 		return s, nil
 	case FieldMultiSelect, FieldCheckboxCards:
-		items, err := toStringSlice(raw)
+		items, err := toStringSlice(locale, raw)
 		if err != nil {
 			return nil, err
 		}
@@ -419,7 +427,7 @@ func coerceFieldValue(field Field, raw any, checkOptions bool) (any, error) {
 				continue
 			}
 			if checkOptions {
-				if err := checkOptionAllowed(field.Options, item); err != nil {
+				if err := checkOptionAllowed(locale, field.Options, item); err != nil {
 					return nil, err
 				}
 			}
@@ -428,7 +436,7 @@ func coerceFieldValue(field Field, raw any, checkOptions bool) (any, error) {
 
 		return deduped, nil
 	case FieldTags:
-		items, err := toStringSlice(raw)
+		items, err := toStringSlice(locale, raw)
 		if err != nil {
 			return nil, err
 		}
@@ -443,45 +451,45 @@ func coerceFieldValue(field Field, raw any, checkOptions bool) (any, error) {
 
 		return deduped, nil
 	default:
-		return nil, fmt.Errorf("unsupported field type %q", field.Type)
+		return nil, errors.New(i18n.FormatL(locale, "unsupported field type %q", field.Type))
 	}
 }
 
-func checkOptionAllowed(options []Option, value string) error {
+func checkOptionAllowed(locale i18n.Locale, options []Option, value string) error {
 	for _, option := range options {
 		if option.Value == value {
 			if option.Disabled {
 				reason := option.DisabledReason
 				if reason == "" {
-					reason = "option is unavailable for this account or target"
+					reason = i18n.TextL(locale, "option is unavailable for this account or target")
 				}
 
-				return fmt.Errorf("%q is unavailable: %s", option.Label, reason)
+				return errors.New(i18n.FormatL(locale, "%q is unavailable: %s", option.Label, reason))
 			}
 
 			return nil
 		}
 	}
 
-	return fmt.Errorf("unsupported value %q", value)
+	return errors.New(i18n.FormatL(locale, "unsupported value %q", value))
 }
 
-func validateBounds(field Field, value any) error {
+func validateBounds(locale i18n.Locale, field Field, value any) error {
 	switch typed := value.(type) {
 	case int:
 		if field.Min != nil && typed < *field.Min {
-			return fmt.Errorf("must be at least %d", *field.Min)
+			return errors.New(i18n.FormatL(locale, "must be at least %d", *field.Min))
 		}
 		if field.Max != nil && typed > *field.Max {
-			return fmt.Errorf("must be at most %d", *field.Max)
+			return errors.New(i18n.FormatL(locale, "must be at most %d", *field.Max))
 		}
 	case string:
 		if field.Max != nil && len([]rune(typed)) > *field.Max {
-			return fmt.Errorf("must be at most %d characters", *field.Max)
+			return errors.New(i18n.FormatL(locale, "must be at most %d characters", *field.Max))
 		}
 	case []string:
 		if field.MaxItems != nil && len(typed) > *field.MaxItems {
-			return fmt.Errorf("supports at most %d items", *field.MaxItems)
+			return errors.New(i18n.FormatL(locale, "supports at most %d items", *field.MaxItems))
 		}
 	}
 
@@ -533,6 +541,10 @@ func valuesEqual(a, b any) bool {
 }
 
 func toInt(value any) (int, error) {
+	return toIntLocale(i18n.LocaleEN, value)
+}
+
+func toIntLocale(locale i18n.Locale, value any) (int, error) {
 	switch typed := value.(type) {
 	case int:
 		return typed, nil
@@ -540,30 +552,30 @@ func toInt(value any) (int, error) {
 		return int(typed), nil
 	case float64:
 		if float64(int(typed)) != typed {
-			return 0, fmt.Errorf("must be an integer")
+			return 0, errors.New(i18n.TextL(locale, "must be an integer"))
 		}
 
 		return int(typed), nil
 	case json.Number:
 		n, err := typed.Int64()
 		if err != nil {
-			return 0, fmt.Errorf("must be an integer")
+			return 0, errors.New(i18n.TextL(locale, "must be an integer"))
 		}
 
 		return int(n), nil
 	case string:
 		n, err := strconv.Atoi(strings.TrimSpace(typed))
 		if err != nil {
-			return 0, fmt.Errorf("must be an integer")
+			return 0, errors.New(i18n.TextL(locale, "must be an integer"))
 		}
 
 		return n, nil
 	default:
-		return 0, fmt.Errorf("must be an integer")
+		return 0, errors.New(i18n.TextL(locale, "must be an integer"))
 	}
 }
 
-func toStringSlice(value any) ([]string, error) {
+func toStringSlice(locale i18n.Locale, value any) ([]string, error) {
 	switch typed := value.(type) {
 	case []string:
 		return typed, nil
@@ -572,14 +584,14 @@ func toStringSlice(value any) ([]string, error) {
 		for _, item := range typed {
 			s, ok := item.(string)
 			if !ok {
-				return nil, fmt.Errorf("must be a list of strings")
+				return nil, errors.New(i18n.TextL(locale, "must be a list of strings"))
 			}
 			out = append(out, s)
 		}
 
 		return out, nil
 	default:
-		return nil, fmt.Errorf("must be a list of strings")
+		return nil, errors.New(i18n.TextL(locale, "must be a list of strings"))
 	}
 }
 

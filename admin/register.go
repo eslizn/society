@@ -7,17 +7,25 @@ import (
 	"github.com/eslizn/telegram/panel"
 	"go.laravel.com/web"
 
+	"app/i18n"
 	"app/models"
 	"app/plugins"
 )
 
 func Register(p *panel.Panel) {
 	p.ResolveUser(accountUser)
+	p.Translate(i18n.Text)
 	p.Stats(overview)
 	p.Search(searchAccounts)
 	p.AccountSwitcher(accountSwitcherData)
 
 	p.View("accounts", "Accounts", "paperAirplane", 0, accountsProps)
+
+	p.ViewPageWithOptions("user_settings", "User settings", "user", 95, panel.PageOptions{
+		Hidden: true,
+	}, func(r *web.Request) *web.Response {
+		return userSettingsPage(p, r)
+	})
 
 	p.ViewPageWithOptions("account_overview", "Overview", "squares2x2", 0, panel.PageOptions{
 		Scoped: true,

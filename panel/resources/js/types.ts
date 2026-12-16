@@ -1,3 +1,14 @@
+export type Locale = 'en' | 'zh-CN';
+export type LocalePreference = 'auto' | Locale;
+
+export interface I18nProps {
+    locale: Locale;
+    preference: LocalePreference;
+    detected: Locale;
+    fallback: Locale;
+    endpoint: string;
+}
+
 export interface Account {
     name: string;
     email: string;

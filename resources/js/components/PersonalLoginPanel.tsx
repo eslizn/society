@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 import { router } from '@inertiajs/react';
 
 import { Badge, Button, Callout, Field, TextInput, panelURL } from '../../../panel/resources/js/ui';
+import { useT } from '../i18n';
 
 interface LoginSessionView {
     id: string;
@@ -41,7 +42,7 @@ function readCookie(name: string): string {
 async function apiRequest<T>(
     url: string,
     init: RequestInit = {},
-): Promise<{ ok: boolean; data?: T; message?: string }> {
+): Promise<{ ok: boolean; status: number; data?: T; message?: string }> {
     const headers = new Headers(init.headers);
     headers.set('Accept', 'application/json');
     if (init.method && init.method.toUpperCase() !== 'GET') {
@@ -66,11 +67,11 @@ async function apiRequest<T>(
     }
 
     if (!res.ok) {
-        const message = typeof payload.message === 'string' ? payload.message : `Request failed (${res.status})`;
-        return { ok: false, message };
+        const message = typeof payload.message === 'string' ? payload.message : undefined;
+        return { ok: false, status: res.status, message };
     }
 
-    return { ok: true, data: payload as unknown as T };
+    return { ok: true, status: res.status, data: payload as unknown as T };
 }
 
 function isTerminal(state: LoginSessionView['state']): boolean {
@@ -86,6 +87,7 @@ export function PersonalLoginPanel({
     prefix: string;
     panelPath: string;
 }) {
+    const t = useT();
     const [method, setMethod] = useState<'qr' | 'phone'>('qr');
     const [phone, setPhone] = useState('');
     const [code, setCode] = useState('');
@@ -117,7 +119,7 @@ export function PersonalLoginPanel({
         const timer = window.setInterval(() => {
             void apiRequest<LoginSessionView>(`${prefix}/accounts/personal/login/${session.id}`).then((res) => {
                 if (!res.ok || !res.data) {
-                    setError(res.message || 'Login session expired.');
+                    setError(res.message || t('personal_login.session_expired'));
                     setSession(null);
                     return;
                 }
@@ -129,14 +131,14 @@ export function PersonalLoginPanel({
         }, 1500);
 
         return () => window.clearInterval(timer);
-    }, [session, prefix, panelPath]);
+    }, [session, prefix, panelPath, t]);
 
     if (!configured) {
         return (
             <Callout
                 color="info"
-                title="MTProto credentials not configured"
-                description="Set TELEGRAM_API_ID and TELEGRAM_API_HASH (from https://my.telegram.org/apps) in your environment or Fly Secrets to connect Personal Telegram accounts via QR or phone login."
+                title={t('personal_login.not_configured_title')}
+                description={t('personal_login.not_configured_description')}
             />
         );
     }
@@ -157,7 +159,11 @@ export function PersonalLoginPanel({
         setBusy(false);
 
         if (!res.ok || !res.data) {
-            setError(res.message || 'Could not start personal login.');
+            setError(
+                res.message ||
+                    (res.status ? t('personal_login.request_failed', { status: res.status }) : '') ||
+                    t('personal_login.start_failed'),
+            );
             return;
         }
         setSession(res.data);
@@ -176,7 +182,7 @@ export function PersonalLoginPanel({
         });
         setBusy(false);
         if (!res.ok || !res.data) {
-            setError(res.message || 'Could not submit verification code.');
+            setError(res.message || t('personal_login.code_failed'));
             return;
         }
         setCode('');
@@ -196,7 +202,7 @@ export function PersonalLoginPanel({
         });
         setBusy(false);
         if (!res.ok || !res.data) {
-            setError(res.message || 'Could not submit 2FA password.');
+            setError(res.message || t('personal_login.password_failed'));
             return;
         }
         setPassword('');
@@ -222,16 +228,22 @@ export function PersonalLoginPanel({
                 {session?.state === 'failed' || session?.state === 'expired' ? (
                     <Callout
                         color="danger"
-                        title={session.state === 'expired' ? 'Login session expired' : 'Personal login failed'}
-                        description={session.error || 'Start a new login attempt below.'}
+                        title={
+                            session.state === 'expired'
+                                ? t('personal_login.expired_title')
+                                : t('personal_login.failed_title')
+                        }
+                        description={session.error || t('personal_login.retry_hint')}
                     />
                 ) : null}
-                {error ? <Callout color="danger" title="Could not start login" description={error} /> : null}
+                {error ? (
+                    <Callout color="danger" title={t('personal_login.start_error_title')} description={error} />
+                ) : null}
 
                 <Callout
                     color="info"
-                    title="Starts in Read-only Safe Mode"
-                    description="New Personal accounts connect read-only by default. You can sync channels/groups and relay via an enabled Bot immediately, or unlock active write later in Settings."
+                    title={t('personal_login.readonly_title')}
+                    description={t('personal_login.readonly_description')}
                 />
 
                 <div className="fi-segmented-tabs w-fit">
@@ -243,7 +255,7 @@ export function PersonalLoginPanel({
                         }}
                         className={`fi-segmented-tab${method === 'qr' ? ' fi-segmented-tab-active' : ''}`}
                     >
-                        QR code (Recommended)
+                        {t('personal_login.method_qr')}
                     </button>
                     <button
                         type="button"
@@ -253,19 +265,16 @@ export function PersonalLoginPanel({
                         }}
                         className={`fi-segmented-tab${method === 'phone' ? ' fi-segmented-tab-active' : ''}`}
                     >
-                        Phone number
+                        {t('personal_login.method_phone')}
                     </button>
                 </div>
 
                 {method === 'qr' ? (
                     <div className="grid gap-3">
-                        <p className="text-sm text-gray-600 dark:text-gray-400">
-                            Scan a temporary QR code from Telegram Mobile (Settings → Devices → Link Desktop Device).
-                            The code refreshes automatically every 30 seconds and expires after 5 minutes.
-                        </p>
+                        <p className="text-sm text-gray-600 dark:text-gray-400">{t('personal_login.qr_intro')}</p>
                         <div>
                             <Button type="button" icon="shieldCheck" loading={busy} onClick={() => startLogin('qr')}>
-                                {busy ? 'Generating QR…' : 'Start QR login'}
+                                {busy ? t('personal_login.generating_qr') : t('personal_login.start_qr')}
                             </Button>
                         </div>
                     </div>
@@ -278,10 +287,10 @@ export function PersonalLoginPanel({
                         className="grid gap-4"
                     >
                         <Field
-                            label="Phone number"
+                            label={t('personal_login.phone_label')}
                             htmlFor="personal-phone"
                             required
-                            hint="Include country code, for example +15551234567 or +8613800138000."
+                            hint={t('personal_login.phone_hint')}
                         >
                             <TextInput
                                 id="personal-phone"
@@ -296,7 +305,7 @@ export function PersonalLoginPanel({
                         </Field>
                         <div>
                             <Button type="submit" icon="shieldCheck" loading={busy}>
-                                {busy ? 'Sending code…' : 'Send login code'}
+                                {busy ? t('personal_login.sending_code') : t('personal_login.send_code')}
                             </Button>
                         </div>
                     </form>
@@ -307,25 +316,25 @@ export function PersonalLoginPanel({
 
     return (
         <div className="grid max-w-xl gap-4">
-            {error ? <Callout color="danger" title="Authentication error" description={error} /> : null}
+            {error ? <Callout color="danger" title={t('personal_login.auth_error_title')} description={error} /> : null}
 
             <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="inline-flex items-center gap-2">
                     <Badge color="info" dot>
                         {session.state === 'starting'
-                            ? 'Connecting to Telegram…'
+                            ? t('personal_login.state_starting')
                             : session.state === 'qr_ready'
-                              ? 'Waiting for QR scan'
+                              ? t('personal_login.state_qr_ready')
                               : session.state === 'code_required'
-                                ? 'Enter login code'
+                                ? t('personal_login.state_code_required')
                                 : session.state === 'password_required'
-                                  ? '2FA password required'
-                                  : 'Saving encrypted session…'}
+                                  ? t('personal_login.state_password_required')
+                                  : t('personal_login.state_saving')}
                     </Badge>
                     {session.phone_hint ? <Badge color="gray">{session.phone_hint}</Badge> : null}
                 </div>
                 <Button color="gray" size="sm" type="button" disabled={busy} onClick={() => void cancelSession()}>
-                    Cancel
+                    {t('common.cancel')}
                 </Button>
             </div>
 
@@ -333,15 +342,15 @@ export function PersonalLoginPanel({
                 <div className="flex flex-col items-start gap-4 rounded-xl border border-gray-200 bg-gray-50/70 p-5 sm:flex-row sm:items-center dark:border-white/10 dark:bg-white/[0.03]">
                     <img
                         src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(session.qr_svg)}`}
-                        alt="Telegram QR login code"
+                        alt={t('personal_login.qr_alt')}
                         className="h-48 w-48 shrink-0 rounded-lg border border-gray-200 bg-white p-2 shadow-xs"
                     />
                     <div className="grid gap-2 text-sm text-gray-600 dark:text-gray-300">
-                        <p className="font-medium text-gray-950 dark:text-white">Scan with Telegram on your phone</p>
+                        <p className="font-medium text-gray-950 dark:text-white">{t('personal_login.qr_heading')}</p>
                         <ol className="list-decimal space-y-1 pl-4 text-xs text-gray-600 dark:text-gray-400">
-                            <li>Open Telegram on your phone</li>
-                            <li>Go to Settings → Devices → Link Desktop Device</li>
-                            <li>Point your camera at this code (auto-refreshes every ~30s)</li>
+                            <li>{t('personal_login.qr_step_1')}</li>
+                            <li>{t('personal_login.qr_step_2')}</li>
+                            <li>{t('personal_login.qr_step_3')}</li>
                         </ol>
                     </div>
                 </div>
@@ -350,10 +359,10 @@ export function PersonalLoginPanel({
             {session.state === 'code_required' ? (
                 <form onSubmit={submitCode} className="grid gap-4">
                     <Field
-                        label="Telegram verification code"
+                        label={t('personal_login.code_label')}
                         htmlFor="personal-login-code"
                         required
-                        hint="Enter the numeric login code sent to your Telegram app or via SMS."
+                        hint={t('personal_login.code_hint')}
                     >
                         <TextInput
                             id="personal-login-code"
@@ -368,7 +377,7 @@ export function PersonalLoginPanel({
                     </Field>
                     <div>
                         <Button type="submit" loading={busy} icon="check">
-                            {busy ? 'Verifying…' : 'Verify code'}
+                            {busy ? t('personal_login.verifying') : t('personal_login.verify_code')}
                         </Button>
                     </div>
                 </form>
@@ -377,10 +386,10 @@ export function PersonalLoginPanel({
             {session.state === 'password_required' ? (
                 <form onSubmit={submitPassword} className="grid gap-4">
                     <Field
-                        label="Two-Step Verification (2FA) password"
+                        label={t('personal_login.password_label')}
                         htmlFor="personal-2fa-password"
                         required
-                        hint="Your password is sent directly to Telegram SRP auth and is never stored."
+                        hint={t('personal_login.password_hint')}
                     >
                         <TextInput
                             id="personal-2fa-password"
@@ -389,14 +398,14 @@ export function PersonalLoginPanel({
                             autoFocus
                             required
                             autoComplete="current-password"
-                            placeholder="Enter 2FA cloud password"
+                            placeholder={t('personal_login.password_placeholder')}
                             value={password}
                             onChange={(e) => setPassword(e.target.value)}
                         />
                     </Field>
                     <div>
                         <Button type="submit" loading={busy} icon="shieldCheck">
-                            {busy ? 'Signing in…' : 'Complete sign-in'}
+                            {busy ? t('personal_login.signing_in') : t('personal_login.complete_signin')}
                         </Button>
                     </div>
                 </form>

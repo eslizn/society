@@ -20,6 +20,7 @@ import {
 import { PersonalLoginPanel } from '../../components/PersonalLoginPanel';
 import type { AccountContext } from '../../components/panelHelpers';
 import { AccountConnectionBadge } from '../../components/panelHelpers';
+import { useT } from '../../i18n';
 
 interface Props {
     panel: PanelShell;
@@ -28,6 +29,7 @@ interface Props {
 }
 
 export default function AccountSettings({ panel, account, personal_auth_configured: personalAuthConfigured }: Props) {
+    const t = useT();
     const prefix = panel.path === '/' ? '' : panel.path;
     const [replacing, setReplacing] = useState(false);
     const [deleting, setDeleting] = useState(false);
@@ -94,23 +96,23 @@ export default function AccountSettings({ panel, account, personal_auth_configur
     }
 
     const webhookActionLabel = account.webhook_outdated
-        ? 'Upgrade webhook'
+        ? t('settings.webhook_upgrade')
         : account.status === 'ok'
-          ? 'Re-register webhook'
+          ? t('settings.webhook_reregister')
           : account.status === 'failed'
-            ? 'Retry webhook'
-            : 'Register webhook';
+            ? t('settings.webhook_retry')
+            : t('settings.webhook_register');
 
     return (
         <Shell>
-            <Page title="Settings" subheading={account.label}>
+            <Page title={t('settings.title')} subheading={account.label}>
                 <div className="grid min-w-0 grid-cols-1 gap-6">
                     {account.kind === 'bot' ? (
                         <>
                             <Section
                                 icon="globe"
-                                title="Webhook"
-                                description="Where Telegram delivers updates (messages, channel posts, and membership events) for this bot."
+                                title={t('settings.webhook_title')}
+                                description={t('settings.webhook_description')}
                                 actions={
                                     <Button
                                         color={
@@ -126,7 +128,9 @@ export default function AccountSettings({ panel, account, personal_auth_configur
                                         loading={webhookForm.processing}
                                         onClick={syncWebhook}
                                     >
-                                        {webhookForm.processing ? 'Registering…' : webhookActionLabel}
+                                        {webhookForm.processing
+                                            ? t('settings.webhook_registering')
+                                            : webhookActionLabel}
                                     </Button>
                                 }
                             >
@@ -134,33 +138,36 @@ export default function AccountSettings({ panel, account, personal_auth_configur
                                     {account.status_error ? (
                                         <Callout
                                             color="danger"
-                                            title="Last webhook registration failed"
+                                            title={t('settings.webhook_failed_title')}
                                             description={account.status_error}
                                         />
                                     ) : account.webhook_outdated ? (
                                         <Callout
                                             color="warning"
-                                            title="Webhook subscription upgrade available"
-                                            description="Click Upgrade webhook to enable channel_post, my_chat_member, and chat_member events for group/channel discovery and plugins."
+                                            title={t('settings.webhook_upgrade_title')}
+                                            description={t('settings.webhook_upgrade_description')}
                                         />
                                     ) : null}
                                     <DescriptionList>
-                                        <DescriptionRow label="Status">
+                                        <DescriptionRow label={t('settings.row_status')}>
                                             <AccountConnectionBadge kind={account.kind} status={account.status} />
                                         </DescriptionRow>
-                                        <DescriptionRow label="Group privacy mode">
+                                        <DescriptionRow label={t('settings.row_privacy')}>
                                             <Badge color={account.can_read_all_group_messages ? 'success' : 'warning'}>
                                                 {account.can_read_all_group_messages
-                                                    ? 'Disabled (reads all group messages)'
-                                                    : 'Enabled (set /setprivacy in @BotFather for full group reads)'}
+                                                    ? t('settings.privacy_disabled')
+                                                    : t('settings.privacy_enabled')}
                                             </Badge>
                                         </DescriptionRow>
                                         {account.webhook_url ? (
-                                            <DescriptionRow label="Endpoint URL">
+                                            <DescriptionRow label={t('settings.row_endpoint')}>
                                                 <span className="fi-mono break-all text-end">
                                                     {account.webhook_url}
                                                 </span>
-                                                <CopyButton value={account.webhook_url} label="Copy webhook URL" />
+                                                <CopyButton
+                                                    value={account.webhook_url}
+                                                    label={t('overview.copy_webhook_url')}
+                                                />
                                             </DescriptionRow>
                                         ) : null}
                                     </DescriptionList>
@@ -169,8 +176,8 @@ export default function AccountSettings({ panel, account, personal_auth_configur
 
                             <Section
                                 icon="key"
-                                title="Bot token"
-                                description="Stored encrypted at rest. Replace it only with a token issued by @BotFather for this same bot."
+                                title={t('settings.token_title')}
+                                description={t('settings.token_description')}
                                 actions={
                                     <Button
                                         color="gray"
@@ -179,17 +186,17 @@ export default function AccountSettings({ panel, account, personal_auth_configur
                                         icon="key"
                                         onClick={() => setReplacing(true)}
                                     >
-                                        Replace token
+                                        {t('settings.replace_token')}
                                     </Button>
                                 }
                             >
                                 <DescriptionList>
-                                    <DescriptionRow label="Credential">
+                                    <DescriptionRow label={t('settings.row_credential')}>
                                         <Badge color="success" icon="shieldCheck">
-                                            Configured
+                                            {t('settings.configured')}
                                         </Badge>
                                         <span className="text-xs font-normal text-gray-500 dark:text-gray-400">
-                                            Encrypted in database
+                                            {t('settings.encrypted_in_db')}
                                         </span>
                                     </DescriptionRow>
                                 </DescriptionList>
@@ -199,8 +206,8 @@ export default function AccountSettings({ panel, account, personal_auth_configur
                         <>
                             <Section
                                 icon="shieldCheck"
-                                title="Personal account safety guardrail"
-                                description="Personal accounts default to Read-only Safe Mode to protect against Telegram flood limits and anti-spam restrictions."
+                                title={t('settings.guardrail_title')}
+                                description={t('settings.guardrail_description')}
                                 actions={
                                     account.write_enabled ? (
                                         <Button
@@ -212,7 +219,7 @@ export default function AccountSettings({ panel, account, personal_auth_configur
                                             loading={writeForm.processing}
                                             onClick={() => setWriteEnabled(false)}
                                         >
-                                            Switch to read-only safe mode
+                                            {t('settings.switch_readonly')}
                                         </Button>
                                     ) : (
                                         <Button
@@ -225,7 +232,7 @@ export default function AccountSettings({ panel, account, personal_auth_configur
                                             loading={writeForm.processing}
                                             onClick={() => setConfirmingActiveWrite(true)}
                                         >
-                                            Enable active write mode
+                                            {t('settings.enable_active_write')}
                                         </Button>
                                     )
                                 }
@@ -235,30 +242,36 @@ export default function AccountSettings({ panel, account, personal_auth_configur
                                         color={account.write_enabled ? 'warning' : 'info'}
                                         title={
                                             account.write_enabled
-                                                ? 'Active sending is enabled on this personal account'
-                                                : 'Read-only Safe Mode is active'
+                                                ? t('settings.active_write_callout_title')
+                                                : t('settings.readonly_callout_title')
                                         }
                                         description={
                                             account.write_enabled
-                                                ? 'Plugins can send messages directly using this personal account (rate-limited to 1 message / 2s and max 15/min). You can switch back to Read-only Safe Mode at any time.'
-                                                : 'This account can read channels and groups and relay content via a connected Bot, while direct sending from your personal account is locked.'
+                                                ? t('settings.active_write_callout_desc')
+                                                : t('settings.readonly_callout_desc')
                                         }
                                     />
                                     <DescriptionList>
-                                        <DescriptionRow label="Write mode">
+                                        <DescriptionRow label={t('settings.row_write_mode')}>
                                             <Badge color={account.write_enabled ? 'warning' : 'success'}>
-                                                {account.write_enabled ? 'Active write' : 'Read-only safe mode'}
+                                                {account.write_enabled
+                                                    ? t('badge.active_write')
+                                                    : t('badge.read_only_safe_mode')}
                                             </Badge>
                                         </DescriptionRow>
-                                        <DescriptionRow label="Session status">
+                                        <DescriptionRow label={t('settings.row_session_status')}>
                                             <AccountConnectionBadge kind={account.kind} status={account.status} />
                                         </DescriptionRow>
                                         {account.phone_hint ? (
-                                            <DescriptionRow label="Phone">{account.phone_hint}</DescriptionRow>
+                                            <DescriptionRow label={t('overview.row_phone')}>
+                                                {account.phone_hint}
+                                            </DescriptionRow>
                                         ) : null}
                                         {account.last_dialogs_sync_at ? (
-                                            <DescriptionRow label="Last dialogs sync">
-                                                {account.last_dialogs_sync_at.slice(0, 16).replace('T', ' ')} UTC
+                                            <DescriptionRow label={t('overview.row_last_sync')}>
+                                                {t('common.utc_time', {
+                                                    time: account.last_dialogs_sync_at.slice(0, 16).replace('T', ' '),
+                                                })}
                                             </DescriptionRow>
                                         ) : null}
                                     </DescriptionList>
@@ -267,14 +280,14 @@ export default function AccountSettings({ panel, account, personal_auth_configur
 
                             <Section
                                 icon="key"
-                                title="MTProto session"
-                                description="Stored encrypted at rest. Re-authenticate below if the session was revoked from Telegram Devices."
+                                title={t('settings.mtproto_title')}
+                                description={t('settings.mtproto_description')}
                             >
                                 <div className="grid gap-4">
                                     {account.status_error ? (
                                         <Callout
                                             color="danger"
-                                            title="Session requires attention"
+                                            title={t('settings.session_attention_title')}
                                             description={account.status_error}
                                         />
                                     ) : null}
@@ -290,8 +303,8 @@ export default function AccountSettings({ panel, account, personal_auth_configur
 
                     <Section
                         icon="trash"
-                        title="Danger zone"
-                        description="Permanently remove this account from the console."
+                        title={t('settings.danger_title')}
+                        description={t('settings.danger_description')}
                         actions={
                             <Button
                                 color="danger"
@@ -300,14 +313,14 @@ export default function AccountSettings({ panel, account, personal_auth_configur
                                 icon="trash"
                                 onClick={() => setDeleting(true)}
                             >
-                                Delete account
+                                {t('settings.delete_account')}
                             </Button>
                         }
                     >
                         <p className="text-sm text-gray-600 dark:text-gray-400">
-                            Deleting <span className="font-medium text-gray-950 dark:text-white">{account.label}</span>{' '}
-                            removes its targets, authorized users, plugin configurations, schedules, and any queued
-                            deliveries{account.kind === 'bot' ? ', and clears its Telegram webhook' : ''}.
+                            {account.kind === 'bot'
+                                ? t('settings.danger_body_bot', { label: account.label })
+                                : t('settings.danger_body_personal', { label: account.label })}
                         </p>
                     </Section>
                 </div>
@@ -316,16 +329,16 @@ export default function AccountSettings({ panel, account, personal_auth_configur
                     <Modal
                         icon="key"
                         color="warning"
-                        title={`Replace token for ${account.label}`}
-                        description="The new token must belong to this same Telegram bot. Webhook registration will be refreshed immediately."
+                        title={t('settings.replace_modal_title', { label: account.label })}
+                        description={t('settings.replace_modal_desc')}
                         onClose={closeTokenModal}
                         body={
                             <form id="replace-token-form" onSubmit={submitToken}>
                                 <Field
-                                    label="New bot token"
+                                    label={t('settings.new_token_label')}
                                     htmlFor="replace-bot-token"
                                     required
-                                    hint="Generate a fresh token via /revoke in @BotFather if the current one was exposed."
+                                    hint={t('settings.new_token_hint')}
                                     error={tokenForm.errors.token}
                                 >
                                     <TextInput
@@ -346,10 +359,10 @@ export default function AccountSettings({ panel, account, personal_auth_configur
                         }
                     >
                         <Button color="gray" type="button" disabled={tokenForm.processing} onClick={closeTokenModal}>
-                            Cancel
+                            {t('common.cancel')}
                         </Button>
                         <Button type="submit" form="replace-token-form" loading={tokenForm.processing}>
-                            {tokenForm.processing ? 'Updating…' : 'Update token'}
+                            {tokenForm.processing ? t('settings.updating') : t('settings.update_token')}
                         </Button>
                     </Modal>
                 ) : null}
@@ -358,8 +371,8 @@ export default function AccountSettings({ panel, account, personal_auth_configur
                     <Modal
                         icon="exclamationTriangle"
                         color="warning"
-                        title={`Enable active sending on ${account.label}?`}
-                        description="Automated messages sent from a personal Telegram account carry higher spam and flood-wait risk than a Bot account. Keep traffic low and prefer Relay via Bot whenever possible."
+                        title={t('settings.active_write_modal_title', { label: account.label })}
+                        description={t('settings.active_write_modal_desc')}
                         onClose={() => {
                             if (!writeForm.processing) {
                                 setConfirmingActiveWrite(false);
@@ -372,7 +385,7 @@ export default function AccountSettings({ panel, account, personal_auth_configur
                             disabled={writeForm.processing}
                             onClick={() => setConfirmingActiveWrite(false)}
                         >
-                            Keep read-only
+                            {t('settings.keep_readonly')}
                         </Button>
                         <Button
                             color="danger"
@@ -380,7 +393,7 @@ export default function AccountSettings({ panel, account, personal_auth_configur
                             loading={writeForm.processing}
                             onClick={() => setWriteEnabled(true)}
                         >
-                            {writeForm.processing ? 'Enabling…' : 'Enable active write'}
+                            {writeForm.processing ? t('overview.enabling') : t('settings.confirm_enable_write')}
                         </Button>
                     </Modal>
                 ) : null}
@@ -389,12 +402,12 @@ export default function AccountSettings({ panel, account, personal_auth_configur
                     <Modal
                         icon="trash"
                         color="danger"
-                        title={`Delete ${account.label}?`}
-                        description="This removes the account, its targets, authorized users, plugin bindings, schedules, and queued deliveries."
+                        title={t('settings.delete_modal_title', { label: account.label })}
+                        description={t('settings.delete_modal_desc')}
                         onClose={closeDeleteModal}
                     >
                         <Button color="gray" type="button" disabled={deleteForm.processing} onClick={closeDeleteModal}>
-                            Cancel
+                            {t('common.cancel')}
                         </Button>
                         <Button
                             color="danger"
@@ -403,7 +416,7 @@ export default function AccountSettings({ panel, account, personal_auth_configur
                             loading={deleteForm.processing}
                             onClick={confirmDelete}
                         >
-                            {deleteForm.processing ? 'Deleting…' : 'Delete account'}
+                            {deleteForm.processing ? t('settings.deleting') : t('settings.delete_account')}
                         </Button>
                     </Modal>
                 ) : null}

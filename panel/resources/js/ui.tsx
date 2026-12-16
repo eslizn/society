@@ -2,8 +2,9 @@ import { Form, Link, usePage } from '@inertiajs/react';
 import type { ButtonHTMLAttributes, InputHTMLAttributes, ReactNode, Ref, TextareaHTMLAttributes } from 'react';
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 
+import { translateFieldError, useI18n, usePanelT } from './i18n';
 import { Icon, iconFor, icons } from './icons';
-import type { Notification, PanelShell, Stat } from './types';
+import type { LocalePreference, Notification, PanelShell, Stat } from './types';
 
 export function panelURL(base: string, suffix = '') {
     const root = base === '/' ? '' : base.replace(/\/$/, '');
@@ -21,7 +22,7 @@ const assets = [
         href: 'https://fonts.bunny.net/css?family=albert-sans:400,500,600,700&display=swap',
     },
     { id: 'filament-stock', href: '/vendor/panel/filament.css' },
-    { id: 'filament-theme', href: '/vendor/panel/theme.css?v=15' },
+    { id: 'filament-theme', href: '/vendor/panel/theme.css?v=16' },
 ];
 
 function mountFilamentAssets() {
@@ -68,6 +69,7 @@ export function TextInput({
     revealable?: boolean;
     inputRef?: Ref<HTMLInputElement>;
 }) {
+    const t = usePanelT();
     const [revealed, setRevealed] = useState(false);
     const resolvedType = revealable && type === 'password' ? (revealed ? 'text' : 'password') : type;
 
@@ -86,7 +88,7 @@ export function TextInput({
                     <button
                         type="button"
                         className="fi-input-reveal-btn"
-                        aria-label={revealed ? 'Hide value' : 'Show value'}
+                        aria-label={revealed ? t('input.hide_value') : t('input.show_value')}
                         aria-pressed={revealed}
                         onClick={() => setRevealed((current) => !current)}
                     >
@@ -123,7 +125,7 @@ export function SelectField({
     invalid,
     multiple = false,
     options = [],
-    placeholder = 'Select an option',
+    placeholder,
     searchable = true,
     source,
     value,
@@ -139,6 +141,8 @@ export function SelectField({
     value: string | string[];
     onChange: (value: string | string[]) => void;
 }) {
+    const t = usePanelT();
+    const resolvedPlaceholder = placeholder ?? t('select.placeholder');
     const root = useRef<HTMLDivElement>(null);
     const search = useRef<HTMLInputElement>(null);
     const [open, setOpen] = useState(false);
@@ -225,13 +229,13 @@ export function SelectField({
                             aria-expanded={open}
                             onClick={() => setOpen((current) => !current)}
                         >
-                            {multiple ? <span className="fi-sr-only">{summary || placeholder}</span> : null}
+                            {multiple ? <span className="fi-sr-only">{summary || resolvedPlaceholder}</span> : null}
                             {multiple ? null : (
                                 <span className="fi-select-input-value-ctn">
                                     {summary ? (
                                         <span className="fi-select-input-value-label">{summary}</span>
                                     ) : (
-                                        <span className="fi-select-input-placeholder">{placeholder}</span>
+                                        <span className="fi-select-input-placeholder">{resolvedPlaceholder}</span>
                                     )}
                                 </span>
                             )}
@@ -253,7 +257,7 @@ export function SelectField({
                                                     <button
                                                         type="button"
                                                         className="fi-badge-delete-btn"
-                                                        aria-label={`Remove ${option.label}`}
+                                                        aria-label={t('select.remove_item', { label: option.label })}
                                                         onClick={(event) => {
                                                             event.stopPropagation();
                                                             remove(option.value);
@@ -266,7 +270,7 @@ export function SelectField({
                                         })}
                                     </div>
                                 ) : (
-                                    <span className="fi-select-input-placeholder">{placeholder}</span>
+                                    <span className="fi-select-input-placeholder">{resolvedPlaceholder}</span>
                                 )}
                             </div>
                         ) : null}
@@ -274,7 +278,7 @@ export function SelectField({
                             <button
                                 type="button"
                                 className="fi-select-input-value-remove-btn"
-                                aria-label="Clear selection"
+                                aria-label={t('select.clear')}
                                 onClick={(event) => {
                                     event.stopPropagation();
                                     onChange('');
@@ -290,18 +294,18 @@ export function SelectField({
                                             ref={search}
                                             className="fi-input"
                                             type="text"
-                                            placeholder="Start typing to search"
-                                            aria-label="Search"
+                                            placeholder={t('select.search_placeholder')}
+                                            aria-label={t('select.search_aria')}
                                             value={query}
                                             onChange={(event) => setQuery(event.target.value)}
                                         />
                                     </div>
                                 ) : null}
                                 {loading ? (
-                                    <div className="fi-select-input-message">Loading...</div>
+                                    <div className="fi-select-input-message">{t('select.loading')}</div>
                                 ) : visible.length === 0 ? (
                                     <div className="fi-select-input-message">
-                                        {query ? 'No options match your search.' : 'No options available.'}
+                                        {query ? t('select.no_matches') : t('select.no_options')}
                                     </div>
                                 ) : (
                                     <ul className="fi-dropdown-list" role="listbox" aria-multiselectable={multiple}>
@@ -431,49 +435,51 @@ export function Badge({
 }
 
 export function BotStateBadge({ enabled }: { enabled: boolean }) {
+    const t = usePanelT();
     return (
         <Badge color={enabled ? 'success' : 'gray'} dot>
-            {enabled ? 'Enabled' : 'Disabled'}
+            {enabled ? t('state.enabled') : t('state.disabled')}
         </Badge>
     );
 }
 
 export function WebhookBadge({ status }: { status: string }) {
+    const t = usePanelT();
     switch (status) {
         case 'ok':
             return (
                 <Badge color="success" icon="checkCircle">
-                    OK
+                    {t('status.ok')}
                 </Badge>
             );
         case 'connected':
             return (
                 <Badge color="success" icon="checkCircle">
-                    Connected
+                    {t('status.connected')}
                 </Badge>
             );
         case 'ready':
             return (
                 <Badge color="info" icon="clock">
-                    Ready
+                    {t('status.ready')}
                 </Badge>
             );
         case 'connecting':
             return (
                 <Badge color="warning" icon="clock">
-                    Connecting
+                    {t('status.connecting')}
                 </Badge>
             );
         case 'pending':
             return (
                 <Badge color="warning" icon="clock">
-                    Pending
+                    {t('status.pending')}
                 </Badge>
             );
         case 'failed':
             return (
                 <Badge color="danger" icon="xCircle">
-                    Failed
+                    {t('status.failed')}
                 </Badge>
             );
         case 'revoked':
@@ -481,15 +487,15 @@ export function WebhookBadge({ status }: { status: string }) {
         case 'auth_required':
             return (
                 <Badge color="danger" icon="exclamationTriangle">
-                    Re-auth required
+                    {t('status.reauth_required')}
                 </Badge>
             );
         case 'disconnected':
-            return <Badge color="gray">Disconnected</Badge>;
+            return <Badge color="gray">{t('status.disconnected')}</Badge>;
         case 'removed':
-            return <Badge color="gray">Removed</Badge>;
+            return <Badge color="gray">{t('status.removed')}</Badge>;
         default:
-            return <Badge color="gray">{status || 'Unknown'}</Badge>;
+            return <Badge color="gray">{status || t('status.unknown')}</Badge>;
     }
 }
 
@@ -561,7 +567,9 @@ export function EmptyState({
     );
 }
 
-export function CopyButton({ value, label = 'Copy' }: { value: string; label?: string }) {
+export function CopyButton({ value, label }: { value: string; label?: string }) {
+    const t = usePanelT();
+    const resolvedLabel = label ?? t('copy.copy');
     const [copied, setCopied] = useState(false);
 
     useEffect(() => {
@@ -592,12 +600,12 @@ export function CopyButton({ value, label = 'Copy' }: { value: string; label?: s
         <button
             type="button"
             className={`fi-copy-btn${copied ? ' fi-copied' : ''}`}
-            aria-label={copied ? 'Copied' : label}
-            title={copied ? 'Copied' : label}
+            aria-label={copied ? t('copy.copied') : resolvedLabel}
+            title={copied ? t('copy.copied') : resolvedLabel}
             onClick={copy}
         >
             <Icon d={copied ? icons.check : icons.copy} className="fi-size-sm" />
-            <span>{copied ? 'Copied' : 'Copy'}</span>
+            <span>{copied ? t('copy.copied') : t('copy.copy')}</span>
         </button>
     );
 }
@@ -652,14 +660,17 @@ export function Field({
 }
 
 export function FieldError({ message }: { message?: string }) {
-    if (!message) {
+    const { locale } = useI18n();
+    const resolved = translateFieldError(locale, message);
+    if (!resolved) {
         return null;
     }
 
-    return <p className="fi-fo-field-wrp-error-message">{message}</p>;
+    return <p className="fi-fo-field-wrp-error-message">{resolved}</p>;
 }
 
 export function LoginCard({ panel }: { panel: PanelShell }) {
+    const t = usePanelT();
     const { mode, setMode } = useTheme();
     useFilamentAssets();
 
@@ -667,6 +678,7 @@ export function LoginCard({ panel }: { panel: PanelShell }) {
         <div className="fi-body">
             <div className="fi-simple-layout">
                 <div className="fi-simple-layout-header">
+                    <LanguageSwitcher />
                     <ThemeSwitcher mode={mode} setMode={setMode} />
                 </div>
                 <div className="fi-simple-main-ctn">
@@ -688,15 +700,18 @@ export function LoginCard({ panel }: { panel: PanelShell }) {
                                             style={{ height: '1.75rem' }}
                                         />
                                     </div>
-                                    <h1 className="fi-simple-header-heading">Sign in</h1>
-                                    <p className="fi-simple-header-subheading">
-                                        Manage your Telegram bots, access lists, and modules.
-                                    </p>
+                                    <h1 className="fi-simple-header-heading">{t('login.title')}</h1>
+                                    <p className="fi-simple-header-subheading">{t('login.subtitle')}</p>
                                 </header>
                                 <Form action={panelURL(panel.path, 'login')} method="post" className="fi-sc-form">
                                     {({ errors, processing }) => (
                                         <>
-                                            <Field label="Email address" htmlFor="email" required error={errors.email}>
+                                            <Field
+                                                label={t('login.email')}
+                                                htmlFor="email"
+                                                required
+                                                error={errors.email}
+                                            >
                                                 <TextInput
                                                     id="email"
                                                     type="email"
@@ -708,7 +723,12 @@ export function LoginCard({ panel }: { panel: PanelShell }) {
                                                     invalid={Boolean(errors.email)}
                                                 />
                                             </Field>
-                                            <Field label="Password" htmlFor="password" required error={errors.password}>
+                                            <Field
+                                                label={t('login.password')}
+                                                htmlFor="password"
+                                                required
+                                                error={errors.password}
+                                            >
                                                 <TextInput
                                                     id="password"
                                                     type="password"
@@ -727,7 +747,9 @@ export function LoginCard({ panel }: { panel: PanelShell }) {
                                                         value="1"
                                                         className="fi-checkbox-input"
                                                     />
-                                                    <span className="fi-fo-field-label-content">Remember me</span>
+                                                    <span className="fi-fo-field-label-content">
+                                                        {t('login.remember')}
+                                                    </span>
                                                 </label>
                                             </div>
                                             <Button
@@ -735,7 +757,7 @@ export function LoginCard({ panel }: { panel: PanelShell }) {
                                                 loading={processing}
                                                 className="w-full justify-center"
                                             >
-                                                {processing ? 'Signing in…' : 'Sign in'}
+                                                {processing ? t('login.signing_in') : t('login.submit')}
                                             </Button>
                                         </>
                                     )}
@@ -745,6 +767,7 @@ export function LoginCard({ panel }: { panel: PanelShell }) {
                     </main>
                 </div>
             </div>
+            <FlashNotifications />
         </div>
     );
 }
@@ -757,6 +780,7 @@ const notificationIcons: Record<string, string> = {
 };
 
 function NotificationCard({ notification, onDismiss }: { notification: Notification; onDismiss: () => void }) {
+    const t = usePanelT();
     const [paused, setPaused] = useState(false);
     const status = notification.status in notificationIcons ? notification.status : 'info';
 
@@ -788,7 +812,7 @@ function NotificationCard({ notification, onDismiss }: { notification: Notificat
             <button
                 type="button"
                 className="fi-icon-btn fi-size-sm"
-                aria-label="Dismiss notification"
+                aria-label={t('notification.dismiss')}
                 onClick={onDismiss}
             >
                 <Icon d={icons.x} className="fi-size-sm" />
@@ -798,6 +822,7 @@ function NotificationCard({ notification, onDismiss }: { notification: Notificat
 }
 
 function AccountSwitcher({ panel, url, onNavigate }: { panel: PanelShell; url: string; onNavigate: () => void }) {
+    const t = usePanelT();
     const [open, setOpen] = useState(false);
     const root = useRef<HTMLDivElement>(null);
     const accounts = panel.accounts ?? [];
@@ -872,14 +897,16 @@ function AccountSwitcher({ panel, url, onNavigate }: { panel: PanelShell; url: s
                     ) : (
                         <>
                             <Icon d={icons.paperAirplane} className="fi-size-sm shrink-0 opacity-60" />
-                            <span className="truncate text-gray-500 dark:text-gray-400">Switch account…</span>
+                            <span className="truncate text-gray-500 dark:text-gray-400">
+                                {t('switcher.placeholder')}
+                            </span>
                         </>
                     )}
                 </span>
                 <Icon d={open ? icons.chevronUp : icons.chevronDown} className="fi-size-sm shrink-0 opacity-70" />
             </button>
             {open ? (
-                <div className="fi-dropdown-panel fi-bot-switcher-panel" role="listbox" aria-label="Accounts">
+                <div className="fi-dropdown-panel fi-bot-switcher-panel" role="listbox" aria-label={t('switcher.aria')}>
                     <ul className="fi-dropdown-list">
                         {accounts.map((account) => {
                             const active = account.id === selectedId;
@@ -900,9 +927,9 @@ function AccountSwitcher({ panel, url, onNavigate }: { panel: PanelShell; url: s
                                         <span className="text-[11px] font-medium uppercase tracking-wide text-gray-400 dark:text-gray-500">
                                             {account.kind === 'personal'
                                                 ? account.write_enabled
-                                                    ? 'Personal'
-                                                    : 'Read-only'
-                                                : 'Bot'}
+                                                    ? t('switcher.personal')
+                                                    : t('switcher.read_only')
+                                                : t('switcher.bot')}
                                         </span>
                                         {active ? (
                                             <Icon
@@ -923,7 +950,7 @@ function AccountSwitcher({ panel, url, onNavigate }: { panel: PanelShell; url: s
                                 onClick={choose}
                             >
                                 <Icon d={icons.squares2x2} className="fi-size-sm" />
-                                <span className="fi-dropdown-list-item-label">All accounts</span>
+                                <span className="fi-dropdown-list-item-label">{t('switcher.all_accounts')}</span>
                             </Link>
                         </li>
                         <li>
@@ -933,7 +960,7 @@ function AccountSwitcher({ panel, url, onNavigate }: { panel: PanelShell; url: s
                                 onClick={choose}
                             >
                                 <Icon d={icons.plus} className="fi-size-sm" />
-                                <span className="fi-dropdown-list-item-label">Register a bot</span>
+                                <span className="fi-dropdown-list-item-label">{t('switcher.register_bot')}</span>
                             </Link>
                         </li>
                     </ul>
@@ -956,9 +983,8 @@ function readFlashNotification(flash: Record<string, unknown>): Notification | n
     return typeof toast === 'string' && toast !== '' ? { status: 'success', title: toast } : null;
 }
 
-export function Shell({ children }: { children: ReactNode }) {
-    const page = usePage<{ panel: PanelShell }>();
-    const panel = page.props.panel;
+function FlashNotifications() {
+    const page = usePage();
     const [activeToast, setActiveToast] = useState<{ id: number; notification: Notification } | null>(() => {
         const initial = readFlashNotification(page.flash);
         return initial ? { id: 1, notification: initial } : null;
@@ -977,6 +1003,26 @@ export function Shell({ children }: { children: ReactNode }) {
             setActiveToast({ id: toastSeq.current, notification: incoming });
         }
     }, [page.flash]);
+
+    if (!activeToast) {
+        return null;
+    }
+
+    return (
+        <div className="fi-no fi-align-end fi-vertical-align-start">
+            <NotificationCard
+                key={activeToast.id}
+                notification={activeToast.notification}
+                onDismiss={() => setActiveToast(null)}
+            />
+        </div>
+    );
+}
+
+export function Shell({ children }: { children: ReactNode }) {
+    const t = usePanelT();
+    const page = usePage<{ panel: PanelShell }>();
+    const panel = page.props.panel;
 
     const [open, setOpen] = useState(true);
     const [collapsed, setCollapsed] = useState<string[]>([]);
@@ -1013,7 +1059,7 @@ export function Shell({ children }: { children: ReactNode }) {
                     <button
                         type="button"
                         className="fi-icon-btn fi-layout-sidebar-toggle-btn"
-                        aria-label="Open sidebar"
+                        aria-label={t('shell.open_sidebar')}
                         onClick={() => setOpen(true)}
                     >
                         <Icon d={icons.bars} className="fi-size-lg" />
@@ -1050,7 +1096,7 @@ export function Shell({ children }: { children: ReactNode }) {
                             ) : null}
                         </div>
                     </div>
-                    <nav className="fi-sidebar-nav" aria-label="Navigation">
+                    <nav className="fi-sidebar-nav" aria-label={t('shell.navigation')}>
                         <ul className="fi-sidebar-nav-groups">
                             {panel.navigation.map((group) => (
                                 <li
@@ -1121,15 +1167,7 @@ export function Shell({ children }: { children: ReactNode }) {
                     </main>
                 </div>
             </div>
-            {activeToast ? (
-                <div className="fi-no fi-align-end fi-vertical-align-start">
-                    <NotificationCard
-                        key={activeToast.id}
-                        notification={activeToast.notification}
-                        onDismiss={() => setActiveToast(null)}
-                    />
-                </div>
-            ) : null}
+            <FlashNotifications />
         </div>
     );
 }
@@ -1176,6 +1214,7 @@ function NavItem({
 }
 
 function GlobalSearch({ path, onNavigate }: { path: string; onNavigate: () => void }) {
+    const t = usePanelT();
     const root = useRef<HTMLDivElement>(null);
     const input = useRef<HTMLInputElement>(null);
     const [term, setTerm] = useState('');
@@ -1285,8 +1324,8 @@ function GlobalSearch({ path, onNavigate }: { path: string; onNavigate: () => vo
                             setOpen(true);
                         }}
                         className="fi-input"
-                        placeholder="Search accounts"
-                        aria-label="Global search"
+                        placeholder={t('search.placeholder')}
+                        aria-label={t('search.aria')}
                     />
                 </div>
                 <div className="fi-input-wrp-suffix">
@@ -1294,7 +1333,7 @@ function GlobalSearch({ path, onNavigate }: { path: string; onNavigate: () => vo
                         <button
                             type="button"
                             className="fi-input-reveal-btn"
-                            aria-label="Clear search"
+                            aria-label={t('search.clear')}
                             onClick={() => {
                                 setTerm('');
                                 setHits([]);
@@ -1314,9 +1353,9 @@ function GlobalSearch({ path, onNavigate }: { path: string; onNavigate: () => vo
             {showResults ? (
                 <div className="fi-global-search-results-ctn">
                     {loading && hits.length === 0 ? (
-                        <div className="fi-global-search-empty">Searching…</div>
+                        <div className="fi-global-search-empty">{t('search.searching')}</div>
                     ) : hits.length === 0 ? (
-                        <div className="fi-global-search-empty">No bots matching “{term.trim()}”.</div>
+                        <div className="fi-global-search-empty">{t('search.empty', { term: term.trim() })}</div>
                     ) : (
                         <ul className="fi-dropdown-list">
                             {hits.map((hit) => (
@@ -1349,14 +1388,21 @@ function GlobalSearch({ path, onNavigate }: { path: string; onNavigate: () => vo
     );
 }
 
-type ThemeMode = 'light' | 'dark' | 'system';
+export type ThemeMode = 'light' | 'dark' | 'system';
 
 function ThemeSwitcher({ mode, setMode }: { mode: ThemeMode; setMode: (mode: ThemeMode) => void }) {
+    const t = usePanelT();
     return (
-        <div className="fi-theme-switcher" role="group" aria-label="Theme">
-            <ThemeButton mode="light" current={mode} setMode={setMode} icon={icons.sun} label="Light mode" />
-            <ThemeButton mode="dark" current={mode} setMode={setMode} icon={icons.moon} label="Dark mode" />
-            <ThemeButton mode="system" current={mode} setMode={setMode} icon={icons.computer} label="System theme" />
+        <div className="fi-theme-switcher" role="group" aria-label={t('theme.group')}>
+            <ThemeButton mode="light" current={mode} setMode={setMode} icon={icons.sun} label={t('theme.light')} />
+            <ThemeButton mode="dark" current={mode} setMode={setMode} icon={icons.moon} label={t('theme.dark')} />
+            <ThemeButton
+                mode="system"
+                current={mode}
+                setMode={setMode}
+                icon={icons.computer}
+                label={t('theme.system')}
+            />
         </div>
     );
 }
@@ -1390,6 +1436,44 @@ function ThemeButton({
     );
 }
 
+export function LanguageSwitcher({ onSelect }: { onSelect?: () => void }) {
+    const t = usePanelT();
+    const { preference, switching, setPreference } = useI18n();
+    const options: { value: LocalePreference; label: string; aria: string }[] = [
+        { value: 'auto', label: t('locale.auto'), aria: t('locale.auto_aria') },
+        { value: 'en', label: t('locale.en'), aria: t('locale.en_aria') },
+        { value: 'zh-CN', label: t('locale.zh_cn'), aria: t('locale.zh_cn_aria') },
+    ];
+
+    return (
+        <div className="fi-locale-switcher" role="group" aria-label={t('locale.group')}>
+            {options.map((opt) => {
+                const active = preference === opt.value;
+                return (
+                    <button
+                        key={opt.value}
+                        type="button"
+                        disabled={switching}
+                        className={`fi-locale-switcher-btn${active ? ' fi-active' : ''}`}
+                        aria-label={opt.aria}
+                        aria-checked={active}
+                        role="menuitemradio"
+                        onClick={() => {
+                            if (active) {
+                                onSelect?.();
+                                return;
+                            }
+                            setPreference(opt.value, onSelect);
+                        }}
+                    >
+                        {opt.label}
+                    </button>
+                );
+            })}
+        </div>
+    );
+}
+
 function UserMenu({
     panel,
     mode,
@@ -1399,6 +1483,7 @@ function UserMenu({
     mode: ThemeMode;
     setMode: (mode: ThemeMode) => void;
 }) {
+    const t = usePanelT();
     const [open, setOpen] = useState(false);
     const menu = useRef<HTMLDivElement>(null);
     const name = panel.user?.name ?? panel.brand;
@@ -1461,13 +1546,24 @@ function UserMenu({
                             }}
                         />
                     </div>
+                    <div className="fi-dropdown-list" role="group">
+                        <LanguageSwitcher onSelect={() => setOpen(false)} />
+                    </div>
                     <div className="fi-dropdown-list">
+                        <Link
+                            href={panelURL(panel.path, 'user_settings')}
+                            className="fi-dropdown-list-item"
+                            onClick={() => setOpen(false)}
+                        >
+                            <Icon d={icons.cog} />
+                            <span className="fi-dropdown-list-item-label">{t('user_menu.settings')}</span>
+                        </Link>
                         <Form action={panel.logout} method="post">
                             {({ processing }) => (
                                 <button type="submit" disabled={processing} className="fi-dropdown-list-item">
                                     <Icon d={icons.logout} />
                                     <span className="fi-dropdown-list-item-label">
-                                        {processing ? 'Signing out…' : 'Sign out'}
+                                        {processing ? t('user_menu.signing_out') : t('user_menu.sign_out')}
                                     </span>
                                 </button>
                             )}
@@ -1490,19 +1586,33 @@ function avatarSrc(name: string) {
     return `data:image/svg+xml,${encodeURIComponent(svg)}`;
 }
 
-function useTheme() {
+const THEME_CHANGE_EVENT = 'filament:theme:change';
+
+export function useTheme() {
     const [mode, setModeState] = useState<ThemeMode>('system');
 
     useLayoutEffect(() => {
-        const stored = window.localStorage.getItem('filament:theme:mode');
-        if (stored === 'light' || stored === 'dark' || stored === 'system') {
-            setModeState(stored);
-            return;
-        }
-        const legacy = window.localStorage.getItem('theme');
-        if (legacy === 'light' || legacy === 'dark') {
-            setModeState(legacy);
-        }
+        const readStored = () => {
+            const stored = window.localStorage.getItem('filament:theme:mode');
+            if (stored === 'light' || stored === 'dark' || stored === 'system') {
+                setModeState(stored);
+                return;
+            }
+            const legacy = window.localStorage.getItem('theme');
+            if (legacy === 'light' || legacy === 'dark') {
+                setModeState(legacy);
+            }
+        };
+        readStored();
+
+        const handleSync = (event: Event) => {
+            const detail = (event as CustomEvent<ThemeMode>).detail;
+            if (detail === 'light' || detail === 'dark' || detail === 'system') {
+                setModeState(detail);
+            }
+        };
+        window.addEventListener(THEME_CHANGE_EVENT, handleSync);
+        return () => window.removeEventListener(THEME_CHANGE_EVENT, handleSync);
     }, []);
 
     useLayoutEffect(() => {
@@ -1521,6 +1631,7 @@ function useTheme() {
     function setMode(next: ThemeMode) {
         setModeState(next);
         window.localStorage.setItem('filament:theme:mode', next);
+        window.dispatchEvent(new CustomEvent<ThemeMode>(THEME_CHANGE_EVENT, { detail: next }));
     }
 
     return { mode, setMode };
@@ -1684,6 +1795,7 @@ export function Modal({
     onClose: () => void;
     children: ReactNode;
 }) {
+    const t = usePanelT();
     const headingId = useId();
 
     useEffect(() => {
@@ -1713,7 +1825,7 @@ export function Modal({
                     <button
                         type="button"
                         className="fi-icon-btn fi-modal-close-btn"
-                        aria-label="Close dialog"
+                        aria-label={t('modal.close')}
                         onClick={onClose}
                     >
                         <Icon d={icons.x} className="fi-size-md" />

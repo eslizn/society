@@ -1,10 +1,12 @@
 package schemaform
 
 import (
-	"fmt"
+	"errors"
 	"strconv"
 	"strings"
 	"time"
+
+	"app/i18n"
 )
 
 // CronSchedule represents a parsed standard 5-field crontab expression:
@@ -21,28 +23,33 @@ type CronSchedule struct {
 
 // ParseCron parses a standard 5-field crontab expression.
 func ParseCron(expr string) (CronSchedule, error) {
+	return ParseCronForLocale(i18n.LocaleEN, expr)
+}
+
+// ParseCronForLocale parses a standard 5-field crontab expression with localized errors.
+func ParseCronForLocale(locale i18n.Locale, expr string) (CronSchedule, error) {
 	fields := strings.Fields(strings.TrimSpace(expr))
 	if len(fields) != 5 {
-		return CronSchedule{}, fmt.Errorf("cron expression must have 5 fields (minute hour day month weekday)")
+		return CronSchedule{}, errors.New(i18n.TextL(locale, "cron expression must have 5 fields (minute hour day month weekday)"))
 	}
 
 	var sched CronSchedule
-	if err := parseCronField(fields[0], 0, 59, sched.minutes[:]); err != nil {
-		return CronSchedule{}, fmt.Errorf("cron minute: %w", err)
+	if err := parseCronField(locale, fields[0], 0, 59, sched.minutes[:]); err != nil {
+		return CronSchedule{}, errors.New(i18n.FormatL(locale, "cron minute: %v", err))
 	}
-	if err := parseCronField(fields[1], 0, 23, sched.hours[:]); err != nil {
-		return CronSchedule{}, fmt.Errorf("cron hour: %w", err)
+	if err := parseCronField(locale, fields[1], 0, 23, sched.hours[:]); err != nil {
+		return CronSchedule{}, errors.New(i18n.FormatL(locale, "cron hour: %v", err))
 	}
 	sched.domWild = fields[2] == "*"
-	if err := parseCronField(fields[2], 1, 31, sched.days[:]); err != nil {
-		return CronSchedule{}, fmt.Errorf("cron day-of-month: %w", err)
+	if err := parseCronField(locale, fields[2], 1, 31, sched.days[:]); err != nil {
+		return CronSchedule{}, errors.New(i18n.FormatL(locale, "cron day-of-month: %v", err))
 	}
-	if err := parseCronField(fields[3], 1, 12, sched.months[:]); err != nil {
-		return CronSchedule{}, fmt.Errorf("cron month: %w", err)
+	if err := parseCronField(locale, fields[3], 1, 12, sched.months[:]); err != nil {
+		return CronSchedule{}, errors.New(i18n.FormatL(locale, "cron month: %v", err))
 	}
 	sched.dowWild = fields[4] == "*"
-	if err := parseCronDOW(fields[4], sched.weekdays[:]); err != nil {
-		return CronSchedule{}, fmt.Errorf("cron weekday: %w", err)
+	if err := parseCronDOW(locale, fields[4], sched.weekdays[:]); err != nil {
+		return CronSchedule{}, errors.New(i18n.FormatL(locale, "cron weekday: %v", err))
 	}
 
 	return sched, nil
@@ -51,7 +58,12 @@ func ParseCron(expr string) (CronSchedule, error) {
 // ValidateMinInterval verifies that expr is valid and consecutive fires are at
 // least minGap apart (e.g. 15 minutes) to prevent accidental spam schedules.
 func ValidateMinInterval(expr string, minGap time.Duration) error {
-	sched, err := ParseCron(expr)
+	return ValidateMinIntervalForLocale(i18n.LocaleEN, expr, minGap)
+}
+
+// ValidateMinIntervalForLocale verifies cron interval with localized errors.
+func ValidateMinIntervalForLocale(locale i18n.Locale, expr string, minGap time.Duration) error {
+	sched, err := ParseCronForLocale(locale, expr)
 	if err != nil {
 		return err
 	}
@@ -59,7 +71,7 @@ func ValidateMinInterval(expr string, minGap time.Duration) error {
 	cursor := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	first, ok := sched.NextAfter(cursor, time.UTC)
 	if !ok {
-		return fmt.Errorf("cron expression never matches a valid date")
+		return errors.New(i18n.TextL(locale, "cron expression never matches a valid date"))
 	}
 
 	horizon := first.Add(48 * time.Hour)
@@ -70,7 +82,7 @@ func ValidateMinInterval(expr string, minGap time.Duration) error {
 			break
 		}
 		if next.Sub(prev) < minGap {
-			return fmt.Errorf("schedule must run at most once every %d minutes", int(minGap/time.Minute))
+			return errors.New(i18n.FormatL(locale, "schedule must run at most once every %d minutes", int(minGap/time.Minute)))
 		}
 		prev = next
 	}
@@ -127,9 +139,9 @@ func (s CronSchedule) matchesDay(t time.Time) bool {
 	return domMatch || dowMatch
 }
 
-func parseCronDOW(raw string, dst []bool) error {
+func parseCronDOW(locale i18n.Locale, raw string, dst []bool) error {
 	var tmp [8]bool
-	if err := parseCronField(raw, 0, 7, tmp[:]); err != nil {
+	if err := parseCronField(locale, raw, 0, 7, tmp[:]); err != nil {
 		return err
 	}
 	for i := range 7 {
@@ -142,11 +154,11 @@ func parseCronDOW(raw string, dst []bool) error {
 	return nil
 }
 
-func parseCronField(raw string, min, max int, dst []bool) error {
+func parseCronField(locale i18n.Locale, raw string, min, max int, dst []bool) error {
 	for part := range strings.SplitSeq(raw, ",") {
 		part = strings.TrimSpace(part)
 		if part == "" {
-			return fmt.Errorf("empty segment")
+			return errors.New(i18n.TextL(locale, "empty segment"))
 		}
 
 		step := 1
@@ -154,7 +166,7 @@ func parseCronField(raw string, min, max int, dst []bool) error {
 		if base, stepStr, hasStep := strings.Cut(part, "/"); hasStep {
 			n, err := strconv.Atoi(stepStr)
 			if err != nil || n <= 0 {
-				return fmt.Errorf("invalid step %q", stepStr)
+				return errors.New(i18n.FormatL(locale, "invalid step %q", stepStr))
 			}
 			step = n
 			rangePart = base
@@ -165,23 +177,23 @@ func parseCronField(raw string, min, max int, dst []bool) error {
 			if left, right, isRange := strings.Cut(rangePart, "-"); isRange {
 				a, err := strconv.Atoi(left)
 				if err != nil {
-					return fmt.Errorf("invalid range start %q", left)
+					return errors.New(i18n.FormatL(locale, "invalid range start %q", left))
 				}
 				b, err := strconv.Atoi(right)
 				if err != nil {
-					return fmt.Errorf("invalid range end %q", right)
+					return errors.New(i18n.FormatL(locale, "invalid range end %q", right))
 				}
 				if a < min || b > max || a > b {
-					return fmt.Errorf("range %d-%d out of bounds [%d,%d]", a, b, min, max)
+					return errors.New(i18n.FormatL(locale, "range %d-%d out of bounds [%d,%d]", a, b, min, max))
 				}
 				start, end = a, b
 			} else {
 				v, err := strconv.Atoi(rangePart)
 				if err != nil {
-					return fmt.Errorf("invalid value %q", rangePart)
+					return errors.New(i18n.FormatL(locale, "invalid value %q", rangePart))
 				}
 				if v < min || v > max {
-					return fmt.Errorf("value %d out of bounds [%d,%d]", v, min, max)
+					return errors.New(i18n.FormatL(locale, "value %d out of bounds [%d,%d]", v, min, max))
 				}
 				start = v
 				if !strings.Contains(part, "/") {

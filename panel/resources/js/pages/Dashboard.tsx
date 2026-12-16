@@ -1,5 +1,6 @@
 import { Link } from '@inertiajs/react';
 
+import { usePanelT } from '../i18n';
 import { Icon, icons } from '../icons';
 import type { PanelShell, Stat } from '../types';
 import {
@@ -16,13 +17,14 @@ import {
 } from '../ui';
 
 export default function Dashboard({ panel, stats }: { panel: PanelShell; stats?: Stat[] }) {
+    const t = usePanelT();
     const accounts = panel.accounts ?? [];
 
     return (
         <Shell>
             <Page
-                title="Welcome"
-                subheading="Overview of your Telegram accounts, managed targets, and plugin activity."
+                title={t('dashboard.title')}
+                subheading={t('dashboard.subheading')}
                 widgets={<StatsGrid stats={stats} />}
                 actions={
                     <Link
@@ -34,7 +36,7 @@ export default function Dashboard({ panel, stats }: { panel: PanelShell; stats?:
                         className={buttonClass.primary}
                     >
                         <Icon d={icons.plus} className="fi-size-sm" />
-                        Register bot
+                        {t('dashboard.register_bot')}
                     </Link>
                 }
             >
@@ -42,23 +44,23 @@ export default function Dashboard({ panel, stats }: { panel: PanelShell; stats?:
                     <EmptyState
                         contained
                         icon="paperAirplane"
-                        heading="No Telegram accounts yet"
-                        description="Register your first bot with a token from @BotFather to manage groups, channels, authorized users, and plugins."
+                        heading={t('dashboard.empty_heading')}
+                        description={t('dashboard.empty_description')}
                         action={
                             <Link href={panelURL(panel.path, 'accounts')} className={buttonClass.primary}>
                                 <Icon d={icons.plus} className="fi-size-sm" />
-                                Register your first bot
+                                {t('dashboard.empty_action')}
                             </Link>
                         }
                     />
                 ) : (
                     <Section
-                        title="Your accounts"
-                        description="Jump directly into any account workspace."
+                        title={t('dashboard.accounts_title')}
+                        description={t('dashboard.accounts_description')}
                         flush
                         actions={
                             <Link href={panelURL(panel.path, 'accounts')} className={buttonClass.gray}>
-                                View all
+                                {t('dashboard.view_all')}
                             </Link>
                         }
                     >
@@ -66,10 +68,10 @@ export default function Dashboard({ panel, stats }: { panel: PanelShell; stats?:
                             <table className="fi-ta-table">
                                 <thead>
                                     <tr>
-                                        <th className="fi-ta-header-cell">Account</th>
-                                        <th className="fi-ta-header-cell">Type</th>
-                                        <th className="fi-ta-header-cell">State</th>
-                                        <th className="fi-ta-header-cell">Connection</th>
+                                        <th className="fi-ta-header-cell">{t('dashboard.col_account')}</th>
+                                        <th className="fi-ta-header-cell">{t('dashboard.col_type')}</th>
+                                        <th className="fi-ta-header-cell">{t('dashboard.col_state')}</th>
+                                        <th className="fi-ta-header-cell">{t('dashboard.col_connection')}</th>
                                         <th className="fi-ta-header-cell" />
                                     </tr>
                                 </thead>
@@ -77,7 +79,8 @@ export default function Dashboard({ panel, stats }: { panel: PanelShell; stats?:
                                     {accounts.map((account) => {
                                         const label = account.username
                                             ? `@${account.username}`
-                                            : account.display_name || `Account #${account.id}`;
+                                            : account.display_name ||
+                                              t('dashboard.account_fallback', { id: account.id });
                                         return (
                                             <tr key={account.id} className="fi-ta-row">
                                                 <td className="fi-ta-cell">
@@ -104,10 +107,12 @@ export default function Dashboard({ panel, stats }: { panel: PanelShell; stats?:
                                                     <div className="fi-ta-col">
                                                         <div className="fi-ta-text flex flex-wrap gap-1.5">
                                                             <Badge color={account.kind === 'bot' ? 'info' : 'primary'}>
-                                                                {account.kind === 'bot' ? 'Bot' : 'Personal'}
+                                                                {account.kind === 'bot'
+                                                                    ? t('switcher.bot')
+                                                                    : t('switcher.personal')}
                                                             </Badge>
                                                             {account.kind === 'personal' && !account.write_enabled ? (
-                                                                <Badge color="warning">Read-only</Badge>
+                                                                <Badge color="warning">{t('switcher.read_only')}</Badge>
                                                             ) : null}
                                                         </div>
                                                     </div>
@@ -138,7 +143,7 @@ export default function Dashboard({ panel, stats }: { panel: PanelShell; stats?:
                                                                 'fi-size-sm',
                                                             )}
                                                         >
-                                                            Open
+                                                            {t('dashboard.open')}
                                                             <Icon d={icons.arrowRight} className="fi-size-sm" />
                                                         </Link>
                                                     </div>

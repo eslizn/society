@@ -78,6 +78,7 @@ type Panel struct {
 	gets            []extraRoute
 	posts           []extraRoute
 	accountSwitcher func(context.Context) *AccountSwitcherData
+	translate       func(context.Context, string) string
 }
 
 type extraRoute struct {
@@ -171,6 +172,19 @@ func (p *Panel) ResolveUser(resolve func(context.Context) *Account) {
 // AccountSwitcher supplies the sidebar account switcher choices and selection.
 func (p *Panel) AccountSwitcher(load func(context.Context) *AccountSwitcherData) {
 	p.accountSwitcher = load
+}
+
+// Translate registers an optional phrase translator for panel navigation, titles, and messages.
+func (p *Panel) Translate(fn func(context.Context, string) string) {
+	p.translate = fn
+}
+
+func (p *Panel) tr(ctx context.Context, text string) string {
+	if p.translate == nil {
+		return text
+	}
+
+	return p.translate(ctx, text)
 }
 
 // Resource adds a model to the panel.
@@ -353,7 +367,7 @@ func (p *Panel) shell(r *web.Request) (shell, error) {
 
 	items := []navItem{{
 		Key:   "welcome",
-		Label: "Welcome",
+		Label: p.tr(r, "Welcome"),
 		Href:  p.URL(""),
 		Icon:  "home",
 		Exact: true,
@@ -382,7 +396,7 @@ func (p *Panel) shell(r *web.Request) (shell, error) {
 		}
 		items = append(items, navItem{
 			Key:   page.key,
-			Label: page.label,
+			Label: p.tr(r, page.label),
 			Href:  href,
 			Icon:  page.icon,
 			Badge: badge,
@@ -394,7 +408,7 @@ func (p *Panel) shell(r *web.Request) (shell, error) {
 		meta := resource.meta()
 		group := meta.Group
 		if group == "" {
-			group = "Resources"
+			group = p.tr(r, "Resources")
 		}
 		badge, err := resource.badge(r)
 		if err != nil {
@@ -402,7 +416,7 @@ func (p *Panel) shell(r *web.Request) (shell, error) {
 		}
 		items = append(items, navItem{
 			Key:   meta.Key,
-			Label: meta.Label,
+			Label: p.tr(r, meta.Label),
 			Href:  p.URL(meta.Key),
 			Icon:  meta.Icon,
 			Badge: badge,
@@ -453,7 +467,7 @@ func (p *Panel) Render(r *web.Request, component, title string, props inertia.Pr
 }
 
 func (p *Panel) render(r *web.Request, component, title string, props inertia.Props) *web.Response {
-	head.Merge(r, head.Head{Title: title})
+	head.Merge(r, head.Head{Title: p.tr(r, title)})
 	inertia.ViewData(r, "filament", true)
 	if props == nil {
 		props = inertia.Props{}
@@ -516,7 +530,7 @@ func (p *Panel) login(r *web.Request) *web.Response {
 	if _, err := rate.Check(r, key, limit); err != nil {
 		var tooMany *rate.TooManyAttemptsError
 		if errors.As(err, &tooMany) {
-			return web.Fail(tooMany.On("email", "Too many login attempts. Please try again later."))
+			return web.Fail(tooMany.On("email", p.tr(r, "Too many login attempts. Please try again later.")))
 		}
 
 		return web.Fail(err)
@@ -531,7 +545,7 @@ func (p *Panel) login(r *web.Request) *web.Response {
 	}
 	_ = rate.Clear(r, key)
 
-	FlashNotification(r, Notification{Status: "success", Title: "Signed in."})
+	FlashNotification(r, Notification{Status: "success", Title: p.tr(r, "Signed in.")})
 
 	return auth.RedirectIntendedRoute("dashboard")
 }
@@ -598,7 +612,7 @@ func (p *Panel) overview(page page) func(*web.Request) *web.Response {
 		}
 
 		return p.render(r, "Panel/Overview", page.label, inertia.Props{
-			"heading": page.label,
+			"heading": p.tr(r, page.label),
 			"stats":   stats,
 		})
 	}

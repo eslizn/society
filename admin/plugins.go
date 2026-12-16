@@ -16,6 +16,7 @@ import (
 
 	"app/actions"
 	"app/capabilities"
+	"app/i18n"
 	"app/models"
 	"app/plugins"
 	"app/schemaform"
@@ -90,7 +91,7 @@ func pluginNavBadge(plugin plugins.Plugin) func(*web.Request) string {
 			return strconv.Itoa(activeTargets)
 		}
 		if accountEnabled {
-			return "On"
+			return i18n.Text(r, "On")
 		}
 
 		return ""
@@ -158,7 +159,7 @@ func accountPluginPage(p *panel.Panel, r *web.Request, key string) *web.Response
 	targetSummaries := make([]pluginTargetSummaryView, 0, len(targets))
 	for i := range targets {
 		target := targets[i]
-		targetCapCtx := capabilities.Resolve(*acc, &target, baseCapCtx.OwnerBots, baseCapCtx.OwnerTargets, baseCapCtx.MediaBridgeMaxMB)
+		targetCapCtx := capabilities.ResolveForLocale(baseCapCtx.Locale, *acc, &target, baseCapCtx.OwnerBots, baseCapCtx.OwnerTargets, baseCapCtx.MediaBridgeMaxMB)
 		report := plugin.Evaluate(targetCapCtx)
 
 		mode := models.BindingModeInherit
@@ -208,13 +209,15 @@ func accountPluginPage(p *panel.Panel, r *web.Request, key string) *web.Response
 		component = "Panel/PluginConfig"
 	}
 
-	return p.Render(r, component, plugin.Label(), inertia.Props{
+	pluginLabel := i18n.Text(r, plugin.Label())
+
+	return p.Render(r, component, pluginLabel, inertia.Props{
 		"account": accountContextOf(*acc, webhookBaseOf(r), baseCapCtx),
 		"target":  nil,
 		"plugin": pluginPageMeta{
 			Key:             plugin.Key(),
-			Label:           plugin.Label(),
-			Description:     plugin.Description(),
+			Label:           pluginLabel,
+			Description:     i18n.Text(r, plugin.Description()),
 			Icon:            plugin.Icon(),
 			Scopes:          plugin.SupportedScopes(),
 			SupportsAccount: supportsAccount,
@@ -302,7 +305,9 @@ func targetPluginPage(p *panel.Panel, r *web.Request) *web.Response {
 		component = "Panel/PluginConfig"
 	}
 
-	return p.Render(r, component, plugin.Label()+" · "+target.Label(), inertia.Props{
+	pluginLabel := i18n.Text(r, plugin.Label())
+
+	return p.Render(r, component, pluginLabel+" · "+target.Label(), inertia.Props{
 		"account": accountContextOf(*acc, webhookBaseOf(r), capCtx),
 		"target": targetRefView{
 			ID:             target.ID,
@@ -314,8 +319,8 @@ func targetPluginPage(p *panel.Panel, r *web.Request) *web.Response {
 		},
 		"plugin": pluginPageMeta{
 			Key:             plugin.Key(),
-			Label:           plugin.Label(),
-			Description:     plugin.Description(),
+			Label:           pluginLabel,
+			Description:     i18n.Text(r, plugin.Description()),
 			Icon:            plugin.Icon(),
 			Scopes:          plugin.SupportedScopes(),
 			SupportsAccount: supportsAccount,
@@ -355,7 +360,7 @@ func savePluginBinding(r *web.Request) *web.Response {
 
 	plugin, ok := plugins.Lookup(form.PluginKey)
 	if !ok {
-		return backError(r, accountPageURL("account_overview", acc.ID), "Plugin not found", "Unknown plugin.")
+		return backError(r, accountPageURL("account_overview", acc.ID), i18n.Text(r, "Plugin not found"), i18n.Text(r, "Unknown plugin."))
 	}
 
 	var target *models.AccountTarget
@@ -377,7 +382,7 @@ func savePluginBinding(r *web.Request) *web.Response {
 		targetKey = target.ID
 		fallback = targetPluginURL(acc.ID, target.ID, plugin.Key())
 	} else if !plugins.SupportsScope(plugin, plugins.ScopeAccount) {
-		return backError(r, fallback, "Target required", "This plugin must be configured on a specific target.")
+		return backError(r, fallback, i18n.Text(r, "Target required"), i18n.Text(r, "This plugin must be configured on a specific target."))
 	}
 
 	mode := form.Mode
@@ -406,7 +411,7 @@ func savePluginBinding(r *web.Request) *web.Response {
 			reason = report.Missing[0]
 		}
 
-		return backError(r, fallback, "Plugin unsupported", reason)
+		return backError(r, fallback, i18n.Text(r, "Plugin unsupported"), reason)
 	}
 
 	existing, found, err := bindingRow(r, acc.ID, targetKey, plugin.Key())
@@ -420,7 +425,7 @@ func savePluginBinding(r *web.Request) *web.Response {
 		if form.Config != nil {
 			encoded, err := json.Marshal(form.Config)
 			if err != nil {
-				return backError(r, fallback, "Configuration not saved", "Invalid configuration payload.")
+				return backError(r, fallback, i18n.Text(r, "Configuration not saved"), i18n.Text(r, "Invalid configuration payload."))
 			}
 			rawConfig = encoded
 		}
@@ -430,7 +435,7 @@ func savePluginBinding(r *web.Request) *web.Response {
 		}
 		validatedRaw, err = plugin.Validate(capCtx, rawConfig, prevRaw)
 		if err != nil {
-			return backError(r, fallback, "Configuration not saved", err.Error())
+			return backError(r, fallback, i18n.Text(r, "Configuration not saved"), err.Error())
 		}
 	} else {
 		if found && existing.ConfigJSON != "" {
@@ -483,5 +488,5 @@ func savePluginBinding(r *web.Request) *web.Response {
 		return web.Fail(err)
 	}
 
-	return backWith(r, fallback, "Plugin settings saved")
+	return backWith(r, fallback, i18n.Text(r, "Plugin settings saved"))
 }

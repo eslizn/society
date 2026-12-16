@@ -16,6 +16,7 @@ import {
     TextInput,
 } from '../../../../panel/resources/js/ui';
 import type { AccountContext } from '../../components/panelHelpers';
+import { useT } from '../../i18n';
 
 interface Member {
     telegram_user_id: string;
@@ -29,6 +30,7 @@ interface Props {
 }
 
 export default function AccountMembers({ panel, account, members }: Props) {
+    const t = useT();
     const prefix = panel.path === '/' ? '' : panel.path;
     const [removing, setRemoving] = useState<string | null>(null);
 
@@ -66,26 +68,24 @@ export default function AccountMembers({ panel, account, members }: Props) {
     return (
         <Shell>
             <Page
-                title="Members"
+                title={t('members.title')}
                 subheading={account.label}
                 badge={
                     <Badge color="gray">
-                        {members.length} authorized user{members.length === 1 ? '' : 's'}
+                        {members.length === 1
+                            ? t('members.badge_one', { count: members.length })
+                            : t('members.badge_other', { count: members.length })}
                     </Badge>
                 }
             >
                 <div className="grid min-w-0 grid-cols-1 gap-6">
-                    <Section
-                        icon="userPlus"
-                        title="Authorize a user"
-                        description="Allow a Telegram user to interact with this bot in private chats (and trigger group plugins when configured for authorized members)."
-                    >
+                    <Section icon="userPlus" title={t('members.add_title')} description={t('members.add_description')}>
                         <form onSubmit={submitAdd} className="max-w-xl">
                             <Field
-                                label="Telegram user ID"
+                                label={t('members.field_label')}
                                 htmlFor="telegram-user-id"
                                 required
-                                hint="Enter a positive numeric Telegram user ID (for example from @userinfobot)."
+                                hint={t('members.field_hint')}
                                 error={addForm.errors.telegram_user_id}
                             >
                                 <div className="flex flex-wrap items-center gap-2">
@@ -95,7 +95,7 @@ export default function AccountMembers({ panel, account, members }: Props) {
                                             name="telegram_user_id"
                                             inputMode="numeric"
                                             required
-                                            placeholder="e.g. 123456789"
+                                            placeholder={t('members.field_placeholder')}
                                             value={addForm.data.telegram_user_id}
                                             onChange={(event) =>
                                                 addForm.setData('telegram_user_id', event.target.value)
@@ -104,7 +104,7 @@ export default function AccountMembers({ panel, account, members }: Props) {
                                         />
                                     </div>
                                     <Button type="submit" loading={addForm.processing} icon="plus">
-                                        {addForm.processing ? 'Authorizing…' : 'Authorize user'}
+                                        {addForm.processing ? t('members.authorizing') : t('members.authorize_user')}
                                     </Button>
                                 </div>
                             </Field>
@@ -113,23 +113,23 @@ export default function AccountMembers({ panel, account, members }: Props) {
 
                     <Section
                         icon="users"
-                        title="Authorized users"
-                        description={`Only these Telegram users can use ${account.label} in private chats.`}
+                        title={t('members.list_title')}
+                        description={t('members.list_description', { label: account.label })}
                         flush
                     >
                         {members.length === 0 ? (
                             <EmptyState
                                 icon="users"
-                                heading="No authorized users yet"
-                                description="Add a numeric Telegram user ID above to grant someone access to this bot."
+                                heading={t('members.empty_heading')}
+                                description={t('members.empty_description')}
                             />
                         ) : (
                             <div className="fi-ta-content">
                                 <table className="fi-ta-table">
                                     <thead>
                                         <tr>
-                                            <th className="fi-ta-header-cell">Telegram user ID</th>
-                                            <th className="fi-ta-header-cell">Authorized on</th>
+                                            <th className="fi-ta-header-cell">{t('members.col_user_id')}</th>
+                                            <th className="fi-ta-header-cell">{t('members.col_authorized_on')}</th>
                                             <th className="fi-ta-header-cell" />
                                         </tr>
                                     </thead>
@@ -145,7 +145,9 @@ export default function AccountMembers({ panel, account, members }: Props) {
                                                                 </span>
                                                                 <CopyButton
                                                                     value={member.telegram_user_id}
-                                                                    label={`Copy user ID ${member.telegram_user_id}`}
+                                                                    label={t('members.copy_user_id', {
+                                                                        id: member.telegram_user_id,
+                                                                    })}
                                                                 />
                                                             </div>
                                                         </div>
@@ -170,7 +172,7 @@ export default function AccountMembers({ panel, account, members }: Props) {
                                                             icon="trash"
                                                             onClick={() => setRemoving(member.telegram_user_id)}
                                                         >
-                                                            Remove
+                                                            {t('common.remove')}
                                                         </Button>
                                                     </div>
                                                 </td>
@@ -187,8 +189,8 @@ export default function AccountMembers({ panel, account, members }: Props) {
                     <Modal
                         icon="exclamationTriangle"
                         color="danger"
-                        title="Remove authorized user?"
-                        description={`User ${removing} will no longer be able to use ${account.label}, and any pending replies will be cancelled.`}
+                        title={t('members.remove_modal_title')}
+                        description={t('members.remove_modal_description', { id: removing, label: account.label })}
                         onClose={() => {
                             if (!removeForm.processing) {
                                 setRemoving(null);
@@ -201,10 +203,10 @@ export default function AccountMembers({ panel, account, members }: Props) {
                             disabled={removeForm.processing}
                             onClick={() => setRemoving(null)}
                         >
-                            Cancel
+                            {t('common.cancel')}
                         </Button>
                         <Button color="danger" type="button" loading={removeForm.processing} onClick={confirmRemove}>
-                            {removeForm.processing ? 'Removing…' : 'Remove user'}
+                            {removeForm.processing ? t('members.removing') : t('members.remove_user')}
                         </Button>
                     </Modal>
                 ) : null}

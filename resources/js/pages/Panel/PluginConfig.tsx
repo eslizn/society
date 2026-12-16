@@ -28,6 +28,7 @@ import type {
     SupportReport,
 } from '../../components/panelHelpers';
 import { ChatTypeBadge, RoleBadge, SupportLevelBadge } from '../../components/panelHelpers';
+import { useI18n, useT } from '../../i18n';
 
 interface TargetRef {
     id: number;
@@ -203,6 +204,7 @@ function TagsInput({
     placeholder?: string;
     disabled: boolean;
 }) {
+    const t = useT();
     const [draft, setDraft] = useState('');
 
     function addTag() {
@@ -240,7 +242,7 @@ function TagsInput({
                             {!disabled ? (
                                 <button
                                     type="button"
-                                    aria-label={`Remove ${tag}`}
+                                    aria-label={t('plugin.remove_tag', { tag })}
                                     onClick={() => removeTag(tag)}
                                     className="text-gray-400 hover:text-red-600 dark:hover:text-red-400"
                                 >
@@ -257,13 +259,13 @@ function TagsInput({
                         id={id}
                         value={draft}
                         disabled={disabled}
-                        placeholder={placeholder || 'Type a value and press Enter…'}
+                        placeholder={placeholder || t('plugin.tag_placeholder')}
                         onChange={(event) => setDraft(event.target.value)}
                         onKeyDown={handleKeyDown}
                     />
                 </div>
                 <Button color="gray" size="sm" type="button" disabled={disabled || !draft.trim()} onClick={addTag}>
-                    Add
+                    {t('common.add')}
                 </Button>
             </div>
         </div>
@@ -283,6 +285,8 @@ function DynamicField({
     onChange: (next: unknown) => void;
     formLocked: boolean;
 }) {
+    const t = useT();
+    const { locale } = useI18n();
     const id = `${idPrefix}-${field.key}`;
     const disabled = Boolean(field.disabled) || formLocked;
     const options = field.options ?? [];
@@ -296,7 +300,7 @@ function DynamicField({
                         <Toggle checked={checked} disabled={disabled} label={field.label} onChange={onChange} />
                         <div className="grid gap-0.5">
                             <span className="text-sm font-medium text-gray-900 dark:text-white">
-                                {checked ? 'Enabled' : 'Disabled'}
+                                {checked ? t('common.enabled') : t('common.disabled')}
                             </span>
                             {field.description ? (
                                 <span className="text-xs text-gray-500 dark:text-gray-400">{field.description}</span>
@@ -378,12 +382,12 @@ function DynamicField({
                                 className="fi-select-input w-full bg-transparent px-3 py-1.5 text-sm text-gray-950 focus:outline-none disabled:cursor-not-allowed disabled:opacity-60 dark:text-white"
                             >
                                 {!field.required || !current ? (
-                                    <option value="">{field.placeholder || 'Select an option…'}</option>
+                                    <option value="">{field.placeholder || t('common.select_option')}</option>
                                 ) : null}
                                 {options.map((opt) => (
                                     <option key={opt.value} value={opt.value} disabled={opt.disabled}>
                                         {opt.label}
-                                        {opt.disabled ? ' (Unavailable)' : ''}
+                                        {opt.disabled ? t('common.unavailable_suffix') : ''}
                                     </option>
                                 ))}
                             </select>
@@ -427,7 +431,9 @@ function DynamicField({
                                 className="fi-link fi-size-sm fi-color fi-color-primary fi-text-color-600 dark:fi-text-color-400"
                                 onClick={() => onChange(allSelected ? [] : [...selectableValues])}
                             >
-                                <span className="fi-link-label">{allSelected ? 'Clear all' : 'Select all'}</span>
+                                <span className="fi-link-label">
+                                    {allSelected ? t('common.clear_all') : t('common.select_all')}
+                                </span>
                             </button>
                         ) : null}
                     </div>
@@ -497,9 +503,18 @@ function DynamicField({
         case 'repeater': {
             const items = asRepeaterItems(value);
             const itemFields = field.item_fields ?? [];
-            const rawItemLabel = (field.item_label || 'Item').trim();
-            const cardLabel = rawItemLabel.replace(/^add\s+/i, '').replace(/^./, (c) => c.toUpperCase());
-            const addLabel = /^add\s+/i.test(rawItemLabel) ? rawItemLabel : `Add ${rawItemLabel.toLowerCase()}`;
+            const rawItemLabel = (field.item_label || t('plugin.repeater_default_item')).trim();
+            const isZh = locale === 'zh-CN';
+            const cardLabel = isZh
+                ? rawItemLabel.replace(/^添加\s*/, '') || t('plugin.repeater_default_item')
+                : rawItemLabel.replace(/^add\s+/i, '').replace(/^./, (c) => c.toUpperCase());
+            const addLabel = isZh
+                ? rawItemLabel.startsWith('添加')
+                    ? rawItemLabel
+                    : `添加${rawItemLabel}`
+                : /^add\s+/i.test(rawItemLabel)
+                  ? rawItemLabel
+                  : `Add ${rawItemLabel.toLowerCase()}`;
             const atLimit = field.max_items !== undefined && items.length >= field.max_items;
 
             function updateItem(index: number, key: string, nextVal: unknown) {
@@ -541,7 +556,7 @@ function DynamicField({
 
                     {items.length === 0 ? (
                         <div className="rounded-xl border border-dashed border-gray-300 px-4 py-6 text-center text-sm text-gray-500 dark:border-white/15 dark:text-gray-400">
-                            No {cardLabel.toLowerCase()}s configured yet.
+                            {t('plugin.repeater_empty', { label: isZh ? cardLabel : cardLabel.toLowerCase() })}
                         </div>
                     ) : (
                         <div className="grid gap-4">
@@ -563,7 +578,7 @@ function DynamicField({
                                             disabled={disabled}
                                             onClick={() => removeItem(index)}
                                         >
-                                            Remove
+                                            {t('common.remove')}
                                         </Button>
                                     </div>
                                     <div className="grid gap-4">
@@ -627,6 +642,7 @@ function PluginBindingForm({
     initialValues: Record<string, unknown>;
     panelPath: string;
 }) {
+    const t = useT();
     const [mode, setMode] = useState(plugin.mode || 'override');
     const [enabled, setEnabled] = useState(plugin.enabled);
     const [config, setConfig] = useState<Record<string, unknown>>(
@@ -669,18 +685,18 @@ function PluginBindingForm({
     const modeOptions: { value: string; title: string; description: string }[] = [
         {
             value: 'inherit',
-            title: 'Inherit account default',
-            description: 'Follow the account-level plugin configuration automatically.',
+            title: t('plugin.mode_inherit_title'),
+            description: t('plugin.mode_inherit_desc'),
         },
         {
             value: 'override',
-            title: 'Override for this target',
-            description: 'Configure dedicated rules that apply only to this target.',
+            title: t('plugin.mode_override_title'),
+            description: t('plugin.mode_override_desc'),
         },
         {
             value: 'disabled',
-            title: 'Disabled on this target',
-            description: 'Explicitly turn this plugin off on this target even if enabled on the account.',
+            title: t('plugin.mode_disabled_title'),
+            description: t('plugin.mode_disabled_desc'),
         },
     ];
 
@@ -692,8 +708,8 @@ function PluginBindingForm({
             {target && plugin.supports_account ? (
                 <Section
                     icon="squares2x2"
-                    title="Target binding mode"
-                    description="Choose whether this target inherits the account default or uses custom rules."
+                    title={t('plugin.binding_mode_title')}
+                    description={t('plugin.binding_mode_desc')}
                 >
                     <div className="grid gap-3 md:grid-cols-3">
                         {modeOptions.map((opt) => {
@@ -729,14 +745,14 @@ function PluginBindingForm({
             {mode === 'inherit' && target ? (
                 <Callout
                     color="info"
-                    title="Inheriting account default configuration"
-                    description="This target currently uses the account-level settings for this plugin."
+                    title={t('plugin.inheriting_title')}
+                    description={t('plugin.inheriting_desc')}
                     actions={
                         <Link
                             href={panelURL(panelPath, `plugin_${plugin.key}?account=${account.id}`)}
                             className={buttonClass.gray.replace('fi-size-md', 'fi-size-sm')}
                         >
-                            Edit account default
+                            {t('plugin.edit_account_default')}
                         </Link>
                     }
                 />
@@ -745,8 +761,8 @@ function PluginBindingForm({
             {mode === 'disabled' && target ? (
                 <Callout
                     color="info"
-                    title="Explicitly disabled for this target"
-                    description="Events from this target will be ignored by this plugin and any pending deliveries for it will be cancelled when saved."
+                    title={t('plugin.disabled_callout_title')}
+                    description={t('plugin.disabled_callout_desc')}
                 />
             ) : null}
 
@@ -754,25 +770,23 @@ function PluginBindingForm({
                 <>
                     <Section
                         icon={plugin.icon}
-                        title={target ? 'Target plugin state' : 'Account default state'}
+                        title={target ? t('plugin.state_target_title') : t('plugin.state_account_title')}
                         description={plugin.description}
                     >
-                        <Field label="Plugin state">
+                        <Field label={t('plugin.state_field_label')}>
                             <div className="flex items-start gap-3">
                                 <Toggle
                                     checked={enabled}
                                     disabled={unsupported && !enabled}
-                                    label={`Enable ${plugin.label}`}
+                                    label={t('plugin.enable_aria', { label: plugin.label })}
                                     onChange={setEnabled}
                                 />
                                 <div className="grid gap-0.5">
                                     <span className="text-sm font-medium text-gray-900 dark:text-white">
-                                        {enabled ? 'Enabled' : 'Disabled'}
+                                        {enabled ? t('common.enabled') : t('common.disabled')}
                                     </span>
                                     <span className="text-xs text-gray-500 dark:text-gray-400">
-                                        {unsupported
-                                            ? 'Enable is locked until the missing capability requirements above are satisfied.'
-                                            : 'When disabled, incoming updates are ignored and pending deliveries for this plugin are cancelled.'}
+                                        {unsupported ? t('plugin.state_locked_hint') : t('plugin.state_disabled_hint')}
                                     </span>
                                 </div>
                             </div>
@@ -820,14 +834,14 @@ function PluginBindingForm({
                     disabled={unsupported && mode === 'override' && enabled}
                     icon="check"
                 >
-                    {processing ? 'Saving…' : 'Save changes'}
+                    {processing ? t('common.saving') : t('common.save_changes')}
                 </Button>
                 {isDirty ? (
                     <>
                         <Button color="gray" type="button" disabled={processing} onClick={resetForm}>
-                            Reset
+                            {t('common.reset')}
                         </Button>
-                        <Badge color="warning">Unsaved changes</Badge>
+                        <Badge color="warning">{t('common.unsaved_changes')}</Badge>
                     </>
                 ) : null}
             </div>
@@ -836,6 +850,7 @@ function PluginBindingForm({
 }
 
 export default function PluginConfig({ panel, account, target, plugin, schema, values, targets }: Props) {
+    const t = useT();
     const prefix = panel.path === '/' ? '' : panel.path;
     const showForm = target !== null || plugin.supports_account;
 
@@ -861,7 +876,7 @@ export default function PluginConfig({ panel, account, target, plugin, schema, v
                                 className={buttonClass.gray}
                             >
                                 <Icon d={icons.arrowLeft} className="fi-size-sm" />
-                                All targets for {plugin.label}
+                                {t('plugin.all_targets_for', { label: plugin.label })}
                             </Link>
                         ) : null}
                         <Link
@@ -869,7 +884,7 @@ export default function PluginConfig({ panel, account, target, plugin, schema, v
                             className={buttonClass.gray}
                         >
                             <Icon d={icons.megaphone} className="fi-size-sm" />
-                            Targets
+                            {t('common.targets')}
                         </Link>
                     </div>
                 }
@@ -878,17 +893,17 @@ export default function PluginConfig({ panel, account, target, plugin, schema, v
                     {plugin.support.level === 'unsupported' ? (
                         <Callout
                             color="danger"
-                            title="Plugin unsupported in this context"
+                            title={t('plugin.unsupported_title')}
                             description={
                                 supportReasons.length > 0
                                     ? supportReasons.join(' ')
-                                    : plugin.support.summary || 'Required capabilities are missing.'
+                                    : plugin.support.summary || t('plugin.unsupported_fallback')
                             }
                         />
                     ) : plugin.support.level === 'partial' ? (
                         <Callout
                             color="warning"
-                            title="Partial capability support"
+                            title={t('plugin.partial_title')}
                             description={
                                 supportReasons.length > 0
                                     ? `${plugin.support.summary ? `${plugin.support.summary} ` : ''}${supportReasons.join(' ')}`
@@ -900,14 +915,14 @@ export default function PluginConfig({ panel, account, target, plugin, schema, v
                     {target && !target.managed ? (
                         <Callout
                             color="warning"
-                            title="Target is currently paused"
-                            description="You can save plugin settings now, but events for this target will not execute until you toggle Managed on in the Targets page."
+                            title={t('plugin.target_paused_title')}
+                            description={t('plugin.target_paused_desc')}
                             actions={
                                 <Link
                                     href={panelURL(panel.path, `account_targets?account=${account.id}`)}
                                     className={buttonClass.gray.replace('fi-size-md', 'fi-size-sm')}
                                 >
-                                    Open Targets
+                                    {t('plugin.open_targets')}
                                 </Link>
                             }
                         />
@@ -929,26 +944,30 @@ export default function PluginConfig({ panel, account, target, plugin, schema, v
                     {target === null ? (
                         <Section
                             icon="megaphone"
-                            title={plugin.supports_account ? 'Target overrides' : 'Configure per target'}
+                            title={
+                                plugin.supports_account
+                                    ? t('plugin.target_overrides_title')
+                                    : t('plugin.per_target_title')
+                            }
                             description={
                                 plugin.supports_account
-                                    ? 'By default, targets inherit the account configuration above. Open any target to inspect its live support level or set a custom override.'
-                                    : 'This plugin operates on specific chats, groups, or channels. Choose a target below to configure rules dynamically based on its live permissions.'
+                                    ? t('plugin.target_overrides_desc')
+                                    : t('plugin.per_target_desc')
                             }
                             flush
                         >
                             {targets.length === 0 ? (
                                 <EmptyState
                                     icon="megaphone"
-                                    heading="No targets discovered yet"
-                                    description="Discover or sync a group, channel, or chat under Targets before configuring per-target rules."
+                                    heading={t('plugin.no_targets_heading')}
+                                    description={t('plugin.no_targets_desc')}
                                     action={
                                         <Link
                                             href={panelURL(panel.path, `account_targets?account=${account.id}`)}
                                             className={buttonClass.primary}
                                         >
                                             <Icon d={icons.megaphone} className="fi-size-sm" />
-                                            Go to Targets
+                                            {t('plugin.go_to_targets')}
                                         </Link>
                                     }
                                 />
@@ -957,10 +976,10 @@ export default function PluginConfig({ panel, account, target, plugin, schema, v
                                     <table className="fi-ta-table">
                                         <thead>
                                             <tr>
-                                                <th className="fi-ta-header-cell">Target</th>
-                                                <th className="fi-ta-header-cell">Live support</th>
-                                                <th className="fi-ta-header-cell">Binding</th>
-                                                <th className="fi-ta-header-cell">State</th>
+                                                <th className="fi-ta-header-cell">{t('plugin.col_target')}</th>
+                                                <th className="fi-ta-header-cell">{t('plugin.col_live_support')}</th>
+                                                <th className="fi-ta-header-cell">{t('plugin.col_binding')}</th>
+                                                <th className="fi-ta-header-cell">{t('plugin.col_state')}</th>
                                                 <th className="fi-ta-header-cell" />
                                             </tr>
                                         </thead>
@@ -975,7 +994,7 @@ export default function PluginConfig({ panel, account, target, plugin, schema, v
                                                                     <ChatTypeBadge chatType={item.chat_type} />
                                                                     <RoleBadge role={item.role} />
                                                                     {!item.managed ? (
-                                                                        <Badge color="gray">Paused</Badge>
+                                                                        <Badge color="gray">{t('common.paused')}</Badge>
                                                                     ) : null}
                                                                 </span>
                                                                 <span className="fi-ta-text-description fi-mono">
@@ -1009,10 +1028,10 @@ export default function PluginConfig({ panel, account, target, plugin, schema, v
                                                                     }
                                                                 >
                                                                     {item.mode === 'override'
-                                                                        ? 'Override'
+                                                                        ? t('badge.binding_override')
                                                                         : item.mode === 'disabled'
-                                                                          ? 'Disabled'
-                                                                          : 'Inherit'}
+                                                                          ? t('badge.binding_disabled')
+                                                                          : t('badge.binding_inherit')}
                                                                 </Badge>
                                                             </div>
                                                         </div>
@@ -1021,7 +1040,9 @@ export default function PluginConfig({ panel, account, target, plugin, schema, v
                                                         <div className="fi-ta-col">
                                                             <div className="fi-ta-text">
                                                                 <Badge color={item.enabled ? 'success' : 'gray'} dot>
-                                                                    {item.enabled ? 'Active' : 'Inactive'}
+                                                                    {item.enabled
+                                                                        ? t('common.active')
+                                                                        : t('common.inactive')}
                                                                 </Badge>
                                                             </div>
                                                         </div>
@@ -1035,7 +1056,7 @@ export default function PluginConfig({ panel, account, target, plugin, schema, v
                                                                     'fi-size-sm',
                                                                 )}
                                                             >
-                                                                Configure
+                                                                {t('common.configure')}
                                                                 <Icon d={icons.chevronRight} className="fi-size-sm" />
                                                             </Link>
                                                         </div>

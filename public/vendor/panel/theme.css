@@ -627,4 +627,69 @@ html.fi {
     color: var(--gray-400);
 }
 
+.fi-locale-switcher {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 0.25rem;
+    padding: 0.25rem;
+    border-radius: var(--radius-lg);
+    background-color: var(--gray-100);
+}
 
+.fi-locale-switcher:where(.dark, .dark *) {
+    background-color: color-mix(in oklab, var(--color-white) 5%, transparent);
+}
+
+.fi-locale-switcher-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0.375rem 0.5rem;
+    border-radius: var(--radius-md);
+    border: 0;
+    background-color: transparent;
+    color: var(--gray-600);
+    font-size: var(--text-xs);
+    font-weight: var(--font-weight-medium);
+    line-height: 1.25;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.fi-locale-switcher-btn:hover:not(:disabled) {
+    color: var(--gray-950);
+}
+
+.fi-locale-switcher-btn:where(.dark, .dark *) {
+    color: var(--gray-400);
+}
+
+.fi-locale-switcher-btn:where(.dark, .dark *):hover:not(:disabled) {
+    color: var(--color-white);
+}
+
+.fi-locale-switcher-btn.fi-active {
+    background-color: var(--color-white);
+    color: var(--primary-600);
+    box-shadow: 0 1px 2px 0 rgba(0, 0, 0, 0.06);
+}
+
+.fi-locale-switcher-btn.fi-active:where(.dark, .dark *) {
+    background-color: var(--gray-800);
+    color: var(--primary-400);
+    box-shadow: 0 0 0 1px color-mix(in oklab, var(--color-white) 10%, transparent);
+}
+
+.fi-locale-switcher-btn:disabled {
+    opacity: 0.6;
+    cursor: wait;
+}
+
+.fi-simple-layout-header {
+    gap: 0.5rem;
+}
+
+.fi-simple-layout + .fi-no {
+    padding-top: 4rem;
+}

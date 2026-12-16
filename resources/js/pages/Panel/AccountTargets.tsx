@@ -21,6 +21,7 @@ import {
 } from '../../../../panel/resources/js/ui';
 import type { AccountContext, SupportLevel, TargetPermissions } from '../../components/panelHelpers';
 import { ChatTypeBadge, RoleBadge } from '../../components/panelHelpers';
+import { useT } from '../../i18n';
 
 interface TargetPluginStatus {
     key: string;
@@ -54,29 +55,6 @@ interface Props {
 
 type TypeFilter = 'all' | 'group' | 'channel' | 'private';
 
-function permissionChips(perms: TargetPermissions): string[] {
-    const out: string[] = [];
-    if (perms.can_post_messages) {
-        out.push('Post');
-    }
-    if (perms.can_send_messages) {
-        out.push('Send');
-    }
-    if (perms.can_send_media) {
-        out.push('Media');
-    }
-    if (perms.can_delete_messages) {
-        out.push('Delete');
-    }
-    if (perms.can_restrict_members) {
-        out.push('Restrict');
-    }
-    if (perms.can_pin_messages) {
-        out.push('Pin');
-    }
-    return out;
-}
-
 function pluginSupportDot(level: SupportLevel, enabled: boolean): string {
     if (level === 'unsupported') {
         return 'bg-red-500';
@@ -88,6 +66,7 @@ function pluginSupportDot(level: SupportLevel, enabled: boolean): string {
 }
 
 export default function AccountTargets({ panel, account, targets }: Props) {
+    const t = useT();
     const prefix = panel.path === '/' ? '' : panel.path;
     const [filter, setFilter] = useState<TypeFilter>('all');
     const [syncOpen, setSyncOpen] = useState(false);
@@ -95,6 +74,39 @@ export default function AccountTargets({ panel, account, targets }: Props) {
 
     const syncForm = useForm({ chat_ref: '' });
     const dialogSyncForm = useForm({});
+
+    function permissionChips(perms: TargetPermissions): string[] {
+        const out: string[] = [];
+        if (perms.can_post_messages) {
+            out.push(t('perm.post'));
+        }
+        if (perms.can_send_messages) {
+            out.push(t('perm.send'));
+        }
+        if (perms.can_send_media) {
+            out.push(t('perm.media'));
+        }
+        if (perms.can_delete_messages) {
+            out.push(t('perm.delete'));
+        }
+        if (perms.can_restrict_members) {
+            out.push(t('perm.restrict'));
+        }
+        if (perms.can_pin_messages) {
+            out.push(t('perm.pin'));
+        }
+        return out;
+    }
+
+    function supportLabel(level: SupportLevel): string {
+        if (level === 'full') {
+            return t('badge.support_full');
+        }
+        if (level === 'partial') {
+            return t('badge.support_partial');
+        }
+        return t('badge.support_unsupported');
+    }
 
     function requestDialogSync() {
         dialogSyncForm.post(`${prefix}/accounts/${account.id}/dialogs/sync`, {
@@ -108,15 +120,15 @@ export default function AccountTargets({ panel, account, targets }: Props) {
         let channel = 0;
         let priv = 0;
         let managed = 0;
-        for (const t of targets) {
-            if (t.managed) {
+        for (const tgt of targets) {
+            if (tgt.managed) {
                 managed++;
             }
-            if (t.chat_type === 'group' || t.chat_type === 'supergroup') {
+            if (tgt.chat_type === 'group' || tgt.chat_type === 'supergroup') {
                 group++;
-            } else if (t.chat_type === 'channel') {
+            } else if (tgt.chat_type === 'channel') {
                 channel++;
-            } else if (t.chat_type === 'private') {
+            } else if (tgt.chat_type === 'private') {
                 priv++;
             }
         }
@@ -128,9 +140,9 @@ export default function AccountTargets({ panel, account, targets }: Props) {
             return targets;
         }
         if (filter === 'group') {
-            return targets.filter((t) => t.chat_type === 'group' || t.chat_type === 'supergroup');
+            return targets.filter((tgt) => tgt.chat_type === 'group' || tgt.chat_type === 'supergroup');
         }
-        return targets.filter((t) => t.chat_type === filter);
+        return targets.filter((tgt) => tgt.chat_type === filter);
     }, [targets, filter]);
 
     function closeSyncModal() {
@@ -184,30 +196,42 @@ export default function AccountTargets({ panel, account, targets }: Props) {
     }
 
     const tabs: { key: TypeFilter; label: string; count: number }[] = [
-        { key: 'all', label: 'All', count: counts.all },
-        { key: 'group', label: 'Groups', count: counts.group },
-        { key: 'channel', label: 'Channels', count: counts.channel },
-        { key: 'private', label: 'Private', count: counts.private },
+        { key: 'all', label: t('targets.tab_all'), count: counts.all },
+        { key: 'group', label: t('targets.tab_group'), count: counts.group },
+        { key: 'channel', label: t('targets.tab_channel'), count: counts.channel },
+        { key: 'private', label: t('targets.tab_private'), count: counts.private },
     ];
+
+    const emptyHeading =
+        targets.length === 0
+            ? t('targets.empty_heading')
+            : filter === 'group'
+              ? t('targets.empty_filtered_group')
+              : filter === 'channel'
+                ? t('targets.empty_filtered_channel')
+                : t('targets.empty_filtered_private');
 
     return (
         <Shell>
             <Page
-                title="Targets"
+                title={t('targets.title')}
                 subheading={
                     account.last_dialogs_sync_at
-                        ? `${account.label} · Last synced ${account.last_dialogs_sync_at.slice(0, 16).replace('T', ' ')} UTC`
+                        ? t('targets.subheading_synced', {
+                              label: account.label,
+                              time: account.last_dialogs_sync_at.slice(0, 16).replace('T', ' '),
+                          })
                         : account.label
                 }
                 badge={
                     <Badge color={counts.managed > 0 ? 'success' : 'gray'}>
-                        {counts.managed} managed · {counts.all} total
+                        {t('targets.badge_summary', { managed: counts.managed, total: counts.all })}
                     </Badge>
                 }
                 actions={
                     account.kind === 'bot' ? (
                         <Button type="button" icon="plus" onClick={() => setSyncOpen(true)}>
-                            Sync target
+                            {t('targets.sync_target')}
                         </Button>
                     ) : (
                         <Button
@@ -216,7 +240,7 @@ export default function AccountTargets({ panel, account, targets }: Props) {
                             loading={dialogSyncForm.processing}
                             onClick={requestDialogSync}
                         >
-                            {dialogSyncForm.processing ? 'Requesting…' : 'Sync dialogs'}
+                            {dialogSyncForm.processing ? t('targets.requesting') : t('targets.sync_dialogs')}
                         </Button>
                     )
                 }
@@ -225,15 +249,15 @@ export default function AccountTargets({ panel, account, targets }: Props) {
                     {account.kind === 'bot' && account.webhook_outdated ? (
                         <Callout
                             color="warning"
-                            title="Webhook needs upgrade for automatic discovery"
-                            description="Re-register this bot's webhook on Settings or Overview so Telegram sends my_chat_member and channel_post updates automatically."
+                            title={t('targets.webhook_warning_title')}
+                            description={t('targets.webhook_warning_description')}
                         />
                     ) : null}
 
                     <Section
                         icon="megaphone"
-                        title="Discovered chats, groups & channels"
-                        description="Enable management on targets you want plugins to act on, then configure plugins per target."
+                        title={t('targets.section_title')}
+                        description={t('targets.section_description')}
                         actions={
                             <div className="fi-segmented-tabs">
                                 {tabs.map((tab) => {
@@ -257,19 +281,19 @@ export default function AccountTargets({ panel, account, targets }: Props) {
                         {filtered.length === 0 ? (
                             <EmptyState
                                 icon="megaphone"
-                                heading={targets.length === 0 ? 'No targets discovered yet' : `No ${filter} targets`}
+                                heading={emptyHeading}
                                 description={
                                     targets.length === 0
                                         ? account.kind === 'bot'
-                                            ? 'Add this bot to a group or channel to discover it automatically via Telegram webhook, or click "Sync target" with a @username or numeric chat ID.'
-                                            : 'Connected Personal accounts sync joined channels, groups, and chats automatically via telegram:mtproto. Click "Sync dialogs" above to trigger a fresh sync.'
-                                        : 'Try another filter tab above.'
+                                            ? t('targets.empty_bot_description')
+                                            : t('targets.empty_personal_description')
+                                        : t('targets.empty_filtered_description')
                                 }
                                 action={
                                     targets.length === 0 ? (
                                         account.kind === 'bot' ? (
                                             <Button type="button" icon="plus" onClick={() => setSyncOpen(true)}>
-                                                Sync target
+                                                {t('targets.sync_target')}
                                             </Button>
                                         ) : (
                                             <Button
@@ -278,7 +302,7 @@ export default function AccountTargets({ panel, account, targets }: Props) {
                                                 loading={dialogSyncForm.processing}
                                                 onClick={requestDialogSync}
                                             >
-                                                Sync dialogs
+                                                {t('targets.sync_dialogs')}
                                             </Button>
                                         )
                                     ) : undefined
@@ -289,10 +313,10 @@ export default function AccountTargets({ panel, account, targets }: Props) {
                                 <table className="fi-ta-table">
                                     <thead>
                                         <tr>
-                                            <th className="fi-ta-header-cell">Target</th>
-                                            <th className="fi-ta-header-cell">Role & Permissions</th>
-                                            <th className="fi-ta-header-cell">Plugins</th>
-                                            <th className="fi-ta-header-cell">Managed</th>
+                                            <th className="fi-ta-header-cell">{t('targets.col_target')}</th>
+                                            <th className="fi-ta-header-cell">{t('targets.col_role')}</th>
+                                            <th className="fi-ta-header-cell">{t('targets.col_plugins')}</th>
+                                            <th className="fi-ta-header-cell">{t('targets.col_managed')}</th>
                                             <th className="fi-ta-header-cell" />
                                         </tr>
                                     </thead>
@@ -309,7 +333,9 @@ export default function AccountTargets({ panel, account, targets }: Props) {
                                                                     <span>{target.label}</span>
                                                                     <ChatTypeBadge chatType={target.chat_type} />
                                                                     {target.permissions.has_protected_content ? (
-                                                                        <Badge color="warning">Protected</Badge>
+                                                                        <Badge color="warning">
+                                                                            {t('perm.protected')}
+                                                                        </Badge>
                                                                     ) : null}
                                                                 </span>
                                                                 <span className="fi-ta-text-description flex flex-wrap items-center gap-x-2 gap-y-0.5">
@@ -322,7 +348,9 @@ export default function AccountTargets({ panel, account, targets }: Props) {
                                                                         </span>
                                                                         <CopyButton
                                                                             value={target.telegram_chat_id}
-                                                                            label={`Copy chat ID ${target.telegram_chat_id}`}
+                                                                            label={t('targets.copy_chat_id', {
+                                                                                id: target.telegram_chat_id,
+                                                                            })}
                                                                         />
                                                                     </span>
                                                                 </span>
@@ -342,7 +370,9 @@ export default function AccountTargets({ panel, account, targets }: Props) {
                                                                 </div>
                                                                 {target.last_synced_at ? (
                                                                     <span className="fi-ta-text-description">
-                                                                        Synced {target.last_synced_at}
+                                                                        {t('targets.synced_at', {
+                                                                            time: target.last_synced_at,
+                                                                        })}
                                                                     </span>
                                                                 ) : null}
                                                             </div>
@@ -356,7 +386,13 @@ export default function AccountTargets({ panel, account, targets }: Props) {
                                                                         key={pl.key}
                                                                         href={panelURL(panel.path, pl.href)}
                                                                         className="fi-plugin-chip"
-                                                                        title={`${pl.label}: ${pl.support} (${pl.enabled ? 'enabled' : 'disabled'})`}
+                                                                        title={t('targets.plugin_title', {
+                                                                            label: pl.label,
+                                                                            support: supportLabel(pl.support),
+                                                                            state: pl.enabled
+                                                                                ? t('common.enabled')
+                                                                                : t('common.disabled'),
+                                                                        })}
                                                                     >
                                                                         <span
                                                                             className={`h-2 w-2 rounded-full ${pluginSupportDot(pl.support, pl.enabled)}`}
@@ -377,7 +413,9 @@ export default function AccountTargets({ panel, account, targets }: Props) {
                                                             <Toggle
                                                                 checked={target.managed}
                                                                 disabled={busy}
-                                                                label={`Manage ${target.label}`}
+                                                                label={t('targets.manage_aria', {
+                                                                    label: target.label,
+                                                                })}
                                                                 onChange={(next) => toggleManaged(target, next)}
                                                             />
                                                         </div>
@@ -393,7 +431,7 @@ export default function AccountTargets({ panel, account, targets }: Props) {
                                                                     loading={busy}
                                                                     onClick={() => refreshPermissions(target)}
                                                                 >
-                                                                    Refresh
+                                                                    {t('common.refresh')}
                                                                 </Button>
                                                             ) : null}
                                                         </div>
@@ -412,16 +450,16 @@ export default function AccountTargets({ panel, account, targets }: Props) {
                     <Modal
                         icon="megaphone"
                         color="primary"
-                        title="Sync group or channel"
-                        description="Fetch chat metadata and this bot's live admin permissions directly from Telegram."
+                        title={t('targets.sync_modal_title')}
+                        description={t('targets.sync_modal_description')}
                         onClose={closeSyncModal}
                         body={
                             <form id="sync-target-form" onSubmit={submitSync}>
                                 <Field
-                                    label="Chat ID or @username"
+                                    label={t('targets.sync_field_label')}
                                     htmlFor="sync-chat-ref"
                                     required
-                                    hint="Enter a public @channel_username or a numeric Telegram chat ID (for example -1001234567890). The bot must already be a member or admin of that chat."
+                                    hint={t('targets.sync_field_hint')}
                                     error={syncForm.errors.chat_ref}
                                 >
                                     <TextInput
@@ -429,7 +467,7 @@ export default function AccountTargets({ panel, account, targets }: Props) {
                                         name="chat_ref"
                                         required
                                         autoFocus
-                                        placeholder="@my_channel or -1001234567890"
+                                        placeholder={t('targets.sync_field_placeholder')}
                                         value={syncForm.data.chat_ref}
                                         onChange={(event) => syncForm.setData('chat_ref', event.target.value)}
                                         invalid={Boolean(syncForm.errors.chat_ref)}
@@ -439,10 +477,10 @@ export default function AccountTargets({ panel, account, targets }: Props) {
                         }
                     >
                         <Button color="gray" type="button" disabled={syncForm.processing} onClick={closeSyncModal}>
-                            Cancel
+                            {t('common.cancel')}
                         </Button>
                         <Button type="submit" form="sync-target-form" loading={syncForm.processing} icon="refresh">
-                            {syncForm.processing ? 'Syncing…' : 'Sync target'}
+                            {syncForm.processing ? t('targets.syncing') : t('targets.sync_target')}
                         </Button>
                     </Modal>
                 ) : null}

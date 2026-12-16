@@ -18,6 +18,7 @@ import (
 
 	"app/actions"
 	"app/capabilities"
+	"app/i18n"
 	"app/models"
 	"app/plugins"
 	"app/services"
@@ -448,8 +449,8 @@ func accountOverviewPage(p *panel.Panel, r *web.Request) *web.Response {
 		}
 		summaries = append(summaries, pluginSummaryView{
 			Key:         plugin.Key(),
-			Label:       plugin.Label(),
-			Description: plugin.Description(),
+			Label:       i18n.Text(r, plugin.Label()),
+			Description: i18n.Text(r, plugin.Description()),
 			Icon:        plugin.Icon(),
 			Scopes:      plugin.SupportedScopes(),
 			Enabled:     enabled,
@@ -470,29 +471,34 @@ func accountOverviewPage(p *panel.Panel, r *web.Request) *web.Response {
 
 	stats := []panel.Stat{
 		{
-			Label: "Managed targets",
+			Label: i18n.Text(r, "Managed targets"),
 			Value: strconv.Itoa(managedTargets),
-			Hint:  strconv.Itoa(totalTargets) + " discovered chats & channels",
+			Hint:  i18n.Format(r, "%d discovered chats & channels", totalTargets),
 			Icon:  "megaphone",
 		},
 		{
-			Label: "Pending deliveries",
+			Label: i18n.Text(r, "Pending deliveries"),
 			Value: strconv.Itoa(pending),
-			Hint:  "Waiting in the queue",
+			Hint:  i18n.Text(r, "Waiting in the queue"),
 			Icon:  "clock",
 			Color: pendingColor,
 		},
 		{
-			Label: "Active plugins",
+			Label: i18n.Text(r, "Active plugins"),
 			Value: strconv.Itoa(activePlugins),
-			Hint:  "Of " + strconv.Itoa(len(summaries)) + " registered",
+			Hint:  i18n.Format(r, "Of %d registered", len(summaries)),
 			Icon:  "paperClip",
 			Color: pluginsColor,
 		},
 	}
 	if acc.IsBot() {
 		stats = append([]panel.Stat{
-			{Label: "Authorized users", Value: strconv.Itoa(members), Hint: "Allowed in private chats", Icon: "users"},
+			{
+				Label: i18n.Text(r, "Authorized users"),
+				Value: strconv.Itoa(members),
+				Hint:  i18n.Text(r, "Allowed in private chats"),
+				Icon:  "users",
+			},
 		}, stats...)
 	}
 
@@ -603,10 +609,10 @@ func overview(ctx context.Context) ([]panel.Stat, error) {
 	}
 
 	return []panel.Stat{
-		{Label: "Accounts", Value: strconv.Itoa(len(accounts)), Hint: "Connected bots & personal accounts", Icon: "paperAirplane"},
-		{Label: "Enabled", Value: strconv.Itoa(enabled), Hint: "Accepting live updates", Icon: "checkCircle", Color: enabledColor},
-		{Label: "Managed targets", Value: strconv.Itoa(targets), Hint: "Active groups, channels & chats", Icon: "megaphone"},
-		{Label: "Pending deliveries", Value: strconv.Itoa(pending), Hint: "Waiting in the queue", Icon: "clock", Color: pendingColor},
+		{Label: i18n.Text(ctx, "Accounts"), Value: strconv.Itoa(len(accounts)), Hint: i18n.Text(ctx, "Connected bots & personal accounts"), Icon: "paperAirplane"},
+		{Label: i18n.Text(ctx, "Enabled"), Value: strconv.Itoa(enabled), Hint: i18n.Text(ctx, "Accepting live updates"), Icon: "checkCircle", Color: enabledColor},
+		{Label: i18n.Text(ctx, "Managed targets"), Value: strconv.Itoa(targets), Hint: i18n.Text(ctx, "Active groups, channels & chats"), Icon: "megaphone"},
+		{Label: i18n.Text(ctx, "Pending deliveries"), Value: strconv.Itoa(pending), Hint: i18n.Text(ctx, "Waiting in the queue"), Icon: "clock", Color: pendingColor},
 	}, nil
 }
 
@@ -635,11 +641,15 @@ func searchAccounts(ctx context.Context, query string) ([]panel.SearchHit, error
 
 	hits := make([]panel.SearchHit, 0, len(accounts))
 	for _, acc := range accounts {
-		state := "Disabled"
+		state := i18n.Text(ctx, "Disabled")
 		if acc.Enabled {
-			state = "Enabled"
+			state = i18n.Text(ctx, "Enabled")
 		}
-		detail := strings.ToUpper(acc.Kind[:1]) + acc.Kind[1:] + " · " + state
+		kindLabel := i18n.Text(ctx, "Bot")
+		if acc.IsPersonal() {
+			kindLabel = i18n.Text(ctx, "Personal")
+		}
+		detail := kindLabel + " · " + state
 		if acc.DisplayName != "" {
 			detail = acc.DisplayName + " · " + detail
 		}
@@ -717,23 +727,23 @@ func createBot(r *web.Request) *web.Response {
 	user := models.CurrentUser(r)
 	acc, err := actions.RegisterBot(r, user.ID, strings.TrimSpace(form.Token), webhookBaseOf(r))
 	if errors.Is(err, actions.ErrAccountAlreadyRegistered) {
-		return backError(r, "/accounts", "Bot already registered", "This bot is already managed by an account.")
+		return backError(r, "/accounts", i18n.Text(r, "Bot already registered"), i18n.Text(r, "This bot is already managed by an account."))
 	}
 	if err != nil {
-		return backError(r, "/accounts", "Could not register bot", "Telegram rejected this token: "+err.Error())
+		return backError(r, "/accounts", i18n.Text(r, "Could not register bot"), i18n.Format(r, "Telegram rejected this token: %s", err.Error()))
 	}
 
 	if acc.Status == models.AccountStatusFailed {
 		panel.FlashNotification(r, panel.Notification{
 			Status: "warning",
-			Title:  "Bot registered, but webhook failed",
-			Body:   "Check the webhook error below and retry before enabling the bot.",
+			Title:  i18n.Text(r, "Bot registered, but webhook failed"),
+			Body:   i18n.Text(r, "Check the webhook error below and retry before enabling the bot."),
 		})
 	} else {
 		panel.FlashNotification(r, panel.Notification{
 			Status: "success",
-			Title:  "Bot registered",
-			Body:   "Confirm the webhook status, then enable the bot.",
+			Title:  i18n.Text(r, "Bot registered"),
+			Body:   i18n.Text(r, "Confirm the webhook status, then enable the bot."),
 		})
 	}
 
@@ -757,16 +767,16 @@ func updateBotToken(r *web.Request) *web.Response {
 
 	err = actions.UpdateBotToken(r, acc, strings.TrimSpace(form.Token), webhookBaseOf(r))
 	if errors.Is(err, actions.ErrAccountIdentityMismatch) {
-		return backError(r, fallback, "Token not updated", "That token belongs to a different bot.")
+		return backError(r, fallback, i18n.Text(r, "Token not updated"), i18n.Text(r, "That token belongs to a different bot."))
 	}
 	if errors.Is(err, actions.ErrWebhookSyncFailed) {
-		return backWarning(r, fallback, "Token updated, but webhook failed", "The new token was saved. Check the webhook error below and retry.")
+		return backWarning(r, fallback, i18n.Text(r, "Token updated, but webhook failed"), i18n.Text(r, "The new token was saved. Check the webhook error below and retry."))
 	}
 	if err != nil {
-		return backError(r, fallback, "Token not updated", "Could not update the token: "+err.Error())
+		return backError(r, fallback, i18n.Text(r, "Token not updated"), i18n.Format(r, "Could not update the token: %s", err.Error()))
 	}
 
-	return backWith(r, fallback, "Token updated")
+	return backWith(r, fallback, i18n.Text(r, "Token updated"))
 }
 
 type enabledForm struct {
@@ -786,17 +796,17 @@ func setAccountEnabled(r *web.Request) *web.Response {
 	}
 
 	if err := actions.SetAccountEnabled(r, acc, form.Enabled, webhookBaseOf(r)); err != nil {
-		return backError(r, fallback, "Account state unchanged", "Could not change the account state: "+err.Error())
+		return backError(r, fallback, i18n.Text(r, "Account state unchanged"), i18n.Format(r, "Could not change the account state: %s", err.Error()))
 	}
 
 	if form.Enabled {
-		return backWith(r, fallback, "Account enabled")
+		return backWith(r, fallback, i18n.Text(r, "Account enabled"))
 	}
 	if acc.IsBot() && acc.Status == models.AccountStatusFailed {
-		return backWarning(r, fallback, "Account disabled, but webhook removal failed", "New updates are ignored locally, though Telegram still has the old webhook URL.")
+		return backWarning(r, fallback, i18n.Text(r, "Account disabled, but webhook removal failed"), i18n.Text(r, "New updates are ignored locally, though Telegram still has the old webhook URL."))
 	}
 
-	return backWith(r, fallback, "Account disabled")
+	return backWith(r, fallback, i18n.Text(r, "Account disabled"))
 }
 
 type writeEnabledForm struct {
@@ -815,13 +825,13 @@ func setAccountWriteEnabled(r *web.Request) *web.Response {
 		return web.Fail(err)
 	}
 	if err := actions.SetAccountWriteEnabled(r, acc, form.WriteEnabled); err != nil {
-		return backError(r, fallback, "Write guardrail unchanged", err.Error())
+		return backError(r, fallback, i18n.Text(r, "Write guardrail unchanged"), err.Error())
 	}
 	if form.WriteEnabled {
-		return backWith(r, fallback, "Active sending enabled")
+		return backWith(r, fallback, i18n.Text(r, "Active sending enabled"))
 	}
 
-	return backWith(r, fallback, "Read-only safe mode enabled")
+	return backWith(r, fallback, i18n.Text(r, "Read-only safe mode enabled"))
 }
 
 func syncAccountWebhook(r *web.Request) *web.Response {
@@ -834,11 +844,11 @@ func syncAccountWebhook(r *web.Request) *web.Response {
 	}
 
 	if err := actions.SyncAccountWebhook(r, acc, webhookBaseOf(r)); err != nil {
-		return backError(r, accountPageURL("account_settings", acc.ID), "Webhook not registered",
-			"Could not register the webhook: "+err.Error())
+		return backError(r, accountPageURL("account_settings", acc.ID), i18n.Text(r, "Webhook not registered"),
+			i18n.Format(r, "Could not register the webhook: %s", err.Error()))
 	}
 
-	return backWith(r, accountPageURL("account_settings", acc.ID), "Webhook registered")
+	return backWith(r, accountPageURL("account_settings", acc.ID), i18n.Text(r, "Webhook registered"))
 }
 
 func deleteAccount(r *web.Request) *web.Response {
@@ -851,20 +861,20 @@ func deleteAccount(r *web.Request) *web.Response {
 	if errors.Is(err, actions.ErrWebhookDeleteFailed) {
 		panel.FlashNotification(r, panel.Notification{
 			Status: "warning",
-			Title:  "Account deleted, but webhook removal failed",
-			Body:   acc.Label() + " and its local data were removed, though Telegram could not clear the old webhook.",
+			Title:  i18n.Text(r, "Account deleted, but webhook removal failed"),
+			Body:   i18n.Format(r, "%s and its local data were removed, though Telegram could not clear the old webhook.", acc.Label()),
 		})
 
 		return web.Redirect("/accounts")
 	}
 	if err != nil {
-		return backError(r, accountPageURL("account_settings", acc.ID), "Account not deleted", "Could not delete the account: "+err.Error())
+		return backError(r, accountPageURL("account_settings", acc.ID), i18n.Text(r, "Account not deleted"), i18n.Format(r, "Could not delete the account: %s", err.Error()))
 	}
 
 	panel.FlashNotification(r, panel.Notification{
 		Status: "success",
-		Title:  "Account deleted",
-		Body:   acc.Label() + " and its local data were removed.",
+		Title:  i18n.Text(r, "Account deleted"),
+		Body:   i18n.Format(r, "%s and its local data were removed.", acc.Label()),
 	})
 
 	return web.Redirect("/accounts")
@@ -901,19 +911,19 @@ func addMember(r *web.Request) *web.Response {
 
 	telegramUserID, ok := parseTelegramUserID(form.TelegramUserID)
 	if !ok {
-		return backError(r, fallback, "User not authorized", "Enter a positive numeric Telegram user ID.")
+		return backError(r, fallback, i18n.Text(r, "User not authorized"), i18n.Text(r, "Enter a positive numeric Telegram user ID."))
 	}
 
 	member := models.AccountMember{AccountID: acc.ID, TelegramUserID: telegramUserID}
 	if err := model.Create(r, &member); err != nil {
 		if db.IsUniqueViolation(err) {
-			return backError(r, fallback, "User not authorized", "That user is already authorized.")
+			return backError(r, fallback, i18n.Text(r, "User not authorized"), i18n.Text(r, "That user is already authorized."))
 		}
 
 		return web.Fail(err)
 	}
 
-	return backWith(r, fallback, "User authorized")
+	return backWith(r, fallback, i18n.Text(r, "User authorized"))
 }
 
 func removeMember(r *web.Request) *web.Response {
@@ -933,7 +943,7 @@ func removeMember(r *web.Request) *web.Response {
 
 	telegramUserID, ok := parseTelegramUserID(form.TelegramUserID)
 	if !ok {
-		return backError(r, fallback, "User not removed", "Enter a positive numeric Telegram user ID.")
+		return backError(r, fallback, i18n.Text(r, "User not removed"), i18n.Text(r, "Enter a positive numeric Telegram user ID."))
 	}
 
 	if err := db.Transaction(r, func(ctx context.Context) error {
@@ -949,5 +959,5 @@ func removeMember(r *web.Request) *web.Response {
 		return web.Fail(err)
 	}
 
-	return backWith(r, fallback, "User removed")
+	return backWith(r, fallback, i18n.Text(r, "User removed"))
 }
