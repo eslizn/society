@@ -1,0 +1,132 @@
+// EngagementService manages comments, reactions, and account/content engagement metrics.
+syntax = "proto3";
+
+package society.v1;
+
+option go_package = "github.com/eslizn/society/gen/go/society/v1;societyv1";
+
+import "google/protobuf/struct.proto";
+import "google/protobuf/timestamp.proto";
+import "society/v1/types.proto";
+
+// EngagementService provides comment moderation, reactions, and analytics retrieval.
+service EngagementService {
+  // ListComments retrieves comments for a published content item.
+  rpc ListComments(ListCommentsRequest) returns (ListCommentsResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  // ReplyComment posts a comment or reply to an existing comment with idempotency protection.
+  rpc ReplyComment(ReplyCommentRequest) returns (ReplyCommentResponse);
+
+  // DeleteComment deletes a comment authored by or moderated by the account.
+  rpc DeleteComment(DeleteCommentRequest) returns (DeleteCommentResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+
+  // PinComment pins or unpins a comment on a content item.
+  rpc PinComment(PinCommentRequest) returns (PinCommentResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+
+  // SetReaction sets or clears a reaction (like, emoji, bookmark, etc.) on a message, comment, or content item.
+  rpc SetReaction(SetReactionRequest) returns (SetReactionResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+
+  // GetAccountMetrics fetches follower, reach, and activity metrics for an account.
+  rpc GetAccountMetrics(GetAccountMetricsRequest) returns (GetAccountMetricsResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  // GetContentMetrics fetches view, like, comment, and share metrics for a content item.
+  rpc GetContentMetrics(GetContentMetricsRequest) returns (GetContentMetricsResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+}
+
+message ListCommentsRequest {
+  string account_id = 1;
+  string content_id = 2;
+  string parent_comment_id = 3;
+  string sort_by = 4;
+  int32 page_size = 5;
+  string page_token = 6;
+}
+
+message ListCommentsResponse {
+  repeated Comment comments = 1;
+  string next_page_token = 2;
+}
+
+message ReplyCommentRequest {
+  string idempotency_key = 1;
+  string account_id = 2;
+  string content_id = 3;
+  string parent_comment_id = 4;
+  string text = 5;
+  repeated MediaRef media = 6;
+  google.protobuf.Struct extras = 7;
+}
+
+message ReplyCommentResponse {
+  Comment comment = 1;
+}
+
+message DeleteCommentRequest {
+  string account_id = 1;
+  string content_id = 2;
+  string comment_id = 3;
+}
+
+message DeleteCommentResponse {
+  bool deleted = 1;
+}
+
+message PinCommentRequest {
+  string account_id = 1;
+  string content_id = 2;
+  string comment_id = 3;
+  bool pinned = 4;
+}
+
+message PinCommentResponse {
+  Comment comment = 1;
+}
+
+message SetReactionRequest {
+  string account_id = 1;
+  string target_id = 2;
+  string subject_id = 3;
+  string subject_kind = 4;
+  string reaction = 5;
+  bool active = 6;
+  google.protobuf.Struct extras = 7;
+}
+
+message SetReactionResponse {
+  bool active = 1;
+}
+
+message GetAccountMetricsRequest {
+  string account_id = 1;
+  google.protobuf.Timestamp start_time = 2;
+  google.protobuf.Timestamp end_time = 3;
+  repeated string metric_names = 4;
+}
+
+message GetAccountMetricsResponse {
+  MetricSnapshot snapshot = 1;
+}
+
+message GetContentMetricsRequest {
+  string account_id = 1;
+  string content_id = 2;
+  google.protobuf.Timestamp start_time = 3;
+  google.protobuf.Timestamp end_time = 4;
+  repeated string metric_names = 5;
+}
+
+message GetContentMetricsResponse {
+  MetricSnapshot snapshot = 1;
+}

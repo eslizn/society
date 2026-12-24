@@ -1,0 +1,903 @@
+{
+  "schema_version": "argos.tools/v1",
+  "doc_version": "1.0.0",
+  "tools": [
+    {
+      "name": "society.v1.BridgeService.Heartbeat",
+      "service": "society.v1.BridgeService",
+      "method": "Heartbeat",
+      "description": "Heartbeat refreshes liveness and reports current account statuses from a remote bridge node.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account_statuses": {
+            "additionalProperties": {
+              "enum": [
+                "ACCOUNT_STATUS_UNSPECIFIED",
+                "ACCOUNT_STATUS_STOPPED",
+                "ACCOUNT_STATUS_STARTING",
+                "ACCOUNT_STATUS_AUTH_REQUIRED",
+                "ACCOUNT_STATUS_ONLINE",
+                "ACCOUNT_STATUS_DEGRADED",
+                "ACCOUNT_STATUS_ERROR",
+                "ACCOUNT_STATUS_LOGGED_OUT"
+              ],
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "active_account_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "metrics": {
+            "type": "object"
+          },
+          "node_id": {
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "BRIDGE_NODE_STATUS_UNSPECIFIED",
+              "BRIDGE_NODE_STATUS_ONLINE",
+              "BRIDGE_NODE_STATUS_DEGRADED",
+              "BRIDGE_NODE_STATUS_OFFLINE",
+              "BRIDGE_NODE_STATUS_DRAINING"
+            ],
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "re_register_required": {
+            "type": "boolean"
+          },
+          "server_time": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "society.v1.BridgeService.PushEvents",
+      "service": "society.v1.BridgeService",
+      "method": "PushEvents",
+      "description": "PushEvents ingests a batch of normalized platform events observed by a remote bridge worker.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "events": {
+            "items": {
+              "description": "EventEnvelope wraps a durable, cursor-ordered domain event emitted by Society.",
+              "properties": {
+                "account": {
+                  "description": "Account represents a configured social or messaging platform account managed by Society.",
+                  "properties": {
+                    "account_id": {
+                      "type": "string"
+                    },
+                    "avatar_url": {
+                      "type": "string"
+                    },
+                    "capabilities": {
+                      "description": "CapabilityReport describes static provider capabilities versus active account capabilities.",
+                      "properties": {
+                        "active_caps": {
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        },
+                        "disabled_reasons": {
+                          "additionalProperties": {
+                            "type": "string"
+                          },
+                          "type": "object"
+                        },
+                        "notes": {
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        },
+                        "static_caps": {
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        },
+                        "summary_chips": {
+                          "items": {
+                            "description": "CapabilityChip summarizes one capability badge for UI and agent introspection.",
+                            "properties": {
+                              "category": {
+                                "type": "string"
+                              },
+                              "enabled": {
+                                "type": "boolean"
+                              },
+                              "key": {
+                                "type": "string"
+                              },
+                              "label": {
+                                "type": "string"
+                              },
+                              "reason": {
+                                "type": "string"
+                              }
+                            },
+                            "type": "object"
+                          },
+                          "type": "array"
+                        }
+                      },
+                      "type": "object"
+                    },
+                    "config": {
+                      "type": "object"
+                    },
+                    "cooldown_ms": {
+                      "type": "integer"
+                    },
+                    "created_at": {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    "display_name": {
+                      "type": "string"
+                    },
+                    "extras": {
+                      "type": "object"
+                    },
+                    "handle": {
+                      "type": "string"
+                    },
+                    "labels": {
+                      "additionalProperties": {
+                        "type": "string"
+                      },
+                      "type": "object"
+                    },
+                    "last_seen_at": {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    "node_id": {
+                      "type": "string"
+                    },
+                    "platform": {
+                      "type": "string"
+                    },
+                    "provider_id": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "enum": [
+                        "ACCOUNT_STATUS_UNSPECIFIED",
+                        "ACCOUNT_STATUS_STOPPED",
+                        "ACCOUNT_STATUS_STARTING",
+                        "ACCOUNT_STATUS_AUTH_REQUIRED",
+                        "ACCOUNT_STATUS_ONLINE",
+                        "ACCOUNT_STATUS_DEGRADED",
+                        "ACCOUNT_STATUS_ERROR",
+                        "ACCOUNT_STATUS_LOGGED_OUT"
+                      ],
+                      "type": "string"
+                    },
+                    "status_message": {
+                      "type": "string"
+                    },
+                    "updated_at": {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    "write_enabled": {
+                      "type": "boolean"
+                    }
+                  },
+                  "type": "object"
+                },
+                "account_id": {
+                  "type": "string"
+                },
+                "comment": {
+                  "description": "Comment represents a comment or reply on a published content item.",
+                  "properties": {
+                    "account_id": {
+                      "type": "string"
+                    },
+                    "author_avatar_url": {
+                      "type": "string"
+                    },
+                    "author_id": {
+                      "type": "string"
+                    },
+                    "author_name": {
+                      "type": "string"
+                    },
+                    "comment_id": {
+                      "type": "string"
+                    },
+                    "content_id": {
+                      "type": "string"
+                    },
+                    "created_at": {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    "extras": {
+                      "type": "object"
+                    },
+                    "like_count": {
+                      "type": "integer"
+                    },
+                    "media": {
+                      "items": {
+                        "description": "MediaRef points to a media attachment by content-addressed blob digest, remote URL, or inline bytes.",
+                        "properties": {
+                          "blob_sha256": {
+                            "type": "string"
+                          },
+                          "duration_ms": {
+                            "type": "integer"
+                          },
+                          "extras": {
+                            "type": "object"
+                          },
+                          "filename": {
+                            "type": "string"
+                          },
+                          "height": {
+                            "type": "integer"
+                          },
+                          "inline_bytes": {
+                            "contentEncoding": "base64",
+                            "type": "string"
+                          },
+                          "mime_type": {
+                            "type": "string"
+                          },
+                          "remote_url": {
+                            "type": "string"
+                          },
+                          "size_bytes": {
+                            "type": "integer"
+                          },
+                          "width": {
+                            "type": "integer"
+                          }
+                        },
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "parent_comment_id": {
+                      "type": "string"
+                    },
+                    "pinned": {
+                      "type": "boolean"
+                    },
+                    "platform": {
+                      "type": "string"
+                    },
+                    "reply_count": {
+                      "type": "integer"
+                    },
+                    "text": {
+                      "type": "string"
+                    }
+                  },
+                  "type": "object"
+                },
+                "cursor": {
+                  "type": "integer"
+                },
+                "event_id": {
+                  "type": "string"
+                },
+                "extras": {
+                  "type": "object"
+                },
+                "message": {
+                  "description": "Message represents a normalized chat message sent or received on a platform.",
+                  "properties": {
+                    "account_id": {
+                      "type": "string"
+                    },
+                    "edited_at": {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    "extras": {
+                      "type": "object"
+                    },
+                    "is_edited": {
+                      "type": "boolean"
+                    },
+                    "is_outgoing": {
+                      "type": "boolean"
+                    },
+                    "is_recalled": {
+                      "type": "boolean"
+                    },
+                    "kind": {
+                      "enum": [
+                        "MESSAGE_KIND_UNSPECIFIED",
+                        "MESSAGE_KIND_TEXT",
+                        "MESSAGE_KIND_IMAGE",
+                        "MESSAGE_KIND_VIDEO",
+                        "MESSAGE_KIND_AUDIO",
+                        "MESSAGE_KIND_FILE",
+                        "MESSAGE_KIND_LOCATION",
+                        "MESSAGE_KIND_LINK",
+                        "MESSAGE_KIND_STICKER",
+                        "MESSAGE_KIND_CONTACT",
+                        "MESSAGE_KIND_SYSTEM",
+                        "MESSAGE_KIND_RECALLED",
+                        "MESSAGE_KIND_CUSTOM"
+                      ],
+                      "type": "string"
+                    },
+                    "media": {
+                      "items": {
+                        "description": "MediaRef points to a media attachment by content-addressed blob digest, remote URL, or inline bytes.",
+                        "properties": {
+                          "blob_sha256": {
+                            "type": "string"
+                          },
+                          "duration_ms": {
+                            "type": "integer"
+                          },
+                          "extras": {
+                            "type": "object"
+                          },
+                          "filename": {
+                            "type": "string"
+                          },
+                          "height": {
+                            "type": "integer"
+                          },
+                          "inline_bytes": {
+                            "contentEncoding": "base64",
+                            "type": "string"
+                          },
+                          "mime_type": {
+                            "type": "string"
+                          },
+                          "remote_url": {
+                            "type": "string"
+                          },
+                          "size_bytes": {
+                            "type": "integer"
+                          },
+                          "width": {
+                            "type": "integer"
+                          }
+                        },
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "mention_ids": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "message_id": {
+                      "type": "string"
+                    },
+                    "platform": {
+                      "type": "string"
+                    },
+                    "reply_to_message_id": {
+                      "type": "string"
+                    },
+                    "sender_id": {
+                      "type": "string"
+                    },
+                    "sender_name": {
+                      "type": "string"
+                    },
+                    "target_id": {
+                      "type": "string"
+                    },
+                    "target_kind": {
+                      "enum": [
+                        "TARGET_KIND_UNSPECIFIED",
+                        "TARGET_KIND_USER",
+                        "TARGET_KIND_ROOM",
+                        "TARGET_KIND_CHANNEL",
+                        "TARGET_KIND_THREAD",
+                        "TARGET_KIND_BROADCAST"
+                      ],
+                      "type": "string"
+                    },
+                    "text": {
+                      "type": "string"
+                    },
+                    "timestamp": {
+                      "format": "date-time",
+                      "type": "string"
+                    }
+                  },
+                  "type": "object"
+                },
+                "payload_json": {
+                  "type": "string"
+                },
+                "platform": {
+                  "type": "string"
+                },
+                "publication": {
+                  "description": "Publication represents a scheduled, in-flight, or published social content item.",
+                  "properties": {
+                    "account_id": {
+                      "type": "string"
+                    },
+                    "body": {
+                      "type": "string"
+                    },
+                    "cover": {
+                      "description": "MediaRef points to a media attachment by content-addressed blob digest, remote URL, or inline bytes.",
+                      "properties": {
+                        "blob_sha256": {
+                          "type": "string"
+                        },
+                        "duration_ms": {
+                          "type": "integer"
+                        },
+                        "extras": {
+                          "type": "object"
+                        },
+                        "filename": {
+                          "type": "string"
+                        },
+                        "height": {
+                          "type": "integer"
+                        },
+                        "inline_bytes": {
+                          "contentEncoding": "base64",
+                          "type": "string"
+                        },
+                        "mime_type": {
+                          "type": "string"
+                        },
+                        "remote_url": {
+                          "type": "string"
+                        },
+                        "size_bytes": {
+                          "type": "integer"
+                        },
+                        "width": {
+                          "type": "integer"
+                        }
+                      },
+                      "type": "object"
+                    },
+                    "created_at": {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    "draft_id": {
+                      "type": "string"
+                    },
+                    "error_message": {
+                      "type": "string"
+                    },
+                    "extras": {
+                      "type": "object"
+                    },
+                    "kind": {
+                      "enum": [
+                        "CONTENT_KIND_UNSPECIFIED",
+                        "CONTENT_KIND_POST",
+                        "CONTENT_KIND_ARTICLE",
+                        "CONTENT_KIND_SHORT_VIDEO",
+                        "CONTENT_KIND_VIDEO",
+                        "CONTENT_KIND_IMAGE_GALLERY",
+                        "CONTENT_KIND_THREAD",
+                        "CONTENT_KIND_STORY",
+                        "CONTENT_KIND_MOMENT"
+                      ],
+                      "type": "string"
+                    },
+                    "media": {
+                      "items": {
+                        "description": "MediaRef points to a media attachment by content-addressed blob digest, remote URL, or inline bytes.",
+                        "properties": {
+                          "blob_sha256": {
+                            "type": "string"
+                          },
+                          "duration_ms": {
+                            "type": "integer"
+                          },
+                          "extras": {
+                            "type": "object"
+                          },
+                          "filename": {
+                            "type": "string"
+                          },
+                          "height": {
+                            "type": "integer"
+                          },
+                          "inline_bytes": {
+                            "contentEncoding": "base64",
+                            "type": "string"
+                          },
+                          "mime_type": {
+                            "type": "string"
+                          },
+                          "remote_url": {
+                            "type": "string"
+                          },
+                          "size_bytes": {
+                            "type": "integer"
+                          },
+                          "width": {
+                            "type": "integer"
+                          }
+                        },
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "platform": {
+                      "type": "string"
+                    },
+                    "publication_id": {
+                      "type": "string"
+                    },
+                    "published_at": {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    "remote_id": {
+                      "type": "string"
+                    },
+                    "remote_url": {
+                      "type": "string"
+                    },
+                    "scheduled_at": {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    "status": {
+                      "enum": [
+                        "PUBLISH_STATUS_UNSPECIFIED",
+                        "PUBLISH_STATUS_DRAFT",
+                        "PUBLISH_STATUS_SCHEDULED",
+                        "PUBLISH_STATUS_PUBLISHING",
+                        "PUBLISH_STATUS_PUBLISHED",
+                        "PUBLISH_STATUS_FAILED",
+                        "PUBLISH_STATUS_DELETED"
+                      ],
+                      "type": "string"
+                    },
+                    "tags": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "title": {
+                      "type": "string"
+                    },
+                    "updated_at": {
+                      "format": "date-time",
+                      "type": "string"
+                    }
+                  },
+                  "type": "object"
+                },
+                "target_id": {
+                  "type": "string"
+                },
+                "timestamp": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "topic": {
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "node_id": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "accepted_count": {
+            "type": "integer"
+          },
+          "duplicate_event_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "latest_cursor": {
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "society.v1.BridgeService.RegisterNode",
+      "service": "society.v1.BridgeService",
+      "method": "RegisterNode",
+      "description": "RegisterNode registers a remote bridge worker node and announces the providers it hosts.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "extras": {
+            "type": "object"
+          },
+          "labels": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "name": {
+            "type": "string"
+          },
+          "node_id": {
+            "type": "string"
+          },
+          "providers": {
+            "items": {
+              "description": "ProviderInfo describes a registered local or remote platform provider.",
+              "properties": {
+                "capabilities": {
+                  "description": "CapabilityReport describes static provider capabilities versus active account capabilities.",
+                  "properties": {
+                    "active_caps": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "disabled_reasons": {
+                      "additionalProperties": {
+                        "type": "string"
+                      },
+                      "type": "object"
+                    },
+                    "notes": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "static_caps": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "summary_chips": {
+                      "items": {
+                        "description": "CapabilityChip summarizes one capability badge for UI and agent introspection.",
+                        "properties": {
+                          "category": {
+                            "type": "string"
+                          },
+                          "enabled": {
+                            "type": "boolean"
+                          },
+                          "key": {
+                            "type": "string"
+                          },
+                          "label": {
+                            "type": "string"
+                          },
+                          "reason": {
+                            "type": "string"
+                          }
+                        },
+                        "type": "object"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "type": "object"
+                },
+                "config_schema": {
+                  "type": "object"
+                },
+                "description": {
+                  "type": "string"
+                },
+                "display_name": {
+                  "type": "string"
+                },
+                "extras": {
+                  "type": "object"
+                },
+                "node_id": {
+                  "type": "string"
+                },
+                "platform": {
+                  "type": "string"
+                },
+                "provider_id": {
+                  "type": "string"
+                },
+                "remote": {
+                  "type": "boolean"
+                },
+                "version": {
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "command_timeout_ms": {
+            "type": "integer"
+          },
+          "heartbeat_interval_ms": {
+            "type": "integer"
+          },
+          "node": {
+            "description": "RemoteNodeInfo describes a connected remote bridge worker node.",
+            "properties": {
+              "connected_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "extras": {
+                "type": "object"
+              },
+              "labels": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "last_heartbeat_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "node_id": {
+                "type": "string"
+              },
+              "platforms": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "provider_ids": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "status": {
+                "enum": [
+                  "BRIDGE_NODE_STATUS_UNSPECIFIED",
+                  "BRIDGE_NODE_STATUS_ONLINE",
+                  "BRIDGE_NODE_STATUS_DEGRADED",
+                  "BRIDGE_NODE_STATUS_OFFLINE",
+                  "BRIDGE_NODE_STATUS_DRAINING"
+                ],
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "type": "object"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "society.v1.BridgeService.ReportResult",
+      "service": "society.v1.BridgeService",
+      "method": "ReportResult",
+      "description": "ReportResult submits the execution outcome of a dispatched command, deduplicated by command_id.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "command_id": {
+            "type": "string"
+          },
+          "completed_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "error_code": {
+            "type": "string"
+          },
+          "error_message": {
+            "type": "string"
+          },
+          "extras": {
+            "type": "object"
+          },
+          "node_id": {
+            "type": "string"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "payload_json": {
+            "type": "string"
+          },
+          "payload_proto": {
+            "contentEncoding": "base64",
+            "type": "string"
+          },
+          "retryable": {
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "accepted": {
+            "type": "boolean"
+          },
+          "duplicate": {
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "readOnlyHint": false
+      }
+    }
+  ]
+}

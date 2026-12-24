@@ -1,0 +1,2078 @@
+{
+  "schema_version": "argos.tools/v1",
+  "doc_version": "1.0.0",
+  "tools": [
+    {
+      "name": "society.v1.MessagingService.AddRoomMembers",
+      "service": "society.v1.MessagingService",
+      "method": "AddRoomMembers",
+      "description": "AddRoomMembers invites or adds users to a group room.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "invite_message": {
+            "type": "string"
+          },
+          "member_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "room_id": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "added_member_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "failed_member_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "society.v1.MessagingService.EditMessage",
+      "service": "society.v1.MessagingService",
+      "method": "EditMessage",
+      "description": "EditMessage updates the text or attachments of an existing message.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "extras": {
+            "type": "object"
+          },
+          "media": {
+            "items": {
+              "description": "MediaRef points to a media attachment by content-addressed blob digest, remote URL, or inline bytes.",
+              "properties": {
+                "blob_sha256": {
+                  "type": "string"
+                },
+                "duration_ms": {
+                  "type": "integer"
+                },
+                "extras": {
+                  "type": "object"
+                },
+                "filename": {
+                  "type": "string"
+                },
+                "height": {
+                  "type": "integer"
+                },
+                "inline_bytes": {
+                  "contentEncoding": "base64",
+                  "type": "string"
+                },
+                "mime_type": {
+                  "type": "string"
+                },
+                "remote_url": {
+                  "type": "string"
+                },
+                "size_bytes": {
+                  "type": "integer"
+                },
+                "width": {
+                  "type": "integer"
+                }
+              },
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "message_id": {
+            "type": "string"
+          },
+          "target_id": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "message": {
+            "description": "Message represents a normalized chat message sent or received on a platform.",
+            "properties": {
+              "account_id": {
+                "type": "string"
+              },
+              "edited_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "extras": {
+                "type": "object"
+              },
+              "is_edited": {
+                "type": "boolean"
+              },
+              "is_outgoing": {
+                "type": "boolean"
+              },
+              "is_recalled": {
+                "type": "boolean"
+              },
+              "kind": {
+                "enum": [
+                  "MESSAGE_KIND_UNSPECIFIED",
+                  "MESSAGE_KIND_TEXT",
+                  "MESSAGE_KIND_IMAGE",
+                  "MESSAGE_KIND_VIDEO",
+                  "MESSAGE_KIND_AUDIO",
+                  "MESSAGE_KIND_FILE",
+                  "MESSAGE_KIND_LOCATION",
+                  "MESSAGE_KIND_LINK",
+                  "MESSAGE_KIND_STICKER",
+                  "MESSAGE_KIND_CONTACT",
+                  "MESSAGE_KIND_SYSTEM",
+                  "MESSAGE_KIND_RECALLED",
+                  "MESSAGE_KIND_CUSTOM"
+                ],
+                "type": "string"
+              },
+              "media": {
+                "items": {
+                  "description": "MediaRef points to a media attachment by content-addressed blob digest, remote URL, or inline bytes.",
+                  "properties": {
+                    "blob_sha256": {
+                      "type": "string"
+                    },
+                    "duration_ms": {
+                      "type": "integer"
+                    },
+                    "extras": {
+                      "type": "object"
+                    },
+                    "filename": {
+                      "type": "string"
+                    },
+                    "height": {
+                      "type": "integer"
+                    },
+                    "inline_bytes": {
+                      "contentEncoding": "base64",
+                      "type": "string"
+                    },
+                    "mime_type": {
+                      "type": "string"
+                    },
+                    "remote_url": {
+                      "type": "string"
+                    },
+                    "size_bytes": {
+                      "type": "integer"
+                    },
+                    "width": {
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "mention_ids": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "message_id": {
+                "type": "string"
+              },
+              "platform": {
+                "type": "string"
+              },
+              "reply_to_message_id": {
+                "type": "string"
+              },
+              "sender_id": {
+                "type": "string"
+              },
+              "sender_name": {
+                "type": "string"
+              },
+              "target_id": {
+                "type": "string"
+              },
+              "target_kind": {
+                "enum": [
+                  "TARGET_KIND_UNSPECIFIED",
+                  "TARGET_KIND_USER",
+                  "TARGET_KIND_ROOM",
+                  "TARGET_KIND_CHANNEL",
+                  "TARGET_KIND_THREAD",
+                  "TARGET_KIND_BROADCAST"
+                ],
+                "type": "string"
+              },
+              "text": {
+                "type": "string"
+              },
+              "timestamp": {
+                "format": "date-time",
+                "type": "string"
+              }
+            },
+            "type": "object"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "society.v1.MessagingService.ForwardMessage",
+      "service": "society.v1.MessagingService",
+      "method": "ForwardMessage",
+      "description": "ForwardMessage forwards an existing message to one or more destination targets.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "comment": {
+            "type": "string"
+          },
+          "destination_target_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "extras": {
+            "type": "object"
+          },
+          "idempotency_key": {
+            "type": "string"
+          },
+          "message_id": {
+            "type": "string"
+          },
+          "source_target_id": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "messages": {
+            "items": {
+              "description": "Message represents a normalized chat message sent or received on a platform.",
+              "properties": {
+                "account_id": {
+                  "type": "string"
+                },
+                "edited_at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "extras": {
+                  "type": "object"
+                },
+                "is_edited": {
+                  "type": "boolean"
+                },
+                "is_outgoing": {
+                  "type": "boolean"
+                },
+                "is_recalled": {
+                  "type": "boolean"
+                },
+                "kind": {
+                  "enum": [
+                    "MESSAGE_KIND_UNSPECIFIED",
+                    "MESSAGE_KIND_TEXT",
+                    "MESSAGE_KIND_IMAGE",
+                    "MESSAGE_KIND_VIDEO",
+                    "MESSAGE_KIND_AUDIO",
+                    "MESSAGE_KIND_FILE",
+                    "MESSAGE_KIND_LOCATION",
+                    "MESSAGE_KIND_LINK",
+                    "MESSAGE_KIND_STICKER",
+                    "MESSAGE_KIND_CONTACT",
+                    "MESSAGE_KIND_SYSTEM",
+                    "MESSAGE_KIND_RECALLED",
+                    "MESSAGE_KIND_CUSTOM"
+                  ],
+                  "type": "string"
+                },
+                "media": {
+                  "items": {
+                    "description": "MediaRef points to a media attachment by content-addressed blob digest, remote URL, or inline bytes.",
+                    "properties": {
+                      "blob_sha256": {
+                        "type": "string"
+                      },
+                      "duration_ms": {
+                        "type": "integer"
+                      },
+                      "extras": {
+                        "type": "object"
+                      },
+                      "filename": {
+                        "type": "string"
+                      },
+                      "height": {
+                        "type": "integer"
+                      },
+                      "inline_bytes": {
+                        "contentEncoding": "base64",
+                        "type": "string"
+                      },
+                      "mime_type": {
+                        "type": "string"
+                      },
+                      "remote_url": {
+                        "type": "string"
+                      },
+                      "size_bytes": {
+                        "type": "integer"
+                      },
+                      "width": {
+                        "type": "integer"
+                      }
+                    },
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "mention_ids": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "message_id": {
+                  "type": "string"
+                },
+                "platform": {
+                  "type": "string"
+                },
+                "reply_to_message_id": {
+                  "type": "string"
+                },
+                "sender_id": {
+                  "type": "string"
+                },
+                "sender_name": {
+                  "type": "string"
+                },
+                "target_id": {
+                  "type": "string"
+                },
+                "target_kind": {
+                  "enum": [
+                    "TARGET_KIND_UNSPECIFIED",
+                    "TARGET_KIND_USER",
+                    "TARGET_KIND_ROOM",
+                    "TARGET_KIND_CHANNEL",
+                    "TARGET_KIND_THREAD",
+                    "TARGET_KIND_BROADCAST"
+                  ],
+                  "type": "string"
+                },
+                "text": {
+                  "type": "string"
+                },
+                "timestamp": {
+                  "format": "date-time",
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "society.v1.MessagingService.GetContact",
+      "service": "society.v1.MessagingService",
+      "method": "GetContact",
+      "description": "GetContact retrieves detailed profile information for a single contact.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "contact_id": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "contact": {
+            "description": "Contact represents a user or peer in an account's contact directory.",
+            "properties": {
+              "account_id": {
+                "type": "string"
+              },
+              "alias": {
+                "type": "string"
+              },
+              "avatar_url": {
+                "type": "string"
+              },
+              "bio": {
+                "type": "string"
+              },
+              "contact_id": {
+                "type": "string"
+              },
+              "extras": {
+                "type": "object"
+              },
+              "handle": {
+                "type": "string"
+              },
+              "is_blocked": {
+                "type": "boolean"
+              },
+              "is_friend": {
+                "type": "boolean"
+              },
+              "name": {
+                "type": "string"
+              },
+              "platform": {
+                "type": "string"
+              },
+              "tags": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "updated_at": {
+                "format": "date-time",
+                "type": "string"
+              }
+            },
+            "type": "object"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "readOnlyHint": true
+      }
+    },
+    {
+      "name": "society.v1.MessagingService.GetRoom",
+      "service": "society.v1.MessagingService",
+      "method": "GetRoom",
+      "description": "GetRoom returns metadata for a group room or channel.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "room_id": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "room": {
+            "description": "Room represents metadata for a multi-participant group chat or channel.",
+            "properties": {
+              "account_id": {
+                "type": "string"
+              },
+              "announcement": {
+                "type": "string"
+              },
+              "avatar_url": {
+                "type": "string"
+              },
+              "created_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "extras": {
+                "type": "object"
+              },
+              "member_count": {
+                "type": "integer"
+              },
+              "owner_id": {
+                "type": "string"
+              },
+              "platform": {
+                "type": "string"
+              },
+              "room_id": {
+                "type": "string"
+              },
+              "topic": {
+                "type": "string"
+              }
+            },
+            "type": "object"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "readOnlyHint": true
+      }
+    },
+    {
+      "name": "society.v1.MessagingService.HandleFriendship",
+      "service": "society.v1.MessagingService",
+      "method": "HandleFriendship",
+      "description": "HandleFriendship accepts, rejects, initiates, or removes a friendship relationship.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "action": {
+            "enum": [
+              "FRIENDSHIP_ACTION_UNSPECIFIED",
+              "FRIENDSHIP_ACTION_ACCEPT",
+              "FRIENDSHIP_ACTION_REJECT",
+              "FRIENDSHIP_ACTION_REQUEST",
+              "FRIENDSHIP_ACTION_REMOVE"
+            ],
+            "type": "string"
+          },
+          "contact_id": {
+            "type": "string"
+          },
+          "extras": {
+            "type": "object"
+          },
+          "greeting": {
+            "type": "string"
+          },
+          "request_id": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "contact": {
+            "description": "Contact represents a user or peer in an account's contact directory.",
+            "properties": {
+              "account_id": {
+                "type": "string"
+              },
+              "alias": {
+                "type": "string"
+              },
+              "avatar_url": {
+                "type": "string"
+              },
+              "bio": {
+                "type": "string"
+              },
+              "contact_id": {
+                "type": "string"
+              },
+              "extras": {
+                "type": "object"
+              },
+              "handle": {
+                "type": "string"
+              },
+              "is_blocked": {
+                "type": "boolean"
+              },
+              "is_friend": {
+                "type": "boolean"
+              },
+              "name": {
+                "type": "string"
+              },
+              "platform": {
+                "type": "string"
+              },
+              "tags": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "updated_at": {
+                "format": "date-time",
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "handled": {
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "society.v1.MessagingService.ListMessages",
+      "service": "society.v1.MessagingService",
+      "method": "ListMessages",
+      "description": "ListMessages retrieves historical messages for a target conversation.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "after_message_id": {
+            "type": "string"
+          },
+          "before_message_id": {
+            "type": "string"
+          },
+          "page_size": {
+            "type": "integer"
+          },
+          "page_token": {
+            "type": "string"
+          },
+          "target_id": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "messages": {
+            "items": {
+              "description": "Message represents a normalized chat message sent or received on a platform.",
+              "properties": {
+                "account_id": {
+                  "type": "string"
+                },
+                "edited_at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "extras": {
+                  "type": "object"
+                },
+                "is_edited": {
+                  "type": "boolean"
+                },
+                "is_outgoing": {
+                  "type": "boolean"
+                },
+                "is_recalled": {
+                  "type": "boolean"
+                },
+                "kind": {
+                  "enum": [
+                    "MESSAGE_KIND_UNSPECIFIED",
+                    "MESSAGE_KIND_TEXT",
+                    "MESSAGE_KIND_IMAGE",
+                    "MESSAGE_KIND_VIDEO",
+                    "MESSAGE_KIND_AUDIO",
+                    "MESSAGE_KIND_FILE",
+                    "MESSAGE_KIND_LOCATION",
+                    "MESSAGE_KIND_LINK",
+                    "MESSAGE_KIND_STICKER",
+                    "MESSAGE_KIND_CONTACT",
+                    "MESSAGE_KIND_SYSTEM",
+                    "MESSAGE_KIND_RECALLED",
+                    "MESSAGE_KIND_CUSTOM"
+                  ],
+                  "type": "string"
+                },
+                "media": {
+                  "items": {
+                    "description": "MediaRef points to a media attachment by content-addressed blob digest, remote URL, or inline bytes.",
+                    "properties": {
+                      "blob_sha256": {
+                        "type": "string"
+                      },
+                      "duration_ms": {
+                        "type": "integer"
+                      },
+                      "extras": {
+                        "type": "object"
+                      },
+                      "filename": {
+                        "type": "string"
+                      },
+                      "height": {
+                        "type": "integer"
+                      },
+                      "inline_bytes": {
+                        "contentEncoding": "base64",
+                        "type": "string"
+                      },
+                      "mime_type": {
+                        "type": "string"
+                      },
+                      "remote_url": {
+                        "type": "string"
+                      },
+                      "size_bytes": {
+                        "type": "integer"
+                      },
+                      "width": {
+                        "type": "integer"
+                      }
+                    },
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "mention_ids": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "message_id": {
+                  "type": "string"
+                },
+                "platform": {
+                  "type": "string"
+                },
+                "reply_to_message_id": {
+                  "type": "string"
+                },
+                "sender_id": {
+                  "type": "string"
+                },
+                "sender_name": {
+                  "type": "string"
+                },
+                "target_id": {
+                  "type": "string"
+                },
+                "target_kind": {
+                  "enum": [
+                    "TARGET_KIND_UNSPECIFIED",
+                    "TARGET_KIND_USER",
+                    "TARGET_KIND_ROOM",
+                    "TARGET_KIND_CHANNEL",
+                    "TARGET_KIND_THREAD",
+                    "TARGET_KIND_BROADCAST"
+                  ],
+                  "type": "string"
+                },
+                "text": {
+                  "type": "string"
+                },
+                "timestamp": {
+                  "format": "date-time",
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "next_page_token": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "readOnlyHint": true
+      }
+    },
+    {
+      "name": "society.v1.MessagingService.ListRoomMembers",
+      "service": "society.v1.MessagingService",
+      "method": "ListRoomMembers",
+      "description": "ListRoomMembers lists participants of a group room or channel.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "page_size": {
+            "type": "integer"
+          },
+          "page_token": {
+            "type": "string"
+          },
+          "room_id": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "members": {
+            "items": {
+              "description": "RoomMember represents a participant in a group room or channel.",
+              "properties": {
+                "avatar_url": {
+                  "type": "string"
+                },
+                "extras": {
+                  "type": "object"
+                },
+                "joined_at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "member_id": {
+                  "type": "string"
+                },
+                "muted": {
+                  "type": "boolean"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "role": {
+                  "type": "string"
+                },
+                "room_alias": {
+                  "type": "string"
+                },
+                "room_id": {
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "next_page_token": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "readOnlyHint": true
+      }
+    },
+    {
+      "name": "society.v1.MessagingService.ListTargets",
+      "service": "society.v1.MessagingService",
+      "method": "ListTargets",
+      "description": "ListTargets lists known conversation targets (direct users, rooms, channels) for an account.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "TARGET_KIND_UNSPECIFIED",
+              "TARGET_KIND_USER",
+              "TARGET_KIND_ROOM",
+              "TARGET_KIND_CHANNEL",
+              "TARGET_KIND_THREAD",
+              "TARGET_KIND_BROADCAST"
+            ],
+            "type": "string"
+          },
+          "page_size": {
+            "type": "integer"
+          },
+          "page_token": {
+            "type": "string"
+          },
+          "query": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "next_page_token": {
+            "type": "string"
+          },
+          "targets": {
+            "items": {
+              "description": "Target represents a conversation destination (user, room, channel, or thread).",
+              "properties": {
+                "account_id": {
+                  "type": "string"
+                },
+                "alias": {
+                  "type": "string"
+                },
+                "avatar_url": {
+                  "type": "string"
+                },
+                "extras": {
+                  "type": "object"
+                },
+                "kind": {
+                  "enum": [
+                    "TARGET_KIND_UNSPECIFIED",
+                    "TARGET_KIND_USER",
+                    "TARGET_KIND_ROOM",
+                    "TARGET_KIND_CHANNEL",
+                    "TARGET_KIND_THREAD",
+                    "TARGET_KIND_BROADCAST"
+                  ],
+                  "type": "string"
+                },
+                "last_activity_at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "member_count": {
+                  "type": "integer"
+                },
+                "muted": {
+                  "type": "boolean"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "pinned": {
+                  "type": "boolean"
+                },
+                "platform": {
+                  "type": "string"
+                },
+                "target_id": {
+                  "type": "string"
+                },
+                "unread_count": {
+                  "type": "integer"
+                }
+              },
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "readOnlyHint": true
+      }
+    },
+    {
+      "name": "society.v1.MessagingService.MarkRead",
+      "service": "society.v1.MessagingService",
+      "method": "MarkRead",
+      "description": "MarkRead marks messages in a target conversation as read up to a given message or timestamp.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "target_id": {
+            "type": "string"
+          },
+          "up_to_message_id": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "marked": {
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "society.v1.MessagingService.PinMessage",
+      "service": "society.v1.MessagingService",
+      "method": "PinMessage",
+      "description": "PinMessage pins or unpins a message within a conversation.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "message_id": {
+            "type": "string"
+          },
+          "pinned": {
+            "type": "boolean"
+          },
+          "target_id": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "pinned": {
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "society.v1.MessagingService.RecallMessage",
+      "service": "society.v1.MessagingService",
+      "method": "RecallMessage",
+      "description": "RecallMessage revokes or deletes a previously sent message.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "message_id": {
+            "type": "string"
+          },
+          "target_id": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "recalled": {
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "society.v1.MessagingService.RemoveRoomMembers",
+      "service": "society.v1.MessagingService",
+      "method": "RemoveRoomMembers",
+      "description": "RemoveRoomMembers removes users from a group room.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "member_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "room_id": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "failed_member_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "removed_member_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "society.v1.MessagingService.ReplyMessage",
+      "service": "society.v1.MessagingService",
+      "method": "ReplyMessage",
+      "description": "ReplyMessage sends a message replying to an existing message in a conversation.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "extras": {
+            "type": "object"
+          },
+          "idempotency_key": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "MESSAGE_KIND_UNSPECIFIED",
+              "MESSAGE_KIND_TEXT",
+              "MESSAGE_KIND_IMAGE",
+              "MESSAGE_KIND_VIDEO",
+              "MESSAGE_KIND_AUDIO",
+              "MESSAGE_KIND_FILE",
+              "MESSAGE_KIND_LOCATION",
+              "MESSAGE_KIND_LINK",
+              "MESSAGE_KIND_STICKER",
+              "MESSAGE_KIND_CONTACT",
+              "MESSAGE_KIND_SYSTEM",
+              "MESSAGE_KIND_RECALLED",
+              "MESSAGE_KIND_CUSTOM"
+            ],
+            "type": "string"
+          },
+          "media": {
+            "items": {
+              "description": "MediaRef points to a media attachment by content-addressed blob digest, remote URL, or inline bytes.",
+              "properties": {
+                "blob_sha256": {
+                  "type": "string"
+                },
+                "duration_ms": {
+                  "type": "integer"
+                },
+                "extras": {
+                  "type": "object"
+                },
+                "filename": {
+                  "type": "string"
+                },
+                "height": {
+                  "type": "integer"
+                },
+                "inline_bytes": {
+                  "contentEncoding": "base64",
+                  "type": "string"
+                },
+                "mime_type": {
+                  "type": "string"
+                },
+                "remote_url": {
+                  "type": "string"
+                },
+                "size_bytes": {
+                  "type": "integer"
+                },
+                "width": {
+                  "type": "integer"
+                }
+              },
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "mention_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "reply_to_message_id": {
+            "type": "string"
+          },
+          "target_id": {
+            "type": "string"
+          },
+          "target_kind": {
+            "enum": [
+              "TARGET_KIND_UNSPECIFIED",
+              "TARGET_KIND_USER",
+              "TARGET_KIND_ROOM",
+              "TARGET_KIND_CHANNEL",
+              "TARGET_KIND_THREAD",
+              "TARGET_KIND_BROADCAST"
+            ],
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "message": {
+            "description": "Message represents a normalized chat message sent or received on a platform.",
+            "properties": {
+              "account_id": {
+                "type": "string"
+              },
+              "edited_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "extras": {
+                "type": "object"
+              },
+              "is_edited": {
+                "type": "boolean"
+              },
+              "is_outgoing": {
+                "type": "boolean"
+              },
+              "is_recalled": {
+                "type": "boolean"
+              },
+              "kind": {
+                "enum": [
+                  "MESSAGE_KIND_UNSPECIFIED",
+                  "MESSAGE_KIND_TEXT",
+                  "MESSAGE_KIND_IMAGE",
+                  "MESSAGE_KIND_VIDEO",
+                  "MESSAGE_KIND_AUDIO",
+                  "MESSAGE_KIND_FILE",
+                  "MESSAGE_KIND_LOCATION",
+                  "MESSAGE_KIND_LINK",
+                  "MESSAGE_KIND_STICKER",
+                  "MESSAGE_KIND_CONTACT",
+                  "MESSAGE_KIND_SYSTEM",
+                  "MESSAGE_KIND_RECALLED",
+                  "MESSAGE_KIND_CUSTOM"
+                ],
+                "type": "string"
+              },
+              "media": {
+                "items": {
+                  "description": "MediaRef points to a media attachment by content-addressed blob digest, remote URL, or inline bytes.",
+                  "properties": {
+                    "blob_sha256": {
+                      "type": "string"
+                    },
+                    "duration_ms": {
+                      "type": "integer"
+                    },
+                    "extras": {
+                      "type": "object"
+                    },
+                    "filename": {
+                      "type": "string"
+                    },
+                    "height": {
+                      "type": "integer"
+                    },
+                    "inline_bytes": {
+                      "contentEncoding": "base64",
+                      "type": "string"
+                    },
+                    "mime_type": {
+                      "type": "string"
+                    },
+                    "remote_url": {
+                      "type": "string"
+                    },
+                    "size_bytes": {
+                      "type": "integer"
+                    },
+                    "width": {
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "mention_ids": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "message_id": {
+                "type": "string"
+              },
+              "platform": {
+                "type": "string"
+              },
+              "reply_to_message_id": {
+                "type": "string"
+              },
+              "sender_id": {
+                "type": "string"
+              },
+              "sender_name": {
+                "type": "string"
+              },
+              "target_id": {
+                "type": "string"
+              },
+              "target_kind": {
+                "enum": [
+                  "TARGET_KIND_UNSPECIFIED",
+                  "TARGET_KIND_USER",
+                  "TARGET_KIND_ROOM",
+                  "TARGET_KIND_CHANNEL",
+                  "TARGET_KIND_THREAD",
+                  "TARGET_KIND_BROADCAST"
+                ],
+                "type": "string"
+              },
+              "text": {
+                "type": "string"
+              },
+              "timestamp": {
+                "format": "date-time",
+                "type": "string"
+              }
+            },
+            "type": "object"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "society.v1.MessagingService.RestrictMember",
+      "service": "society.v1.MessagingService",
+      "method": "RestrictMember",
+      "description": "RestrictMember applies or lifts a moderation restriction (mute, ban, kick) on a room member.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "duration_seconds": {
+            "type": "integer"
+          },
+          "member_id": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "restriction": {
+            "enum": [
+              "MEMBER_RESTRICTION_KIND_UNSPECIFIED",
+              "MEMBER_RESTRICTION_KIND_MUTE",
+              "MEMBER_RESTRICTION_KIND_UNMUTE",
+              "MEMBER_RESTRICTION_KIND_BAN",
+              "MEMBER_RESTRICTION_KIND_UNBAN",
+              "MEMBER_RESTRICTION_KIND_KICK"
+            ],
+            "type": "string"
+          },
+          "room_id": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "applied": {
+            "type": "boolean"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "society.v1.MessagingService.SearchContacts",
+      "service": "society.v1.MessagingService",
+      "method": "SearchContacts",
+      "description": "SearchContacts searches an account's directory or remote platform users by query string.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "include_remote": {
+            "type": "boolean"
+          },
+          "page_size": {
+            "type": "integer"
+          },
+          "page_token": {
+            "type": "string"
+          },
+          "query": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "contacts": {
+            "items": {
+              "description": "Contact represents a user or peer in an account's contact directory.",
+              "properties": {
+                "account_id": {
+                  "type": "string"
+                },
+                "alias": {
+                  "type": "string"
+                },
+                "avatar_url": {
+                  "type": "string"
+                },
+                "bio": {
+                  "type": "string"
+                },
+                "contact_id": {
+                  "type": "string"
+                },
+                "extras": {
+                  "type": "object"
+                },
+                "handle": {
+                  "type": "string"
+                },
+                "is_blocked": {
+                  "type": "boolean"
+                },
+                "is_friend": {
+                  "type": "boolean"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "platform": {
+                  "type": "string"
+                },
+                "tags": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "updated_at": {
+                  "format": "date-time",
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "next_page_token": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "readOnlyHint": true
+      }
+    },
+    {
+      "name": "society.v1.MessagingService.SendMessage",
+      "service": "society.v1.MessagingService",
+      "method": "SendMessage",
+      "description": "SendMessage sends a message to a target conversation with idempotency protection.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "extras": {
+            "type": "object"
+          },
+          "idempotency_key": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "MESSAGE_KIND_UNSPECIFIED",
+              "MESSAGE_KIND_TEXT",
+              "MESSAGE_KIND_IMAGE",
+              "MESSAGE_KIND_VIDEO",
+              "MESSAGE_KIND_AUDIO",
+              "MESSAGE_KIND_FILE",
+              "MESSAGE_KIND_LOCATION",
+              "MESSAGE_KIND_LINK",
+              "MESSAGE_KIND_STICKER",
+              "MESSAGE_KIND_CONTACT",
+              "MESSAGE_KIND_SYSTEM",
+              "MESSAGE_KIND_RECALLED",
+              "MESSAGE_KIND_CUSTOM"
+            ],
+            "type": "string"
+          },
+          "media": {
+            "items": {
+              "description": "MediaRef points to a media attachment by content-addressed blob digest, remote URL, or inline bytes.",
+              "properties": {
+                "blob_sha256": {
+                  "type": "string"
+                },
+                "duration_ms": {
+                  "type": "integer"
+                },
+                "extras": {
+                  "type": "object"
+                },
+                "filename": {
+                  "type": "string"
+                },
+                "height": {
+                  "type": "integer"
+                },
+                "inline_bytes": {
+                  "contentEncoding": "base64",
+                  "type": "string"
+                },
+                "mime_type": {
+                  "type": "string"
+                },
+                "remote_url": {
+                  "type": "string"
+                },
+                "size_bytes": {
+                  "type": "integer"
+                },
+                "width": {
+                  "type": "integer"
+                }
+              },
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "mention_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "target_id": {
+            "type": "string"
+          },
+          "target_kind": {
+            "enum": [
+              "TARGET_KIND_UNSPECIFIED",
+              "TARGET_KIND_USER",
+              "TARGET_KIND_ROOM",
+              "TARGET_KIND_CHANNEL",
+              "TARGET_KIND_THREAD",
+              "TARGET_KIND_BROADCAST"
+            ],
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "message": {
+            "description": "Message represents a normalized chat message sent or received on a platform.",
+            "properties": {
+              "account_id": {
+                "type": "string"
+              },
+              "edited_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "extras": {
+                "type": "object"
+              },
+              "is_edited": {
+                "type": "boolean"
+              },
+              "is_outgoing": {
+                "type": "boolean"
+              },
+              "is_recalled": {
+                "type": "boolean"
+              },
+              "kind": {
+                "enum": [
+                  "MESSAGE_KIND_UNSPECIFIED",
+                  "MESSAGE_KIND_TEXT",
+                  "MESSAGE_KIND_IMAGE",
+                  "MESSAGE_KIND_VIDEO",
+                  "MESSAGE_KIND_AUDIO",
+                  "MESSAGE_KIND_FILE",
+                  "MESSAGE_KIND_LOCATION",
+                  "MESSAGE_KIND_LINK",
+                  "MESSAGE_KIND_STICKER",
+                  "MESSAGE_KIND_CONTACT",
+                  "MESSAGE_KIND_SYSTEM",
+                  "MESSAGE_KIND_RECALLED",
+                  "MESSAGE_KIND_CUSTOM"
+                ],
+                "type": "string"
+              },
+              "media": {
+                "items": {
+                  "description": "MediaRef points to a media attachment by content-addressed blob digest, remote URL, or inline bytes.",
+                  "properties": {
+                    "blob_sha256": {
+                      "type": "string"
+                    },
+                    "duration_ms": {
+                      "type": "integer"
+                    },
+                    "extras": {
+                      "type": "object"
+                    },
+                    "filename": {
+                      "type": "string"
+                    },
+                    "height": {
+                      "type": "integer"
+                    },
+                    "inline_bytes": {
+                      "contentEncoding": "base64",
+                      "type": "string"
+                    },
+                    "mime_type": {
+                      "type": "string"
+                    },
+                    "remote_url": {
+                      "type": "string"
+                    },
+                    "size_bytes": {
+                      "type": "integer"
+                    },
+                    "width": {
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "mention_ids": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "message_id": {
+                "type": "string"
+              },
+              "platform": {
+                "type": "string"
+              },
+              "reply_to_message_id": {
+                "type": "string"
+              },
+              "sender_id": {
+                "type": "string"
+              },
+              "sender_name": {
+                "type": "string"
+              },
+              "target_id": {
+                "type": "string"
+              },
+              "target_kind": {
+                "enum": [
+                  "TARGET_KIND_UNSPECIFIED",
+                  "TARGET_KIND_USER",
+                  "TARGET_KIND_ROOM",
+                  "TARGET_KIND_CHANNEL",
+                  "TARGET_KIND_THREAD",
+                  "TARGET_KIND_BROADCAST"
+                ],
+                "type": "string"
+              },
+              "text": {
+                "type": "string"
+              },
+              "timestamp": {
+                "format": "date-time",
+                "type": "string"
+              }
+            },
+            "type": "object"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "society.v1.MessagingService.SetContactAlias",
+      "service": "society.v1.MessagingService",
+      "method": "SetContactAlias",
+      "description": "SetContactAlias assigns or clears a local display alias for a contact.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "alias": {
+            "type": "string"
+          },
+          "contact_id": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "contact": {
+            "description": "Contact represents a user or peer in an account's contact directory.",
+            "properties": {
+              "account_id": {
+                "type": "string"
+              },
+              "alias": {
+                "type": "string"
+              },
+              "avatar_url": {
+                "type": "string"
+              },
+              "bio": {
+                "type": "string"
+              },
+              "contact_id": {
+                "type": "string"
+              },
+              "extras": {
+                "type": "object"
+              },
+              "handle": {
+                "type": "string"
+              },
+              "is_blocked": {
+                "type": "boolean"
+              },
+              "is_friend": {
+                "type": "boolean"
+              },
+              "name": {
+                "type": "string"
+              },
+              "platform": {
+                "type": "string"
+              },
+              "tags": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "updated_at": {
+                "format": "date-time",
+                "type": "string"
+              }
+            },
+            "type": "object"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "society.v1.MessagingService.SetRoomAnnounce",
+      "service": "society.v1.MessagingService",
+      "method": "SetRoomAnnounce",
+      "description": "SetRoomAnnounce updates the pinned announcement notice of a group room.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "announcement": {
+            "type": "string"
+          },
+          "room_id": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "room": {
+            "description": "Room represents metadata for a multi-participant group chat or channel.",
+            "properties": {
+              "account_id": {
+                "type": "string"
+              },
+              "announcement": {
+                "type": "string"
+              },
+              "avatar_url": {
+                "type": "string"
+              },
+              "created_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "extras": {
+                "type": "object"
+              },
+              "member_count": {
+                "type": "integer"
+              },
+              "owner_id": {
+                "type": "string"
+              },
+              "platform": {
+                "type": "string"
+              },
+              "room_id": {
+                "type": "string"
+              },
+              "topic": {
+                "type": "string"
+              }
+            },
+            "type": "object"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "society.v1.MessagingService.SetRoomTopic",
+      "service": "society.v1.MessagingService",
+      "method": "SetRoomTopic",
+      "description": "SetRoomTopic updates the title or topic of a group room.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "room_id": {
+            "type": "string"
+          },
+          "topic": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "room": {
+            "description": "Room represents metadata for a multi-participant group chat or channel.",
+            "properties": {
+              "account_id": {
+                "type": "string"
+              },
+              "announcement": {
+                "type": "string"
+              },
+              "avatar_url": {
+                "type": "string"
+              },
+              "created_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "extras": {
+                "type": "object"
+              },
+              "member_count": {
+                "type": "integer"
+              },
+              "owner_id": {
+                "type": "string"
+              },
+              "platform": {
+                "type": "string"
+              },
+              "room_id": {
+                "type": "string"
+              },
+              "topic": {
+                "type": "string"
+              }
+            },
+            "type": "object"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "society.v1.MessagingService.SyncDirectory",
+      "service": "society.v1.MessagingService",
+      "method": "SyncDirectory",
+      "description": "SyncDirectory triggers a refresh of contacts and conversation targets from the platform.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "include_contacts": {
+            "type": "boolean"
+          },
+          "include_rooms": {
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "contacts_synced": {
+            "type": "integer"
+          },
+          "synced_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "targets_synced": {
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "readOnlyHint": false
+      }
+    }
+  ]
+}

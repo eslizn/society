@@ -1,0 +1,1257 @@
+package engine
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/eslizn/society/core/capability"
+	"github.com/eslizn/society/core/domain"
+	"github.com/eslizn/society/core/event"
+	"github.com/eslizn/society/core/scope"
+	"github.com/eslizn/society/core/seam/provider"
+	"github.com/eslizn/society/core/seam/storage"
+	"github.com/eslizn/society/core/security"
+)
+
+// -----------------------------------------------------------------------------
+// In-memory test double for storage.Store (keeps core/ 0 external deps)
+// -----------------------------------------------------------------------------
+
+type memStore struct {
+	mu           sync.RWMutex
+	accounts     map[string]domain.Account
+	events       []domain.EventEnvelope
+	nextCursor   int64
+	blobs        map[string]blobItem
+	plugins      map[string]domain.PluginRecord
+	pluginKV     map[string]map[string]storage.PluginKVEntry
+	configs      map[string][]storage.ConfigRevision
+	idempotency  map[string]domain.IdempotencyRecord
+	remoteNodes  map[string]domain.RemoteNodeInfo
+	apiKeys      map[string]storage.APIKeyRecord
+	schedules    map[string]storage.ScheduleRecord
+	drafts       map[string]domain.ContentDraft
+	records      map[string]storage.RecordEntry
+}
+
+type blobItem struct {
+	meta domain.BlobMeta
+	data []byte
+}
+
+func newMemStore() *memStore {
+	return &memStore{
+		accounts:    make(map[string]domain.Account),
+		blobs:       make(map[string]blobItem),
+		plugins:     make(map[string]domain.PluginRecord),
+		pluginKV:    make(map[string]map[string]storage.PluginKVEntry),
+		configs:     make(map[string][]storage.ConfigRevision),
+		idempotency: make(map[string]domain.IdempotencyRecord),
+		remoteNodes: make(map[string]domain.RemoteNodeInfo),
+		apiKeys:     make(map[string]storage.APIKeyRecord),
+		schedules:   make(map[string]storage.ScheduleRecord),
+		drafts:      make(map[string]domain.ContentDraft),
+		records:     make(map[string]storage.RecordEntry),
+	}
+}
+
+func (s *memStore) Ping(context.Context) error { return nil }
+func (s *memStore) Close() error               { return nil }
+
+func (s *memStore) CreateAccount(_ context.Context, acc domain.Account) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.accounts[acc.AccountID]; exists {
+		return domain.ErrAlreadyExists
+	}
+	s.accounts[acc.AccountID] = acc
+	return nil
+}
+
+func (s *memStore) GetAccount(_ context.Context, id string) (domain.Account, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	acc, ok := s.accounts[id]
+	if !ok {
+		return domain.Account{}, domain.ErrNotFound
+	}
+	return acc, nil
+}
+
+func (s *memStore) UpdateAccount(_ context.Context, acc domain.Account) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.accounts[acc.AccountID]; !ok {
+		return domain.ErrNotFound
+	}
+	s.accounts[acc.AccountID] = acc
+	return nil
+}
+
+func (s *memStore) DeleteAccount(_ context.Context, id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.accounts[id]; !ok {
+		return domain.ErrNotFound
+	}
+	delete(s.accounts, id)
+	return nil
+}
+
+func (s *memStore) ListAccounts(_ context.Context, f storage.AccountFilter) ([]domain.Account, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var out []domain.Account
+	for _, a := range s.accounts {
+		if f.Platform != "" && a.Platform != f.Platform {
+			continue
+		}
+		if f.ProviderID != "" && a.ProviderID != f.ProviderID {
+			continue
+		}
+		if f.Status != "" && a.Status != f.Status {
+			continue
+		}
+		out = append(out, a)
+	}
+	return out, nil
+}
+
+func (s *memStore) AppendEvent(_ context.Context, ev domain.EventEnvelope) (domain.EventEnvelope, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.nextCursor++
+	ev.Cursor = s.nextCursor
+	s.events = append(s.events, ev)
+	return ev, nil
+}
+
+func (s *memStore) ListEventsAfter(_ context.Context, afterCursor int64, filter storage.EventFilter, limit int) ([]domain.EventEnvelope, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.events) == 0 {
+		return nil, nil
+	}
+	earliest := s.events[0].Cursor
+	if afterCursor > 0 && afterCursor < earliest-1 {
+		return nil, domain.ErrCursorExpired
+	}
+	var out []domain.EventEnvelope
+	for _, ev := range s.events {
+		if ev.Cursor <= afterCursor {
+			continue
+		}
+		if !filter.Matches(ev) {
+			continue
+		}
+		out = append(out, ev)
+		if limit > 0 && len(out) >= limit {
+			break
+		}
+	}
+	return out, nil
+}
+
+func (s *memStore) EarliestCursor(context.Context) (int64, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.events) == 0 {
+		return 0, nil
+	}
+	return s.events[0].Cursor, nil
+}
+
+func (s *memStore) LatestCursor(context.Context) (int64, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.nextCursor, nil
+}
+
+func (s *memStore) PruneEventsBefore(_ context.Context, minCursor int64) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var pruned int64
+	kept := s.events[:0]
+	for _, ev := range s.events {
+		if ev.Cursor < minCursor {
+			pruned++
+			continue
+		}
+		kept = append(kept, ev)
+	}
+	s.events = kept
+	return pruned, nil
+}
+
+func (s *memStore) PutBlob(_ context.Context, meta domain.BlobMeta, data []byte) (domain.BlobMeta, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if existing, ok := s.blobs[meta.BlobSHA256]; ok {
+		return existing.meta, true, nil
+	}
+	s.blobs[meta.BlobSHA256] = blobItem{meta: meta, data: slices.Clone(data)}
+	return meta, false, nil
+}
+
+func (s *memStore) GetBlob(_ context.Context, digest string) (io.ReadCloser, domain.BlobMeta, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	it, ok := s.blobs[digest]
+	if !ok {
+		return nil, domain.BlobMeta{}, domain.ErrNotFound
+	}
+	return io.NopCloser(bytes.NewReader(it.data)), it.meta, nil
+}
+
+func (s *memStore) GetBlobMeta(_ context.Context, digest string) (domain.BlobMeta, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	it, ok := s.blobs[digest]
+	if !ok {
+		return domain.BlobMeta{}, domain.ErrNotFound
+	}
+	return it.meta, nil
+}
+
+func (s *memStore) DeleteBlob(_ context.Context, digest string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.blobs, digest)
+	return nil
+}
+
+func (s *memStore) SavePlugin(_ context.Context, rec domain.PluginRecord) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.plugins[rec.PluginID] = rec
+	return nil
+}
+func (s *memStore) GetPlugin(_ context.Context, id string) (domain.PluginRecord, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	p, ok := s.plugins[id]
+	if !ok {
+		return domain.PluginRecord{}, domain.ErrNotFound
+	}
+	return p, nil
+}
+func (s *memStore) DeletePlugin(_ context.Context, id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.plugins, id)
+	return nil
+}
+func (s *memStore) ListPlugins(_ context.Context, _ storage.PluginFilter) ([]domain.PluginRecord, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var out []domain.PluginRecord
+	for _, p := range s.plugins {
+		out = append(out, p)
+	}
+	return out, nil
+}
+
+func (s *memStore) GetPluginKV(_ context.Context, pid, key string) (storage.PluginKVEntry, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	e, ok := s.pluginKV[pid][key]
+	if !ok {
+		return storage.PluginKVEntry{}, domain.ErrNotFound
+	}
+	return e, nil
+}
+func (s *memStore) SetPluginKV(_ context.Context, pid, key, val string, now time.Time) (storage.PluginKVEntry, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pluginKV[pid] == nil {
+		s.pluginKV[pid] = make(map[string]storage.PluginKVEntry)
+	}
+	e := storage.PluginKVEntry{PluginID: pid, Key: key, ValueJSON: val, UpdatedAt: now}
+	s.pluginKV[pid][key] = e
+	return e, nil
+}
+func (s *memStore) DeletePluginKV(_ context.Context, pid, key string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.pluginKV[pid], key)
+	return nil
+}
+func (s *memStore) ListPluginKV(_ context.Context, pid, prefix string, _ int) ([]storage.PluginKVEntry, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var out []storage.PluginKVEntry
+	for k, v := range s.pluginKV[pid] {
+		if strings.HasPrefix(k, prefix) {
+			out = append(out, v)
+		}
+	}
+	return out, nil
+}
+func (s *memStore) PurgePluginKV(_ context.Context, pid string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.pluginKV, pid)
+	return nil
+}
+
+func (s *memStore) GetConfig(_ context.Context, key string) (storage.ConfigRevision, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	h := s.configs[key]
+	if len(h) == 0 {
+		return storage.ConfigRevision{}, domain.ErrNotFound
+	}
+	return h[len(h)-1], nil
+}
+func (s *memStore) SetConfig(_ context.Context, key, val, by string, now time.Time) (storage.ConfigRevision, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rev := int64(len(s.configs[key]) + 1)
+	r := storage.ConfigRevision{Key: key, ValueJSON: val, Revision: rev, UpdatedBy: by, UpdatedAt: now}
+	s.configs[key] = append(s.configs[key], r)
+	return r, nil
+}
+func (s *memStore) DeleteConfig(_ context.Context, key string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.configs, key)
+	return nil
+}
+func (s *memStore) ListConfig(_ context.Context, prefix string) ([]storage.ConfigRevision, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var out []storage.ConfigRevision
+	for k, h := range s.configs {
+		if strings.HasPrefix(k, prefix) && len(h) > 0 {
+			out = append(out, h[len(h)-1])
+		}
+	}
+	return out, nil
+}
+func (s *memStore) ListConfigHistory(_ context.Context, key string, _ int) ([]storage.ConfigRevision, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return slices.Clone(s.configs[key]), nil
+}
+
+func (s *memStore) GetIdempotency(_ context.Context, key string, now time.Time) (domain.IdempotencyRecord, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	rec, ok := s.idempotency[key]
+	if !ok || rec.IsExpired(now) {
+		return domain.IdempotencyRecord{}, domain.ErrNotFound
+	}
+	return rec, nil
+}
+func (s *memStore) PutIdempotency(_ context.Context, rec domain.IdempotencyRecord) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if existing, ok := s.idempotency[rec.Key]; ok && !existing.IsExpired(rec.CreatedAt) {
+		return domain.ErrAlreadyExists
+	}
+	s.idempotency[rec.Key] = rec
+	return nil
+}
+func (s *memStore) PruneExpiredIdempotency(_ context.Context, now time.Time) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var n int64
+	for k, v := range s.idempotency {
+		if v.IsExpired(now) {
+			delete(s.idempotency, k)
+			n++
+		}
+	}
+	return n, nil
+}
+
+func (s *memStore) UpsertRemoteNode(_ context.Context, node domain.RemoteNodeInfo) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.remoteNodes[node.NodeID] = node
+	return nil
+}
+func (s *memStore) GetRemoteNode(_ context.Context, id string) (domain.RemoteNodeInfo, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	n, ok := s.remoteNodes[id]
+	if !ok {
+		return domain.RemoteNodeInfo{}, domain.ErrNotFound
+	}
+	return n, nil
+}
+func (s *memStore) DeleteRemoteNode(_ context.Context, id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.remoteNodes, id)
+	return nil
+}
+func (s *memStore) ListRemoteNodes(_ context.Context, _ storage.RemoteNodeFilter) ([]domain.RemoteNodeInfo, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var out []domain.RemoteNodeInfo
+	for _, n := range s.remoteNodes {
+		out = append(out, n)
+	}
+	return out, nil
+}
+
+func (s *memStore) SaveAPIKey(_ context.Context, rec storage.APIKeyRecord) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.apiKeys[rec.KeyID] = rec
+	return nil
+}
+func (s *memStore) GetAPIKey(_ context.Context, id string) (storage.APIKeyRecord, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	r, ok := s.apiKeys[id]
+	if !ok {
+		return storage.APIKeyRecord{}, domain.ErrNotFound
+	}
+	return r, nil
+}
+func (s *memStore) GetAPIKeyByHash(_ context.Context, hash string) (storage.APIKeyRecord, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, r := range s.apiKeys {
+		if r.KeyHash == hash {
+			return r, nil
+		}
+	}
+	return storage.APIKeyRecord{}, domain.ErrNotFound
+}
+func (s *memStore) DeleteAPIKey(_ context.Context, id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.apiKeys, id)
+	return nil
+}
+func (s *memStore) ListAPIKeys(_ context.Context) ([]storage.APIKeyRecord, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var out []storage.APIKeyRecord
+	for _, r := range s.apiKeys {
+		out = append(out, r)
+	}
+	return out, nil
+}
+
+func (s *memStore) SaveSchedule(_ context.Context, rec storage.ScheduleRecord) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.schedules[rec.ScheduleID] = rec
+	return nil
+}
+func (s *memStore) GetSchedule(_ context.Context, id string) (storage.ScheduleRecord, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	r, ok := s.schedules[id]
+	if !ok {
+		return storage.ScheduleRecord{}, domain.ErrNotFound
+	}
+	return r, nil
+}
+func (s *memStore) DeleteSchedule(_ context.Context, id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.schedules, id)
+	return nil
+}
+func (s *memStore) ListSchedules(_ context.Context, _ string) ([]storage.ScheduleRecord, error) {
+	return nil, nil
+}
+func (s *memStore) ListDueSchedules(_ context.Context, _ time.Time, _ int) ([]storage.ScheduleRecord, error) {
+	return nil, nil
+}
+
+func (s *memStore) SaveDraft(_ context.Context, d domain.ContentDraft) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.drafts[d.AccountID+":"+d.DraftID] = d
+	return nil
+}
+func (s *memStore) GetDraft(_ context.Context, accID, id string) (domain.ContentDraft, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	d, ok := s.drafts[accID+":"+id]
+	if !ok {
+		return domain.ContentDraft{}, domain.ErrNotFound
+	}
+	return d, nil
+}
+func (s *memStore) DeleteDraft(_ context.Context, accID, id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.drafts, accID+":"+id)
+	return nil
+}
+func (s *memStore) ListDrafts(_ context.Context, accID string) ([]domain.ContentDraft, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var out []domain.ContentDraft
+	for _, d := range s.drafts {
+		if d.AccountID == accID {
+			out = append(out, d)
+		}
+	}
+	return out, nil
+}
+
+func (s *memStore) PutRecord(_ context.Context, ns, id, payload string, now time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.records[ns+":"+id] = storage.RecordEntry{Namespace: ns, ID: id, PayloadJSON: payload, UpdatedAt: now}
+	return nil
+}
+func (s *memStore) GetRecord(_ context.Context, ns, id string) (storage.RecordEntry, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	r, ok := s.records[ns+":"+id]
+	if !ok {
+		return storage.RecordEntry{}, domain.ErrNotFound
+	}
+	return r, nil
+}
+func (s *memStore) DeleteRecord(_ context.Context, ns, id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.records, ns+":"+id)
+	return nil
+}
+func (s *memStore) ListRecords(_ context.Context, ns, prefix string, _ int) ([]storage.RecordEntry, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var out []storage.RecordEntry
+	for _, r := range s.records {
+		if r.Namespace == ns && strings.HasPrefix(r.ID, prefix) {
+			out = append(out, r)
+		}
+	}
+	return out, nil
+}
+
+// -----------------------------------------------------------------------------
+// Mock ProviderFactory & AccountDriver test doubles
+// -----------------------------------------------------------------------------
+
+type testFactory struct {
+	desc           provider.ProviderDescriptor
+	onCreate       func(cfg provider.AccountConfig) *testDriver
+	lastDecrypted  map[string]any
+	lastDriver     *testDriver
+	mu             sync.Mutex
+}
+
+func (f *testFactory) Descriptor() provider.ProviderDescriptor { return f.desc }
+
+func (f *testFactory) NewDriver(_ context.Context, cfg provider.AccountConfig, _ provider.HostServices) (provider.AccountDriver, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lastDecrypted = cfg.Config
+	if f.onCreate != nil {
+		d := f.onCreate(cfg)
+		f.lastDriver = d
+		return d, nil
+	}
+	d := &testDriver{
+		desc:   f.desc,
+		events: make(chan domain.EventEnvelope, 16),
+	}
+	f.lastDriver = d
+	return d, nil
+}
+
+type testDriver struct {
+	desc        provider.ProviderDescriptor
+	events      chan domain.EventEnvelope
+	sendCalls   atomic.Int32
+	pubCalls    atomic.Int32
+	replyCalls  atomic.Int32
+	sendBlockCh chan struct{}
+	sendEntered chan struct{}
+	stopped     atomic.Bool
+}
+
+func (d *testDriver) Descriptor() provider.ProviderDescriptor { return d.desc }
+func (d *testDriver) Start(context.Context) error             { return nil }
+func (d *testDriver) Stop(context.Context) error {
+	d.stopped.Store(true)
+	return nil
+}
+func (d *testDriver) Health(context.Context) provider.HealthReport {
+	return provider.HealthReport{Status: domain.AccountStatusOnline}
+}
+func (d *testDriver) ResolveCapabilities(context.Context) capability.Report {
+	return capability.NewReport(d.desc.StaticCaps.Slice()...)
+}
+func (d *testDriver) Events() <-chan domain.EventEnvelope { return d.events }
+
+// MessagingPort
+func (d *testDriver) SendMessage(ctx context.Context, req provider.SendMessageRequest) (domain.Message, error) {
+	if req.Text == "in-flight" {
+		if d.sendEntered != nil {
+			select {
+			case d.sendEntered <- struct{}{}:
+			default:
+			}
+		}
+		if d.sendBlockCh != nil {
+			select {
+			case <-d.sendBlockCh:
+			case <-ctx.Done():
+				return domain.Message{}, ctx.Err()
+			}
+		}
+	}
+	n := d.sendCalls.Add(1)
+	return domain.Message{
+		MessageID:  "msg-" + string(rune('0'+n)),
+		TargetID:   req.TargetID,
+		Kind:       req.Kind,
+		Text:       req.Text,
+		IsOutgoing: true,
+	}, nil
+}
+func (d *testDriver) ReplyMessage(_ context.Context, req provider.ReplyMessageRequest) (domain.Message, error) {
+	return domain.Message{MessageID: "reply-1", Text: req.Text, ReplyToMessageID: req.ReplyToMessageID}, nil
+}
+func (d *testDriver) RecallMessage(context.Context, provider.RecallMessageRequest) error { return nil }
+func (d *testDriver) EditMessage(_ context.Context, req provider.EditMessageRequest) (domain.Message, error) {
+	return domain.Message{MessageID: req.MessageID, Text: req.Text, IsEdited: true}, nil
+}
+func (d *testDriver) ForwardMessage(context.Context, provider.ForwardMessageRequest) ([]domain.Message, error) {
+	return nil, nil
+}
+func (d *testDriver) ListMessages(context.Context, provider.ListMessagesRequest) (provider.ListMessagesResult, error) {
+	return provider.ListMessagesResult{Messages: []domain.Message{{MessageID: "hist-1", Text: "old"}}}, nil
+}
+func (d *testDriver) MarkRead(context.Context, provider.MarkReadRequest) error { return nil }
+
+// PublishingPort
+func (d *testDriver) PublishContent(_ context.Context, req provider.PublishContentRequest) (domain.Publication, error) {
+	n := d.pubCalls.Add(1)
+	return domain.Publication{
+		PublicationID: "pub-" + string(rune('0'+n)),
+		Kind:          req.Kind,
+		Title:         req.Title,
+		Body:          req.Body,
+		Status:        domain.PublishStatusPublished,
+	}, nil
+}
+func (d *testDriver) SaveDraft(_ context.Context, req provider.SaveDraftRequest) (domain.ContentDraft, error) {
+	return domain.ContentDraft{DraftID: "draft-1", Title: req.Title, Body: req.Body}, nil
+}
+func (d *testDriver) SchedulePublish(_ context.Context, req provider.SchedulePublishRequest) (domain.Publication, error) {
+	return domain.Publication{PublicationID: "sched-1", Status: domain.PublishStatusScheduled, ScheduledAt: req.ScheduledAt}, nil
+}
+func (d *testDriver) GetPublishStatus(_ context.Context, id string) (domain.Publication, error) {
+	return domain.Publication{PublicationID: id, Status: domain.PublishStatusPublished}, nil
+}
+func (d *testDriver) DeletePublication(context.Context, provider.DeletePublicationRequest) error {
+	return nil
+}
+
+// EngagementPort
+func (d *testDriver) ListComments(context.Context, provider.ListCommentsRequest) (provider.ListCommentsResult, error) {
+	return provider.ListCommentsResult{}, nil
+}
+func (d *testDriver) ReplyComment(_ context.Context, req provider.ReplyCommentRequest) (domain.Comment, error) {
+	n := d.replyCalls.Add(1)
+	return domain.Comment{CommentID: "cmt-" + string(rune('0'+n)), ContentID: req.ContentID, Text: req.Text}, nil
+}
+func (d *testDriver) DeleteComment(context.Context, provider.DeleteCommentRequest) error { return nil }
+func (d *testDriver) PinComment(_ context.Context, req provider.PinCommentRequest) (domain.Comment, error) {
+	return domain.Comment{CommentID: req.CommentID, Pinned: req.Pinned}, nil
+}
+func (d *testDriver) SetReaction(_ context.Context, req provider.SetReactionRequest) (bool, error) {
+	return req.Active, nil
+}
+
+// WebhookInboundPort
+func (d *testDriver) WebhookSpec() provider.WebhookSpec {
+	return provider.WebhookSpec{Methods: []string{http.MethodPost}}
+}
+func (d *testDriver) HandleWebhook(_ context.Context, req provider.WebhookRequest) (provider.WebhookResponse, error) {
+	return provider.WebhookResponse{StatusCode: http.StatusOK, Body: []byte("wh:" + string(req.Body))}, nil
+}
+
+// Minimal driver with NO optional ports (for ErrUnsupportedCapability testing).
+type bareDriver struct {
+	desc provider.ProviderDescriptor
+}
+
+func (d *bareDriver) Descriptor() provider.ProviderDescriptor               { return d.desc }
+func (d *bareDriver) Start(context.Context) error                           { return nil }
+func (d *bareDriver) Stop(context.Context) error                            { return nil }
+func (d *bareDriver) Health(context.Context) provider.HealthReport          { return provider.HealthReport{Status: domain.AccountStatusOnline} }
+func (d *bareDriver) ResolveCapabilities(context.Context) capability.Report { return capability.NewReport(capability.RuntimeOfficialAPI) }
+func (d *bareDriver) Events() <-chan domain.EventEnvelope                   { return nil }
+
+type bareFactory struct{ desc provider.ProviderDescriptor }
+
+func (f *bareFactory) Descriptor() provider.ProviderDescriptor { return f.desc }
+func (f *bareFactory) NewDriver(context.Context, provider.AccountConfig, provider.HostServices) (provider.AccountDriver, error) {
+	return &bareDriver{desc: f.desc}, nil
+}
+
+// -----------------------------------------------------------------------------
+// Engine Tests
+// -----------------------------------------------------------------------------
+
+func newTestEngine(t *testing.T, clock *time.Time) (*Engine, *memStore, *testFactory) {
+	t.Helper()
+	store := newMemStore()
+	box, err := security.NewSecretBox([]byte("test-engine-master-key-32-bytes!"))
+	if err != nil {
+		t.Fatalf("NewSecretBox: %v", err)
+	}
+	var mu sync.Mutex
+	eng, err := New(Options{
+		Store:     store,
+		SecretBox: box,
+		BaseURL:   "https://hub.example.com",
+		Now: func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return *clock
+		},
+	})
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+
+	factory := &testFactory{
+		desc: provider.ProviderDescriptor{
+			Type:        "mock.memory",
+			Platform:    "mock",
+			DisplayName: "Mock Memory",
+			StaticCaps: capability.NewSet(
+				capability.RuntimeBotAPI,
+				capability.MessagingSend,
+				capability.MessagingReply,
+				capability.MessagingHistory,
+				capability.PublishText,
+				capability.EngageCommentsReply,
+				capability.WebhookInbound,
+			),
+			ConfigSchema: json.RawMessage(`{
+				"type": "object",
+				"properties": {
+					"bot_token": {"type": "string", "secret": true},
+					"endpoint": {"type": "string"}
+				}
+			}`),
+		},
+	}
+	if _, err := eng.RegisterProvider(nil, factory); err != nil {
+		t.Fatalf("RegisterProvider: %v", err)
+	}
+	return eng, store, factory
+}
+
+func TestSecretBoxEncryptMaskAndBlankPreservesSecret(t *testing.T) {
+	now := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	eng, store, factory := newTestEngine(t, &now)
+	defer eng.Shutdown(context.Background())
+
+	acc, err := eng.CreateAccount(context.Background(), CreateAccountRequest{
+		IdempotencyKey: "create-acc-1",
+		AccountID:      "acc-secret",
+		ProviderID:     "mock.memory",
+		DisplayName:    "Secret Bot",
+		WriteEnabled:   true,
+		Config: map[string]any{
+			"bot_token": "real-secret-token-123",
+			"endpoint":  "https://api.mock.test",
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateAccount: %v", err)
+	}
+
+	// Returned account must mask bot_token as "***".
+	if acc.Config["bot_token"] != security.MaskSecret {
+		t.Fatalf("expected masked secret ***, got %v", acc.Config["bot_token"])
+	}
+	if acc.Config["endpoint"] != "https://api.mock.test" {
+		t.Fatalf("expected plain non-secret field, got %v", acc.Config["endpoint"])
+	}
+
+	// Persisted account must hold encrypted ciphertext (NOT plaintext).
+	rawStored, _ := store.GetAccount(context.Background(), "acc-secret")
+	storedToken, _ := rawStored.Config["bot_token"].(string)
+	if !security.IsEncrypted(storedToken) || strings.Contains(storedToken, "real-secret-token-123") {
+		t.Fatalf("expected encrypted ciphertext at rest, got %q", storedToken)
+	}
+
+	// UpdateAccount submitting "" or "***" must preserve the original encrypted secret.
+	newName := "Secret Bot v2"
+	_, err = eng.UpdateAccount(context.Background(), UpdateAccountRequest{
+		AccountID:   "acc-secret",
+		DisplayName: &newName,
+		Config: map[string]any{
+			"bot_token": "",
+			"endpoint":  "https://api2.mock.test",
+		},
+	})
+	if err != nil {
+		t.Fatalf("UpdateAccount blank secret: %v", err)
+	}
+	_, err = eng.UpdateAccount(context.Background(), UpdateAccountRequest{
+		AccountID: "acc-secret",
+		Config: map[string]any{
+			"bot_token": security.MaskSecret,
+		},
+	})
+	if err != nil {
+		t.Fatalf("UpdateAccount masked secret: %v", err)
+	}
+
+	// Starting the account must pass the original decrypted secret to NewDriver!
+	if _, err := eng.StartAccount(context.Background(), "acc-secret"); err != nil {
+		t.Fatalf("StartAccount: %v", err)
+	}
+	if got := factory.lastDecrypted["bot_token"]; got != "real-secret-token-123" {
+		t.Fatalf("expected original decrypted secret preserved, got %v", got)
+	}
+	if got := factory.lastDecrypted["endpoint"]; got != "https://api2.mock.test" {
+		t.Fatalf("expected updated endpoint, got %v", got)
+	}
+
+	// Explicit ClearSecretFields removes the secret.
+	updated, err := eng.UpdateAccount(context.Background(), UpdateAccountRequest{
+		AccountID:         "acc-secret",
+		ClearSecretFields: []string{"bot_token"},
+	})
+	if err != nil {
+		t.Fatalf("UpdateAccount clear secret: %v", err)
+	}
+	if _, exists := updated.Config["bot_token"]; exists {
+		t.Fatalf("expected bot_token removed after ClearSecretFields, got %+v", updated.Config)
+	}
+}
+
+func TestWriteAndCooldownGuardrailsAndCapabilities(t *testing.T) {
+	now := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	eng, _, _ := newTestEngine(t, &now)
+	defer eng.Shutdown(context.Background())
+
+	_, err := eng.CreateAccount(context.Background(), CreateAccountRequest{
+		AccountID:    "acc-guard",
+		ProviderID:   "mock.memory",
+		WriteEnabled: false,
+		Cooldown:     10 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("CreateAccount: %v", err)
+	}
+	if _, err := eng.StartAccount(context.Background(), "acc-guard"); err != nil {
+		t.Fatalf("StartAccount: %v", err)
+	}
+
+	// Read-only operation works even when write_enabled=false.
+	if _, err := eng.ListMessages(context.Background(), "acc-guard", provider.ListMessagesRequest{TargetID: "t1"}); err != nil {
+		t.Fatalf("expected read-only ListMessages allowed, got %v", err)
+	}
+
+	// Write operation blocked with ErrWriteDisabled.
+	_, err = eng.SendMessage(context.Background(), "acc-guard", provider.SendMessageRequest{
+		TargetID: "t1", Kind: domain.MessageKindText, Text: "blocked",
+	})
+	if !errors.Is(err, domain.ErrWriteDisabled) {
+		t.Fatalf("expected ErrWriteDisabled, got %v", err)
+	}
+
+	// Capabilities reflect read-only guardrail.
+	caps, err := eng.GetCapabilities(context.Background(), "acc-guard")
+	if err != nil {
+		t.Fatalf("GetCapabilities: %v", err)
+	}
+	if caps.Has(capability.MessagingSend) || !caps.Has(capability.MessagingHistory) {
+		t.Fatalf("expected MessagingSend stripped and MessagingHistory kept in %+v", caps)
+	}
+
+	// Enable writes -> first send succeeds and starts 10s cooldown.
+	if _, err := eng.SetWriteEnabled(context.Background(), "acc-guard", true, "enabled for test"); err != nil {
+		t.Fatalf("SetWriteEnabled: %v", err)
+	}
+	if _, err := eng.SendMessage(context.Background(), "acc-guard", provider.SendMessageRequest{
+		TargetID: "t1", Kind: domain.MessageKindText, Text: "first",
+	}); err != nil {
+		t.Fatalf("first SendMessage failed: %v", err)
+	}
+
+	// Immediate second send fails with ErrCooldownActive and RetryAfter=10s.
+	_, err = eng.SendMessage(context.Background(), "acc-guard", provider.SendMessageRequest{
+		TargetID: "t1", Kind: domain.MessageKindText, Text: "second-too-soon",
+	})
+	if !errors.Is(err, domain.ErrCooldownActive) {
+		t.Fatalf("expected ErrCooldownActive, got %v", err)
+	}
+	if got := domain.RetryAfterOf(err); got != 10*time.Second {
+		t.Fatalf("expected RetryAfter 10s, got %v", got)
+	}
+
+	// Capabilities reflect active cooldown.
+	caps, _ = eng.GetCapabilities(context.Background(), "acc-guard")
+	if caps.Has(capability.MessagingSend) {
+		t.Fatalf("expected MessagingSend disabled during cooldown")
+	}
+
+	// Advance deterministic clock past cooldown -> second send succeeds.
+	now = now.Add(10 * time.Second)
+	if _, err := eng.SendMessage(context.Background(), "acc-guard", provider.SendMessageRequest{
+		TargetID: "t1", Kind: domain.MessageKindText, Text: "second-ok",
+	}); err != nil {
+		t.Fatalf("second SendMessage after cooldown failed: %v", err)
+	}
+}
+
+func TestUnsupportedCapabilityRemediation(t *testing.T) {
+	now := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	eng, _, _ := newTestEngine(t, &now)
+	defer eng.Shutdown(context.Background())
+
+	if _, err := eng.RegisterProvider(nil, &bareFactory{
+		desc: provider.ProviderDescriptor{
+			Type:       "bare.readonly",
+			Platform:   "bare",
+			StaticCaps: capability.NewSet(capability.RuntimeOfficialAPI),
+		},
+	}); err != nil {
+		t.Fatalf("RegisterProvider bare: %v", err)
+	}
+	_, _ = eng.CreateAccount(context.Background(), CreateAccountRequest{
+		AccountID: "acc-bare", ProviderID: "bare.readonly", WriteEnabled: true,
+	})
+	_, _ = eng.StartAccount(context.Background(), "acc-bare")
+
+	_, err := eng.SendMessage(context.Background(), "acc-bare", provider.SendMessageRequest{
+		TargetID: "u1", Kind: domain.MessageKindText, Text: "hi",
+	})
+	if !errors.Is(err, domain.ErrUnsupportedCapability) {
+		t.Fatalf("expected ErrUnsupportedCapability, got %v", err)
+	}
+	if de, ok := domain.AsDomainError(err); !ok || de.Remediation == "" {
+		t.Fatalf("expected actionable Remediation on DomainError, got %+v", err)
+	}
+}
+
+func TestIdempotency24hDeduplicationAndConflict(t *testing.T) {
+	now := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	eng, _, factory := newTestEngine(t, &now)
+	defer eng.Shutdown(context.Background())
+
+	_, _ = eng.CreateAccount(context.Background(), CreateAccountRequest{
+		AccountID: "acc-idem", ProviderID: "mock.memory", WriteEnabled: true,
+	})
+	_, _ = eng.StartAccount(context.Background(), "acc-idem")
+
+	// SendMessage deduplication.
+	req := provider.SendMessageRequest{
+		IdempotencyKey: "k-msg-1",
+		TargetID:       "room-1",
+		Kind:           domain.MessageKindText,
+		Text:           "hello once",
+	}
+	m1, err := eng.SendMessage(context.Background(), "acc-idem", req)
+	if err != nil {
+		t.Fatalf("SendMessage #1: %v", err)
+	}
+	m2, err := eng.SendMessage(context.Background(), "acc-idem", req)
+	if err != nil {
+		t.Fatalf("SendMessage #2 replay: %v", err)
+	}
+	if m1.MessageID != m2.MessageID || factory.lastDriver.sendCalls.Load() != 1 {
+		t.Fatalf("expected deduplicated cached message and 1 driver call, got %v vs %v (calls=%d)", m1, m2, factory.lastDriver.sendCalls.Load())
+	}
+
+	// Same key + different text -> ErrIdempotencyConflict.
+	conflictReq := req
+	conflictReq.Text = "mutated text"
+	if _, err := eng.SendMessage(context.Background(), "acc-idem", conflictReq); !errors.Is(err, domain.ErrIdempotencyConflict) {
+		t.Fatalf("expected ErrIdempotencyConflict, got %v", err)
+	}
+
+	// PublishContent & ReplyComment deduplication.
+	pubReq := provider.PublishContentRequest{IdempotencyKey: "k-pub-1", Kind: domain.ContentKindPost, Body: "post"}
+	p1, err := eng.PublishContent(context.Background(), "acc-idem", pubReq)
+	if err != nil {
+		t.Fatalf("PublishContent #1: %v", err)
+	}
+	p2, err := eng.PublishContent(context.Background(), "acc-idem", pubReq)
+	if err != nil || p1.PublicationID != p2.PublicationID || factory.lastDriver.pubCalls.Load() != 1 {
+		t.Fatalf("PublishContent dedup failed: p1=%+v p2=%+v calls=%d err=%v", p1, p2, factory.lastDriver.pubCalls.Load(), err)
+	}
+
+	repReq := provider.ReplyCommentRequest{IdempotencyKey: "k-cmt-1", ContentID: "c1", Text: "thanks"}
+	r1, err := eng.ReplyComment(context.Background(), "acc-idem", repReq)
+	if err != nil {
+		t.Fatalf("ReplyComment #1: %v", err)
+	}
+	r2, err := eng.ReplyComment(context.Background(), "acc-idem", repReq)
+	if err != nil || r1.CommentID != r2.CommentID || factory.lastDriver.replyCalls.Load() != 1 {
+		t.Fatalf("ReplyComment dedup failed: r1=%+v r2=%+v calls=%d err=%v", r1, r2, factory.lastDriver.replyCalls.Load(), err)
+	}
+
+	// Advance clock past 24h TTL -> key expires and executes anew.
+	now = now.Add(domain.DefaultIdempotencyTTL + time.Minute)
+	m3, err := eng.SendMessage(context.Background(), "acc-idem", req)
+	if err != nil || m3.MessageID == m1.MessageID || factory.lastDriver.sendCalls.Load() != 2 {
+		t.Fatalf("expected fresh send after 24h TTL, got m3=%+v calls=%d err=%v", m3, factory.lastDriver.sendCalls.Load(), err)
+	}
+}
+
+func TestWaterfallHooksAndReentrancySkip(t *testing.T) {
+	now := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	eng, _, _ := newTestEngine(t, &now)
+	defer eng.Shutdown(context.Background())
+
+	_, _ = eng.CreateAccount(context.Background(), CreateAccountRequest{
+		AccountID: "acc-wf", ProviderID: "mock.memory", WriteEnabled: true,
+	})
+	_, _ = eng.StartAccount(context.Background(), "acc-wf")
+
+	// Plugin A appends "+A" via Waterfall hook.
+	event.OnPluginWaterfall(eng.EventBus(), eng.RootScope(), "plugin-a", TopicHookOutboundSendMessage,
+		func(_ context.Context, h OutboundSendMessageHook) (OutboundSendMessageHook, error) {
+			h.Request.Text += "+A"
+			return h, nil
+		})
+	// Plugin B appends "+B" via Waterfall hook.
+	event.OnPluginWaterfall(eng.EventBus(), eng.RootScope(), "plugin-b", TopicHookOutboundSendMessage,
+		func(_ context.Context, h OutboundSendMessageHook) (OutboundSendMessageHook, error) {
+			h.Request.Text += "+B"
+			return h, nil
+		})
+
+	// Normal caller runs both A and B.
+	m1, err := eng.SendMessage(context.Background(), "acc-wf", provider.SendMessageRequest{
+		TargetID: "t1", Kind: domain.MessageKindText, Text: "hi",
+	})
+	if err != nil || m1.Text != "hi+A+B" {
+		t.Fatalf("expected hi+A+B, got %q err=%v", m1.Text, err)
+	}
+
+	// Plugin A calling SendMessage skips its own Waterfall hook, runs only B.
+	ctxA := event.WithPluginOrigin(context.Background(), "plugin-a")
+	m2, err := eng.SendMessage(ctxA, "acc-wf", provider.SendMessageRequest{
+		TargetID: "t1", Kind: domain.MessageKindText, Text: "hi",
+	})
+	if err != nil || m2.Text != "hi+B" {
+		t.Fatalf("expected plugin-a self-hook skipped (hi+B), got %q err=%v", m2.Text, err)
+	}
+
+	// Exceeding MaxReentrancyDepth=4 is rejected immediately.
+	deepCtx := context.Background()
+	for _, p := range []string{"p1", "p2", "p3", "p4", "p5"} {
+		deepCtx = event.WithPluginOrigin(deepCtx, p)
+	}
+	if _, err := eng.SendMessage(deepCtx, "acc-wf", provider.SendMessageRequest{
+		TargetID: "t1", Kind: domain.MessageKindText, Text: "loop",
+	}); !errors.Is(err, domain.ErrMaxReentrancyDepth) {
+		t.Fatalf("expected ErrMaxReentrancyDepth, got %v", err)
+	}
+}
+
+func TestEventCursorExpiryAndWebhookScopeAndMediaRelay(t *testing.T) {
+	now := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	eng, store, _ := newTestEngine(t, &now)
+	defer eng.Shutdown(context.Background())
+
+	_, _ = eng.CreateAccount(context.Background(), CreateAccountRequest{
+		AccountID: "acc-ev", ProviderID: "mock.memory", WriteEnabled: true,
+	})
+	_, _ = eng.StartAccount(context.Background(), "acc-ev")
+
+	// Webhook route mounted on StartAccount -> HTTP 200.
+	rec := httptest.NewRecorder()
+	eng.Webhooks().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/webhooks/mock.memory/acc-ev", strings.NewReader("ping")))
+	if rec.Code != http.StatusOK || rec.Body.String() != "wh:ping" {
+		t.Fatalf("expected mounted webhook 200 wh:ping, got %d %q", rec.Code, rec.Body.String())
+	}
+
+	// Ingest 5 events and prune cursors < 4 -> EarliestCursor becomes 4.
+	for i := range 5 {
+		_, err := eng.IngestEvent(context.Background(), domain.EventEnvelope{
+			AccountID: "acc-ev",
+			Platform:  "mock",
+			Message:   &domain.Message{MessageID: "in-" + string(rune('1'+i)), Text: "incoming"},
+		})
+		if err != nil {
+			t.Fatalf("IngestEvent: %v", err)
+		}
+	}
+	if _, err := store.PruneEventsBefore(context.Background(), 4); err != nil {
+		t.Fatalf("PruneEventsBefore: %v", err)
+	}
+
+	// Subscribing from expired cursor=1 must emit ControlFrame{Kind: CursorExpired, EarliestCursor: 4}.
+	subCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stream, err := eng.SubscribeEvents(subCtx, SubscribeOptions{
+		Cursor:            1,
+		HeartbeatInterval: -1,
+	})
+	if err != nil {
+		t.Fatalf("SubscribeEvents: %v", err)
+	}
+	first := <-stream
+	if first.Control == nil || first.Control.Kind != domain.EventControlKindCursorExpired || first.Control.EarliestCursor != 4 {
+		t.Fatalf("expected CursorExpired(earliest=4), got %+v", first.Control)
+	}
+
+	// StopAccount closes account Scope -> webhook immediately returns 404.
+	if _, err := eng.StopAccount(context.Background(), "acc-ev"); err != nil {
+		t.Fatalf("StopAccount: %v", err)
+	}
+	rec = httptest.NewRecorder()
+	eng.Webhooks().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/webhooks/mock.memory/acc-ev", strings.NewReader("ping")))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 after StopAccount Scope close, got %d", rec.Code)
+	}
+
+	// Media relay: UploadBlob dedup + SignedMediaURL + expiry + >2MiB inline rejection.
+	meta1, dedup1, err := eng.UploadBlob(context.Background(), domain.BlobMeta{MimeType: "text/plain"}, []byte("hello-blob"))
+	if err != nil || dedup1 {
+		t.Fatalf("UploadBlob #1: dedup=%v err=%v", dedup1, err)
+	}
+	_, dedup2, err := eng.UploadBlob(context.Background(), domain.BlobMeta{MimeType: "text/plain"}, []byte("hello-blob"))
+	if err != nil || !dedup2 {
+		t.Fatalf("expected dedup=true on identical upload, got dedup=%v err=%v", dedup2, err)
+	}
+
+	signedURL, _, err := eng.CreateSignedMediaURL(context.Background(), meta1.BlobSHA256, 60*time.Second)
+	if err != nil || !strings.HasPrefix(signedURL, "https://hub.example.com/media/signed/") {
+		t.Fatalf("unexpected signed URL: %q err=%v", signedURL, err)
+	}
+	token := strings.TrimPrefix(signedURL, "https://hub.example.com/media/signed/")
+	if gotSHA, err := eng.VerifySignedMediaToken(token); err != nil || gotSHA != meta1.BlobSHA256 {
+		t.Fatalf("VerifySignedMediaToken failed: sha=%q err=%v", gotSHA, err)
+	}
+	now = now.Add(61 * time.Second)
+	if _, err := eng.VerifySignedMediaToken(token); !errors.Is(err, domain.ErrPermissionDenied) {
+		t.Fatalf("expected expired signed media token rejected, got %v", err)
+	}
+
+	// >2 MiB inline media rejected with ErrPayloadTooLarge.
+	_, err = eng.SendMessage(context.Background(), "acc-ev", provider.SendMessageRequest{
+		TargetID: "t1",
+		Kind:     domain.MessageKindImage,
+		Media:    []domain.MediaRef{{InlineBytes: make([]byte, domain.MaxInlineMediaBytes+1)}},
+	})
+	if !errors.Is(err, domain.ErrPayloadTooLarge) {
+		t.Fatalf("expected ErrPayloadTooLarge for >2 MiB inline media, got %v", err)
+	}
+}
+
+func TestGracefulDrainShutdown(t *testing.T) {
+	now := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	eng, _, factory := newTestEngine(t, &now)
+
+	blockCh := make(chan struct{})
+	enteredCh := make(chan struct{}, 1)
+	factory.onCreate = func(cfg provider.AccountConfig) *testDriver {
+		return &testDriver{
+			desc:        factory.desc,
+			events:      make(chan domain.EventEnvelope, 8),
+			sendBlockCh: blockCh,
+			sendEntered: enteredCh,
+		}
+	}
+
+	_, _ = eng.CreateAccount(context.Background(), CreateAccountRequest{
+		AccountID: "acc-drain", ProviderID: "mock.memory", WriteEnabled: true,
+	})
+	_, _ = eng.StartAccount(context.Background(), "acc-drain")
+
+	var rootCleanupRan atomic.Bool
+	eng.RootScope().Effect(func() { rootCleanupRan.Store(true) })
+
+	// Launch an in-flight SendMessage that blocks inside the driver.
+	sendDone := make(chan error, 1)
+	go func() {
+		_, err := eng.SendMessage(context.Background(), "acc-drain", provider.SendMessageRequest{
+			TargetID: "t1", Kind: domain.MessageKindText, Text: "in-flight",
+		})
+		sendDone <- err
+	}()
+	<-enteredCh
+
+	// Initiate Shutdown while SendMessage is still in flight.
+	shutdownDone := make(chan error, 1)
+	go func() {
+		shutdownDone <- eng.Shutdown(context.Background())
+	}()
+
+	// Wait until Shutdown marks the engine draining, then verify new writes are rejected.
+	deadline := time.Now().Add(2 * time.Second)
+	for !eng.IsDraining() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for engine to enter draining state")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if _, err := eng.SendMessage(context.Background(), "acc-drain", provider.SendMessageRequest{
+		TargetID: "t1", Kind: domain.MessageKindText, Text: "new-during-drain",
+	}); !errors.Is(err, domain.ErrAccountNotReady) {
+		t.Fatalf("expected ErrAccountNotReady for new write during drain, got %v", err)
+	}
+
+	// Shutdown must still be waiting for the in-flight SendMessage.
+	select {
+	case err := <-shutdownDone:
+		t.Fatalf("Shutdown returned before in-flight SendMessage finished: %v", err)
+	default:
+	}
+
+	// Unblock in-flight SendMessage -> both SendMessage and Shutdown complete cleanly!
+	close(blockCh)
+	if err := <-sendDone; err != nil {
+		t.Fatalf("in-flight SendMessage should complete cleanly during drain, got %v", err)
+	}
+	if err := <-shutdownDone; err != nil {
+		t.Fatalf("Shutdown returned error: %v", err)
+	}
+	if !factory.lastDriver.stopped.Load() {
+		t.Fatalf("expected driver Stop() called during Shutdown")
+	}
+	if !rootCleanupRan.Load() || !eng.RootScope().Closed() {
+		t.Fatalf("expected RootScope LIFO cleanup executed on Shutdown")
+	}
+}
+
+func TestProviderScopeBoundUnregistration(t *testing.T) {
+	now := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	eng, _, _ := newTestEngine(t, &now)
+	defer eng.Shutdown(context.Background())
+
+	pluginScope := scope.NewRoot("goja-plugin")
+	_, err := eng.RegisterProvider(pluginScope, &bareFactory{
+		desc: provider.ProviderDescriptor{Type: "goja.custom", Platform: "goja"},
+	})
+	if err != nil {
+		t.Fatalf("RegisterProvider goja.custom: %v", err)
+	}
+	if _, err := eng.GetProvider("goja.custom"); err != nil {
+		t.Fatalf("GetProvider goja.custom: %v", err)
+	}
+
+	// Closing pluginScope automatically unregisters the dynamic provider.
+	pluginScope.Close()
+	if _, err := eng.GetProvider("goja.custom"); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound after pluginScope.Close, got %v", err)
+	}
+}

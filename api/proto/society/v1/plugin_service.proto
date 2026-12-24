@@ -1,0 +1,203 @@
+// PluginService manages plugin registration, validation, lifecycle, execution logs, and per-plugin KV storage.
+syntax = "proto3";
+
+package society.v1;
+
+option go_package = "github.com/eslizn/society/gen/go/society/v1;societyv1";
+
+import "google/protobuf/struct.proto";
+import "google/protobuf/timestamp.proto";
+import "society/v1/types.proto";
+
+// PluginService provides CRUD, syntax/permission validation, logs, and scoped KV storage for plugins.
+service PluginService {
+  // ListPlugins lists installed plugins with optional kind or enabled state filters.
+  rpc ListPlugins(ListPluginsRequest) returns (ListPluginsResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  // GetPlugin returns full metadata and source code for a single plugin.
+  rpc GetPlugin(GetPluginRequest) returns (GetPluginResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  // ValidatePlugin compiles and statically checks plugin source code and requested permissions without persisting it.
+  rpc ValidatePlugin(ValidatePluginRequest) returns (ValidatePluginResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  // SavePlugin creates or updates a plugin definition and reloads its runtime if enabled.
+  rpc SavePlugin(SavePluginRequest) returns (SavePluginResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+
+  // SetPluginEnabled enables or disables execution of an installed plugin.
+  rpc SetPluginEnabled(SetPluginEnabledRequest) returns (SetPluginEnabledResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+
+  // DeletePlugin stops and permanently removes a plugin and optionally its KV entries.
+  rpc DeletePlugin(DeletePluginRequest) returns (DeletePluginResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+
+  // GetPluginLogs retrieves structured runtime log entries emitted by a plugin.
+  rpc GetPluginLogs(GetPluginLogsRequest) returns (GetPluginLogsResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  // ListPluginKV lists key-value entries stored in a plugin's isolated KV namespace.
+  rpc ListPluginKV(ListPluginKVRequest) returns (ListPluginKVResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  // SetPluginKV sets a key-value entry in a plugin's isolated KV namespace.
+  rpc SetPluginKV(SetPluginKVRequest) returns (SetPluginKVResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+
+  // DeletePluginKV removes a key from a plugin's isolated KV namespace.
+  rpc DeletePluginKV(DeletePluginKVRequest) returns (DeletePluginKVResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+}
+
+// PluginDiagnostic reports a syntax, runtime, or permission validation issue for a plugin.
+message PluginDiagnostic {
+  string severity = 1;
+  string code = 2;
+  string message = 3;
+  int32 line = 4;
+  int32 column = 5;
+}
+
+// PluginLogEntry represents a single structured log line captured from a plugin invocation.
+message PluginLogEntry {
+  int64 seq = 1;
+  string plugin_id = 2;
+  string level = 3;
+  string message = 4;
+  string event_id = 5;
+  google.protobuf.Timestamp timestamp = 6;
+  google.protobuf.Struct fields = 7;
+}
+
+// PluginKVEntry represents one key-value pair stored in a plugin's isolated namespace.
+message PluginKVEntry {
+  string key = 1;
+  string value_json = 2;
+  google.protobuf.Timestamp updated_at = 3;
+}
+
+message ListPluginsRequest {
+  PluginKind kind = 1;
+  optional bool enabled = 2;
+  int32 page_size = 3;
+  string page_token = 4;
+}
+
+message ListPluginsResponse {
+  repeated PluginInfo plugins = 1;
+  string next_page_token = 2;
+}
+
+message GetPluginRequest {
+  string plugin_id = 1;
+}
+
+message GetPluginResponse {
+  PluginInfo plugin = 1;
+}
+
+message ValidatePluginRequest {
+  string name = 1;
+  PluginKind kind = 2;
+  string source_code = 3;
+  repeated string subscribed_topics = 4;
+  repeated PluginPermission permissions = 5;
+  google.protobuf.Struct extras = 6;
+}
+
+message ValidatePluginResponse {
+  bool valid = 1;
+  repeated PluginDiagnostic diagnostics = 2;
+}
+
+message SavePluginRequest {
+  string plugin_id = 1;
+  string name = 2;
+  string description = 3;
+  string version = 4;
+  PluginKind kind = 5;
+  bool enabled = 6;
+  repeated string subscribed_topics = 7;
+  repeated PluginPermission permissions = 8;
+  string source_code = 9;
+  google.protobuf.Struct extras = 10;
+}
+
+message SavePluginResponse {
+  PluginInfo plugin = 1;
+}
+
+message SetPluginEnabledRequest {
+  string plugin_id = 1;
+  bool enabled = 2;
+}
+
+message SetPluginEnabledResponse {
+  PluginInfo plugin = 1;
+}
+
+message DeletePluginRequest {
+  string plugin_id = 1;
+  bool purge_kv = 2;
+}
+
+message DeletePluginResponse {
+  bool deleted = 1;
+}
+
+message GetPluginLogsRequest {
+  string plugin_id = 1;
+  string level = 2;
+  int64 after_seq = 3;
+  int32 page_size = 4;
+  string page_token = 5;
+}
+
+message GetPluginLogsResponse {
+  repeated PluginLogEntry entries = 1;
+  string next_page_token = 2;
+}
+
+message ListPluginKVRequest {
+  string plugin_id = 1;
+  string prefix = 2;
+  int32 page_size = 3;
+  string page_token = 4;
+}
+
+message ListPluginKVResponse {
+  repeated PluginKVEntry entries = 1;
+  string next_page_token = 2;
+}
+
+message SetPluginKVRequest {
+  string plugin_id = 1;
+  string key = 2;
+  string value_json = 3;
+}
+
+message SetPluginKVResponse {
+  PluginKVEntry entry = 1;
+}
+
+message DeletePluginKVRequest {
+  string plugin_id = 1;
+  string key = 2;
+}
+
+message DeletePluginKVResponse {
+  bool deleted = 1;
+}

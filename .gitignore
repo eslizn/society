@@ -1,0 +1,46 @@
+# Build artifacts & binaries
+/bin/
+/dist/
+/out/
+/society
+/society.exe
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+
+# Coverage & profiling
+coverage.txt
+coverage.html
+*.cov
+*.prof
+*.pprof
+
+# Runtime data, local databases & secrets
+/data/
+/var/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.key
+secret.key
+*.secret
+.env
+.env.*
+
+# Go workspace local overrides
+go.work.sum
+
+# Editor & OS files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+*~

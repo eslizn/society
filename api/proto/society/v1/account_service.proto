@@ -1,0 +1,240 @@
+// AccountService manages account lifecycle, guardrails, capability inspection, and interactive authentication.
+syntax = "proto3";
+
+package society.v1;
+
+option go_package = "github.com/eslizn/society/gen/go/society/v1;societyv1";
+
+import "google/protobuf/struct.proto";
+import "google/protobuf/timestamp.proto";
+import "society/v1/types.proto";
+
+// AccountService provides CRUD, lifecycle control, safety guardrails, and interactive auth for platform accounts.
+service AccountService {
+  // ListAccounts lists managed accounts with optional platform, provider, or status filters.
+  rpc ListAccounts(ListAccountsRequest) returns (ListAccountsResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  // GetAccount fetches a single account by ID.
+  rpc GetAccount(GetAccountRequest) returns (GetAccountResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  // CreateAccount registers a new platform account using an optional idempotency key.
+  rpc CreateAccount(CreateAccountRequest) returns (CreateAccountResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+
+  // UpdateAccount updates mutable display, label, or provider configuration fields of an account.
+  rpc UpdateAccount(UpdateAccountRequest) returns (UpdateAccountResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+
+  // DeleteAccount stops and removes an account record.
+  rpc DeleteAccount(DeleteAccountRequest) returns (DeleteAccountResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+
+  // StartAccount starts the runtime worker or session for an account.
+  rpc StartAccount(StartAccountRequest) returns (StartAccountResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+
+  // StopAccount gracefully stops an active account session.
+  rpc StopAccount(StopAccountRequest) returns (StopAccountResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+
+  // SetWriteEnabled toggles whether outbound write operations are permitted for an account.
+  rpc SetWriteEnabled(SetWriteEnabledRequest) returns (SetWriteEnabledResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+
+  // SetCooldown sets the minimum inter-write cooldown interval in milliseconds for an account.
+  rpc SetCooldown(SetCooldownRequest) returns (SetCooldownResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+
+  // GetCapabilities returns the static and active capability report for an account.
+  rpc GetCapabilities(GetCapabilitiesRequest) returns (GetCapabilitiesResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  // StartAuth initiates an interactive authentication flow for an account.
+  rpc StartAuth(StartAuthRequest) returns (StartAuthResponse);
+
+  // SubmitAuth submits user credentials, OTP codes, cookies, or challenge responses for an auth session.
+  rpc SubmitAuth(SubmitAuthRequest) returns (SubmitAuthResponse);
+
+  // WatchAuth streams live authentication state transitions (QR updates, challenges, completion, failure).
+  rpc WatchAuth(WatchAuthRequest) returns (stream WatchAuthResponse);
+
+  // LogoutAccount invalidates the remote platform session and clears stored credentials for an account.
+  rpc LogoutAccount(LogoutAccountRequest) returns (LogoutAccountResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+}
+
+// AuthStep describes the current step or challenge in an account authentication session.
+message AuthStep {
+  string session_id = 1;
+  string account_id = 2;
+  AuthStepKind kind = 3;
+  string prompt = 4;
+  string qr_code_url = 5;
+  bytes qr_code_png = 6;
+  string oauth_url = 7;
+  string challenge_id = 8;
+  google.protobuf.Timestamp expires_at = 9;
+  string error_message = 10;
+  Account account = 11;
+  google.protobuf.Struct extras = 12;
+}
+
+message ListAccountsRequest {
+  string platform = 1;
+  string provider_id = 2;
+  AccountStatus status = 3;
+  string node_id = 4;
+  int32 page_size = 5;
+  string page_token = 6;
+}
+
+message ListAccountsResponse {
+  repeated Account accounts = 1;
+  string next_page_token = 2;
+}
+
+message GetAccountRequest {
+  string account_id = 1;
+}
+
+message GetAccountResponse {
+  Account account = 1;
+}
+
+message CreateAccountRequest {
+  string idempotency_key = 1;
+  string account_id = 2;
+  string provider_id = 3;
+  string display_name = 4;
+  string handle = 5;
+  bool write_enabled = 6;
+  int64 cooldown_ms = 7;
+  map<string, string> labels = 8;
+  google.protobuf.Struct config = 9;
+  google.protobuf.Struct extras = 10;
+}
+
+message CreateAccountResponse {
+  Account account = 1;
+}
+
+message UpdateAccountRequest {
+  string account_id = 1;
+  optional string display_name = 2;
+  optional string handle = 3;
+  map<string, string> labels = 4;
+  bool replace_labels = 5;
+  google.protobuf.Struct config = 6;
+  google.protobuf.Struct extras = 7;
+}
+
+message UpdateAccountResponse {
+  Account account = 1;
+}
+
+message DeleteAccountRequest {
+  string account_id = 1;
+  bool force = 2;
+}
+
+message DeleteAccountResponse {
+  bool deleted = 1;
+}
+
+message StartAccountRequest {
+  string account_id = 1;
+}
+
+message StartAccountResponse {
+  Account account = 1;
+}
+
+message StopAccountRequest {
+  string account_id = 1;
+}
+
+message StopAccountResponse {
+  Account account = 1;
+}
+
+message SetWriteEnabledRequest {
+  string account_id = 1;
+  bool write_enabled = 2;
+  string reason = 3;
+}
+
+message SetWriteEnabledResponse {
+  Account account = 1;
+}
+
+message SetCooldownRequest {
+  string account_id = 1;
+  int64 cooldown_ms = 2;
+}
+
+message SetCooldownResponse {
+  Account account = 1;
+}
+
+message GetCapabilitiesRequest {
+  string account_id = 1;
+}
+
+message GetCapabilitiesResponse {
+  CapabilityReport capabilities = 1;
+}
+
+message StartAuthRequest {
+  string account_id = 1;
+  string method = 2;
+  google.protobuf.Struct params = 3;
+}
+
+message StartAuthResponse {
+  AuthStep step = 1;
+}
+
+message SubmitAuthRequest {
+  string account_id = 1;
+  string session_id = 2;
+  string challenge_id = 3;
+  AuthStepKind kind = 4;
+  string code = 5;
+  string secret = 6;
+  map<string, string> fields = 7;
+  google.protobuf.Struct extras = 8;
+}
+
+message SubmitAuthResponse {
+  AuthStep step = 1;
+}
+
+message WatchAuthRequest {
+  string account_id = 1;
+  string session_id = 2;
+}
+
+message WatchAuthResponse {
+  AuthStep step = 1;
+}
+
+message LogoutAccountRequest {
+  string account_id = 1;
+}
+
+message LogoutAccountResponse {
+  Account account = 1;
+}

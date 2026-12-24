@@ -1,0 +1,92 @@
+// MediaService manages content-addressed media blob uploads, downloads, metadata, and signed URLs.
+syntax = "proto3";
+
+package society.v1;
+
+option go_package = "github.com/eslizn/society/gen/go/society/v1;societyv1";
+
+import "google/protobuf/struct.proto";
+import "google/protobuf/timestamp.proto";
+
+// MediaService stores and serves content-addressed media blobs referenced across messages and publications.
+service MediaService {
+  // UploadBlob streams a media payload (metadata header followed by binary chunks) into content-addressed storage.
+  rpc UploadBlob(stream UploadBlobRequest) returns (UploadBlobResponse);
+
+  // DownloadBlob streams stored blob metadata and binary chunks by SHA-256 digest.
+  rpc DownloadBlob(DownloadBlobRequest) returns (stream DownloadBlobResponse);
+
+  // GetBlobMeta returns stored metadata for a media blob without transferring its bytes.
+  rpc GetBlobMeta(GetBlobMetaRequest) returns (GetBlobMetaResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  // CreateSignedURL mints a time-limited signed HTTP download URL for a stored media blob.
+  rpc CreateSignedURL(CreateSignedURLRequest) returns (CreateSignedURLResponse);
+}
+
+// BlobMeta describes a stored content-addressed media object.
+message BlobMeta {
+  string blob_sha256 = 1;
+  string mime_type = 2;
+  string filename = 3;
+  int64 size_bytes = 4;
+  string account_id = 5;
+  google.protobuf.Timestamp created_at = 6;
+  google.protobuf.Struct extras = 7;
+}
+
+// UploadBlobHeader supplies metadata sent on the initial frame of an UploadBlob client stream.
+message UploadBlobHeader {
+  string filename = 1;
+  string mime_type = 2;
+  string expected_sha256 = 3;
+  int64 expected_size_bytes = 4;
+  string account_id = 5;
+  google.protobuf.Struct extras = 6;
+}
+
+message UploadBlobRequest {
+  oneof payload {
+    UploadBlobHeader header = 1;
+    bytes chunk = 2;
+  }
+}
+
+message UploadBlobResponse {
+  BlobMeta meta = 1;
+  bool deduplicated = 2;
+}
+
+message DownloadBlobRequest {
+  string blob_sha256 = 1;
+  int64 offset = 2;
+  int64 limit = 3;
+  int32 chunk_size = 4;
+}
+
+message DownloadBlobResponse {
+  oneof payload {
+    BlobMeta meta = 1;
+    bytes chunk = 2;
+  }
+}
+
+message GetBlobMetaRequest {
+  string blob_sha256 = 1;
+}
+
+message GetBlobMetaResponse {
+  BlobMeta meta = 1;
+}
+
+message CreateSignedURLRequest {
+  string blob_sha256 = 1;
+  int64 ttl_seconds = 2;
+  string disposition = 3;
+}
+
+message CreateSignedURLResponse {
+  string url = 1;
+  google.protobuf.Timestamp expires_at = 2;
+}

@@ -1,0 +1,30 @@
+// EventService streams durable, cursor-resumable domain events and stream control frames.
+syntax = "proto3";
+
+package society.v1;
+
+option go_package = "github.com/eslizn/society/gen/go/society/v1;societyv1";
+
+import "society/v1/types.proto";
+
+// EventService provides real-time and cursor-resumable event subscriptions across accounts and platforms.
+service EventService {
+  // SubscribeEvents opens a server stream yielding EventEnvelope frames and ControlFrame signals (e.g. HEARTBEAT, CURSOR_EXPIRED).
+  rpc SubscribeEvents(SubscribeEventsRequest) returns (stream SubscribeEventsResponse);
+}
+
+message SubscribeEventsRequest {
+  int64 cursor = 1;
+  repeated string account_ids = 2;
+  repeated string platforms = 3;
+  repeated string topics = 4;
+  int32 heartbeat_interval_ms = 5;
+  bool include_backfill = 6;
+}
+
+message SubscribeEventsResponse {
+  oneof frame {
+    EventEnvelope event = 1;
+    ControlFrame control = 2;
+  }
+}

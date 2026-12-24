@@ -1,0 +1,796 @@
+{
+  "schema_version": "argos.tools/v1",
+  "doc_version": "1.0.0",
+  "tools": [
+    {
+      "name": "society.v1.PluginService.DeletePlugin",
+      "service": "society.v1.PluginService",
+      "method": "DeletePlugin",
+      "description": "DeletePlugin stops and permanently removes a plugin and optionally its KV entries.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "plugin_id": {
+            "type": "string"
+          },
+          "purge_kv": {
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "deleted": {
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "society.v1.PluginService.DeletePluginKV",
+      "service": "society.v1.PluginService",
+      "method": "DeletePluginKV",
+      "description": "DeletePluginKV removes a key from a plugin's isolated KV namespace.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "plugin_id": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "deleted": {
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "society.v1.PluginService.GetPlugin",
+      "service": "society.v1.PluginService",
+      "method": "GetPlugin",
+      "description": "GetPlugin returns full metadata and source code for a single plugin.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "plugin_id": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "plugin": {
+            "description": "PluginInfo describes an installed automation or integration plugin.",
+            "properties": {
+              "created_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "description": {
+                "type": "string"
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "extras": {
+                "type": "object"
+              },
+              "kind": {
+                "enum": [
+                  "PLUGIN_KIND_UNSPECIFIED",
+                  "PLUGIN_KIND_JS",
+                  "PLUGIN_KIND_BUILTIN",
+                  "PLUGIN_KIND_WEBHOOK"
+                ],
+                "type": "string"
+              },
+              "last_error": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "permissions": {
+                "items": {
+                  "enum": [
+                    "PLUGIN_PERMISSION_UNSPECIFIED",
+                    "PLUGIN_PERMISSION_READ_EVENTS",
+                    "PLUGIN_PERMISSION_SEND_MESSAGES",
+                    "PLUGIN_PERMISSION_PUBLISH_CONTENT",
+                    "PLUGIN_PERMISSION_ENGAGE",
+                    "PLUGIN_PERMISSION_MANAGE_ACCOUNTS",
+                    "PLUGIN_PERMISSION_ACCESS_MEDIA",
+                    "PLUGIN_PERMISSION_KV_STORAGE",
+                    "PLUGIN_PERMISSION_HTTP_OUTBOUND"
+                  ],
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "plugin_id": {
+                "type": "string"
+              },
+              "source_code": {
+                "type": "string"
+              },
+              "subscribed_topics": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "updated_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "type": "object"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "readOnlyHint": true
+      }
+    },
+    {
+      "name": "society.v1.PluginService.GetPluginLogs",
+      "service": "society.v1.PluginService",
+      "method": "GetPluginLogs",
+      "description": "GetPluginLogs retrieves structured runtime log entries emitted by a plugin.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "after_seq": {
+            "type": "integer"
+          },
+          "level": {
+            "type": "string"
+          },
+          "page_size": {
+            "type": "integer"
+          },
+          "page_token": {
+            "type": "string"
+          },
+          "plugin_id": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "entries": {
+            "items": {
+              "description": "PluginLogEntry represents a single structured log line captured from a plugin invocation.",
+              "properties": {
+                "event_id": {
+                  "type": "string"
+                },
+                "fields": {
+                  "type": "object"
+                },
+                "level": {
+                  "type": "string"
+                },
+                "message": {
+                  "type": "string"
+                },
+                "plugin_id": {
+                  "type": "string"
+                },
+                "seq": {
+                  "type": "integer"
+                },
+                "timestamp": {
+                  "format": "date-time",
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "next_page_token": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "readOnlyHint": true
+      }
+    },
+    {
+      "name": "society.v1.PluginService.ListPluginKV",
+      "service": "society.v1.PluginService",
+      "method": "ListPluginKV",
+      "description": "ListPluginKV lists key-value entries stored in a plugin's isolated KV namespace.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "page_size": {
+            "type": "integer"
+          },
+          "page_token": {
+            "type": "string"
+          },
+          "plugin_id": {
+            "type": "string"
+          },
+          "prefix": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "entries": {
+            "items": {
+              "description": "PluginKVEntry represents one key-value pair stored in a plugin's isolated namespace.",
+              "properties": {
+                "key": {
+                  "type": "string"
+                },
+                "updated_at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "value_json": {
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "next_page_token": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "readOnlyHint": true
+      }
+    },
+    {
+      "name": "society.v1.PluginService.ListPlugins",
+      "service": "society.v1.PluginService",
+      "method": "ListPlugins",
+      "description": "ListPlugins lists installed plugins with optional kind or enabled state filters.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "kind": {
+            "enum": [
+              "PLUGIN_KIND_UNSPECIFIED",
+              "PLUGIN_KIND_JS",
+              "PLUGIN_KIND_BUILTIN",
+              "PLUGIN_KIND_WEBHOOK"
+            ],
+            "type": "string"
+          },
+          "page_size": {
+            "type": "integer"
+          },
+          "page_token": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "next_page_token": {
+            "type": "string"
+          },
+          "plugins": {
+            "items": {
+              "description": "PluginInfo describes an installed automation or integration plugin.",
+              "properties": {
+                "created_at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "description": {
+                  "type": "string"
+                },
+                "enabled": {
+                  "type": "boolean"
+                },
+                "extras": {
+                  "type": "object"
+                },
+                "kind": {
+                  "enum": [
+                    "PLUGIN_KIND_UNSPECIFIED",
+                    "PLUGIN_KIND_JS",
+                    "PLUGIN_KIND_BUILTIN",
+                    "PLUGIN_KIND_WEBHOOK"
+                  ],
+                  "type": "string"
+                },
+                "last_error": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "permissions": {
+                  "items": {
+                    "enum": [
+                      "PLUGIN_PERMISSION_UNSPECIFIED",
+                      "PLUGIN_PERMISSION_READ_EVENTS",
+                      "PLUGIN_PERMISSION_SEND_MESSAGES",
+                      "PLUGIN_PERMISSION_PUBLISH_CONTENT",
+                      "PLUGIN_PERMISSION_ENGAGE",
+                      "PLUGIN_PERMISSION_MANAGE_ACCOUNTS",
+                      "PLUGIN_PERMISSION_ACCESS_MEDIA",
+                      "PLUGIN_PERMISSION_KV_STORAGE",
+                      "PLUGIN_PERMISSION_HTTP_OUTBOUND"
+                    ],
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "plugin_id": {
+                  "type": "string"
+                },
+                "source_code": {
+                  "type": "string"
+                },
+                "subscribed_topics": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "updated_at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "version": {
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "readOnlyHint": true
+      }
+    },
+    {
+      "name": "society.v1.PluginService.SavePlugin",
+      "service": "society.v1.PluginService",
+      "method": "SavePlugin",
+      "description": "SavePlugin creates or updates a plugin definition and reloads its runtime if enabled.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "extras": {
+            "type": "object"
+          },
+          "kind": {
+            "enum": [
+              "PLUGIN_KIND_UNSPECIFIED",
+              "PLUGIN_KIND_JS",
+              "PLUGIN_KIND_BUILTIN",
+              "PLUGIN_KIND_WEBHOOK"
+            ],
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "permissions": {
+            "items": {
+              "enum": [
+                "PLUGIN_PERMISSION_UNSPECIFIED",
+                "PLUGIN_PERMISSION_READ_EVENTS",
+                "PLUGIN_PERMISSION_SEND_MESSAGES",
+                "PLUGIN_PERMISSION_PUBLISH_CONTENT",
+                "PLUGIN_PERMISSION_ENGAGE",
+                "PLUGIN_PERMISSION_MANAGE_ACCOUNTS",
+                "PLUGIN_PERMISSION_ACCESS_MEDIA",
+                "PLUGIN_PERMISSION_KV_STORAGE",
+                "PLUGIN_PERMISSION_HTTP_OUTBOUND"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "plugin_id": {
+            "type": "string"
+          },
+          "source_code": {
+            "type": "string"
+          },
+          "subscribed_topics": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "plugin": {
+            "description": "PluginInfo describes an installed automation or integration plugin.",
+            "properties": {
+              "created_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "description": {
+                "type": "string"
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "extras": {
+                "type": "object"
+              },
+              "kind": {
+                "enum": [
+                  "PLUGIN_KIND_UNSPECIFIED",
+                  "PLUGIN_KIND_JS",
+                  "PLUGIN_KIND_BUILTIN",
+                  "PLUGIN_KIND_WEBHOOK"
+                ],
+                "type": "string"
+              },
+              "last_error": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "permissions": {
+                "items": {
+                  "enum": [
+                    "PLUGIN_PERMISSION_UNSPECIFIED",
+                    "PLUGIN_PERMISSION_READ_EVENTS",
+                    "PLUGIN_PERMISSION_SEND_MESSAGES",
+                    "PLUGIN_PERMISSION_PUBLISH_CONTENT",
+                    "PLUGIN_PERMISSION_ENGAGE",
+                    "PLUGIN_PERMISSION_MANAGE_ACCOUNTS",
+                    "PLUGIN_PERMISSION_ACCESS_MEDIA",
+                    "PLUGIN_PERMISSION_KV_STORAGE",
+                    "PLUGIN_PERMISSION_HTTP_OUTBOUND"
+                  ],
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "plugin_id": {
+                "type": "string"
+              },
+              "source_code": {
+                "type": "string"
+              },
+              "subscribed_topics": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "updated_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "type": "object"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "society.v1.PluginService.SetPluginEnabled",
+      "service": "society.v1.PluginService",
+      "method": "SetPluginEnabled",
+      "description": "SetPluginEnabled enables or disables execution of an installed plugin.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "plugin_id": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "plugin": {
+            "description": "PluginInfo describes an installed automation or integration plugin.",
+            "properties": {
+              "created_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "description": {
+                "type": "string"
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "extras": {
+                "type": "object"
+              },
+              "kind": {
+                "enum": [
+                  "PLUGIN_KIND_UNSPECIFIED",
+                  "PLUGIN_KIND_JS",
+                  "PLUGIN_KIND_BUILTIN",
+                  "PLUGIN_KIND_WEBHOOK"
+                ],
+                "type": "string"
+              },
+              "last_error": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "permissions": {
+                "items": {
+                  "enum": [
+                    "PLUGIN_PERMISSION_UNSPECIFIED",
+                    "PLUGIN_PERMISSION_READ_EVENTS",
+                    "PLUGIN_PERMISSION_SEND_MESSAGES",
+                    "PLUGIN_PERMISSION_PUBLISH_CONTENT",
+                    "PLUGIN_PERMISSION_ENGAGE",
+                    "PLUGIN_PERMISSION_MANAGE_ACCOUNTS",
+                    "PLUGIN_PERMISSION_ACCESS_MEDIA",
+                    "PLUGIN_PERMISSION_KV_STORAGE",
+                    "PLUGIN_PERMISSION_HTTP_OUTBOUND"
+                  ],
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "plugin_id": {
+                "type": "string"
+              },
+              "source_code": {
+                "type": "string"
+              },
+              "subscribed_topics": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "updated_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "type": "object"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "society.v1.PluginService.SetPluginKV",
+      "service": "society.v1.PluginService",
+      "method": "SetPluginKV",
+      "description": "SetPluginKV sets a key-value entry in a plugin's isolated KV namespace.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "plugin_id": {
+            "type": "string"
+          },
+          "value_json": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "entry": {
+            "description": "PluginKVEntry represents one key-value pair stored in a plugin's isolated namespace.",
+            "properties": {
+              "key": {
+                "type": "string"
+              },
+              "updated_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "value_json": {
+                "type": "string"
+              }
+            },
+            "type": "object"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "society.v1.PluginService.ValidatePlugin",
+      "service": "society.v1.PluginService",
+      "method": "ValidatePlugin",
+      "description": "ValidatePlugin compiles and statically checks plugin source code and requested permissions without persisting it.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "extras": {
+            "type": "object"
+          },
+          "kind": {
+            "enum": [
+              "PLUGIN_KIND_UNSPECIFIED",
+              "PLUGIN_KIND_JS",
+              "PLUGIN_KIND_BUILTIN",
+              "PLUGIN_KIND_WEBHOOK"
+            ],
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "permissions": {
+            "items": {
+              "enum": [
+                "PLUGIN_PERMISSION_UNSPECIFIED",
+                "PLUGIN_PERMISSION_READ_EVENTS",
+                "PLUGIN_PERMISSION_SEND_MESSAGES",
+                "PLUGIN_PERMISSION_PUBLISH_CONTENT",
+                "PLUGIN_PERMISSION_ENGAGE",
+                "PLUGIN_PERMISSION_MANAGE_ACCOUNTS",
+                "PLUGIN_PERMISSION_ACCESS_MEDIA",
+                "PLUGIN_PERMISSION_KV_STORAGE",
+                "PLUGIN_PERMISSION_HTTP_OUTBOUND"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "source_code": {
+            "type": "string"
+          },
+          "subscribed_topics": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "diagnostics": {
+            "items": {
+              "description": "PluginDiagnostic reports a syntax, runtime, or permission validation issue for a plugin.",
+              "properties": {
+                "code": {
+                  "type": "string"
+                },
+                "column": {
+                  "type": "integer"
+                },
+                "line": {
+                  "type": "integer"
+                },
+                "message": {
+                  "type": "string"
+                },
+                "severity": {
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "valid": {
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "readOnlyHint": true
+      }
+    }
+  ]
+}

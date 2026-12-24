@@ -1,0 +1,99 @@
+{
+  "schema_version": "argos.tools/v1",
+  "doc_version": "1.0.0",
+  "tools": [
+    {
+      "name": "society.v1.MediaService.CreateSignedURL",
+      "service": "society.v1.MediaService",
+      "method": "CreateSignedURL",
+      "description": "CreateSignedURL mints a time-limited signed HTTP download URL for a stored media blob.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "blob_sha256": {
+            "type": "string"
+          },
+          "disposition": {
+            "type": "string"
+          },
+          "ttl_seconds": {
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "society.v1.MediaService.GetBlobMeta",
+      "service": "society.v1.MediaService",
+      "method": "GetBlobMeta",
+      "description": "GetBlobMeta returns stored metadata for a media blob without transferring its bytes.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "blob_sha256": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "meta": {
+            "description": "BlobMeta describes a stored content-addressed media object.",
+            "properties": {
+              "account_id": {
+                "type": "string"
+              },
+              "blob_sha256": {
+                "type": "string"
+              },
+              "created_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "extras": {
+                "type": "object"
+              },
+              "filename": {
+                "type": "string"
+              },
+              "mime_type": {
+                "type": "string"
+              },
+              "size_bytes": {
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "readOnlyHint": true
+      }
+    }
+  ]
+}

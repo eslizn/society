@@ -1,0 +1,1121 @@
+{
+  "schema_version": "argos.tools/v1",
+  "doc_version": "1.0.0",
+  "tools": [
+    {
+      "name": "society.v1.PublishingService.DeletePublication",
+      "service": "society.v1.PublishingService",
+      "method": "DeletePublication",
+      "description": "DeletePublication removes a scheduled or published content item.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "publication_id": {
+            "type": "string"
+          },
+          "remote_id": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "deleted": {
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "society.v1.PublishingService.GetPublishStatus",
+      "service": "society.v1.PublishingService",
+      "method": "GetPublishStatus",
+      "description": "GetPublishStatus retrieves the current publication state and remote link for a publication.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "publication_id": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "publication": {
+            "description": "Publication represents a scheduled, in-flight, or published social content item.",
+            "properties": {
+              "account_id": {
+                "type": "string"
+              },
+              "body": {
+                "type": "string"
+              },
+              "cover": {
+                "description": "MediaRef points to a media attachment by content-addressed blob digest, remote URL, or inline bytes.",
+                "properties": {
+                  "blob_sha256": {
+                    "type": "string"
+                  },
+                  "duration_ms": {
+                    "type": "integer"
+                  },
+                  "extras": {
+                    "type": "object"
+                  },
+                  "filename": {
+                    "type": "string"
+                  },
+                  "height": {
+                    "type": "integer"
+                  },
+                  "inline_bytes": {
+                    "contentEncoding": "base64",
+                    "type": "string"
+                  },
+                  "mime_type": {
+                    "type": "string"
+                  },
+                  "remote_url": {
+                    "type": "string"
+                  },
+                  "size_bytes": {
+                    "type": "integer"
+                  },
+                  "width": {
+                    "type": "integer"
+                  }
+                },
+                "type": "object"
+              },
+              "created_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "draft_id": {
+                "type": "string"
+              },
+              "error_message": {
+                "type": "string"
+              },
+              "extras": {
+                "type": "object"
+              },
+              "kind": {
+                "enum": [
+                  "CONTENT_KIND_UNSPECIFIED",
+                  "CONTENT_KIND_POST",
+                  "CONTENT_KIND_ARTICLE",
+                  "CONTENT_KIND_SHORT_VIDEO",
+                  "CONTENT_KIND_VIDEO",
+                  "CONTENT_KIND_IMAGE_GALLERY",
+                  "CONTENT_KIND_THREAD",
+                  "CONTENT_KIND_STORY",
+                  "CONTENT_KIND_MOMENT"
+                ],
+                "type": "string"
+              },
+              "media": {
+                "items": {
+                  "description": "MediaRef points to a media attachment by content-addressed blob digest, remote URL, or inline bytes.",
+                  "properties": {
+                    "blob_sha256": {
+                      "type": "string"
+                    },
+                    "duration_ms": {
+                      "type": "integer"
+                    },
+                    "extras": {
+                      "type": "object"
+                    },
+                    "filename": {
+                      "type": "string"
+                    },
+                    "height": {
+                      "type": "integer"
+                    },
+                    "inline_bytes": {
+                      "contentEncoding": "base64",
+                      "type": "string"
+                    },
+                    "mime_type": {
+                      "type": "string"
+                    },
+                    "remote_url": {
+                      "type": "string"
+                    },
+                    "size_bytes": {
+                      "type": "integer"
+                    },
+                    "width": {
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "platform": {
+                "type": "string"
+              },
+              "publication_id": {
+                "type": "string"
+              },
+              "published_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "remote_id": {
+                "type": "string"
+              },
+              "remote_url": {
+                "type": "string"
+              },
+              "scheduled_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "status": {
+                "enum": [
+                  "PUBLISH_STATUS_UNSPECIFIED",
+                  "PUBLISH_STATUS_DRAFT",
+                  "PUBLISH_STATUS_SCHEDULED",
+                  "PUBLISH_STATUS_PUBLISHING",
+                  "PUBLISH_STATUS_PUBLISHED",
+                  "PUBLISH_STATUS_FAILED",
+                  "PUBLISH_STATUS_DELETED"
+                ],
+                "type": "string"
+              },
+              "tags": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "title": {
+                "type": "string"
+              },
+              "updated_at": {
+                "format": "date-time",
+                "type": "string"
+              }
+            },
+            "type": "object"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "readOnlyHint": true
+      }
+    },
+    {
+      "name": "society.v1.PublishingService.PublishContent",
+      "service": "society.v1.PublishingService",
+      "method": "PublishContent",
+      "description": "PublishContent publishes a content item immediately with idempotency protection.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "body": {
+            "type": "string"
+          },
+          "cover": {
+            "description": "MediaRef points to a media attachment by content-addressed blob digest, remote URL, or inline bytes.",
+            "properties": {
+              "blob_sha256": {
+                "type": "string"
+              },
+              "duration_ms": {
+                "type": "integer"
+              },
+              "extras": {
+                "type": "object"
+              },
+              "filename": {
+                "type": "string"
+              },
+              "height": {
+                "type": "integer"
+              },
+              "inline_bytes": {
+                "contentEncoding": "base64",
+                "type": "string"
+              },
+              "mime_type": {
+                "type": "string"
+              },
+              "remote_url": {
+                "type": "string"
+              },
+              "size_bytes": {
+                "type": "integer"
+              },
+              "width": {
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          },
+          "draft_id": {
+            "type": "string"
+          },
+          "extras": {
+            "type": "object"
+          },
+          "idempotency_key": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "CONTENT_KIND_UNSPECIFIED",
+              "CONTENT_KIND_POST",
+              "CONTENT_KIND_ARTICLE",
+              "CONTENT_KIND_SHORT_VIDEO",
+              "CONTENT_KIND_VIDEO",
+              "CONTENT_KIND_IMAGE_GALLERY",
+              "CONTENT_KIND_THREAD",
+              "CONTENT_KIND_STORY",
+              "CONTENT_KIND_MOMENT"
+            ],
+            "type": "string"
+          },
+          "location": {
+            "type": "string"
+          },
+          "media": {
+            "items": {
+              "description": "MediaRef points to a media attachment by content-addressed blob digest, remote URL, or inline bytes.",
+              "properties": {
+                "blob_sha256": {
+                  "type": "string"
+                },
+                "duration_ms": {
+                  "type": "integer"
+                },
+                "extras": {
+                  "type": "object"
+                },
+                "filename": {
+                  "type": "string"
+                },
+                "height": {
+                  "type": "integer"
+                },
+                "inline_bytes": {
+                  "contentEncoding": "base64",
+                  "type": "string"
+                },
+                "mime_type": {
+                  "type": "string"
+                },
+                "remote_url": {
+                  "type": "string"
+                },
+                "size_bytes": {
+                  "type": "integer"
+                },
+                "width": {
+                  "type": "integer"
+                }
+              },
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "title": {
+            "type": "string"
+          },
+          "visibility": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "publication": {
+            "description": "Publication represents a scheduled, in-flight, or published social content item.",
+            "properties": {
+              "account_id": {
+                "type": "string"
+              },
+              "body": {
+                "type": "string"
+              },
+              "cover": {
+                "description": "MediaRef points to a media attachment by content-addressed blob digest, remote URL, or inline bytes.",
+                "properties": {
+                  "blob_sha256": {
+                    "type": "string"
+                  },
+                  "duration_ms": {
+                    "type": "integer"
+                  },
+                  "extras": {
+                    "type": "object"
+                  },
+                  "filename": {
+                    "type": "string"
+                  },
+                  "height": {
+                    "type": "integer"
+                  },
+                  "inline_bytes": {
+                    "contentEncoding": "base64",
+                    "type": "string"
+                  },
+                  "mime_type": {
+                    "type": "string"
+                  },
+                  "remote_url": {
+                    "type": "string"
+                  },
+                  "size_bytes": {
+                    "type": "integer"
+                  },
+                  "width": {
+                    "type": "integer"
+                  }
+                },
+                "type": "object"
+              },
+              "created_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "draft_id": {
+                "type": "string"
+              },
+              "error_message": {
+                "type": "string"
+              },
+              "extras": {
+                "type": "object"
+              },
+              "kind": {
+                "enum": [
+                  "CONTENT_KIND_UNSPECIFIED",
+                  "CONTENT_KIND_POST",
+                  "CONTENT_KIND_ARTICLE",
+                  "CONTENT_KIND_SHORT_VIDEO",
+                  "CONTENT_KIND_VIDEO",
+                  "CONTENT_KIND_IMAGE_GALLERY",
+                  "CONTENT_KIND_THREAD",
+                  "CONTENT_KIND_STORY",
+                  "CONTENT_KIND_MOMENT"
+                ],
+                "type": "string"
+              },
+              "media": {
+                "items": {
+                  "description": "MediaRef points to a media attachment by content-addressed blob digest, remote URL, or inline bytes.",
+                  "properties": {
+                    "blob_sha256": {
+                      "type": "string"
+                    },
+                    "duration_ms": {
+                      "type": "integer"
+                    },
+                    "extras": {
+                      "type": "object"
+                    },
+                    "filename": {
+                      "type": "string"
+                    },
+                    "height": {
+                      "type": "integer"
+                    },
+                    "inline_bytes": {
+                      "contentEncoding": "base64",
+                      "type": "string"
+                    },
+                    "mime_type": {
+                      "type": "string"
+                    },
+                    "remote_url": {
+                      "type": "string"
+                    },
+                    "size_bytes": {
+                      "type": "integer"
+                    },
+                    "width": {
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "platform": {
+                "type": "string"
+              },
+              "publication_id": {
+                "type": "string"
+              },
+              "published_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "remote_id": {
+                "type": "string"
+              },
+              "remote_url": {
+                "type": "string"
+              },
+              "scheduled_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "status": {
+                "enum": [
+                  "PUBLISH_STATUS_UNSPECIFIED",
+                  "PUBLISH_STATUS_DRAFT",
+                  "PUBLISH_STATUS_SCHEDULED",
+                  "PUBLISH_STATUS_PUBLISHING",
+                  "PUBLISH_STATUS_PUBLISHED",
+                  "PUBLISH_STATUS_FAILED",
+                  "PUBLISH_STATUS_DELETED"
+                ],
+                "type": "string"
+              },
+              "tags": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "title": {
+                "type": "string"
+              },
+              "updated_at": {
+                "format": "date-time",
+                "type": "string"
+              }
+            },
+            "type": "object"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "society.v1.PublishingService.SaveDraft",
+      "service": "society.v1.PublishingService",
+      "method": "SaveDraft",
+      "description": "SaveDraft creates or updates an unpublished content draft.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "body": {
+            "type": "string"
+          },
+          "cover": {
+            "description": "MediaRef points to a media attachment by content-addressed blob digest, remote URL, or inline bytes.",
+            "properties": {
+              "blob_sha256": {
+                "type": "string"
+              },
+              "duration_ms": {
+                "type": "integer"
+              },
+              "extras": {
+                "type": "object"
+              },
+              "filename": {
+                "type": "string"
+              },
+              "height": {
+                "type": "integer"
+              },
+              "inline_bytes": {
+                "contentEncoding": "base64",
+                "type": "string"
+              },
+              "mime_type": {
+                "type": "string"
+              },
+              "remote_url": {
+                "type": "string"
+              },
+              "size_bytes": {
+                "type": "integer"
+              },
+              "width": {
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          },
+          "draft_id": {
+            "type": "string"
+          },
+          "extras": {
+            "type": "object"
+          },
+          "kind": {
+            "enum": [
+              "CONTENT_KIND_UNSPECIFIED",
+              "CONTENT_KIND_POST",
+              "CONTENT_KIND_ARTICLE",
+              "CONTENT_KIND_SHORT_VIDEO",
+              "CONTENT_KIND_VIDEO",
+              "CONTENT_KIND_IMAGE_GALLERY",
+              "CONTENT_KIND_THREAD",
+              "CONTENT_KIND_STORY",
+              "CONTENT_KIND_MOMENT"
+            ],
+            "type": "string"
+          },
+          "location": {
+            "type": "string"
+          },
+          "media": {
+            "items": {
+              "description": "MediaRef points to a media attachment by content-addressed blob digest, remote URL, or inline bytes.",
+              "properties": {
+                "blob_sha256": {
+                  "type": "string"
+                },
+                "duration_ms": {
+                  "type": "integer"
+                },
+                "extras": {
+                  "type": "object"
+                },
+                "filename": {
+                  "type": "string"
+                },
+                "height": {
+                  "type": "integer"
+                },
+                "inline_bytes": {
+                  "contentEncoding": "base64",
+                  "type": "string"
+                },
+                "mime_type": {
+                  "type": "string"
+                },
+                "remote_url": {
+                  "type": "string"
+                },
+                "size_bytes": {
+                  "type": "integer"
+                },
+                "width": {
+                  "type": "integer"
+                }
+              },
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "title": {
+            "type": "string"
+          },
+          "visibility": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "draft": {
+            "description": "ContentDraft represents an unpublished social content draft.",
+            "properties": {
+              "account_id": {
+                "type": "string"
+              },
+              "body": {
+                "type": "string"
+              },
+              "cover": {
+                "description": "MediaRef points to a media attachment by content-addressed blob digest, remote URL, or inline bytes.",
+                "properties": {
+                  "blob_sha256": {
+                    "type": "string"
+                  },
+                  "duration_ms": {
+                    "type": "integer"
+                  },
+                  "extras": {
+                    "type": "object"
+                  },
+                  "filename": {
+                    "type": "string"
+                  },
+                  "height": {
+                    "type": "integer"
+                  },
+                  "inline_bytes": {
+                    "contentEncoding": "base64",
+                    "type": "string"
+                  },
+                  "mime_type": {
+                    "type": "string"
+                  },
+                  "remote_url": {
+                    "type": "string"
+                  },
+                  "size_bytes": {
+                    "type": "integer"
+                  },
+                  "width": {
+                    "type": "integer"
+                  }
+                },
+                "type": "object"
+              },
+              "created_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "draft_id": {
+                "type": "string"
+              },
+              "extras": {
+                "type": "object"
+              },
+              "kind": {
+                "enum": [
+                  "CONTENT_KIND_UNSPECIFIED",
+                  "CONTENT_KIND_POST",
+                  "CONTENT_KIND_ARTICLE",
+                  "CONTENT_KIND_SHORT_VIDEO",
+                  "CONTENT_KIND_VIDEO",
+                  "CONTENT_KIND_IMAGE_GALLERY",
+                  "CONTENT_KIND_THREAD",
+                  "CONTENT_KIND_STORY",
+                  "CONTENT_KIND_MOMENT"
+                ],
+                "type": "string"
+              },
+              "location": {
+                "type": "string"
+              },
+              "media": {
+                "items": {
+                  "description": "MediaRef points to a media attachment by content-addressed blob digest, remote URL, or inline bytes.",
+                  "properties": {
+                    "blob_sha256": {
+                      "type": "string"
+                    },
+                    "duration_ms": {
+                      "type": "integer"
+                    },
+                    "extras": {
+                      "type": "object"
+                    },
+                    "filename": {
+                      "type": "string"
+                    },
+                    "height": {
+                      "type": "integer"
+                    },
+                    "inline_bytes": {
+                      "contentEncoding": "base64",
+                      "type": "string"
+                    },
+                    "mime_type": {
+                      "type": "string"
+                    },
+                    "remote_url": {
+                      "type": "string"
+                    },
+                    "size_bytes": {
+                      "type": "integer"
+                    },
+                    "width": {
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "platform": {
+                "type": "string"
+              },
+              "tags": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "title": {
+                "type": "string"
+              },
+              "updated_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "visibility": {
+                "type": "string"
+              }
+            },
+            "type": "object"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "society.v1.PublishingService.SchedulePublish",
+      "service": "society.v1.PublishingService",
+      "method": "SchedulePublish",
+      "description": "SchedulePublish schedules a content item for future publication.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "body": {
+            "type": "string"
+          },
+          "cover": {
+            "description": "MediaRef points to a media attachment by content-addressed blob digest, remote URL, or inline bytes.",
+            "properties": {
+              "blob_sha256": {
+                "type": "string"
+              },
+              "duration_ms": {
+                "type": "integer"
+              },
+              "extras": {
+                "type": "object"
+              },
+              "filename": {
+                "type": "string"
+              },
+              "height": {
+                "type": "integer"
+              },
+              "inline_bytes": {
+                "contentEncoding": "base64",
+                "type": "string"
+              },
+              "mime_type": {
+                "type": "string"
+              },
+              "remote_url": {
+                "type": "string"
+              },
+              "size_bytes": {
+                "type": "integer"
+              },
+              "width": {
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          },
+          "draft_id": {
+            "type": "string"
+          },
+          "extras": {
+            "type": "object"
+          },
+          "idempotency_key": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "CONTENT_KIND_UNSPECIFIED",
+              "CONTENT_KIND_POST",
+              "CONTENT_KIND_ARTICLE",
+              "CONTENT_KIND_SHORT_VIDEO",
+              "CONTENT_KIND_VIDEO",
+              "CONTENT_KIND_IMAGE_GALLERY",
+              "CONTENT_KIND_THREAD",
+              "CONTENT_KIND_STORY",
+              "CONTENT_KIND_MOMENT"
+            ],
+            "type": "string"
+          },
+          "location": {
+            "type": "string"
+          },
+          "media": {
+            "items": {
+              "description": "MediaRef points to a media attachment by content-addressed blob digest, remote URL, or inline bytes.",
+              "properties": {
+                "blob_sha256": {
+                  "type": "string"
+                },
+                "duration_ms": {
+                  "type": "integer"
+                },
+                "extras": {
+                  "type": "object"
+                },
+                "filename": {
+                  "type": "string"
+                },
+                "height": {
+                  "type": "integer"
+                },
+                "inline_bytes": {
+                  "contentEncoding": "base64",
+                  "type": "string"
+                },
+                "mime_type": {
+                  "type": "string"
+                },
+                "remote_url": {
+                  "type": "string"
+                },
+                "size_bytes": {
+                  "type": "integer"
+                },
+                "width": {
+                  "type": "integer"
+                }
+              },
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "scheduled_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "title": {
+            "type": "string"
+          },
+          "visibility": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "publication": {
+            "description": "Publication represents a scheduled, in-flight, or published social content item.",
+            "properties": {
+              "account_id": {
+                "type": "string"
+              },
+              "body": {
+                "type": "string"
+              },
+              "cover": {
+                "description": "MediaRef points to a media attachment by content-addressed blob digest, remote URL, or inline bytes.",
+                "properties": {
+                  "blob_sha256": {
+                    "type": "string"
+                  },
+                  "duration_ms": {
+                    "type": "integer"
+                  },
+                  "extras": {
+                    "type": "object"
+                  },
+                  "filename": {
+                    "type": "string"
+                  },
+                  "height": {
+                    "type": "integer"
+                  },
+                  "inline_bytes": {
+                    "contentEncoding": "base64",
+                    "type": "string"
+                  },
+                  "mime_type": {
+                    "type": "string"
+                  },
+                  "remote_url": {
+                    "type": "string"
+                  },
+                  "size_bytes": {
+                    "type": "integer"
+                  },
+                  "width": {
+                    "type": "integer"
+                  }
+                },
+                "type": "object"
+              },
+              "created_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "draft_id": {
+                "type": "string"
+              },
+              "error_message": {
+                "type": "string"
+              },
+              "extras": {
+                "type": "object"
+              },
+              "kind": {
+                "enum": [
+                  "CONTENT_KIND_UNSPECIFIED",
+                  "CONTENT_KIND_POST",
+                  "CONTENT_KIND_ARTICLE",
+                  "CONTENT_KIND_SHORT_VIDEO",
+                  "CONTENT_KIND_VIDEO",
+                  "CONTENT_KIND_IMAGE_GALLERY",
+                  "CONTENT_KIND_THREAD",
+                  "CONTENT_KIND_STORY",
+                  "CONTENT_KIND_MOMENT"
+                ],
+                "type": "string"
+              },
+              "media": {
+                "items": {
+                  "description": "MediaRef points to a media attachment by content-addressed blob digest, remote URL, or inline bytes.",
+                  "properties": {
+                    "blob_sha256": {
+                      "type": "string"
+                    },
+                    "duration_ms": {
+                      "type": "integer"
+                    },
+                    "extras": {
+                      "type": "object"
+                    },
+                    "filename": {
+                      "type": "string"
+                    },
+                    "height": {
+                      "type": "integer"
+                    },
+                    "inline_bytes": {
+                      "contentEncoding": "base64",
+                      "type": "string"
+                    },
+                    "mime_type": {
+                      "type": "string"
+                    },
+                    "remote_url": {
+                      "type": "string"
+                    },
+                    "size_bytes": {
+                      "type": "integer"
+                    },
+                    "width": {
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "platform": {
+                "type": "string"
+              },
+              "publication_id": {
+                "type": "string"
+              },
+              "published_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "remote_id": {
+                "type": "string"
+              },
+              "remote_url": {
+                "type": "string"
+              },
+              "scheduled_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "status": {
+                "enum": [
+                  "PUBLISH_STATUS_UNSPECIFIED",
+                  "PUBLISH_STATUS_DRAFT",
+                  "PUBLISH_STATUS_SCHEDULED",
+                  "PUBLISH_STATUS_PUBLISHING",
+                  "PUBLISH_STATUS_PUBLISHED",
+                  "PUBLISH_STATUS_FAILED",
+                  "PUBLISH_STATUS_DELETED"
+                ],
+                "type": "string"
+              },
+              "tags": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "title": {
+                "type": "string"
+              },
+              "updated_at": {
+                "format": "date-time",
+                "type": "string"
+              }
+            },
+            "type": "object"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "readOnlyHint": false
+      }
+    }
+  ]
+}
