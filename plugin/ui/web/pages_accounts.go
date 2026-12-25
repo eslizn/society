@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -653,13 +654,18 @@ func (s *Server) buildAuthModalResponse(accountID string, ch domain.AuthChalleng
 
 func (s *Server) actionAccountTestDrawer(req *ui.Request) (ui.ActionResponse, error) {
 	accountID := strings.TrimSpace(req.Form["account_id"])
+	acc, schemas := s.accountExtraSchemas(req.Context(), accountID)
+
+	sendFields := []ui.Node{
+		{Kind: ui.KindInput, FieldName: "target_id", Label: ui.S("Target ID"), Required: true, Placeholder: ui.S("room-1 or user-1")},
+		{Kind: ui.KindTextarea, FieldName: "text", Label: ui.S("Message Text"), Required: true, RowsCount: 3},
+	}
+	sendFields = append(sendFields, buildExtraSchemaFields(schemas, "message")...)
+
 	sendForm := ui.Node{
-		Kind:  ui.KindForm,
-		Title: ui.T("ui.common.send"),
-		Fields: []ui.Node{
-			{Kind: ui.KindInput, FieldName: "target_id", Label: ui.S("Target ID"), Required: true, Placeholder: ui.S("room-1 or user-1")},
-			{Kind: ui.KindTextarea, FieldName: "text", Label: ui.S("Message Text"), Required: true, RowsCount: 3},
-		},
+		Kind:        ui.KindForm,
+		Title:       ui.T("ui.common.send"),
+		Fields:      sendFields,
 		SubmitLabel: ui.T("ui.common.send"),
 		Action: &ui.ActionRef{
 			Plugin: "accounts",
@@ -668,13 +674,17 @@ func (s *Server) actionAccountTestDrawer(req *ui.Request) (ui.ActionResponse, er
 			Target: "#ui-overlay",
 		},
 	}
+
+	pubFields := []ui.Node{
+		{Kind: ui.KindInput, FieldName: "title", Label: ui.S("Title"), Placeholder: ui.S("Optional post title")},
+		{Kind: ui.KindTextarea, FieldName: "body", Label: ui.S("Body"), Required: true, RowsCount: 3},
+	}
+	pubFields = append(pubFields, buildExtraSchemaFields(schemas, "publication")...)
+
 	pubForm := ui.Node{
-		Kind:  ui.KindForm,
-		Title: ui.T("ui.common.publish"),
-		Fields: []ui.Node{
-			{Kind: ui.KindInput, FieldName: "title", Label: ui.S("Title"), Placeholder: ui.S("Optional post title")},
-			{Kind: ui.KindTextarea, FieldName: "body", Label: ui.S("Body"), Required: true, RowsCount: 3},
-		},
+		Kind:        ui.KindForm,
+		Title:       ui.T("ui.common.publish"),
+		Fields:      pubFields,
 		SubmitLabel: ui.T("ui.common.publish"),
 		Action: &ui.ActionRef{
 			Plugin: "accounts",
@@ -683,10 +693,24 @@ func (s *Server) actionAccountTestDrawer(req *ui.Request) (ui.ActionResponse, er
 			Target: "#ui-overlay",
 		},
 	}
+
+	previewName := acc.DisplayName
+	if previewName == "" {
+		previewName = accountID
+	}
+	preview := ui.PublishPreview(ui.S("Publish Preview"), ui.PublishPreviewSpec{
+		Platform:      acc.Platform,
+		AccountName:   previewName,
+		Handle:        acc.Handle,
+		Title:         "Draft post preview",
+		Body:          "Fill the form above to publish with platform-specific extras.",
+		ExtrasSummary: summarizeDefaultExtras(schemas, "publication"),
+	})
+
 	drawer := ui.Node{
 		Kind:  ui.KindDrawer,
 		Title: ui.S(accountID + " — " + s.catalog.T(req.Locale, "ui.accounts.test_console", nil)),
-		Body:  []ui.Node{sendForm, ui.Node{Kind: ui.KindDivider}, pubForm},
+		Body:  []ui.Node{sendForm, {Kind: ui.KindDivider}, pubForm, preview},
 	}
 	return ui.ActionResponse{Type: ui.ResponseDrawer, Node: &drawer}, nil
 }
@@ -696,10 +720,12 @@ func (s *Server) actionAccountTestSend(req *ui.Request) (ui.ActionResponse, erro
 		return ui.ActionResponse{}, fmt.Errorf("engine unavailable")
 	}
 	accountID := strings.TrimSpace(req.Form["account_id"])
+	_, schemas := s.accountExtraSchemas(req.Context(), accountID)
 	msg, err := s.eng.SendMessage(req.Context(), accountID, provider.SendMessageRequest{
 		TargetID: strings.TrimSpace(req.Form["target_id"]),
 		Kind:     domain.MessageKindText,
 		Text:     req.Form["text"],
+		Extras:   extractExtrasFromForm(req.Form, schemas, "message"),
 	})
 	if err != nil {
 		return ui.ActionResponse{}, err
@@ -716,10 +742,12 @@ func (s *Server) actionAccountTestPublish(req *ui.Request) (ui.ActionResponse, e
 		return ui.ActionResponse{}, fmt.Errorf("engine unavailable")
 	}
 	accountID := strings.TrimSpace(req.Form["account_id"])
+	_, schemas := s.accountExtraSchemas(req.Context(), accountID)
 	pub, err := s.eng.PublishContent(req.Context(), accountID, provider.PublishContentRequest{
-		Kind:  domain.ContentKindPost,
-		Title: strings.TrimSpace(req.Form["title"]),
-		Body:  req.Form["body"],
+		Kind:   domain.ContentKindPost,
+		Title:  strings.TrimSpace(req.Form["title"]),
+		Body:   req.Form["body"],
+		Extras: extractExtrasFromForm(req.Form, schemas, "publication"),
 	})
 	if err != nil {
 		return ui.ActionResponse{}, err
@@ -729,6 +757,207 @@ func (s *Server) actionAccountTestPublish(req *ui.Request) (ui.ActionResponse, e
 		ToastMsg: ui.S("Published " + pub.PublicationID),
 		Tone:     "success",
 	}, nil
+}
+
+func (s *Server) accountExtraSchemas(ctx context.Context, accountID string) (domain.Account, []provider.ExtraSchema) {
+	if s.eng == nil || accountID == "" {
+		return domain.Account{}, nil
+	}
+	acc, err := s.eng.GetAccount(ctx, accountID)
+	if err != nil {
+		return domain.Account{}, nil
+	}
+	for _, p := range s.eng.ListProviders(engine.ProviderFilter{}) {
+		if p.Type == acc.ProviderID {
+			return acc, p.ExtraSchemas
+		}
+	}
+	return acc, nil
+}
+
+func buildExtraSchemaFields(schemas []provider.ExtraSchema, scope string) []ui.Node {
+	var fields []ui.Node
+	for _, sc := range schemas {
+		if sc.Scope != "" && sc.Scope != scope {
+			continue
+		}
+		if sc.Key == "" {
+			continue
+		}
+		label := sc.Title
+		if label.IsZero() {
+			label = ui.S(sc.Key)
+		}
+		fieldName := "extra." + sc.Key
+		defVal := ""
+		if sc.Default != nil {
+			defVal = fmt.Sprint(sc.Default)
+		}
+		if len(sc.Enum) > 0 {
+			opts := make([]ui.SelectOption, 0, len(sc.Enum)+1)
+			if !sc.Required {
+				opts = append(opts, ui.SelectOption{Value: "", Label: ui.S("(default)")})
+			}
+			for _, ev := range sc.Enum {
+				sv := fmt.Sprint(ev)
+				opts = append(opts, ui.SelectOption{Value: sv, Label: ui.S(sv)})
+			}
+			fields = append(fields, ui.Node{
+				Kind:      ui.KindSelect,
+				FieldName: fieldName,
+				Label:     label,
+				Hint:      sc.Description,
+				Value:     defVal,
+				Options:   opts,
+				Required:  sc.Required,
+			})
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(sc.Type)) {
+		case "boolean":
+			checked := false
+			if b, ok := sc.Default.(bool); ok {
+				checked = b
+			}
+			fields = append(fields, ui.Node{
+				Kind:      ui.KindToggle,
+				FieldName: fieldName,
+				Label:     label,
+				Hint:      sc.Description,
+				Checked:   checked,
+			})
+		case "integer", "number":
+			fields = append(fields, ui.Node{
+				Kind:      ui.KindInput,
+				FieldName: fieldName,
+				InputType: "number",
+				Label:     label,
+				Hint:      sc.Description,
+				Value:     defVal,
+				Required:  sc.Required,
+			})
+		case "array", "object":
+			ph := "JSON"
+			if strings.EqualFold(sc.Type, "array") {
+				ph = `["a","b"] or a,b`
+			}
+			if sc.Default != nil {
+				if raw, err := json.Marshal(sc.Default); err == nil {
+					defVal = string(raw)
+				}
+			}
+			fields = append(fields, ui.Node{
+				Kind:        ui.KindTextarea,
+				FieldName:   fieldName,
+				Label:       label,
+				Hint:        sc.Description,
+				Placeholder: ui.S(ph),
+				Value:       defVal,
+				RowsCount:   2,
+				Required:    sc.Required,
+			})
+		default:
+			fields = append(fields, ui.Node{
+				Kind:      ui.KindInput,
+				FieldName: fieldName,
+				InputType: "text",
+				Label:     label,
+				Hint:      sc.Description,
+				Value:     defVal,
+				Required:  sc.Required,
+			})
+		}
+	}
+	return fields
+}
+
+func extractExtrasFromForm(form map[string]string, schemas []provider.ExtraSchema, scope string) domain.Extras {
+	byKey := make(map[string]provider.ExtraSchema, len(schemas))
+	for _, sc := range schemas {
+		if sc.Scope == "" || sc.Scope == scope {
+			byKey[sc.Key] = sc
+		}
+	}
+	var out domain.Extras
+	for k, v := range form {
+		if !strings.HasPrefix(k, "extra.") {
+			continue
+		}
+		key := strings.TrimPrefix(k, "extra.")
+		if key == "" {
+			continue
+		}
+		sc, known := byKey[key]
+		if !known {
+			if strings.TrimSpace(v) == "" {
+				continue
+			}
+			if out == nil {
+				out = make(domain.Extras)
+			}
+			out[key] = v
+			continue
+		}
+		t := strings.ToLower(strings.TrimSpace(sc.Type))
+		if t != "boolean" && strings.TrimSpace(v) == "" {
+			continue
+		}
+		if out == nil {
+			out = make(domain.Extras)
+		}
+		switch t {
+		case "boolean":
+			out[key] = parseBoolForm(v)
+		case "integer":
+			if n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil {
+				out[key] = n
+			}
+		case "number":
+			if f, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil {
+				out[key] = f
+			}
+		case "array":
+			trimmed := strings.TrimSpace(v)
+			var arr []any
+			if strings.HasPrefix(trimmed, "[") && json.Unmarshal([]byte(trimmed), &arr) == nil {
+				out[key] = arr
+			} else {
+				parts := strings.Split(trimmed, ",")
+				strArr := make([]string, 0, len(parts))
+				for _, p := range parts {
+					if s := strings.TrimSpace(p); s != "" {
+						strArr = append(strArr, s)
+					}
+				}
+				out[key] = strArr
+			}
+		case "object":
+			var obj map[string]any
+			if json.Unmarshal([]byte(strings.TrimSpace(v)), &obj) == nil {
+				out[key] = obj
+			}
+		default:
+			out[key] = v
+		}
+	}
+	return out
+}
+
+func summarizeDefaultExtras(schemas []provider.ExtraSchema, scope string) map[string]string {
+	var out map[string]string
+	for _, sc := range schemas {
+		if sc.Scope != "" && sc.Scope != scope {
+			continue
+		}
+		if sc.Default == nil {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]string)
+		}
+		out[sc.Key] = fmt.Sprint(sc.Default)
+	}
+	return out
 }
 
 // extractConfigFromForm extracts "cfg.<name>" form fields typed according to ConfigSchema.

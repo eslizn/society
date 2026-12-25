@@ -24,13 +24,13 @@ Society v2 需要一种**纯 Go、零 CGO、支持本地单文件与云端对象
 
 1. **独立子模块 `plugin/storage/cbs/` 与 6 张紧凑表**：
    - 将 `github.com/eslizn/cbs` 严格隔离在独立 `go.mod` 中，通过 `core/seam/storage` 与内核解耦；默认仍提供零依赖 `plugin/storage/memory` 以支持零配置开箱即用。
-   - CBS 数据库严格收口为 **6 张紧凑表**（辅以必要的 JSON 载荷列以减少碎表与冗余索引）：
-     1. `accounts`：账号元信息、Provider 类型、写开关/冷却策略、经 `SecretBox` 加密的凭据密文与扩展配置；
-     2. `kv_config`：系统持久化配置（配置优先级第 3 层）与插件隔离 KV（按命名空间前缀区分）；
-     3. `events`：单调递增 `cursor` 事件日志，支撑 `SubscribeEvents(cursor)` 断线回放与 `CURSOR_EXPIRED` 判定；
-     4. `blobs`：内容寻址媒体块元信息与小块数据（`blob_sha256` 主键）；
-     5. `plugins`：Goja 插件代码、Manifest 权限清单、启用状态与版本号；
-     6. `idempotency_keys`：写操作与 Bridge `command_id` 24h 幂等指纹与结果缓存。
+   - CBS 数据库严格收口为 **6 张紧凑表 + 3 个显式索引**（辅以受控 JSON 载荷列以减少碎表与冗余索引，当前 DDL 总长 `851B`）：
+     1. `meta`：存储 Schema 版本与元数据键值（`k`、`v`）；
+     2. `configs`：系统持久化配置版本历史与当前值（配置优先级第 3 层，索引 `idx_cfg(path,cur)`）；
+     3. `accounts`：账号元信息、Provider 类型、状态、写开关/冷却策略与经 `SecretBox` 加密的凭据密文；
+     4. `events`：单调递增 `cursor` 事件日志（索引 `idx_ev(cursor,acc_id,topic)`），支撑 `SubscribeEvents(cursor)` 断线回放与 `CURSOR_EXPIRED` 判定；
+     5. `blobs`：内容寻址媒体块元信息与二进制数据（`sha` 唯一索引）；
+     6. `records`：多态版本化记录表（索引 `idx_rec(dom,k,cur)`），按 `dom` 区分承载 `plugins`（Goja 脚本与清单）、`plugin_kv`（插件隔离 KV）、`idempotency`（24h 幂等指纹与结果）、`remote_nodes`（远程 Bridge 节点）、`api_keys`（API 密钥哈希）、`schedules`（发布排程）与 `drafts`（内容草稿）。
    - **自动化预算门禁**：所有建表与索引 DDL 字符串总长度严格 **`< 3000B`**，并由 `plugin/storage/cbs` 的单元测试强制断言（同时在 `society doctor` 中纳入健康自检）。
 2. **`core/security.SecretBox`（AES-256-GCM + HKDF，0 第三方依赖）**：
    - 仅基于 Go 标准库 `crypto/aes`、`crypto/cipher`、`crypto/hkdf`（或标准 SHA-256 HKDF 实现）与 `crypto/rand` 构建，位于 `core/security/`；

@@ -996,4 +996,3 @@ func TestRecordsCRUDAndDeletes(t *testing.T) {
 		t.Fatalf("GetRecord after delete: got %v, want ErrNotFound", err)
 	}
 }
-

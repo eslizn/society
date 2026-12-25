@@ -68,6 +68,13 @@ var configSchema = json.RawMessage(`{
       "title": "OAuth 2.0 Scopes",
       "description": "Space-delimited OAuth 2.0 scopes requested during PKCE StartAuth",
       "default": "tweet.read tweet.write users.read dm.read dm.write like.write offline.access"
+    },
+    "plan_tier": {
+      "type": "string",
+      "title": "X API Plan Tier",
+      "description": "Determines which API v2 endpoints are active in capability reporting (free, basic, pro, enterprise)",
+      "enum": ["free", "basic", "pro", "enterprise"],
+      "default": "pro"
     }
   }
 }`)

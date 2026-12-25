@@ -585,3 +585,65 @@ func TestXAPIv2TCK(t *testing.T) {
 	})
 }
 
+func TestXPlanTierCapabilities(t *testing.T) {
+	ctx := context.Background()
+	_, srv := newXMockServer()
+	defer srv.Close()
+
+	makeDriver := func(tier string) provider.AccountDriver {
+		t.Helper()
+		f := NewFactory(WithHTTPClient(srv.Client()))
+		drv, err := f.NewDriver(ctx, provider.AccountConfig{
+			AccountID: "x-tier-" + tier,
+			Config: map[string]any{
+				"client_id":    "cid",
+				"access_token": "tok-valid",
+				"api_base_url": srv.URL,
+				"plan_tier":    tier,
+			},
+		}, provider.HostServices{})
+		if err != nil {
+			t.Fatalf("NewDriver(%s): %v", tier, err)
+		}
+		if err := drv.Start(ctx); err != nil {
+			t.Fatalf("Start(%s): %v", tier, err)
+		}
+		t.Cleanup(func() { _ = drv.Stop(context.Background()) })
+		return drv
+	}
+
+	freeRep := makeDriver("free").ResolveCapabilities(ctx)
+	for _, disabledCap := range []capability.Cap{
+		capability.MessagingSend,
+		capability.MessagingReply,
+		capability.MessagingHistory,
+		capability.EngageCommentsRead,
+		capability.AnalyticsAccount,
+		capability.AnalyticsContent,
+	} {
+		if freeRep.Has(disabledCap) {
+			t.Fatalf("free tier must disable %s", disabledCap)
+		}
+		if reason, ok := freeRep.Reason(disabledCap); !ok || !strings.Contains(reason.Literal, "Basic") {
+			t.Fatalf("free tier missing Basic-tier DisabledReason for %s: %+v", disabledCap, reason)
+		}
+	}
+	if !freeRep.Has(capability.PublishText) {
+		t.Fatalf("free tier should keep PublishText enabled")
+	}
+
+	basicRep := makeDriver("basic").ResolveCapabilities(ctx)
+	if !basicRep.Has(capability.MessagingSend) || !basicRep.Has(capability.AnalyticsAccount) {
+		t.Fatalf("basic tier should keep basic messaging and analytics active")
+	}
+	if len(basicRep.Notes) == 0 {
+		t.Fatalf("basic tier should report plan tier note")
+	}
+
+	for _, tier := range []string{"pro", "enterprise"} {
+		rep := makeDriver(tier).ResolveCapabilities(ctx)
+		if len(rep.ActiveCaps) != len(rep.StaticCaps) {
+			t.Fatalf("%s tier expected all static caps active, got %d/%d", tier, len(rep.ActiveCaps), len(rep.StaticCaps))
+		}
+	}
+}

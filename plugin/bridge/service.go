@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/argos-io/argos/core/message"
@@ -243,4 +245,131 @@ func (s *Service) PushEvents(ctx context.Context, req *societyv1.PushEventsReque
 		LatestCursor:      latestCursor,
 		DuplicateEventIds: dupIDs,
 	}, nil
+}
+
+// HandleTunnel implements the optional full-duplex RFC 008 Connect WebSocket
+// BidiStream (society.v1.BridgeService/Tunnel) directly backed by *Hub.
+// Outbound commands, heartbeats, and result acknowledgments are serialized on a
+// dedicated writer goroutine while the caller loop processes inbound
+// ReportResultRequest frames.
+func (s *Service) HandleTunnel(ctx context.Context, stream pipeline.Stream) error {
+	nodeID := strings.TrimSpace(stream.Meta().Get("x-node-id"))
+	if nodeID == "" {
+		return domain.WrapError(domain.ErrInvalidArgument, "Tunnel requires non-empty x-node-id metadata header")
+	}
+
+	st, detach, err := s.hub.attachStream(ctx, nodeID)
+	if err != nil {
+		return err
+	}
+	defer detach()
+
+	ackCh := make(chan *societyv1.ControlFrame, 64)
+	recvDone := make(chan struct{})
+	var writerWG sync.WaitGroup
+	writerWG.Add(1)
+
+	hbInterval := s.hub.HeartbeatInterval()
+	go func() {
+		defer writerWG.Done()
+		sendControl := func(ctrl *societyv1.ControlFrame) error {
+			return stream.Send(&message.Envelope{
+				Body: &societyv1.WatchCommandsResponse{
+					Frame: &societyv1.WatchCommandsResponse_Control{Control: ctrl},
+				},
+			})
+		}
+
+		// Immediately emit initial ready frame so the client observes an active tunnel.
+		if err := sendControl(&societyv1.ControlFrame{
+			Kind:      societyv1.EventControlKind_EVENT_CONTROL_KIND_HEARTBEAT,
+			Message:   "ws_tunnel_ready",
+			Timestamp: timestamppb.New(s.hub.now()),
+		}); err != nil {
+			return
+		}
+
+		var hbCh <-chan time.Time
+		if hbInterval > 0 {
+			ticker := time.NewTicker(hbInterval)
+			defer ticker.Stop()
+			hbCh = ticker.C
+		}
+
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-s.hub.shutdownCh:
+				return
+			case <-st.replace:
+				return
+			case <-recvDone:
+				return
+			case cmd, ok := <-st.cmdCh:
+				if !ok {
+					return
+				}
+				if err := stream.Send(&message.Envelope{
+					Body: &societyv1.WatchCommandsResponse{
+						Frame: &societyv1.WatchCommandsResponse_Command{Command: cmd},
+					},
+				}); err != nil {
+					return
+				}
+			case ack := <-ackCh:
+				if err := sendControl(ack); err != nil {
+					return
+				}
+			case <-hbCh:
+				if err := sendControl(&societyv1.ControlFrame{
+					Kind:      societyv1.EventControlKind_EVENT_CONTROL_KIND_HEARTBEAT,
+					Message:   "heartbeat",
+					Timestamp: timestamppb.New(s.hub.now()),
+				}); err != nil {
+					return
+				}
+			}
+		}
+	}()
+
+	for {
+		env, recvErr := stream.Recv()
+		if recvErr != nil {
+			break
+		}
+		res, ok := env.Body.(*societyv1.ReportResultRequest)
+		if !ok || res == nil || res.CommandId == "" {
+			continue
+		}
+		effectiveNode := res.NodeId
+		if effectiveNode == "" {
+			effectiveNode = nodeID
+		}
+		_, dup, _ := s.hub.ReportResult(
+			effectiveNode,
+			res.CommandId,
+			res.Ok,
+			res.PayloadJson,
+			res.ErrorCode,
+			res.ErrorMessage,
+			res.Retryable,
+		)
+		msg := "ack:" + res.CommandId
+		if dup {
+			msg += ":dup"
+		}
+		select {
+		case ackCh <- &societyv1.ControlFrame{
+			Kind:      societyv1.EventControlKind_EVENT_CONTROL_KIND_REPLAY_COMPLETE,
+			Message:   msg,
+			Timestamp: timestamppb.New(s.hub.now()),
+		}:
+		default:
+		}
+	}
+
+	close(recvDone)
+	writerWG.Wait()
+	return nil
 }

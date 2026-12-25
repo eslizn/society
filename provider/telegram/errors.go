@@ -202,6 +202,32 @@ func configInt64(cfg map[string]any, key string) int64 {
 	}
 }
 
+func configBool(cfg map[string]any, key string) bool {
+	if len(cfg) == 0 {
+		return false
+	}
+	v, ok := cfg[key]
+	if !ok || v == nil {
+		return false
+	}
+	switch b := v.(type) {
+	case bool:
+		return b
+	case string:
+		switch strings.ToLower(strings.TrimSpace(b)) {
+		case "true", "1", "yes", "on":
+			return true
+		}
+	case int:
+		return b != 0
+	case int64:
+		return b != 0
+	case float64:
+		return b != 0
+	}
+	return false
+}
+
 func parseMessageID(id string) (int64, error) {
 	id = strings.TrimSpace(id)
 	if id == "" {

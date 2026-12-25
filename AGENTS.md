@@ -37,7 +37,10 @@
 | `provider/telegram/` | 独立 `go.mod` | — | `telegram.bot` / `telegram.mtproto` 适配器 |
 | `provider/wechat_oa/` | 独立 `go.mod` | — | `wechat.oa` 公众号/服务号官方 API 适配器 |
 | `provider/x/` | 独立 `go.mod` | — | `x.api_v2` X（Twitter）API v2 适配器 |
+| `provider/tiktok/` | **0 外部依赖**（仅 `society/core`） | 第三方库 | `tiktok.api` TikTok Content Posting API v2 适配器 |
+| `bridges/` | Python 3.12 / Node 22 标准库 | 第三方运行时依赖 | 跨语言 Remote Bridge SDK 与 RPA 参考 Worker |
 | `testing/societytest/` | **0 外部依赖**（仅 `society/core` + stdlib） | 第三方测试框架 | `CoreSuite` + 按能力自动发现的 `PortSuites` TCK 一致性套件 |
+| `tools/dev/` | **0 外部依赖**（仅 Go stdlib） | 任何第三方库 | 跨平台（Windows/macOS/Linux）`Makefile` 后端构建、测试、热重载与生成工具链 |
 | `cmd/society/` | 组合根（Composition Root），聚合所有内置与可选模块 | 业务逻辑 | CLI 入口：`serve`、`status`、`config`、`doctor`、`call` |
 
 > **严禁引入第三方 RPC 框架**：除可能的独立黑盒互操作测试模块外，全仓任何运行时模块与 `gen/go/` **严禁直接或间接依赖 `google.golang.org/grpc` 或 `connectrpc.com/connect`**。ConnectRPC / gRPC / HTTP-JSON / MCP 一律通过 Argos 原生协议组装与 `argos/plugin/codec/proto` 完成。
@@ -64,7 +67,7 @@ code_default  <  --config YAML 文件  <  persisted config（存储层持久化�
 
 ### 铁律 4：CBS Page-1 紧凑 Schema 守卫（DDL `< 3000B`）
 
-- `plugin/storage/cbs` 严格控制在 **6 张紧凑表** 内（`accounts`、`kv_config`、`events`、`blobs`、`plugins`、`idempotency_keys`），所有 DDL 语句写入 SQLite `sqlite_schema` 的总字节数必须严格 **`< 3000B`**，确保全部 schema 定义稳定装入单页 Page 1（4 KiB 减去 100B 文件头与 B-tree 单元开销），避免 CBS 初始元数据跨页分裂。
+- `plugin/storage/cbs` 严格控制在 **6 张紧凑表** 内（`meta`、`configs`、`accounts`、`events`、`blobs`、`records`，配 3 个显式索引），其中 `records` 按 `(dom, k, ver, cur)` 多态承载 `plugins`、`plugin_kv`、`idempotency`、`remote_nodes`、`api_keys`、`schedules`、`drafts` 领域数据。所有 DDL 语句写入 SQLite `sqlite_schema` 的总字节数必须严格 **`< 3000B`**（当前实测 `851B`），确保全部 schema 定义稳定装入单页 Page 1（4 KiB 减去 100B 文件头与 B-tree 单元开销），避免 CBS 初始元数据跨页分裂。
 - 任何修改 `plugin/storage/cbs` DDL 的提交必须附带单元测试断言 `len(ddl) < 3000` 并通过 CBS 真实建表验证。
 
 ### 铁律 5：Go 1.27 工具链、并发安全与确定性测试
@@ -135,8 +138,12 @@ society/
 │   ├── remote/                     # 0 外部依赖：远程节点通用代理驱动
 │   ├── telegram/                   # 独立 go.mod：telegram.bot / telegram.mtproto
 │   ├── wechat_oa/                  # 独立 go.mod：wechat.oa
-│   └── x/                          # 独立 go.mod：x.api_v2
+│   ├── x/                          # 独立 go.mod：x.api_v2
+│   └── tiktok/                     # 0 外部依赖：tiktok.api
+├── bridges/                        # 跨语言零依赖 Remote Bridge SDK（python/、typescript/）
+├── examples/                       # 生产配置示例 society.yaml 与 sdk-demo
 ├── testing/societytest/            # 0 外部依赖：CoreSuite + PortSuites TCK
+├── tools/dev/                      # 0 外部依赖：跨平台 Makefile Go 工具链（go run ./tools/dev）
 ├── cmd/society/                    # Composition Root（serve/status/config/doctor/call）
 └── docs/                           # 架构文档与 ADR
 ```

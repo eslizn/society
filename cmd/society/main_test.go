@@ -15,14 +15,21 @@ import (
 	"testing"
 	"time"
 
+	"github.com/argos-io/argos/core/message"
 	"github.com/eslizn/society/core/capability"
 	"github.com/eslizn/society/core/domain"
 	"github.com/eslizn/society/core/engine"
+	"github.com/eslizn/society/core/scope"
 	"github.com/eslizn/society/core/seam/provider"
 	"github.com/eslizn/society/core/seam/storage"
 	"github.com/eslizn/society/core/security"
+	societyv1 "github.com/eslizn/society/gen/go/society/v1"
 	"github.com/eslizn/society/plugin/bridge"
+	bridgews "github.com/eslizn/society/plugin/bridge/ws"
+	gojascript "github.com/eslizn/society/plugin/script/goja"
 	cbsstore "github.com/eslizn/society/plugin/storage/cbs"
+	"github.com/eslizn/society/plugin/storage/memory"
+	"github.com/eslizn/society/plugin/ui/web"
 	"github.com/eslizn/society/provider/remote"
 	connectsdk "github.com/eslizn/society/sdk/connect"
 )
@@ -132,7 +139,7 @@ func runFullEndToEndSuite(t *testing.T, storageMode string) {
 	}
 	defer func() { _ = cli.Close(context.Background()) }()
 
-	// 2a. ListProviders returns all 5 built-in providers.
+	// 2a. ListProviders returns all 6 built-in providers.
 	provs, err := cli.Providers().List(ctx, engine.ProviderFilter{})
 	if err != nil {
 		t.Fatalf("ListProviders: %v", err)
@@ -141,7 +148,7 @@ func runFullEndToEndSuite(t *testing.T, storageMode string) {
 	for _, p := range provs {
 		provSet[p.Type] = true
 	}
-	for _, want := range []string{"mock.memory", "telegram.bot", "telegram.mtproto", "wechat.oa", "x.api_v2"} {
+	for _, want := range []string{"mock.memory", "telegram.bot", "telegram.mtproto", "wechat.oa", "x.api_v2", "tiktok.api"} {
 		if !provSet[want] {
 			t.Fatalf("expected built-in provider %q in ListProviders, got %v", want, provSet)
 		}
@@ -149,9 +156,9 @@ func runFullEndToEndSuite(t *testing.T, storageMode string) {
 
 	// 2b. CreateAccount (mock.memory) + StartAccount.
 	acc, err := cli.Accounts().Create(ctx, engine.CreateAccountRequest{
-		AccountID:    "acc-e2e-" + storageMode,
-		ProviderID: "mock.memory",
-		DisplayName:  "E2E Mock Bot",
+		AccountID:   "acc-e2e-" + storageMode,
+		ProviderID:  "mock.memory",
+		DisplayName: "E2E Mock Bot",
 		Config: map[string]any{
 			"webhook_secret": "wh-secret-123",
 		},
@@ -936,4 +943,286 @@ func TestRuntimeShutdownDrainsActiveLongLivedStreams(t *testing.T) {
 		t.Fatalf("WorkerClient.Run did not exit after Runtime.Shutdown")
 	}
 	sseCli.CloseIdleConnections()
+}
+
+func TestRuntimeBridgeWebSocketTunnelEndToEnd(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	rt, err := NewRuntime(ctx, RuntimeOptions{
+		Config: ConfigLoadOptions{
+			CodeOverrides: map[string]any{
+				"listen":           "127.0.0.1:0",
+				"storage":          "memory",
+				"enable_bridge_ws": true,
+				"ws_listen":        "127.0.0.1:0",
+			},
+		},
+		LogOutput: io.Discard,
+	})
+	if err != nil {
+		t.Fatalf("NewRuntime: %v", err)
+	}
+	if err := rt.Start(ctx); err != nil {
+		t.Fatalf("Runtime.Start: %v", err)
+	}
+	defer func() { _ = rt.Shutdown(context.Background()) }()
+
+	if rt.WSAddr() == "" {
+		t.Fatal("expected WSAddr to be bound when enable_bridge_ws=true")
+	}
+
+	// Register node over Hub so remote provider xhs.rpa is projected.
+	nodeID := "ws-node-e2e"
+	if _, err := rt.BridgeHub().RegisterNode(ctx, nodeID, "WS Worker", "1.0.0", []provider.ProviderDescriptor{{
+		Type:        "xhs.rpa",
+		Platform:    "xhs",
+		DisplayName: "XHS RPA WS",
+		StaticCaps:  capability.NewSet(capability.MessagingSend),
+		Remote:      true,
+	}}, nil, nil); err != nil {
+		t.Fatalf("RegisterNode: %v", err)
+	}
+
+	// Open full-duplex RFC 008 Connect WebSocket Tunnel.
+	wsCli, err := bridgews.Dial(rt.WSAddr(), bridgews.WithCodec("proto"))
+	if err != nil {
+		t.Fatalf("bridgews.Dial: %v", err)
+	}
+	defer func() { _ = wsCli.Close(context.Background()) }()
+
+	st, err := wsCli.OpenTunnel(ctx, message.Metadata{
+		"x-node-id": []string{nodeID},
+	})
+	if err != nil {
+		t.Fatalf("OpenTunnel: %v", err)
+	}
+
+	// Read initial ws_tunnel_ready heartbeat control frame.
+	envReady, err := st.Recv()
+	if err != nil {
+		t.Fatalf("recv ready frame: %v", err)
+	}
+	ctrl := envReady.Body.(*societyv1.WatchCommandsResponse).GetControl()
+	if ctrl == nil || ctrl.Message != "ws_tunnel_ready" {
+		t.Fatalf("expected ws_tunnel_ready control frame, got %+v", envReady.Body)
+	}
+
+	// Start tunnel responder BEFORE StartAccount so account.start commands over WS are handled.
+	tunnelDone := make(chan struct{})
+	go func() {
+		defer close(tunnelDone)
+		for {
+			env, rerr := st.Recv()
+			if rerr != nil {
+				return
+			}
+			cmd := env.Body.(*societyv1.WatchCommandsResponse).GetCommand()
+			if cmd == nil {
+				continue
+			}
+			payload := `{}`
+			if cmd.Method == "messaging.send" {
+				payload = `{"message_id":"ws-msg-99","account_id":"acc-ws-e2e","target_id":"u-1","text":"echo-ws"}`
+			}
+			if serr := st.Send(&message.Envelope{
+				Body: &societyv1.ReportResultRequest{
+					NodeId:      nodeID,
+					CommandId:   cmd.CommandId,
+					Ok:          true,
+					PayloadJson: payload,
+				},
+			}); serr != nil {
+				return
+			}
+		}
+	}()
+	defer func() {
+		cancel()
+		_ = wsCli.Close(context.Background())
+		<-tunnelDone
+	}()
+
+	// Create and start account on the remote WS provider.
+	acc, err := rt.Engine().CreateAccount(ctx, engine.CreateAccountRequest{
+		AccountID:    "acc-ws-e2e",
+		ProviderID:   "xhs.rpa",
+		DisplayName:  "WS E2E Account",
+		WriteEnabled: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateAccount: %v", err)
+	}
+	if _, err := rt.Engine().StartAccount(ctx, acc.AccountID); err != nil {
+		t.Fatalf("StartAccount via WS tunnel: %v", err)
+	}
+
+	msg, err := rt.Engine().SendMessage(ctx, acc.AccountID, provider.SendMessageRequest{
+		TargetID: "u-1",
+		Kind:     domain.MessageKindText,
+		Text:     "hello ws tunnel",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage via WS tunnel: %v", err)
+	}
+	if msg.MessageID != "ws-msg-99" || msg.Text != "echo-ws" {
+		t.Fatalf("unexpected WS tunnel SendMessage result: %+v", msg)
+	}
+}
+
+func TestWebGojaTemplatesValidateAndLoad(t *testing.T) {
+	ctx := context.Background()
+	st := memory.New()
+	defer func() { _ = st.Close() }()
+	sc := scope.NewRoot("tpl-test")
+	defer sc.Close()
+
+	rt := gojascript.New(gojascript.Options{
+		RootScope:   sc,
+		Store:       st,
+		KVStore:     st,
+		EvalTimeout: 3 * time.Second,
+	})
+	defer func() { _ = rt.Close(context.Background()) }()
+
+	eng, err := engine.New(engine.Options{
+		Store:         st,
+		ScriptRuntime: rt,
+	})
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+	defer func() { _ = eng.Shutdown(context.Background()) }()
+
+	templates := web.GojaTemplates()
+	if len(templates) < 4 {
+		t.Fatalf("expected >=4 starter templates, got %d", len(templates))
+	}
+	for id, tpl := range templates {
+		rec := domain.PluginRecord{
+			PluginID:     "tpl-" + id,
+			Name:         tpl.Name,
+			Kind:         domain.PluginKindJS,
+			Enabled:      true,
+			Permissions:  tpl.Permissions,
+			AllowedHosts: tpl.AllowedHosts,
+			SourceCode:   tpl.Source,
+		}
+		res, err := rt.Validate(ctx, rec)
+		if err != nil || !res.Valid {
+			t.Fatalf("template %q failed Validate: err=%v valid=%v diagnostics=%+v", id, err, res.Valid, res.Diagnostics)
+		}
+		if _, err := rt.Load(ctx, eng.RootScope(), rec, eng); err != nil {
+			t.Fatalf("template %q failed Load: %v", id, err)
+		}
+		if err := rt.Unload(ctx, rec.PluginID); err != nil {
+			t.Fatalf("template %q failed Unload: %v", id, err)
+		}
+	}
+}
+
+func TestDoctorPersistedAccountsRemoteNodesAndPlugins(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "doctor.db")
+	cs, err := cbsstore.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("cbsstore.Open: %v", err)
+	}
+
+	// 1. Account missing required bot_token (plus a secret placeholder to verify zero leak).
+	if err := cs.CreateAccount(ctx, domain.Account{
+		AccountID:  "tg-missing-tok",
+		ProviderID: "telegram.bot",
+		Platform:   "telegram",
+		Config: map[string]any{
+			"webhook_secret": "ULTRA_SECRET_DO_NOT_LEAK",
+		},
+	}); err != nil {
+		t.Fatalf("CreateAccount: %v", err)
+	}
+	// 2. Offline remote bridge node.
+	if err := cs.UpsertRemoteNode(ctx, domain.RemoteNodeInfo{
+		NodeID:      "node-offline-1",
+		Name:        "Offline Worker",
+		Status:      domain.BridgeNodeStatusOffline,
+		ProviderIDs: []string{"xhs.rpa"},
+	}); err != nil {
+		t.Fatalf("UpsertRemoteNode: %v", err)
+	}
+	// 3. Enabled invalid JS plugin -> doctor OK must be false.
+	badPlug := domain.PluginRecord{
+		PluginID:   "bad-js-plug",
+		Name:       "Bad Plugin",
+		Kind:       domain.PluginKindJS,
+		Enabled:    true,
+		SourceCode: "function apply( { SYNTAX ERROR",
+	}
+	if err := cs.SavePlugin(ctx, badPlug); err != nil {
+		t.Fatalf("SavePlugin: %v", err)
+	}
+	_ = cs.Close()
+
+	findCheck := func(rep DoctorReport, name string) DoctorCheck {
+		t.Helper()
+		for _, c := range rep.Checks {
+			if c.Name == name {
+				return c
+			}
+		}
+		t.Fatalf("missing doctor check %q in report %+v", name, rep.Checks)
+		return DoctorCheck{}
+	}
+
+	rep := RunDoctor(ctx, DoctorOptions{
+		Root: "../..",
+		ConfigOpts: ConfigLoadOptions{
+			FlagValues: map[string]any{
+				"storage": "cbs",
+				"dsn":     dbPath,
+			},
+		},
+	})
+	if rep.OK {
+		t.Fatalf("expected doctor OK=false when enabled JS plugin is invalid, got %+v", rep)
+	}
+	rawJSON, _ := json.Marshal(rep)
+	if strings.Contains(string(rawJSON), "ULTRA_SECRET_DO_NOT_LEAK") {
+		t.Fatalf("doctor report leaked account config value!")
+	}
+	if c := findCheck(rep, "accounts_credentials"); c.Status != doctorStatusWarn {
+		t.Fatalf("expected accounts_credentials warn, got %+v", c)
+	}
+	if c := findCheck(rep, "remote_nodes"); c.Status != doctorStatusWarn {
+		t.Fatalf("expected remote_nodes warn, got %+v", c)
+	}
+	if c := findCheck(rep, "persisted_plugins"); c.Status != doctorStatusFail {
+		t.Fatalf("expected persisted_plugins fail, got %+v", c)
+	}
+
+	// Disable the invalid JS plugin -> persisted_plugins downgrades to warn and OK becomes true.
+	cs2, err := cbsstore.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("reopen cbs: %v", err)
+	}
+	badPlug.Enabled = false
+	if err := cs2.SavePlugin(ctx, badPlug); err != nil {
+		t.Fatalf("SavePlugin(disabled): %v", err)
+	}
+	_ = cs2.Close()
+
+	rep2 := RunDoctor(ctx, DoctorOptions{
+		Root: "../..",
+		ConfigOpts: ConfigLoadOptions{
+			FlagValues: map[string]any{
+				"storage": "cbs",
+				"dsn":     dbPath,
+			},
+		},
+	})
+	if !rep2.OK {
+		t.Fatalf("expected doctor OK=true when invalid JS plugin is disabled, got %+v", rep2)
+	}
+	if c := findCheck(rep2, "persisted_plugins"); c.Status != doctorStatusWarn {
+		t.Fatalf("expected persisted_plugins warn when disabled, got %+v", c)
+	}
 }

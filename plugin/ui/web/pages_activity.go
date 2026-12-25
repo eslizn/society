@@ -167,15 +167,32 @@ func (s *Server) renderActivityPage(req *ui.Request) (ui.Node, error) {
 		}
 	}
 
+	var composerExtras []ui.Node
+	var previewAcc domain.Account
+	var previewSchemas []provider.ExtraSchema
+	if selectedAcc != "" {
+		var schemas []provider.ExtraSchema
+		previewAcc, schemas = s.accountExtraSchemas(ctx, selectedAcc)
+		previewSchemas = schemas
+		scopeName := "message"
+		if modeOpts[0].Value == "publish" {
+			scopeName = "publication"
+		}
+		composerExtras = buildExtraSchemaFields(schemas, scopeName)
+	}
+
+	composerFields := []ui.Node{
+		{Kind: ui.KindSelect, FieldName: "account_id", Label: ui.S("Account"), Value: selectedAcc, Options: accOpts, Required: true},
+		{Kind: ui.KindSelect, FieldName: "mode", Label: ui.S("Mode"), Value: modeOpts[0].Value, Options: modeOpts},
+		{Kind: ui.KindInput, FieldName: "target_id", Label: ui.S("Target ID / Title"), Placeholder: ui.S("Target ID (for message) or Title (for publish)")},
+		{Kind: ui.KindTextarea, FieldName: "content", Label: ui.S("Content"), Required: true, RowsCount: 4},
+	}
+	composerFields = append(composerFields, composerExtras...)
+
 	composerForm := ui.Node{
-		Kind: ui.KindForm,
-		ID:   "activity-composer-form",
-		Fields: []ui.Node{
-			{Kind: ui.KindSelect, FieldName: "account_id", Label: ui.S("Account"), Value: selectedAcc, Options: accOpts, Required: true},
-			{Kind: ui.KindSelect, FieldName: "mode", Label: ui.S("Mode"), Value: modeOpts[0].Value, Options: modeOpts},
-			{Kind: ui.KindInput, FieldName: "target_id", Label: ui.S("Target ID / Title"), Placeholder: ui.S("Target ID (for message) or Title (for publish)")},
-			{Kind: ui.KindTextarea, FieldName: "content", Label: ui.S("Content"), Required: true, RowsCount: 4},
-		},
+		Kind:        ui.KindForm,
+		ID:          "activity-composer-form",
+		Fields:      composerFields,
 		SubmitLabel: ui.T("ui.common.send"),
 		Action: &ui.ActionRef{
 			Plugin: "activity",
@@ -185,6 +202,19 @@ func (s *Server) renderActivityPage(req *ui.Request) (ui.Node, error) {
 	}
 
 	composerBody := append(composerAlerts, composerForm)
+	if selectedAcc != "" && canPublish {
+		pName := previewAcc.DisplayName
+		if pName == "" {
+			pName = selectedAcc
+		}
+		composerBody = append(composerBody, ui.PublishPreview(ui.S("Publish Preview"), ui.PublishPreviewSpec{
+			Platform:      previewAcc.Platform,
+			AccountName:   pName,
+			Handle:        previewAcc.Handle,
+			Body:          "Ready to publish via " + selectedAcc,
+			ExtrasSummary: summarizeDefaultExtras(previewSchemas, "publication"),
+		}))
+	}
 	if extra := s.renderSlotNodes(req, ui.SlotActivityActions); len(extra) > 0 {
 		composerBody = append(composerBody, extra...)
 	}
@@ -209,12 +239,14 @@ func (s *Server) actionActivityCompose(req *ui.Request) (ui.ActionResponse, erro
 	mode := strings.TrimSpace(req.Form["mode"])
 	targetOrTitle := strings.TrimSpace(req.Form["target_id"])
 	content := req.Form["content"]
+	_, schemas := s.accountExtraSchemas(req.Context(), accountID)
 
 	if mode == "publish" {
 		pub, err := s.eng.PublishContent(req.Context(), accountID, provider.PublishContentRequest{
-			Kind:  domain.ContentKindPost,
-			Title: targetOrTitle,
-			Body:  content,
+			Kind:   domain.ContentKindPost,
+			Title:  targetOrTitle,
+			Body:   content,
+			Extras: extractExtrasFromForm(req.Form, schemas, "publication"),
 		})
 		if err != nil {
 			return ui.ActionResponse{}, err
@@ -232,6 +264,7 @@ func (s *Server) actionActivityCompose(req *ui.Request) (ui.ActionResponse, erro
 		TargetID: targetOrTitle,
 		Kind:     domain.MessageKindText,
 		Text:     content,
+		Extras:   extractExtrasFromForm(req.Form, schemas, "message"),
 	})
 	if err != nil {
 		return ui.ActionResponse{}, err

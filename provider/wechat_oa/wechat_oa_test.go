@@ -193,15 +193,15 @@ func (m *wcMockServer) handle(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"list": []map[string]any{
 				{
-					"ref_date":           "2026-12-23",
-					"msgid":              "msgdata-2002",
-					"title":              "Society v2 Architecture",
-					"int_page_read_user": 120,
+					"ref_date":            "2026-12-23",
+					"msgid":               "msgdata-2002",
+					"title":               "Society v2 Architecture",
+					"int_page_read_user":  120,
 					"int_page_read_count": 210,
-					"ori_page_read_user": 30,
-					"share_user":         18,
-					"share_count":        22,
-					"add_to_fav_user":    9,
+					"ori_page_read_user":  30,
+					"share_user":          18,
+					"share_count":         22,
+					"add_to_fav_user":     9,
 				},
 			},
 		})
@@ -626,4 +626,3 @@ func TestWeChatOATCK(t *testing.T) {
 		ExpectWebhookEvent: true,
 	})
 }
-

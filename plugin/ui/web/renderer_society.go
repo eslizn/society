@@ -2,6 +2,7 @@ package web
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/eslizn/society/core/seam/ui"
@@ -270,6 +271,91 @@ func (r *Renderer) renderChatWorkspace(locale string, n ui.Node) string {
 		b.WriteString(r.renderChatTrajectory(locale, ui.Node{Kind: ui.KindChatTrajectory, Steps: n.ChatWorkspace.Steps}))
 	} else {
 		b.WriteString(`<p class="text-xs text-gray-400">` + esc(r.t(locale, "ui.common.none")) + `</p>`)
+	}
+	b.WriteString(`</div>`)
+	return b.String()
+}
+
+// renderPublishPreview renders ui.KindPublishPreview as a structured social post preview card.
+func (r *Renderer) renderPublishPreview(locale string, n ui.Node) string {
+	spec := ui.PublishPreviewSpec{}
+	if n.PublishPreview != nil {
+		spec = *n.PublishPreview
+	}
+	var b strings.Builder
+	b.WriteString(`<div class="rounded-2xl border border-gray-200 bg-white p-5 dark:border-gray-800 dark:bg-white/[0.03]">`)
+	b.WriteString(`<div class="flex items-start justify-between gap-3">`)
+	b.WriteString(`<div class="min-w-0">`)
+	if !n.Title.IsZero() {
+		b.WriteString(`<div class="mb-1 text-[11px] font-semibold uppercase tracking-wide text-gray-400">` + esc(r.txt(locale, n.Title)) + `</div>`)
+	}
+	name := spec.AccountName
+	if name == "" {
+		name = spec.Platform
+	}
+	if name != "" {
+		b.WriteString(`<div class="flex flex-wrap items-center gap-2"><span class="text-sm font-semibold text-gray-900 dark:text-white">` + esc(name) + `</span>`)
+		if spec.Handle != "" {
+			b.WriteString(`<span class="font-mono text-xs text-gray-500 dark:text-gray-400">` + esc(spec.Handle) + `</span>`)
+		}
+		b.WriteString(`</div>`)
+	}
+	b.WriteString(`</div>`)
+	b.WriteString(`<div class="flex shrink-0 flex-wrap items-center gap-1.5">`)
+	if spec.Platform != "" {
+		b.WriteString(`<span class="` + escAttr(badgeClasses("brand", "light")) + `">` + esc(spec.Platform) + `</span>`)
+	}
+	if spec.Visibility != "" {
+		b.WriteString(`<span class="` + escAttr(badgeClasses("info", "light")) + `">` + esc(spec.Visibility) + `</span>`)
+	}
+	b.WriteString(`</div></div>`)
+
+	if spec.Title != "" {
+		b.WriteString(`<h4 class="mt-3 text-base font-semibold text-gray-900 dark:text-white">` + esc(spec.Title) + `</h4>`)
+	}
+	if spec.Body != "" {
+		b.WriteString(`<p class="mt-2 whitespace-pre-wrap text-sm leading-relaxed text-gray-700 dark:text-gray-300">` + esc(spec.Body) + `</p>`)
+	} else {
+		b.WriteString(`<p class="mt-2 text-xs italic text-gray-400">` + esc(r.t(locale, "ui.common.none")) + `</p>`)
+	}
+
+	if len(spec.MediaURLs) > 0 {
+		b.WriteString(`<div class="mt-3 grid grid-cols-2 gap-2">`)
+		for _, u := range spec.MediaURLs {
+			if strings.TrimSpace(u) == "" {
+				continue
+			}
+			b.WriteString(`<div class="overflow-hidden rounded-xl border border-gray-200 bg-gray-50 p-2 dark:border-gray-700 dark:bg-gray-900"><a href="` + escAttr(u) + `" target="_blank" rel="noopener noreferrer" class="block truncate font-mono text-xs text-brand-600 dark:text-brand-400">` + esc(u) + `</a></div>`)
+		}
+		b.WriteString(`</div>`)
+	}
+
+	if len(spec.Tags) > 0 {
+		b.WriteString(`<div class="mt-3 flex flex-wrap gap-1.5">`)
+		for _, tag := range spec.Tags {
+			if strings.TrimSpace(tag) == "" {
+				continue
+			}
+			t := tag
+			if !strings.HasPrefix(t, "#") {
+				t = "#" + t
+			}
+			b.WriteString(`<span class="` + escAttr(badgeClasses("gray", "light")) + `">` + esc(t) + `</span>`)
+		}
+		b.WriteString(`</div>`)
+	}
+
+	if len(spec.ExtrasSummary) > 0 {
+		keys := make([]string, 0, len(spec.ExtrasSummary))
+		for k := range spec.ExtrasSummary {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		b.WriteString(`<dl class="mt-3 grid grid-cols-1 gap-1.5 rounded-xl border border-gray-100 bg-gray-50/70 p-3 text-xs sm:grid-cols-2 dark:border-gray-800 dark:bg-gray-900/50">`)
+		for _, k := range keys {
+			b.WriteString(`<div class="flex items-center justify-between gap-2"><dt class="font-mono text-gray-500 dark:text-gray-400">` + esc(k) + `</dt><dd class="truncate font-medium text-gray-800 dark:text-gray-200">` + esc(spec.ExtrasSummary[k]) + `</dd></div>`)
+		}
+		b.WriteString(`</dl>`)
 	}
 	b.WriteString(`</div>`)
 	return b.String()

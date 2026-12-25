@@ -203,6 +203,8 @@ func (r *Renderer) RenderNode(locale string, n ui.Node) string {
 		return r.renderActivityFeed(locale, n)
 	case ui.KindPermissionBadges:
 		return r.renderPermissionBadges(locale, n)
+	case ui.KindPublishPreview:
+		return r.renderPublishPreview(locale, n)
 	default:
 		return ""
 	}

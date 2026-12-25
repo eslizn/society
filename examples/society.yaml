@@ -1,0 +1,57 @@
+# Society v2 Production Sample Configuration
+# Precedence: code_default < --config YAML < persisted storage < CLI --set/flags < code_override
+# Zero environment variables are read by Society v2.
+
+# HTTP / ConnectRPC / gRPC / HTTP-JSON / Web UI mux listener
+listen: "0.0.0.0:8080"
+
+# Public base URL used for inbound webhook callbacks and HMAC-signed media URLs
+public_base_url: "https://society.example.com"
+
+# Storage backend: "memory" (zero-config dev default) | "cbs" (6-table compact SQLite)
+storage: "cbs"
+# Local SQLite path or cloud-backed CBS DSN
+dsn: "/var/lib/society/society.db"
+
+# Master key file for SecretBox AES-256-GCM encryption at rest (recommend chmod 0600)
+secret_key_file: "/etc/society/secret.key"
+
+# Default UI/API locale (BCP-47)
+default_locale: "zh-CN"
+
+# External API / ConnectRPC / MCP authentication
+require_api_auth: true
+api_keys: [] # Prefer creating hashed API keys via UI / Settings or CLI instead of static keys
+
+# Protocol gates (can also be toggled dynamically in Web UI / Settings)
+enable_external_api: true
+enable_mcp: false
+
+# Optional RFC 008 Connect WebSocket full-duplex bridge tunnel listener
+enable_bridge_ws: false
+ws_listen: "127.0.0.1:8081"
+
+# Goja JavaScript plugin sandbox evaluation timeout
+goja_timeout: "5s"
+
+# Set true only when deployed behind a trusted reverse proxy
+trust_proxy: true
+
+# Optional OAuth 2.0 / OIDC login protection for the Web UI control plane
+oauth_enabled: false
+oauth_provider: "oidc"
+oauth_issuer_url: ""
+oauth_auth_url: ""
+oauth_token_url: ""
+oauth_userinfo_url: ""
+oauth_redirect_url: "https://society.example.com/auth/callback"
+oauth_client_id: ""
+oauth_client_secret: ""
+oauth_session_secret: ""
+oauth_scopes:
+  - "openid"
+  - "profile"
+  - "email"
+oauth_allowed_users: []
+oauth_allowed_domains: []
+oauth_cookie_secure: true

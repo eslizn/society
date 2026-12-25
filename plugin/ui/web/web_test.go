@@ -675,6 +675,21 @@ func TestHTMXActionsSecretMaskingGuardrailsPluginsAndDynamicScope(t *testing.T) 
 	if rec := postAction("/ui/actions/plugins/builtin-toggle", url.Values{"plugin_id": {builtin.RiskGuardID}}); rec.Code != http.StatusOK {
 		t.Fatalf("builtin-toggle failed: %d", rec.Code)
 	}
+	rec = postAction("/ui/actions/plugins/builtin-config-modal", url.Values{"plugin_id": {builtin.ComplianceFilterID}})
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "builtin-config-form") {
+		t.Fatalf("builtin-config-modal failed: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = postAction("/ui/actions/plugins/builtin-config-save", url.Values{
+		"plugin_id":            {builtin.ComplianceFilterID},
+		"cfg.blocked_keywords": {`["badword"]`},
+		"cfg.suffix":           {" [checked]"},
+	})
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Header().Get("HX-Trigger"), "Saved config") {
+		t.Fatalf("builtin-config-save failed: code=%d hdr=%s body=%s", rec.Code, rec.Header().Get("HX-Trigger"), rec.Body.String())
+	}
+	if st, ok := env.builtins.State(builtin.ComplianceFilterID); !ok || st.Config["suffix"] != " [checked]" {
+		t.Fatalf("expected saved compliance_filter config, got %+v ok=%v", st, ok)
+	}
 
 	// 7. Dynamic /p/* plugin page mount and LIFO unmount via Scope.
 	plugScope, err := env.srv.Registry().MountDeclarativePlugin(env.srv.RootScope(), env.srv.Catalog(), ui.DeclarativePluginManifest{
@@ -786,7 +801,7 @@ func TestRendererSocietyComponentsAndXSSProtection(t *testing.T) {
 	env := newTestEnv(t, nil)
 	r := env.srv.renderer
 
-	// Every canonical AST Kind (72 Harness + 4 Society v2 = 76) renders without panic.
+	// Every canonical AST Kind (72 Harness + 5 Society v2 = 77) renders without panic.
 	for _, k := range ui.AllKinds() {
 		_ = r.RenderNode("en-US", ui.Node{Kind: k, Title: ui.S("sample"), Label: ui.S("lbl")})
 	}
@@ -798,6 +813,7 @@ func TestRendererSocietyComponentsAndXSSProtection(t *testing.T) {
 		ui.QRAuthCard(ui.S(xss), ui.S(xss), ui.QRAuthSpec{QRCodeData: xss, Status: "pending"}),
 		ui.ActivityFeed(ui.S(xss), []ui.ActivityFeedItem{{ID: "1", Title: ui.S(xss), Summary: ui.S(xss), Platform: xss}}),
 		ui.PermissionBadges(ui.S(xss), []ui.PermissionBadgeItem{{Permission: xss, Label: ui.S(xss), Granted: true, Sensitive: true}}),
+		ui.PublishPreview(ui.S(xss), ui.PublishPreviewSpec{Platform: xss, AccountName: xss, Title: xss, Body: xss, Tags: []string{xss}, ExtrasSummary: map[string]string{xss: xss}}),
 	}
 	for _, n := range nodes {
 		out := r.RenderNode("en-US", n)
@@ -807,5 +823,55 @@ func TestRendererSocietyComponentsAndXSSProtection(t *testing.T) {
 		if !strings.Contains(out, "&lt;script&gt;") {
 			t.Fatalf("component %s did not HTML-escape payload: %s", n.Kind, out)
 		}
+	}
+}
+
+func TestExtraSchemaFormHelpersAndPublishPreview(t *testing.T) {
+	t.Parallel()
+
+	schemas := []provider.ExtraSchema{
+		{Key: "demo.privacy", Scope: "publication", Type: "string", Enum: []any{"public", "private"}, Default: "public", Title: ui.S("Privacy")},
+		{Key: "demo.duet", Scope: "publication", Type: "boolean", Default: true, Title: ui.S("Allow Duet")},
+		{Key: "demo.limit", Scope: "publication", Type: "integer", Default: 10},
+		{Key: "demo.tags", Scope: "publication", Type: "array"},
+		{Key: "demo.meta", Scope: "publication", Type: "object"},
+		{Key: "demo.msg_only", Scope: "message", Type: "string"},
+	}
+
+	fields := buildExtraSchemaFields(schemas, "publication")
+	if len(fields) != 5 {
+		t.Fatalf("expected 5 publication fields, got %d", len(fields))
+	}
+	if fields[0].Kind != ui.KindSelect || fields[0].FieldName != "extra.demo.privacy" {
+		t.Fatalf("expected select field for enum extra, got %+v", fields[0])
+	}
+	if fields[1].Kind != ui.KindToggle || !fields[1].Checked {
+		t.Fatalf("expected checked toggle for bool extra, got %+v", fields[1])
+	}
+	if fields[2].Kind != ui.KindInput || fields[2].InputType != "number" {
+		t.Fatalf("expected number input for integer extra, got %+v", fields[2])
+	}
+	if fields[3].Kind != ui.KindTextarea || fields[4].Kind != ui.KindTextarea {
+		t.Fatalf("expected textarea for array/object extras")
+	}
+
+	extras := extractExtrasFromForm(map[string]string{
+		"extra.demo.privacy":  "private",
+		"extra.demo.duet":     "true",
+		"extra.demo.limit":    "42",
+		"extra.demo.tags":     "go, society, sdui",
+		"extra.demo.meta":     `{"k":"v"}`,
+		"extra.demo.future_k": "fwd",
+	}, schemas, "publication")
+
+	if extras["demo.privacy"] != "private" || extras["demo.duet"] != true || extras["demo.limit"] != int64(42) || extras["demo.future_k"] != "fwd" {
+		t.Fatalf("unexpected extracted extras: %+v", extras)
+	}
+	tags, ok := extras["demo.tags"].([]string)
+	if !ok || len(tags) != 3 || tags[1] != "society" {
+		t.Fatalf("unexpected parsed array extra: %#v", extras["demo.tags"])
+	}
+	if meta, ok := extras["demo.meta"].(map[string]any); !ok || meta["k"] != "v" {
+		t.Fatalf("unexpected parsed object extra: %#v", extras["demo.meta"])
 	}
 }

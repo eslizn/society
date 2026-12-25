@@ -14,10 +14,12 @@ type stubDriver struct {
 	desc ProviderDescriptor
 }
 
-func (d *stubDriver) Descriptor() ProviderDescriptor                    { return d.desc }
-func (d *stubDriver) Start(context.Context) error                       { return nil }
-func (d *stubDriver) Stop(context.Context) error                        { return nil }
-func (d *stubDriver) Health(context.Context) HealthReport               { return HealthReport{Status: domain.AccountStatusOnline} }
+func (d *stubDriver) Descriptor() ProviderDescriptor { return d.desc }
+func (d *stubDriver) Start(context.Context) error    { return nil }
+func (d *stubDriver) Stop(context.Context) error     { return nil }
+func (d *stubDriver) Health(context.Context) HealthReport {
+	return HealthReport{Status: domain.AccountStatusOnline}
+}
 func (d *stubDriver) ResolveCapabilities(context.Context) capability.Report {
 	return capability.NewReport(capability.MessagingSend)
 }
@@ -45,10 +47,10 @@ type wrapDriver struct {
 	inner AccountDriver
 }
 
-func (w *wrapDriver) Descriptor() ProviderDescriptor                        { return w.inner.Descriptor() }
-func (w *wrapDriver) Start(ctx context.Context) error                       { return w.inner.Start(ctx) }
-func (w *wrapDriver) Stop(ctx context.Context) error                        { return w.inner.Stop(ctx) }
-func (w *wrapDriver) Health(ctx context.Context) HealthReport               { return w.inner.Health(ctx) }
+func (w *wrapDriver) Descriptor() ProviderDescriptor          { return w.inner.Descriptor() }
+func (w *wrapDriver) Start(ctx context.Context) error         { return w.inner.Start(ctx) }
+func (w *wrapDriver) Stop(ctx context.Context) error          { return w.inner.Stop(ctx) }
+func (w *wrapDriver) Health(ctx context.Context) HealthReport { return w.inner.Health(ctx) }
 func (w *wrapDriver) ResolveCapabilities(ctx context.Context) capability.Report {
 	return w.inner.ResolveCapabilities(ctx)
 }

@@ -331,6 +331,7 @@ type Node struct {
 	QRAuth          *QRAuthSpec            `json:"qr_auth,omitempty"`
 	ActivityItems   []ActivityFeedItem     `json:"activity_items,omitempty"`
 	Permissions     []PermissionBadgeItem  `json:"permissions,omitempty"`
+	PublishPreview  *PublishPreviewSpec    `json:"publish_preview,omitempty"`
 }
 
 // RibbonSpec describes a TailAdmin decorative ribbon overlay on a card.

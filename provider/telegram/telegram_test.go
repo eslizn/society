@@ -756,9 +756,10 @@ func TestTelegramMTProtoFullAuth2FAAndPorts(t *testing.T) {
 	drv2, err := NewMTProtoFactory().NewDriver(ctx, provider.AccountConfig{
 		AccountID: "tg-mt-resumed",
 		Config: map[string]any{
-			"api_id":       12345,
-			"api_hash":     "abcdef0123456789",
-			"session_data": exportedSession,
+			"api_id":                  12345,
+			"api_hash":                "abcdef0123456789",
+			"session_data":            exportedSession,
+			"use_in_memory_transport": true,
 		},
 	}, provider.HostServices{})
 	if err != nil {
@@ -900,3 +901,37 @@ func TestTelegramMTProtoTCK(t *testing.T) {
 	})
 }
 
+func TestTelegramMTProtoExplicitFallbackGuard(t *testing.T) {
+	ctx := context.Background()
+	host := provider.HostServices{}
+	baseCfg := provider.AccountConfig{
+		AccountID: "mt-guard",
+		Config: map[string]any{
+			"api_id":   12345,
+			"api_hash": "hash",
+		},
+	}
+
+	// Default factory MUST reject missing bridge_url instead of silently simulating.
+	f := NewMTProtoFactory()
+	if _, err := f.NewDriver(ctx, baseCfg, host); !errors.Is(err, domain.ErrInvalidArgument) {
+		t.Fatalf("expected domain.ErrInvalidArgument without bridge_url or opt-in, got %v", err)
+	}
+
+	// Explicit config.use_in_memory_transport=true MUST succeed.
+	simCfg := baseCfg
+	simCfg.Config = map[string]any{
+		"api_id":                  12345,
+		"api_hash":                "hash",
+		"use_in_memory_transport": true,
+	}
+	if _, err := f.NewDriver(ctx, simCfg, host); err != nil {
+		t.Fatalf("expected opt-in use_in_memory_transport=true to succeed, got %v", err)
+	}
+
+	// Explicit factory option WithAllowInMemoryFallback(true) MUST also succeed.
+	fSim := NewMTProtoFactory(WithAllowInMemoryFallback(true))
+	if _, err := fSim.NewDriver(ctx, baseCfg, host); err != nil {
+		t.Fatalf("expected WithAllowInMemoryFallback(true) to succeed, got %v", err)
+	}
+}

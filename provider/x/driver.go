@@ -72,6 +72,7 @@ type Driver struct {
 	uploadBaseURL string
 	authorizeURL  string
 	scopes        string
+	planTier      string
 
 	accessToken  string
 	refreshToken string
@@ -128,6 +129,12 @@ func newDriver(desc provider.ProviderDescriptor, cfg provider.AccountConfig, hos
 	if scopes == "" {
 		scopes = DefaultScopes
 	}
+	planTier := strings.ToLower(strings.TrimSpace(configString(cfg.Config, "plan_tier")))
+	switch planTier {
+	case "free", "basic", "pro", "enterprise":
+	default:
+		planTier = "pro"
+	}
 	if chunkBytes <= 0 {
 		chunkBytes = DefaultUploadChunkBytes
 	}
@@ -146,6 +153,7 @@ func newDriver(desc provider.ProviderDescriptor, cfg provider.AccountConfig, hos
 		uploadBaseURL:    uploadBase,
 		authorizeURL:     authURL,
 		scopes:           scopes,
+		planTier:         planTier,
 		accessToken:      configString(cfg.Config, "access_token"),
 		refreshToken:     configString(cfg.Config, "refresh_token"),
 		status:           domain.AccountStatusStopped,
@@ -258,6 +266,7 @@ func (d *Driver) Health(ctx context.Context) provider.HealthReport {
 func (d *Driver) ResolveCapabilities(ctx context.Context) capability.Report {
 	d.mu.RLock()
 	status := d.status
+	planTier := d.planTier
 	static := d.desc.StaticCaps.Clone()
 	d.mu.RUnlock()
 
@@ -270,6 +279,34 @@ func (d *Driver) ResolveCapabilities(ctx context.Context) capability.Report {
 	switch status {
 	case domain.AccountStatusOnline, domain.AccountStatusDegraded:
 		rep.ActiveCaps = static.Clone()
+		switch planTier {
+		case "free":
+			reason := i18n.Text{
+				Key:     "x.capability.plan_tier_basic_required",
+				Literal: "Requires X API Basic or higher tier",
+			}
+			for _, c := range []capability.Cap{
+				capability.MessagingSend,
+				capability.MessagingReply,
+				capability.MessagingHistory,
+				capability.EngageCommentsRead,
+				capability.AnalyticsAccount,
+				capability.AnalyticsContent,
+			} {
+				if rep.ActiveCaps.Has(c) {
+					rep.Disable(c, reason)
+				}
+			}
+			rep.Notes = append(rep.Notes, i18n.Text{
+				Key:     "x.capability.plan_tier_free",
+				Literal: "X API plan_tier=free: DMs, comment reads, and analytics are restricted",
+			})
+		case "basic":
+			rep.Notes = append(rep.Notes, i18n.Text{
+				Key:     "x.capability.plan_tier_basic",
+				Literal: "X API plan_tier=basic: lower rate limits apply to reads and DMs",
+			})
+		}
 	case domain.AccountStatusAuthRequired, domain.AccountStatusLoggedOut:
 		reason := i18n.Text{
 			Key:     "x.capability.auth_required",

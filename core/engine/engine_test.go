@@ -29,20 +29,20 @@ import (
 // -----------------------------------------------------------------------------
 
 type memStore struct {
-	mu           sync.RWMutex
-	accounts     map[string]domain.Account
-	events       []domain.EventEnvelope
-	nextCursor   int64
-	blobs        map[string]blobItem
-	plugins      map[string]domain.PluginRecord
-	pluginKV     map[string]map[string]storage.PluginKVEntry
-	configs      map[string][]storage.ConfigRevision
-	idempotency  map[string]domain.IdempotencyRecord
-	remoteNodes  map[string]domain.RemoteNodeInfo
-	apiKeys      map[string]storage.APIKeyRecord
-	schedules    map[string]storage.ScheduleRecord
-	drafts       map[string]domain.ContentDraft
-	records      map[string]storage.RecordEntry
+	mu          sync.RWMutex
+	accounts    map[string]domain.Account
+	events      []domain.EventEnvelope
+	nextCursor  int64
+	blobs       map[string]blobItem
+	plugins     map[string]domain.PluginRecord
+	pluginKV    map[string]map[string]storage.PluginKVEntry
+	configs     map[string][]storage.ConfigRevision
+	idempotency map[string]domain.IdempotencyRecord
+	remoteNodes map[string]domain.RemoteNodeInfo
+	apiKeys     map[string]storage.APIKeyRecord
+	schedules   map[string]storage.ScheduleRecord
+	drafts      map[string]domain.ContentDraft
+	records     map[string]storage.RecordEntry
 }
 
 type blobItem struct {
@@ -547,11 +547,11 @@ func (s *memStore) ListRecords(_ context.Context, ns, prefix string, _ int) ([]s
 // -----------------------------------------------------------------------------
 
 type testFactory struct {
-	desc           provider.ProviderDescriptor
-	onCreate       func(cfg provider.AccountConfig) *testDriver
-	lastDecrypted  map[string]any
-	lastDriver     *testDriver
-	mu             sync.Mutex
+	desc          provider.ProviderDescriptor
+	onCreate      func(cfg provider.AccountConfig) *testDriver
+	lastDecrypted map[string]any
+	lastDriver    *testDriver
+	mu            sync.Mutex
 }
 
 func (f *testFactory) Descriptor() provider.ProviderDescriptor { return f.desc }
@@ -692,12 +692,16 @@ type bareDriver struct {
 	desc provider.ProviderDescriptor
 }
 
-func (d *bareDriver) Descriptor() provider.ProviderDescriptor               { return d.desc }
-func (d *bareDriver) Start(context.Context) error                           { return nil }
-func (d *bareDriver) Stop(context.Context) error                            { return nil }
-func (d *bareDriver) Health(context.Context) provider.HealthReport          { return provider.HealthReport{Status: domain.AccountStatusOnline} }
-func (d *bareDriver) ResolveCapabilities(context.Context) capability.Report { return capability.NewReport(capability.RuntimeOfficialAPI) }
-func (d *bareDriver) Events() <-chan domain.EventEnvelope                   { return nil }
+func (d *bareDriver) Descriptor() provider.ProviderDescriptor { return d.desc }
+func (d *bareDriver) Start(context.Context) error             { return nil }
+func (d *bareDriver) Stop(context.Context) error              { return nil }
+func (d *bareDriver) Health(context.Context) provider.HealthReport {
+	return provider.HealthReport{Status: domain.AccountStatusOnline}
+}
+func (d *bareDriver) ResolveCapabilities(context.Context) capability.Report {
+	return capability.NewReport(capability.RuntimeOfficialAPI)
+}
+func (d *bareDriver) Events() <-chan domain.EventEnvelope { return nil }
 
 type bareFactory struct{ desc provider.ProviderDescriptor }
 
@@ -1253,5 +1257,100 @@ func TestProviderScopeBoundUnregistration(t *testing.T) {
 	pluginScope.Close()
 	if _, err := eng.GetProvider("goja.custom"); !errors.Is(err, domain.ErrNotFound) {
 		t.Fatalf("expected ErrNotFound after pluginScope.Close, got %v", err)
+	}
+}
+
+func TestExtraSchemasValidationInEngineDispatch(t *testing.T) {
+	now := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	eng, _, factory := newTestEngine(t, &now)
+	defer eng.Shutdown(context.Background())
+
+	factory.desc.ExtraSchemas = []provider.ExtraSchema{
+		{Key: "mock.channel", Scope: "message", Type: "string", Required: true, Enum: []any{"alerts", "general"}},
+		{Key: "mock.priority", Scope: "message", Type: "integer"},
+		{Key: "mock.tags", Scope: "publication", Type: "array"},
+		{Key: "mock.silent", Scope: "publication", Type: "boolean"},
+		{Key: "mock.meta", Scope: "draft", Type: "object"},
+		{Key: "mock.score", Scope: "comment", Type: "number"},
+	}
+
+	if _, err := eng.CreateAccount(context.Background(), CreateAccountRequest{
+		AccountID:    "acc-extras",
+		ProviderID:   "mock.memory",
+		WriteEnabled: true,
+	}); err != nil {
+		t.Fatalf("CreateAccount: %v", err)
+	}
+	if _, err := eng.StartAccount(context.Background(), "acc-extras"); err != nil {
+		t.Fatalf("StartAccount: %v", err)
+	}
+
+	// Missing required extra -> ErrInvalidArgument with remediation.
+	_, err := eng.SendMessage(context.Background(), "acc-extras", provider.SendMessageRequest{
+		TargetID: "r1", Kind: domain.MessageKindText, Text: "hi",
+	})
+	if !errors.Is(err, domain.ErrInvalidArgument) {
+		t.Fatalf("expected ErrInvalidArgument for missing required extra, got %v", err)
+	}
+	if de, ok := domain.AsDomainError(err); !ok || de.Remediation == "" {
+		t.Fatalf("expected structured remediation on DomainError, got %+v", err)
+	}
+
+	// Invalid enum value -> ErrInvalidArgument.
+	_, err = eng.SendMessage(context.Background(), "acc-extras", provider.SendMessageRequest{
+		TargetID: "r1", Kind: domain.MessageKindText, Text: "hi",
+		Extras: domain.Extras{"mock.channel": "unknown"},
+	})
+	if !errors.Is(err, domain.ErrInvalidArgument) {
+		t.Fatalf("expected ErrInvalidArgument for invalid enum, got %v", err)
+	}
+
+	// Wrong type (float with fraction for integer) -> ErrInvalidArgument.
+	_, err = eng.SendMessage(context.Background(), "acc-extras", provider.SendMessageRequest{
+		TargetID: "r1", Kind: domain.MessageKindText, Text: "hi",
+		Extras: domain.Extras{"mock.channel": "alerts", "mock.priority": 1.5},
+	})
+	if !errors.Is(err, domain.ErrInvalidArgument) {
+		t.Fatalf("expected ErrInvalidArgument for non-integer priority, got %v", err)
+	}
+
+	// Valid extras + unknown forward-compatible namespaced key -> succeeds.
+	if _, err := eng.SendMessage(context.Background(), "acc-extras", provider.SendMessageRequest{
+		TargetID: "r1", Kind: domain.MessageKindText, Text: "hi",
+		Extras: domain.Extras{
+			"mock.channel":  "alerts",
+			"mock.priority": json.Number("2"),
+			"mock.future_x": "preserved",
+		},
+	}); err != nil {
+		t.Fatalf("expected valid extras + unknown key to succeed, got %v", err)
+	}
+
+	// Publication scope validates array/boolean types.
+	if _, err := eng.PublishContent(context.Background(), "acc-extras", provider.PublishContentRequest{
+		Kind: domain.ContentKindPost, Body: "hello",
+		Extras: domain.Extras{"mock.tags": "not-an-array"},
+	}); !errors.Is(err, domain.ErrInvalidArgument) {
+		t.Fatalf("expected ErrInvalidArgument for non-array mock.tags, got %v", err)
+	}
+	if _, err := eng.PublishContent(context.Background(), "acc-extras", provider.PublishContentRequest{
+		Kind: domain.ContentKindPost, Body: "hello",
+		Extras: domain.Extras{"mock.tags": []string{"a", "b"}, "mock.silent": true},
+	}); err != nil {
+		t.Fatalf("expected valid publication extras to succeed, got %v", err)
+	}
+
+	// Comment scope validates number.
+	if _, err := eng.ReplyComment(context.Background(), "acc-extras", provider.ReplyCommentRequest{
+		ContentID: "c1", ParentCommentID: "cm1", Text: "ok",
+		Extras: domain.Extras{"mock.score": "bad"},
+	}); !errors.Is(err, domain.ErrInvalidArgument) {
+		t.Fatalf("expected ErrInvalidArgument for non-number mock.score, got %v", err)
+	}
+	if _, err := eng.ReplyComment(context.Background(), "acc-extras", provider.ReplyCommentRequest{
+		ContentID: "c1", ParentCommentID: "cm1", Text: "ok",
+		Extras: domain.Extras{"mock.score": 4.2},
+	}); err != nil {
+		t.Fatalf("expected valid comment extras to succeed, got %v", err)
 	}
 }

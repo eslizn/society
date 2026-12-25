@@ -11,6 +11,7 @@ import (
 	"github.com/eslizn/society/core/engine"
 	"github.com/eslizn/society/core/i18n"
 	societyv1 "github.com/eslizn/society/gen/go/society/v1"
+	"github.com/eslizn/society/plugin/builtin"
 )
 
 const (
@@ -25,11 +26,20 @@ type config struct {
 	maxUploadBytes    int64
 	downloadChunkSize int
 	locale            string
+	builtins          *builtin.Registry
 	serverOpts        []server.Option
 }
 
 // Option customizes ConnectRPC service registration and server construction.
 type Option func(*config)
+
+// WithBuiltins attaches the built-in Go plugin registry so PluginService
+// unifies built-in Go plugins with persisted Goja script plugins.
+func WithBuiltins(reg *builtin.Registry) Option {
+	return func(c *config) {
+		c.builtins = reg
+	}
+}
 
 // WithAuth enables API key authentication using cfg. If omitted, the server
 // inspects engine.Store() for active API keys and defaults to open mode when
@@ -150,6 +160,7 @@ func Register(srv *server.Server, eng *engine.Engine, opts ...Option) error {
 	cfg := resolveConfig(eng, opts...)
 	h := &handlers{
 		eng:               eng,
+		builtins:          cfg.builtins,
 		maxUploadBytes:    cfg.maxUploadBytes,
 		downloadChunkSize: cfg.downloadChunkSize,
 		locale:            cfg.locale,
@@ -204,6 +215,7 @@ func NewServer(eng *engine.Engine, opts ...Option) (*server.Server, error) {
 
 type handlers struct {
 	eng               *engine.Engine
+	builtins          *builtin.Registry
 	maxUploadBytes    int64
 	downloadChunkSize int
 	locale            string

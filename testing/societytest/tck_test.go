@@ -32,8 +32,14 @@ type stubMinimalDriver struct {
 }
 
 func (d *stubMinimalDriver) Descriptor() provider.ProviderDescriptor { return d.desc }
-func (d *stubMinimalDriver) Start(context.Context) error             { d.status = domain.AccountStatusOnline; return nil }
-func (d *stubMinimalDriver) Stop(context.Context) error              { d.status = domain.AccountStatusStopped; return nil }
+func (d *stubMinimalDriver) Start(context.Context) error {
+	d.status = domain.AccountStatusOnline
+	return nil
+}
+func (d *stubMinimalDriver) Stop(context.Context) error {
+	d.status = domain.AccountStatusStopped
+	return nil
+}
 func (d *stubMinimalDriver) Health(context.Context) provider.HealthReport {
 	return provider.HealthReport{Status: d.status}
 }

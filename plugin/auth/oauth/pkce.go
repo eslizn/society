@@ -103,7 +103,7 @@ type AuthorizeParams struct {
 	ClientID        string
 	RedirectURI     string
 	Scopes          []string
-	ScopeSeparator  string            // defaults to " "
+	ScopeSeparator  string // defaults to " "
 	State           string
 	CodeChallenge   string
 	ChallengeMethod string            // defaults to "S256" when CodeChallenge != ""

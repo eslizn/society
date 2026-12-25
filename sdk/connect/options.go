@@ -253,11 +253,11 @@ func (r *lazyCustomRespReader) Read(p []byte) (int, error) {
 	return resp.Body.Read(p)
 }
 
-func (s *customHTTPByteStream) Context() context.Context                     { return s.ctx }
+func (s *customHTTPByteStream) Context() context.Context                              { return s.ctx }
 func (s *customHTTPByteStream) WriteHead(context.Context, transport.StreamHead) error { return nil }
-func (s *customHTTPByteStream) Reader() io.Reader                            { return &s.reader }
-func (s *customHTTPByteStream) Flush() error                                 { return nil }
-func (s *customHTTPByteStream) WriteTrailers(message.Metadata) error         { return nil }
+func (s *customHTTPByteStream) Reader() io.Reader                                     { return &s.reader }
+func (s *customHTTPByteStream) Flush() error                                          { return nil }
+func (s *customHTTPByteStream) WriteTrailers(message.Metadata) error                  { return nil }
 
 func (s *customHTTPByteStream) Writer() io.Writer {
 	if s.pw == nil {

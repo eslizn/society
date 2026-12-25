@@ -1,9 +1,13 @@
 package telegram
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"slices"
 	"strings"
@@ -45,8 +49,14 @@ var mtprotoConfigSchema = json.RawMessage(`{
     },
     "bridge_url": {
       "type": "string",
-      "title": "Optional JSON Bridge URL",
-      "description": "Optional HTTP JSON-RPC MTProto gateway endpoint"
+      "title": "MTProto JSON Bridge URL",
+      "description": "HTTP JSON-RPC MTProto gateway endpoint (required unless use_in_memory_transport is enabled)"
+    },
+    "use_in_memory_transport": {
+      "type": "boolean",
+      "title": "Use In-Memory Simulator",
+      "description": "Explicitly opt into the deterministic in-memory MTProto simulator for local development or testing",
+      "default": false
     },
     "default_channel_id": {
       "type": "string",
@@ -84,6 +94,10 @@ func mtprotoStaticCaps() capability.Set {
 		capability.EngageCommentsReply,
 		capability.EngageCommentsDelete,
 		capability.EngageReaction,
+		capability.MediaUpload,
+		capability.MediaDownload,
+		capability.AnalyticsAccount,
+		capability.AnalyticsContent,
 	)
 }
 
@@ -104,10 +118,20 @@ func WithMTProtoHTTPClient(client *http.Client) MTProtoFactoryOption {
 	}
 }
 
+// WithAllowInMemoryFallback permits NewDriver to fall back to InMemoryMTProtoTransport
+// when neither a transport factory nor config.bridge_url is supplied.
+// Disabled by default to prevent accidental production simulation.
+func WithAllowInMemoryFallback(allow bool) MTProtoFactoryOption {
+	return func(f *MTProtoFactory) {
+		f.allowInMemory = allow
+	}
+}
+
 // MTProtoFactory implements provider.ProviderFactory for telegram.mtproto.
 type MTProtoFactory struct {
 	transportFactory func(cfg provider.AccountConfig) MTProtoTransport
 	httpClient       *http.Client
+	allowInMemory    bool
 }
 
 var _ provider.ProviderFactory = (*MTProtoFactory)(nil)
@@ -129,7 +153,7 @@ func (f *MTProtoFactory) Descriptor() provider.ProviderDescriptor {
 		Type:         MTProtoProviderType,
 		Platform:     Platform,
 		DisplayName:  "Telegram User Account (MTProto)",
-		Description:  "Telegram MTProto user-account adapter supporting Phone/Code/2FA authentication, history, dialogs, moderation, publishing, and engagement",
+		Description:  "Telegram MTProto user-account adapter supporting Phone/Code/2FA authentication, history, dialogs, moderation, publishing, engagement, media, and analytics",
 		Version:      "1.0.0",
 		StaticCaps:   mtprotoStaticCaps(),
 		ConfigSchema: slices.Clone(mtprotoConfigSchema),
@@ -149,8 +173,14 @@ func (f *MTProtoFactory) NewDriver(ctx context.Context, cfg provider.AccountConf
 	if tr == nil {
 		if bridgeURL := configString(cfg.Config, "bridge_url"); bridgeURL != "" {
 			tr = NewJSONBridgeMTProtoTransport(bridgeURL, f.httpClient)
-		} else {
+		} else if f.allowInMemory || configBool(cfg.Config, "use_in_memory_transport") {
 			tr = NewInMemoryMTProtoTransport()
+		} else {
+			return nil, domain.WrapError(
+				domain.ErrInvalidArgument,
+				"telegram.mtproto requires config.bridge_url (or explicit config.use_in_memory_transport=true for local simulation)",
+				domain.WithRemediation("Set config.bridge_url to an external MTProto JSON bridge endpoint, or explicitly set use_in_memory_transport=true for development/testing."),
+			)
 		}
 	}
 	return newMTProtoDriver(f.Descriptor(), cfg, host, tr), nil
@@ -177,7 +207,8 @@ type mtAuthSession struct {
 }
 
 // MTProtoDriver implements AccountDriver, AuthPort, MessagingPort, DirectoryPort,
-// RoomModerationPort, PublishingPort, and EngagementPort for telegram.mtproto.
+// RoomModerationPort, PublishingPort, EngagementPort, MediaPort, and AnalyticsPort
+// for telegram.mtproto.
 type MTProtoDriver struct {
 	mu sync.RWMutex
 
@@ -212,6 +243,8 @@ var (
 	_ provider.RoomModerationPort = (*MTProtoDriver)(nil)
 	_ provider.PublishingPort     = (*MTProtoDriver)(nil)
 	_ provider.EngagementPort     = (*MTProtoDriver)(nil)
+	_ provider.MediaPort          = (*MTProtoDriver)(nil)
+	_ provider.AnalyticsPort      = (*MTProtoDriver)(nil)
 )
 
 func newMTProtoDriver(desc provider.ProviderDescriptor, cfg provider.AccountConfig, host provider.HostServices, tr MTProtoTransport) *MTProtoDriver {
@@ -1256,4 +1289,194 @@ func (d *MTProtoDriver) SetReaction(ctx context.Context, req provider.SetReactio
 		return false, err
 	}
 	return req.Active, nil
+}
+
+// -----------------------------------------------------------------------------
+// MediaPort
+// -----------------------------------------------------------------------------
+
+func (d *MTProtoDriver) UploadMedia(ctx context.Context, req provider.UploadMediaRequest) (domain.MediaRef, error) {
+	if err := d.requireOnline(); err != nil {
+		return domain.MediaRef{}, err
+	}
+	if err := req.Ref.Validate(); err != nil {
+		return domain.MediaRef{}, err
+	}
+
+	var data []byte
+	mimeType := req.Ref.MimeType
+	filename := req.Ref.Filename
+
+	switch req.Ref.State() {
+	case domain.MediaRefStateInline:
+		data = req.Ref.InlineBytes
+	case domain.MediaRefStateBlob:
+		if d.host.ResolveBlob == nil {
+			return domain.MediaRef{}, domain.WrapError(domain.ErrInvalidArgument, "host ResolveBlob unavailable for blob_sha256 media")
+		}
+		var meta domain.BlobMeta
+		var err error
+		data, meta, err = d.host.ResolveBlob(ctx, req.Ref.BlobSHA256)
+		if err != nil {
+			return domain.MediaRef{}, err
+		}
+		if mimeType == "" {
+			mimeType = meta.MimeType
+		}
+		if filename == "" {
+			filename = meta.Filename
+		}
+	default:
+		return domain.MediaRef{}, domain.WrapError(domain.ErrInvalidArgument, "telegram.mtproto UploadMedia requires inline_bytes or blob_sha256")
+	}
+
+	if mimeType == "" {
+		mimeType = "application/octet-stream"
+	}
+	uploaded, err := d.transport.UploadMedia(ctx, filename, mimeType, data)
+	if err != nil {
+		return domain.MediaRef{}, err
+	}
+	digest := uploaded.SHA256
+	if digest == "" {
+		sum := sha256.Sum256(data)
+		digest = hex.EncodeToString(sum[:])
+	}
+	if d.host.StoreBlob != nil {
+		_, _ = d.host.StoreBlob(ctx, domain.BlobMeta{
+			BlobSHA256: digest,
+			MimeType:   mimeType,
+			SizeBytes:  int64(len(data)),
+			Filename:   filename,
+			CreatedAt:  d.now(),
+		}, data)
+	}
+	extras := req.Extras.Clone()
+	if extras == nil {
+		extras = make(domain.Extras)
+	}
+	extras["telegram.media_id"] = uploaded.MediaID
+	return domain.MediaRef{
+		BlobSHA256: digest,
+		MimeType:   mimeType,
+		SizeBytes:  int64(len(data)),
+		Filename:   filename,
+		Extras:     extras,
+	}, nil
+}
+
+func (d *MTProtoDriver) DownloadMedia(ctx context.Context, ref domain.MediaRef) (io.ReadCloser, domain.BlobMeta, error) {
+	if err := d.requireOnline(); err != nil {
+		return nil, domain.BlobMeta{}, err
+	}
+	if mediaID, ok := ref.Extras.GetString("telegram.media_id"); ok && mediaID != "" {
+		meta, data, err := d.transport.DownloadMedia(ctx, mediaID)
+		if err != nil {
+			return nil, domain.BlobMeta{}, err
+		}
+		digest := meta.SHA256
+		if digest == "" {
+			sum := sha256.Sum256(data)
+			digest = hex.EncodeToString(sum[:])
+		}
+		return io.NopCloser(bytes.NewReader(data)), domain.BlobMeta{
+			BlobSHA256: digest,
+			MimeType:   meta.MimeType,
+			SizeBytes:  int64(len(data)),
+			Filename:   meta.Filename,
+			CreatedAt:  d.now(),
+		}, nil
+	}
+	if ref.State() == domain.MediaRefStateBlob && d.host.ResolveBlob != nil {
+		data, meta, err := d.host.ResolveBlob(ctx, ref.BlobSHA256)
+		if err != nil {
+			return nil, domain.BlobMeta{}, err
+		}
+		return io.NopCloser(bytes.NewReader(data)), meta, nil
+	}
+	if ref.State() == domain.MediaRefStateInline {
+		sum := sha256.Sum256(ref.InlineBytes)
+		return io.NopCloser(bytes.NewReader(ref.InlineBytes)), domain.BlobMeta{
+			BlobSHA256: hex.EncodeToString(sum[:]),
+			MimeType:   ref.MimeType,
+			SizeBytes:  int64(len(ref.InlineBytes)),
+			Filename:   ref.Filename,
+			CreatedAt:  d.now(),
+		}, nil
+	}
+	return nil, domain.BlobMeta{}, domain.WrapError(domain.ErrInvalidArgument, "telegram.mtproto DownloadMedia requires telegram.media_id, blob_sha256, or inline_bytes")
+}
+
+func (d *MTProtoDriver) ResolveMediaRef(ctx context.Context, ref domain.MediaRef) (domain.MediaRef, error) {
+	if err := d.requireOnline(); err != nil {
+		return domain.MediaRef{}, err
+	}
+	if err := ref.Validate(); err != nil {
+		return domain.MediaRef{}, err
+	}
+	if ref.State() == domain.MediaRefStateInline && d.host.StoreBlob != nil {
+		sum := sha256.Sum256(ref.InlineBytes)
+		digest := hex.EncodeToString(sum[:])
+		meta, err := d.host.StoreBlob(ctx, domain.BlobMeta{
+			BlobSHA256: digest,
+			MimeType:   ref.MimeType,
+			SizeBytes:  int64(len(ref.InlineBytes)),
+			Filename:   ref.Filename,
+			CreatedAt:  d.now(),
+		}, ref.InlineBytes)
+		if err == nil {
+			out := ref
+			out.InlineBytes = nil
+			out.BlobSHA256 = meta.BlobSHA256
+			out.SizeBytes = meta.SizeBytes
+			return out, nil
+		}
+	}
+	return ref, nil
+}
+
+// -----------------------------------------------------------------------------
+// AnalyticsPort
+// -----------------------------------------------------------------------------
+
+func (d *MTProtoDriver) GetAccountMetrics(ctx context.Context, req provider.GetAccountMetricsRequest) (domain.MetricSnapshot, error) {
+	if err := d.requireOnline(); err != nil {
+		return domain.MetricSnapshot{}, err
+	}
+	counters, err := d.transport.GetAccountMetrics(ctx)
+	if err != nil {
+		return domain.MetricSnapshot{}, err
+	}
+	if len(counters) == 0 {
+		counters = map[string]float64{"dialogs": 0}
+	}
+	now := d.now()
+	return domain.MetricSnapshot{
+		AccountID:  d.cfg.AccountID,
+		Platform:   Platform,
+		SubjectID:  d.cfg.AccountID,
+		CapturedAt: now,
+		Counters:   counters,
+	}, nil
+}
+
+func (d *MTProtoDriver) GetContentMetrics(ctx context.Context, req provider.GetContentMetricsRequest) (domain.MetricSnapshot, error) {
+	if err := d.requireOnline(); err != nil {
+		return domain.MetricSnapshot{}, err
+	}
+	if strings.TrimSpace(req.ContentID) == "" {
+		return domain.MetricSnapshot{}, domain.WrapError(domain.ErrInvalidArgument, "content_id must not be empty")
+	}
+	counters, err := d.transport.GetContentMetrics(ctx, req.ContentID)
+	if err != nil {
+		return domain.MetricSnapshot{}, err
+	}
+	now := d.now()
+	return domain.MetricSnapshot{
+		AccountID:  d.cfg.AccountID,
+		Platform:   Platform,
+		SubjectID:  req.ContentID,
+		CapturedAt: now,
+		Counters:   counters,
+	}, nil
 }

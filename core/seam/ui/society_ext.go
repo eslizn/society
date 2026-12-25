@@ -14,6 +14,7 @@ const (
 	KindQRAuth           Kind = "qr_auth"
 	KindActivityFeed     Kind = "activity_feed"
 	KindPermissionBadges Kind = "permission_badges"
+	KindPublishPreview   Kind = "publish_preview"
 
 	// KindRawHTML is a disallowed raw HTML alias rejected by SanitizeDeclarativeNode.
 	KindRawHTML Kind = "raw_html"
@@ -26,6 +27,7 @@ func SocietyKinds() []Kind {
 		KindQRAuth,
 		KindActivityFeed,
 		KindPermissionBadges,
+		KindPublishPreview,
 	}
 }
 
@@ -139,6 +141,31 @@ func PermissionBadges(title i18n.Text, items []PermissionBadgeItem) Node {
 	}
 }
 
+// PublishPreviewSpec configures KindPublishPreview to render a structured
+// pre-flight content preview card before publishing to a social platform.
+type PublishPreviewSpec struct {
+	Platform      string            `json:"platform,omitempty"`
+	AccountName   string            `json:"account_name,omitempty"`
+	Handle        string            `json:"handle,omitempty"`
+	Title         string            `json:"title,omitempty"`
+	Body          string            `json:"body,omitempty"`
+	Tags          []string          `json:"tags,omitempty"`
+	MediaURLs     []string          `json:"media_urls,omitempty"`
+	Visibility    string            `json:"visibility,omitempty"`
+	ExtrasSummary map[string]string `json:"extras_summary,omitempty"`
+}
+
+// PublishPreview builds a KindPublishPreview node rendering a platform-styled
+// content preview card prior to publishing.
+func PublishPreview(title i18n.Text, spec PublishPreviewSpec) Node {
+	s := spec
+	return Node{
+		Kind:           KindPublishPreview,
+		Title:          title,
+		PublishPreview: &s,
+	}
+}
+
 const maxDeclarativeDepth = 64
 
 var reScriptTag = regexp.MustCompile(`(?i)<\s*/?\s*script\b`)
@@ -245,6 +272,42 @@ func sanitizeDeclarativeNode(n *Node, depth int) error {
 		}
 		if err := checkSafeString("qr_auth.qr_code_data", n.QRAuth.QRCodeData); err != nil {
 			return err
+		}
+	}
+	if n.PublishPreview != nil {
+		pp := n.PublishPreview
+		for _, sf := range []struct {
+			name string
+			val  string
+		}{
+			{"publish_preview.platform", pp.Platform},
+			{"publish_preview.account_name", pp.AccountName},
+			{"publish_preview.handle", pp.Handle},
+			{"publish_preview.title", pp.Title},
+			{"publish_preview.body", pp.Body},
+			{"publish_preview.visibility", pp.Visibility},
+		} {
+			if err := checkSafeString(sf.name, sf.val); err != nil {
+				return err
+			}
+		}
+		for _, tag := range pp.Tags {
+			if err := checkSafeString("publish_preview.tags", tag); err != nil {
+				return err
+			}
+		}
+		for _, u := range pp.MediaURLs {
+			if err := checkSafeURL("publish_preview.media_urls", u); err != nil {
+				return err
+			}
+		}
+		for k, v := range pp.ExtrasSummary {
+			if err := checkSafeString("publish_preview.extras_summary.key", k); err != nil {
+				return err
+			}
+			if err := checkSafeString("publish_preview.extras_summary.val", v); err != nil {
+				return err
+			}
 		}
 	}
 

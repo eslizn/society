@@ -3,7 +3,9 @@ package telegram
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -48,10 +50,10 @@ type MTProtoSignInResult struct {
 
 // MTProtoSendRequest carries parameters to send a message over MTProto.
 type MTProtoSendRequest struct {
-	ChatID           string         `json:"chat_id"`
-	Text             string         `json:"text"`
-	ReplyToMessageID string         `json:"reply_to_message_id,omitempty"`
-	Extras           domain.Extras  `json:"extras,omitempty"`
+	ChatID           string        `json:"chat_id"`
+	Text             string        `json:"text"`
+	ReplyToMessageID string        `json:"reply_to_message_id,omitempty"`
+	Extras           domain.Extras `json:"extras,omitempty"`
 }
 
 // MTProtoMessage represents a Telegram message exchanged via MTProto.
@@ -129,6 +131,20 @@ type MTProtoTransport interface {
 	GetComments(ctx context.Context, channelID, postID string) ([]MTProtoMessage, error)
 	ReplyComment(ctx context.Context, channelID, postID, text string) (MTProtoMessage, error)
 	DeleteComment(ctx context.Context, channelID, commentID string) error
+
+	UploadMedia(ctx context.Context, filename, mimeType string, data []byte) (MTProtoMedia, error)
+	DownloadMedia(ctx context.Context, mediaID string) (MTProtoMedia, []byte, error)
+	GetAccountMetrics(ctx context.Context) (map[string]float64, error)
+	GetContentMetrics(ctx context.Context, contentID string) (map[string]float64, error)
+}
+
+// MTProtoMedia describes a media object uploaded to or downloaded from MTProto.
+type MTProtoMedia struct {
+	MediaID   string `json:"media_id"`
+	Filename  string `json:"filename,omitempty"`
+	MimeType  string `json:"mime_type,omitempty"`
+	SizeBytes int64  `json:"size_bytes,omitempty"`
+	SHA256    string `json:"sha256,omitempty"`
 }
 
 // -----------------------------------------------------------------------------
@@ -190,6 +206,10 @@ type InMemoryMTProtoTransport struct {
 	messages map[string][]MTProtoMessage
 	pinned   map[string]map[string]bool
 	comments map[string][]MTProtoMessage
+	media    map[string]struct {
+		meta MTProtoMedia
+		data []byte
+	}
 }
 
 var _ MTProtoTransport = (*InMemoryMTProtoTransport)(nil)
@@ -205,6 +225,10 @@ func NewInMemoryMTProtoTransport(opts ...InMemoryMTProtoOption) *InMemoryMTProto
 		messages:     make(map[string][]MTProtoMessage),
 		pinned:       make(map[string]map[string]bool),
 		comments:     make(map[string][]MTProtoMessage),
+		media: make(map[string]struct {
+			meta MTProtoMedia
+			data []byte
+		}),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -763,6 +787,84 @@ func (t *InMemoryMTProtoTransport) DeleteComment(ctx context.Context, channelID,
 	return domain.WrapError(domain.ErrNotFound, fmt.Sprintf("comment %s not found", commentID))
 }
 
+func (t *InMemoryMTProtoTransport) UploadMedia(ctx context.Context, filename, mimeType string, data []byte) (MTProtoMedia, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if err := t.checkReadyLocked(); err != nil {
+		return MTProtoMedia{}, err
+	}
+	if len(data) == 0 {
+		return MTProtoMedia{}, domain.WrapError(domain.ErrInvalidArgument, "media payload must not be empty")
+	}
+	sum := sha256.Sum256(data)
+	digest := hex.EncodeToString(sum[:])
+	t.seq++
+	mediaID := fmt.Sprintf("mt-media-%d", t.seq)
+	if mimeType == "" {
+		mimeType = "application/octet-stream"
+	}
+	meta := MTProtoMedia{
+		MediaID:   mediaID,
+		Filename:  filename,
+		MimeType:  mimeType,
+		SizeBytes: int64(len(data)),
+		SHA256:    digest,
+	}
+	t.media[mediaID] = struct {
+		meta MTProtoMedia
+		data []byte
+	}{meta: meta, data: slices.Clone(data)}
+	return meta, nil
+}
+
+func (t *InMemoryMTProtoTransport) DownloadMedia(ctx context.Context, mediaID string) (MTProtoMedia, []byte, error) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if err := t.checkReadyLocked(); err != nil {
+		return MTProtoMedia{}, nil, err
+	}
+	item, ok := t.media[mediaID]
+	if !ok {
+		return MTProtoMedia{}, nil, domain.WrapError(domain.ErrNotFound, fmt.Sprintf("media %q not found", mediaID))
+	}
+	return item.meta, slices.Clone(item.data), nil
+}
+
+func (t *InMemoryMTProtoTransport) GetAccountMetrics(ctx context.Context) (map[string]float64, error) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if err := t.checkReadyLocked(); err != nil {
+		return nil, err
+	}
+	var totalMsgs float64
+	for _, list := range t.messages {
+		totalMsgs += float64(len(list))
+	}
+	return map[string]float64{
+		"dialogs":  float64(len(t.dialogs)),
+		"contacts": float64(len(t.contacts)),
+		"messages": totalMsgs,
+	}, nil
+}
+
+func (t *InMemoryMTProtoTransport) GetContentMetrics(ctx context.Context, contentID string) (map[string]float64, error) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if err := t.checkReadyLocked(); err != nil {
+		return nil, err
+	}
+	var comments float64
+	for k, list := range t.comments {
+		if k == contentID || strings.HasSuffix(k, ":"+contentID) {
+			comments += float64(len(list))
+		}
+	}
+	return map[string]float64{
+		"views":    1,
+		"comments": comments,
+	}, nil
+}
+
 // -----------------------------------------------------------------------------
 // JSONBridgeMTProtoTransport (pure-Go HTTP JSON bridge transport)
 // -----------------------------------------------------------------------------
@@ -948,4 +1050,34 @@ func (j *JSONBridgeMTProtoTransport) ReplyComment(ctx context.Context, channelID
 }
 func (j *JSONBridgeMTProtoTransport) DeleteComment(ctx context.Context, channelID, commentID string) error {
 	return j.rpc(ctx, "delete_comment", map[string]any{"channel_id": channelID, "comment_id": commentID}, nil)
+}
+func (j *JSONBridgeMTProtoTransport) UploadMedia(ctx context.Context, filename, mimeType string, data []byte) (MTProtoMedia, error) {
+	var out MTProtoMedia
+	return out, j.rpc(ctx, "upload_media", map[string]any{
+		"filename":    filename,
+		"mime_type":   mimeType,
+		"data_base64": base64.StdEncoding.EncodeToString(data),
+	}, &out)
+}
+func (j *JSONBridgeMTProtoTransport) DownloadMedia(ctx context.Context, mediaID string) (MTProtoMedia, []byte, error) {
+	var resp struct {
+		Meta       MTProtoMedia `json:"meta"`
+		DataBase64 string       `json:"data_base64"`
+	}
+	if err := j.rpc(ctx, "download_media", map[string]any{"media_id": mediaID}, &resp); err != nil {
+		return MTProtoMedia{}, nil, err
+	}
+	data, err := base64.StdEncoding.DecodeString(resp.DataBase64)
+	if err != nil {
+		return MTProtoMedia{}, nil, domain.WrapError(domain.ErrUpstreamTemporary, "invalid base64 media payload from MTProto bridge")
+	}
+	return resp.Meta, data, nil
+}
+func (j *JSONBridgeMTProtoTransport) GetAccountMetrics(ctx context.Context) (map[string]float64, error) {
+	var out map[string]float64
+	return out, j.rpc(ctx, "get_account_metrics", map[string]any{}, &out)
+}
+func (j *JSONBridgeMTProtoTransport) GetContentMetrics(ctx context.Context, contentID string) (map[string]float64, error) {
+	var out map[string]float64
+	return out, j.rpc(ctx, "get_content_metrics", map[string]any{"content_id": contentID}, &out)
 }

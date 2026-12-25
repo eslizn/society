@@ -1209,4 +1209,3 @@ func newStatefulTCKDispatcher(t *testing.T, nodeID string, now time.Time) *fakeD
 
 	return disp
 }
-

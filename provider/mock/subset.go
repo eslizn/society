@@ -40,10 +40,10 @@ func AsDriver(drv provider.AccountDriver) (*Driver, bool) {
 // only AccountDriver (zero optional ports) and does NOT implement Unwrapper.
 type coreAdapter struct{ d *Driver }
 
-func (a *coreAdapter) Descriptor() provider.ProviderDescriptor             { return a.d.Descriptor() }
-func (a *coreAdapter) Start(ctx context.Context) error                     { return a.d.Start(ctx) }
-func (a *coreAdapter) Stop(ctx context.Context) error                      { return a.d.Stop(ctx) }
-func (a *coreAdapter) Health(ctx context.Context) provider.HealthReport    { return a.d.Health(ctx) }
+func (a *coreAdapter) Descriptor() provider.ProviderDescriptor          { return a.d.Descriptor() }
+func (a *coreAdapter) Start(ctx context.Context) error                  { return a.d.Start(ctx) }
+func (a *coreAdapter) Stop(ctx context.Context) error                   { return a.d.Stop(ctx) }
+func (a *coreAdapter) Health(ctx context.Context) provider.HealthReport { return a.d.Health(ctx) }
 func (a *coreAdapter) ResolveCapabilities(ctx context.Context) capability.Report {
 	return a.d.ResolveCapabilities(ctx)
 }

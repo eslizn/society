@@ -13,11 +13,13 @@ use (
 	./provider/mock
 	./provider/remote
 	./provider/telegram
+	./provider/tiktok
 	./provider/wechat_oa
 	./provider/x
 	./sdk
 	./sdk/connect
 	./testing/societytest
+	./tools/dev
 )
 
 replace (

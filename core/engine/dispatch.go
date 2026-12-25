@@ -39,6 +39,9 @@ func (e *Engine) SendMessage(ctx context.Context, accountID string, req provider
 	if err != nil {
 		return domain.Message{}, err
 	}
+	if err := validateExtrasForScope(req.Extras, rt.driver.Descriptor().ExtraSchemas, "message"); err != nil {
+		return domain.Message{}, err
+	}
 
 	return runIdempotent(ctx, e, accountID, "SendMessage", req.IdempotencyKey, req, func() (domain.Message, error) {
 		hooked, err := event.Waterfall(ctx, e.eventBus, TopicHookOutboundSendMessage, OutboundSendMessageHook{
@@ -75,6 +78,9 @@ func (e *Engine) ReplyMessage(ctx context.Context, accountID string, req provide
 
 	port, err := requirePort[provider.MessagingPort](ctx, rt.driver, "MessagingPort", capability.MessagingReply)
 	if err != nil {
+		return domain.Message{}, err
+	}
+	if err := validateExtrasForScope(req.Extras, rt.driver.Descriptor().ExtraSchemas, "message"); err != nil {
 		return domain.Message{}, err
 	}
 
@@ -142,6 +148,9 @@ func (e *Engine) EditMessage(ctx context.Context, accountID string, req provider
 
 	port, err := requirePort[provider.MessagingPort](ctx, rt.driver, "MessagingPort", capability.MessagingEdit)
 	if err != nil {
+		return domain.Message{}, err
+	}
+	if err := validateExtrasForScope(req.Extras, rt.driver.Descriptor().ExtraSchemas, "message"); err != nil {
 		return domain.Message{}, err
 	}
 	msg, err := port.EditMessage(ctx, req)
@@ -496,6 +505,9 @@ func (e *Engine) PublishContent(ctx context.Context, accountID string, req provi
 	if err != nil {
 		return domain.Publication{}, err
 	}
+	if err := validateExtrasForScope(req.Extras, rt.driver.Descriptor().ExtraSchemas, "publication"); err != nil {
+		return domain.Publication{}, err
+	}
 
 	return runIdempotent(ctx, e, accountID, "PublishContent", req.IdempotencyKey, req, func() (domain.Publication, error) {
 		hooked, err := event.Waterfall(ctx, e.eventBus, TopicHookOutboundPublish, OutboundPublishHook{
@@ -539,6 +551,9 @@ func (e *Engine) SaveDraft(ctx context.Context, accountID string, req provider.S
 	if err != nil {
 		return domain.ContentDraft{}, err
 	}
+	if err := validateExtrasForScope(req.Extras, rt.driver.Descriptor().ExtraSchemas, "draft"); err != nil {
+		return domain.ContentDraft{}, err
+	}
 	draft, err := port.SaveDraft(ctx, req)
 	if err != nil {
 		return domain.ContentDraft{}, err
@@ -565,6 +580,9 @@ func (e *Engine) SchedulePublish(ctx context.Context, accountID string, req prov
 
 	port, err := requirePort[provider.PublishingPort](ctx, rt.driver, "PublishingPort", capability.PublishSchedule)
 	if err != nil {
+		return domain.Publication{}, err
+	}
+	if err := validateExtrasForScope(req.Extras, rt.driver.Descriptor().ExtraSchemas, "publication"); err != nil {
 		return domain.Publication{}, err
 	}
 	return runIdempotent(ctx, e, accountID, "SchedulePublish", req.IdempotencyKey, req, func() (domain.Publication, error) {
@@ -663,6 +681,9 @@ func (e *Engine) ReplyComment(ctx context.Context, accountID string, req provide
 
 	port, err := requirePort[provider.EngagementPort](ctx, rt.driver, "EngagementPort", capability.EngageCommentsReply)
 	if err != nil {
+		return domain.Comment{}, err
+	}
+	if err := validateExtrasForScope(req.Extras, rt.driver.Descriptor().ExtraSchemas, "comment"); err != nil {
 		return domain.Comment{}, err
 	}
 

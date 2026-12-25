@@ -32,13 +32,31 @@
 | `core/` | **0 第三方依赖** | 内核引擎、能力模型、`Scope`、`Event`、`SecretBox` 与 6 大 `seam` 端口 |
 | `sdk/` / `sdk/connect/` | 根 0 依赖 / 子模块隔离 | 统一 `*sdk.Client`（进程内 `NewLocal` 与远程 `connectsdk.Dial`） |
 | `plugin/` | 根 0 依赖 / 重依赖子模块隔离 | ConnectRPC、Bridge、SDUI Web、OAuth、MCP、Memory/CBS 存储、Goja 沙箱、WS 桥接 |
-| `provider/` | `mock`/`remote` 0 依赖；平台独立 `go.mod` | `mock.memory`、`remote`、`telegram`、`wechat_oa`、`x` 等适配器 |
+| `provider/` | `mock`/`remote`/`tiktok` 0 依赖；其他平台独立 `go.mod` | `mock.memory`、`remote`、`telegram`、`wechat_oa`、`x`、`tiktok.api` 等适配器 |
+| `bridges/` | Python 3.12 / Node 22 零第三方依赖 | 跨语言 Remote Bridge SDK（`python/`、`typescript/`）与 RPA 参考 Worker |
+| `examples/` | 示例配置与演示代码 | 生产示例 `society.yaml` 与零环境变量 `sdk-demo` |
 | `testing/societytest/` | **0 外部依赖** | `CoreSuite` + 能力自动发现的 `PortSuites` TCK 一致性测试套件 |
+| `tools/dev/` | **0 外部依赖** | 跨平台（Windows/macOS/Linux）纯 Go 构建/测试/热重载/生成工具链 |
 | `cmd/society/` | Composition Root | CLI 入口：`serve`、`status`、`config`、`doctor`、`call` |
 
 ---
 
 ## 快速开始
+
+### 0. 跨平台 Makefile 工具链（Windows / macOS / Linux）
+
+根目录 `Makefile` 将全部复杂逻辑委托给零第三方依赖的 `go run ./tools/dev`，不依赖 bash 循环或外部脚本：
+
+```bash
+make help               # 查看全部目标与变量
+make env                # 查看 OS/Arch、Go、工作区模块与可选工具
+make build              # 构建本机二进制到 bin/society[.exe]
+make build-all          # 交叉编译 Linux/macOS/Windows 六平台产物并生成 checksums.txt
+make serve              # 启动服务（支持 LISTEN / STORAGE / DSN / CONFIG / SECRET_KEY_FILE）
+make dev                # 跨平台轮询热重载开发模式
+make keygen             # 生成 32B hex SecretBox 主密钥（.society/secret.key，0600）
+make check              # 完整校验：fmt-check -> vet -> test-race -> doctor -> test-bridges
+```
 
 ### 1. 零配置启动服务
 
@@ -97,9 +115,9 @@ res, err := localClient.SendMessage(ctx, domain.SendMessageInput{
 ### 4. 运行测试与一致性套件
 
 ```bash
-# 全仓静态检查与竞态测试
-go vet ./...
-go test -race ./...
+# 全仓静态检查与竞态测试（跨平台）
+make vet
+make test-race
 ```
 
 ---

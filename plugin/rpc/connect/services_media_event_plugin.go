@@ -3,9 +3,11 @@ package connectrpc
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	stderrors "errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"time"
 
@@ -277,14 +279,60 @@ func (h *handlers) SubscribeEvents(ctx context.Context, stream pipeline.Stream) 
 // PluginService
 // -----------------------------------------------------------------------------
 
+func (h *handlers) builtinRecord(id string) (domain.PluginRecord, bool) {
+	if h.builtins == nil {
+		return domain.PluginRecord{}, false
+	}
+	st, ok := h.builtins.State(id)
+	if !ok {
+		return domain.PluginRecord{}, false
+	}
+	var extras domain.Extras
+	if len(st.Config) > 0 {
+		extras = domain.Extras{"builtin.config": st.Config}
+	}
+	return domain.PluginRecord{
+		PluginID:    st.ID,
+		Name:        st.Name,
+		Description: st.Description,
+		Version:     st.Version,
+		Kind:        domain.PluginKindBuiltin,
+		Enabled:     st.Enabled,
+		LastError:   st.LastError,
+		UpdatedAt:   st.MountedAt,
+		Extras:      extras,
+	}, true
+}
+
 func (h *handlers) ListPlugins(ctx context.Context, req *societyv1.ListPluginsRequest) (*societyv1.ListPluginsResponse, error) {
+	wantKind := protoToPluginKind(req.Kind)
 	list, err := h.eng.Store().ListPlugins(ctx, storage.PluginFilter{
-		Kind:    protoToPluginKind(req.Kind),
+		Kind:    wantKind,
 		Enabled: req.Enabled,
 	})
 	if err != nil {
 		return nil, err
 	}
+
+	if h.builtins != nil && (wantKind == domain.PluginKindUnspecified || wantKind == domain.PluginKindBuiltin) {
+		seen := make(map[string]bool, len(list))
+		for _, p := range list {
+			seen[p.PluginID] = true
+		}
+		for _, b := range h.builtins.PluginRecords() {
+			if seen[b.PluginID] {
+				continue
+			}
+			if req.Enabled != nil && b.Enabled != *req.Enabled {
+				continue
+			}
+			list = append(list, b)
+		}
+		slices.SortFunc(list, func(a, b domain.PluginRecord) int {
+			return strings.Compare(a.PluginID, b.PluginID)
+		})
+	}
+
 	page, nextToken, err := paginateSlice(list, req.PageSize, req.PageToken)
 	if err != nil {
 		return nil, err
@@ -292,7 +340,7 @@ func (h *handlers) ListPlugins(ctx context.Context, req *societyv1.ListPluginsRe
 	rt := h.eng.ScriptRuntime()
 	out := make([]*societyv1.PluginInfo, len(page))
 	for i, p := range page {
-		if rt != nil {
+		if rt != nil && p.Kind == domain.PluginKindJS {
 			if st, ok := rt.State(p.PluginID); ok && st.LastError != "" {
 				p.LastError = st.LastError
 			}
@@ -308,6 +356,11 @@ func (h *handlers) ListPlugins(ctx context.Context, req *societyv1.ListPluginsRe
 func (h *handlers) GetPlugin(ctx context.Context, req *societyv1.GetPluginRequest) (*societyv1.GetPluginResponse, error) {
 	if req.PluginId == "" {
 		return nil, domain.WrapError(domain.ErrInvalidArgument, "plugin_id must not be empty")
+	}
+	if bRec, ok := h.builtinRecord(req.PluginId); ok {
+		return &societyv1.GetPluginResponse{
+			Plugin: pluginRecordToProto(bRec),
+		}, nil
 	}
 	rec, err := h.eng.Store().GetPlugin(ctx, req.PluginId)
 	if err != nil {
@@ -360,6 +413,44 @@ func (h *handlers) SavePlugin(ctx context.Context, req *societyv1.SavePluginRequ
 	if pluginID == "" {
 		pluginID = fmt.Sprintf("plg-%d", h.eng.Now().UnixNano())
 	}
+
+	kind := protoToPluginKind(req.Kind)
+	if _, isBuiltin := h.builtinRecord(pluginID); isBuiltin || kind == domain.PluginKindBuiltin {
+		if h.builtins == nil {
+			return nil, domain.WrapError(domain.ErrNotFound, fmt.Sprintf("built-in plugin %q not registered", pluginID))
+		}
+		var cfg map[string]any
+		if rawCfg, ok := extras["builtin.config"]; ok && rawCfg != nil {
+			m, ok := rawCfg.(map[string]any)
+			if !ok {
+				return nil, domain.WrapError(domain.ErrInvalidArgument, "extras[\"builtin.config\"] must be an object")
+			}
+			cfg = m
+		} else if trimmed := strings.TrimSpace(req.SourceCode); trimmed != "" {
+			if err := json.Unmarshal([]byte(trimmed), &cfg); err != nil {
+				return nil, domain.WrapError(domain.ErrInvalidArgument, fmt.Sprintf("invalid built-in plugin config JSON: %v", err))
+			}
+		}
+		if cfg != nil {
+			if err := h.builtins.Configure(pluginID, cfg); err != nil {
+				return nil, err
+			}
+		}
+		if req.Enabled {
+			if err := h.builtins.Enable(pluginID, cfg); err != nil {
+				return nil, err
+			}
+		} else {
+			if err := h.builtins.Disable(pluginID); err != nil {
+				return nil, err
+			}
+		}
+		updated, _ := h.builtinRecord(pluginID)
+		return &societyv1.SavePluginResponse{
+			Plugin: pluginRecordToProto(updated),
+		}, nil
+	}
+
 	now := h.eng.Now()
 	createdAt := now
 	if existing, err := h.eng.Store().GetPlugin(ctx, pluginID); err == nil {
@@ -368,7 +459,6 @@ func (h *handlers) SavePlugin(ctx context.Context, req *societyv1.SavePluginRequ
 		return nil, err
 	}
 
-	kind := protoToPluginKind(req.Kind)
 	if kind == domain.PluginKindUnspecified {
 		kind = domain.PluginKindJS
 	}
@@ -434,6 +524,21 @@ func (h *handlers) SetPluginEnabled(ctx context.Context, req *societyv1.SetPlugi
 	if req.PluginId == "" {
 		return nil, domain.WrapError(domain.ErrInvalidArgument, "plugin_id must not be empty")
 	}
+	if _, isBuiltin := h.builtinRecord(req.PluginId); isBuiltin {
+		if req.Enabled {
+			if err := h.builtins.Enable(req.PluginId, nil); err != nil {
+				return nil, err
+			}
+		} else {
+			if err := h.builtins.Disable(req.PluginId); err != nil {
+				return nil, err
+			}
+		}
+		updated, _ := h.builtinRecord(req.PluginId)
+		return &societyv1.SetPluginEnabledResponse{
+			Plugin: pluginRecordToProto(updated),
+		}, nil
+	}
 	rec, err := h.eng.Store().GetPlugin(ctx, req.PluginId)
 	if err != nil {
 		return nil, err
@@ -467,6 +572,12 @@ func (h *handlers) SetPluginEnabled(ctx context.Context, req *societyv1.SetPlugi
 func (h *handlers) DeletePlugin(ctx context.Context, req *societyv1.DeletePluginRequest) (*societyv1.DeletePluginResponse, error) {
 	if req.PluginId == "" {
 		return nil, domain.WrapError(domain.ErrInvalidArgument, "plugin_id must not be empty")
+	}
+	if _, isBuiltin := h.builtinRecord(req.PluginId); isBuiltin {
+		return nil, domain.WrapError(
+			domain.ErrPermissionDenied,
+			fmt.Sprintf("built-in plugin %q cannot be deleted; disable it instead", req.PluginId),
+		)
 	}
 	if rt := h.eng.ScriptRuntime(); rt != nil {
 		_ = rt.Unload(ctx, req.PluginId)

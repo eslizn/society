@@ -383,8 +383,8 @@ func (s *memStore) GetAPIKey(_ context.Context, _ string) (storage.APIKeyRecord,
 func (s *memStore) GetAPIKeyByHash(_ context.Context, _ string) (storage.APIKeyRecord, error) {
 	return storage.APIKeyRecord{}, domain.ErrNotFound
 }
-func (s *memStore) DeleteAPIKey(_ context.Context, _ string) error          { return nil }
-func (s *memStore) ListAPIKeys(_ context.Context) ([]storage.APIKeyRecord, error) { return nil, nil }
+func (s *memStore) DeleteAPIKey(_ context.Context, _ string) error                 { return nil }
+func (s *memStore) ListAPIKeys(_ context.Context) ([]storage.APIKeyRecord, error)  { return nil, nil }
 func (s *memStore) SaveSchedule(_ context.Context, _ storage.ScheduleRecord) error { return nil }
 func (s *memStore) GetSchedule(_ context.Context, _ string) (storage.ScheduleRecord, error) {
 	return storage.ScheduleRecord{}, domain.ErrNotFound
@@ -583,11 +583,13 @@ func (dummyScriptRT) Validate(_ context.Context, _ domain.PluginRecord) (script.
 func (dummyScriptRT) Load(_ context.Context, _ *scope.Scope, _ domain.PluginRecord, _ script.HostAPI) (scope.DisposeFunc, error) {
 	return func() {}, nil
 }
-func (dummyScriptRT) Unload(_ context.Context, _ string) error                        { return nil }
-func (dummyScriptRT) State(_ string) (script.PluginRuntimeState, bool)                { return script.PluginRuntimeState{}, false }
-func (dummyScriptRT) ListStates() []script.PluginRuntimeState                         { return nil }
-func (dummyScriptRT) Logs(_, _ string, _ int64, _ int) []script.LogEntry              { return nil }
-func (dummyScriptRT) Close(_ context.Context) error                                   { return nil }
+func (dummyScriptRT) Unload(_ context.Context, _ string) error { return nil }
+func (dummyScriptRT) State(_ string) (script.PluginRuntimeState, bool) {
+	return script.PluginRuntimeState{}, false
+}
+func (dummyScriptRT) ListStates() []script.PluginRuntimeState            { return nil }
+func (dummyScriptRT) Logs(_, _ string, _ int64, _ int) []script.LogEntry { return nil }
+func (dummyScriptRT) Close(_ context.Context) error                      { return nil }
 
 // -----------------------------------------------------------------------------
 // Unit Tests

@@ -455,11 +455,11 @@ type getCapabilitiesArgs struct {
 }
 
 type getCapabilitiesResp struct {
-	AccountID       string                     `json:"account_id"`
-	StaticCaps      capability.Set             `json:"static_caps"`
-	ActiveCaps      capability.Set             `json:"active_caps"`
-	DisabledReasons map[string]string          `json:"disabled_reasons,omitempty"`
-	SummaryChips    []capability.SummaryChip   `json:"summary_chips,omitempty"`
+	AccountID       string                   `json:"account_id"`
+	StaticCaps      capability.Set           `json:"static_caps"`
+	ActiveCaps      capability.Set           `json:"active_caps"`
+	DisabledReasons map[string]string        `json:"disabled_reasons,omitempty"`
+	SummaryChips    []capability.SummaryChip `json:"summary_chips,omitempty"`
 }
 
 type listTargetsArgs struct {

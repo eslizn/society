@@ -31,21 +31,21 @@ import (
 // -----------------------------------------------------------------------------
 
 type memStore struct {
-	mu          sync.RWMutex
-	accounts    map[string]domain.Account
-	events      []domain.EventEnvelope
-	nextCursor  int64
-	blobs       map[string][]byte
-	blobMeta    map[string]domain.BlobMeta
-	plugins     map[string]domain.PluginRecord
-	pluginKV    map[string]map[string]storage.PluginKVEntry
-	configs     map[string][]storage.ConfigRevision
-	idem        map[string]domain.IdempotencyRecord
-	nodes       map[string]domain.RemoteNodeInfo
-	apiKeys     map[string]storage.APIKeyRecord
-	schedules   map[string]storage.ScheduleRecord
-	drafts      map[string]domain.ContentDraft
-	records     map[string]map[string]storage.RecordEntry
+	mu         sync.RWMutex
+	accounts   map[string]domain.Account
+	events     []domain.EventEnvelope
+	nextCursor int64
+	blobs      map[string][]byte
+	blobMeta   map[string]domain.BlobMeta
+	plugins    map[string]domain.PluginRecord
+	pluginKV   map[string]map[string]storage.PluginKVEntry
+	configs    map[string][]storage.ConfigRevision
+	idem       map[string]domain.IdempotencyRecord
+	nodes      map[string]domain.RemoteNodeInfo
+	apiKeys    map[string]storage.APIKeyRecord
+	schedules  map[string]storage.ScheduleRecord
+	drafts     map[string]domain.ContentDraft
+	records    map[string]map[string]storage.RecordEntry
 }
 
 func newMemStore() *memStore {
@@ -1546,4 +1546,56 @@ func TestBuiltinConcurrencyRaceSafe(t *testing.T) {
 	}
 	wg.Wait()
 	_ = maps.Clone(map[string]any{})
+}
+
+func TestRegistryPersistenceAndSyncFromStore(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	env := newTestEnv(t)
+
+	// Enable RiskGuard with custom config and verify persisted to ConfigStore.
+	cfg := map[string]any{"threshold": float64(5), "cooldown": "30s"}
+	if err := env.reg.Enable(builtin.RiskGuardID, cfg); err != nil {
+		t.Fatalf("Enable risk_guard: %v", err)
+	}
+
+	// Disable and re-enable with nil config -> saved config MUST be preserved.
+	if err := env.reg.Disable(builtin.RiskGuardID); err != nil {
+		t.Fatalf("Disable risk_guard: %v", err)
+	}
+	if err := env.reg.Enable(builtin.RiskGuardID, nil); err != nil {
+		t.Fatalf("Re-enable risk_guard: %v", err)
+	}
+	st, ok := env.reg.State(builtin.RiskGuardID)
+	if !ok || !st.Enabled || st.Config["cooldown"] != "30s" {
+		t.Fatalf("expected preserved config after nil re-enable, got %+v ok=%v", st, ok)
+	}
+
+	// Configure a disabled plugin -> persists config without enabling.
+	compCfg := map[string]any{"blocked_keywords": []any{"secret-word"}, "suffix": " [filtered]"}
+	if err := env.reg.Configure(builtin.ComplianceFilterID, compCfg); err != nil {
+		t.Fatalf("Configure compliance_filter: %v", err)
+	}
+	if env.reg.IsEnabled(builtin.ComplianceFilterID) {
+		t.Fatal("Configure on disabled plugin must keep it disabled")
+	}
+
+	// Simulate restart with a brand-new Registry sharing the same ConfigStore.
+	env.reg.Close()
+	restarted, err := builtin.DefaultRegistry(env.eng.RootScope().Child("restarted"), env.eng)
+	if err != nil {
+		t.Fatalf("DefaultRegistry(restarted): %v", err)
+	}
+	defer restarted.Close()
+	if err := restarted.SyncFromStore(ctx); err != nil {
+		t.Fatalf("SyncFromStore: %v", err)
+	}
+	rgState, _ := restarted.State(builtin.RiskGuardID)
+	if !rgState.Enabled || rgState.Config["cooldown"] != "30s" {
+		t.Fatalf("expected RiskGuard restored enabled with cooldown=30s, got %+v", rgState)
+	}
+	cfState, _ := restarted.State(builtin.ComplianceFilterID)
+	if cfState.Enabled || cfState.Config["suffix"] != " [filtered]" {
+		t.Fatalf("expected ComplianceFilter restored disabled with suffix, got %+v", cfState)
+	}
 }

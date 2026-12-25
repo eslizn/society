@@ -116,25 +116,25 @@ Goja 插件遵循**最小权限原则（Least Privilege）**：任何未在插�
 ## 5. 插件脚本示例
 
 ```javascript
-// manifest.json（或顶部声明）:
+// manifest:
 // {
 //   "id": "welcome-bot",
-//   "permissions": ["events", "accounts:write", "kv", "ui"],
+//   "permissions": ["read_events", "send_messages", "kv_storage", "ui"],
 //   "allowed_hosts": []
 // }
 
-export default function setup(ctx) {
+function apply(ctx) {
   // 1. 事件自动化（异步 Actor 队列执行，自动受 ReentrancyGuard 与 WriteEnabled 保护）
-  ctx.events.on("message.received", (ev) => {
-    if (ev.payload.text === "/ping") {
-      const count = Number(ctx.kv.get("ping_count") || "0") + 1;
+  ctx.events.on("message.received", function(ev) {
+    if (ev.payload && ev.payload.text === "/ping") {
+      var count = Number(ctx.kv.get("ping_count") || "0") + 1;
       ctx.kv.set("ping_count", String(count));
       ctx.accounts.sendMessage({
         account_id: ev.account_id,
         target_id: ev.target_id,
-        idempotency_key: `pong:${ev.event_id}`,
+        idempotency_key: "pong:" + ev.event_id,
         kind: "text",
-        text: `pong (#${count})`,
+        text: "pong (#" + count + ")"
       });
     }
   });
@@ -143,14 +143,13 @@ export default function setup(ctx) {
   ctx.ui.registerSlot("dashboard.widgets", {
     id: "welcome-bot-stat",
     order: 50,
-    render: () => ({
-      kind: "stat_metric",
-      props: {
+    render: function() {
+      return {
+        kind: "stat_metric",
         label: "Ping 响应次数",
-        value: ctx.kv.get("ping_count") || "0",
-        badge: "welcome-bot",
-      },
-    }),
+        value: ctx.kv.get("ping_count") || "0"
+      };
+    }
   });
 }
 ```

@@ -3,7 +3,9 @@
 package builtin
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -14,7 +16,16 @@ import (
 	"github.com/eslizn/society/core/domain"
 	"github.com/eslizn/society/core/engine"
 	"github.com/eslizn/society/core/scope"
+	"github.com/eslizn/society/core/seam/storage"
 )
+
+// ConfigKeyPrefix is the storage.ConfigStore key prefix for persisted built-in plugin states.
+const ConfigKeyPrefix = "builtin.plugin."
+
+type persistedPluginState struct {
+	Enabled bool           `json:"enabled"`
+	Config  map[string]any `json:"config,omitempty"`
+}
 
 // BuiltinPlugin defines a native Go plugin mounted into a dedicated Cordis-style
 // child Scope so disabling or reloading cleanly unwinds all event listeners,
@@ -57,12 +68,13 @@ type Registry struct {
 	engine *engine.Engine
 
 	mu      sync.RWMutex
+	store   storage.ConfigStore
 	entries map[string]*pluginEntry
 }
 
 // NewRegistry creates an empty built-in plugin Registry bound to parent Scope
 // and eng. If parent is nil and eng is non-nil, eng.RootScope().Child("builtin")
-// is used.
+// is used. When eng exposes a Store, it is attached automatically for persistence.
 func NewRegistry(parent *scope.Scope, eng *engine.Engine) *Registry {
 	if parent == nil {
 		if eng != nil && eng.RootScope() != nil {
@@ -71,11 +83,27 @@ func NewRegistry(parent *scope.Scope, eng *engine.Engine) *Registry {
 			parent = scope.NewRoot("builtin")
 		}
 	}
+	var st storage.ConfigStore
+	if eng != nil {
+		st = eng.Store()
+	}
 	return &Registry{
 		parent:  parent,
 		engine:  eng,
+		store:   st,
 		entries: make(map[string]*pluginEntry),
 	}
+}
+
+// SetStore attaches or replaces the ConfigStore used to persist built-in plugin
+// enabled flags and configuration snapshots.
+func (r *Registry) SetStore(st storage.ConfigStore) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.store = st
+	r.mu.Unlock()
 }
 
 // DefaultPlugins returns fresh instances of all 5 standard built-in Go plugins.
@@ -90,7 +118,7 @@ func DefaultPlugins() []BuiltinPlugin {
 }
 
 // DefaultRegistry creates a Registry pre-populated with all 5 standard built-in
-// Go plugins (initially disabled until Enable is called).
+// Go plugins (initially disabled until Enable or SyncFromStore is called).
 func DefaultRegistry(parent *scope.Scope, eng *engine.Engine) (*Registry, error) {
 	reg := NewRegistry(parent, eng)
 	for _, p := range DefaultPlugins() {
@@ -153,8 +181,9 @@ func (r *Registry) IsEnabled(id string) bool {
 }
 
 // Enable mounts (or remounts with updated config) the registered built-in
-// plugin inside a fresh child Scope. If Mount fails, the temporary child Scope
-// is immediately closed and LastError is recorded.
+// plugin inside a fresh child Scope. When cfg is nil, any previously saved
+// configuration for id is preserved and reused. If Mount fails, the temporary
+// child Scope is immediately closed and LastError is recorded.
 func (r *Registry) Enable(id string, cfg map[string]any) error {
 	if r == nil {
 		return domain.WrapError(domain.ErrInvalidArgument, "builtin registry must not be nil")
@@ -167,46 +196,172 @@ func (r *Registry) Enable(id string, cfg map[string]any) error {
 	}
 
 	r.mu.Lock()
-	defer r.mu.Unlock()
-
 	e, ok := r.entries[id]
 	if !ok {
+		r.mu.Unlock()
 		return domain.WrapError(domain.ErrNotFound, fmt.Sprintf("builtin plugin %q not found", id))
 	}
 
-	// Capture previous state so failed remount can roll back cleanly or report error.
 	var prevScope *scope.Scope
 	if e.scope != nil && !e.scope.Closed() {
 		prevScope = e.scope
 	}
 
-	clonedCfg := cloneConfigMap(cfg)
+	var effectiveCfg map[string]any
+	if cfg != nil {
+		effectiveCfg = cloneConfigMap(cfg)
+	} else {
+		effectiveCfg = cloneConfigMap(e.config)
+	}
 	child := r.parent.Child("builtin:" + id)
 
-	// Close previous scope before mounting the replacement to avoid any
-	// double-firing window on shared EventBus / Scheduler hooks.
 	if prevScope != nil {
 		prevScope.Close()
 		e.scope = nil
 	}
 
-	if err := e.plugin.Mount(child, r.engine, cloneConfigMap(clonedCfg)); err != nil {
+	if err := e.plugin.Mount(child, r.engine, cloneConfigMap(effectiveCfg)); err != nil {
 		child.Close()
 		e.lastError = err.Error()
 		e.mountedAt = time.Time{}
+		r.mu.Unlock()
 		return err
 	}
 
 	e.scope = child
-	e.config = clonedCfg
+	e.config = effectiveCfg
 	e.mountedAt = r.engine.Now()
 	e.lastError = ""
+	st := r.store
+	persistCfg := cloneConfigMap(effectiveCfg)
+	r.mu.Unlock()
+
+	r.persistState(context.Background(), st, id, true, persistCfg)
 	return nil
+}
+
+// Configure validates and persists updated configuration for a registered
+// built-in plugin while preserving its current enabled/disabled state.
+func (r *Registry) Configure(id string, cfg map[string]any) error {
+	if r == nil {
+		return domain.WrapError(domain.ErrInvalidArgument, "builtin registry must not be nil")
+	}
+	if r.engine == nil {
+		return domain.WrapError(domain.ErrInvalidArgument, "builtin registry requires a non-nil engine")
+	}
+
+	r.mu.RLock()
+	e, ok := r.entries[id]
+	if !ok {
+		r.mu.RUnlock()
+		return domain.WrapError(domain.ErrNotFound, fmt.Sprintf("builtin plugin %q not found", id))
+	}
+	currentlyEnabled := e.scope != nil && !e.scope.Closed()
+	r.mu.RUnlock()
+
+	clonedCfg := cloneConfigMap(cfg)
+	if currentlyEnabled {
+		return r.Enable(id, clonedCfg)
+	}
+
+	// Validate configuration in a temporary isolated child Scope without enabling.
+	if r.parent != nil && !r.parent.Closed() {
+		tmpScope := r.parent.Child("builtin-validate:" + id)
+		err := e.plugin.Mount(tmpScope, r.engine, cloneConfigMap(clonedCfg))
+		tmpScope.Close()
+		if err != nil {
+			r.mu.Lock()
+			e.lastError = err.Error()
+			r.mu.Unlock()
+			return err
+		}
+	}
+
+	r.mu.Lock()
+	e.config = clonedCfg
+	e.lastError = ""
+	st := r.store
+	persistCfg := cloneConfigMap(clonedCfg)
+	r.mu.Unlock()
+
+	r.persistState(context.Background(), st, id, false, persistCfg)
+	return nil
+}
+
+// SyncFromStore restores persisted built-in plugin configs and re-enables any
+// plugin whose saved state has Enabled=true.
+func (r *Registry) SyncFromStore(ctx context.Context) error {
+	if r == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	r.mu.RLock()
+	st := r.store
+	r.mu.RUnlock()
+	if st == nil {
+		return nil
+	}
+
+	entries, err := st.ListConfig(ctx, ConfigKeyPrefix)
+	if err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			return nil
+		}
+		return err
+	}
+
+	for _, rev := range entries {
+		id := strings.TrimPrefix(rev.Key, ConfigKeyPrefix)
+		if id == "" || strings.TrimSpace(rev.ValueJSON) == "" {
+			continue
+		}
+		var saved persistedPluginState
+		if err := json.Unmarshal([]byte(rev.ValueJSON), &saved); err != nil {
+			continue
+		}
+		r.mu.Lock()
+		e, ok := r.entries[id]
+		if !ok {
+			r.mu.Unlock()
+			continue
+		}
+		e.config = cloneConfigMap(saved.Config)
+		r.mu.Unlock()
+
+		if saved.Enabled {
+			if err := r.Enable(id, cloneConfigMap(saved.Config)); err != nil {
+				r.mu.Lock()
+				e.lastError = err.Error()
+				r.mu.Unlock()
+			}
+		}
+	}
+	return nil
+}
+
+func (r *Registry) persistState(ctx context.Context, st storage.ConfigStore, id string, enabled bool, cfg map[string]any) {
+	if st == nil {
+		return
+	}
+	raw, err := json.Marshal(persistedPluginState{
+		Enabled: enabled,
+		Config:  cfg,
+	})
+	if err != nil {
+		return
+	}
+	now := time.Now()
+	if r.engine != nil {
+		now = r.engine.Now()
+	}
+	_, _ = st.SetConfig(ctx, ConfigKeyPrefix+id, string(raw), "builtin", now)
 }
 
 // Disable unmounts the plugin by closing its child Scope, unwinding all
 // registered listeners, Waterfall hooks, and cron jobs in LIFO order.
-// Disabling an already disabled registered plugin is a safe no-op.
+// Persists Enabled=false while retaining saved config.
 func (r *Registry) Disable(id string) error {
 	if r == nil {
 		return domain.WrapError(domain.ErrInvalidArgument, "builtin registry must not be nil")
@@ -221,12 +376,44 @@ func (r *Registry) Disable(id string) error {
 	sc := e.scope
 	e.scope = nil
 	e.mountedAt = time.Time{}
+	st := r.store
+	persistCfg := cloneConfigMap(e.config)
 	r.mu.Unlock()
 
 	if sc != nil && !sc.Closed() {
 		sc.Close()
 	}
+	r.persistState(context.Background(), st, id, false, persistCfg)
 	return nil
+}
+
+// State returns the metadata and live mount status for a single built-in plugin.
+func (r *Registry) State(id string) (PluginState, bool) {
+	if r == nil {
+		return PluginState{}, false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	e, ok := r.entries[id]
+	if !ok {
+		return PluginState{}, false
+	}
+	enabled := e.scope != nil && !e.scope.Closed()
+	var mountedAt time.Time
+	if enabled {
+		mountedAt = e.mountedAt
+	}
+	return PluginState{
+		ID:           e.plugin.ID(),
+		Name:         e.plugin.Name(),
+		Description:  e.plugin.Description(),
+		Version:      e.plugin.Version(),
+		ConfigSchema: slices.Clone(e.plugin.ConfigSchema()),
+		Enabled:      enabled,
+		Config:       cloneConfigMap(e.config),
+		MountedAt:    mountedAt,
+		LastError:    e.lastError,
+	}, true
 }
 
 // List returns the sorted list of all registered built-in plugins and their
@@ -269,6 +456,10 @@ func (r *Registry) PluginRecords() []domain.PluginRecord {
 	states := r.List()
 	out := make([]domain.PluginRecord, 0, len(states))
 	for _, st := range states {
+		var extras domain.Extras
+		if len(st.Config) > 0 {
+			extras = domain.Extras{"builtin.config": cloneConfigMap(st.Config)}
+		}
 		out = append(out, domain.PluginRecord{
 			PluginID:    st.ID,
 			Name:        st.Name,
@@ -278,6 +469,7 @@ func (r *Registry) PluginRecords() []domain.PluginRecord {
 			Enabled:     st.Enabled,
 			LastError:   st.LastError,
 			UpdatedAt:   st.MountedAt,
+			Extras:      extras,
 		})
 	}
 	return out

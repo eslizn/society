@@ -219,12 +219,12 @@ func TestAllKindsUniqueAndJSONRoundTrip(t *testing.T) {
 		t.Fatalf("expected 72 canonical Harness TailAdmin AST kinds, got %d", len(harnessKinds))
 	}
 	societyKinds := SocietyKinds()
-	if len(societyKinds) != 4 {
-		t.Fatalf("expected 4 Society v2 extension AST kinds, got %d", len(societyKinds))
+	if len(societyKinds) != 5 {
+		t.Fatalf("expected 5 Society v2 extension AST kinds, got %d", len(societyKinds))
 	}
 	kinds := AllKinds()
-	if len(kinds) != 76 {
-		t.Fatalf("expected 76 total canonical AST kinds, got %d", len(kinds))
+	if len(kinds) != 77 {
+		t.Fatalf("expected 77 total canonical AST kinds, got %d", len(kinds))
 	}
 	seen := make(map[Kind]bool, len(kinds))
 	for _, k := range kinds {
@@ -504,6 +504,18 @@ func TestSanitizeDeclarativeNode(t *testing.T) {
 					Title: S("Safe"),
 					Body:  []Node{{Kind: KindRawHTML}},
 				},
+			}),
+		},
+		{
+			name: "unsafe_publish_preview_media_url",
+			node: PublishPreview(S("Preview"), PublishPreviewSpec{
+				MediaURLs: []string{"javascript:alert(1)"},
+			}),
+		},
+		{
+			name: "unsafe_publish_preview_body_script",
+			node: PublishPreview(S("Preview"), PublishPreviewSpec{
+				Body: "<script>alert(1)</script>",
 			}),
 		},
 	}

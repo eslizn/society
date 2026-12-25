@@ -18,6 +18,7 @@ import (
 	"github.com/argos-io/argos/core/server"
 	"github.com/argos-io/argos/plugin/codec/httpjson"
 	protocodec "github.com/argos-io/argos/plugin/codec/proto"
+	"github.com/argos-io/argos/plugin/transport/ws"
 	"github.com/eslizn/society/core/domain"
 	"github.com/eslizn/society/core/engine"
 	"github.com/eslizn/society/core/event"
@@ -43,6 +44,7 @@ import (
 	"github.com/eslizn/society/provider/mock"
 	"github.com/eslizn/society/provider/remote"
 	"github.com/eslizn/society/provider/telegram"
+	"github.com/eslizn/society/provider/tiktok"
 	wechatoa "github.com/eslizn/society/provider/wechat_oa"
 	xprovider "github.com/eslizn/society/provider/x"
 )
@@ -224,13 +226,14 @@ func NewRuntime(ctx context.Context, opts RuntimeOptions) (_ *Runtime, retErr er
 	hostProxy.Bind(eng)
 	cleanups = append(cleanups, func() { _ = eng.Shutdown(context.Background()) })
 
-	// Step 8: Register all 5 built-in Go providers onto Engine.
+	// Step 8: Register all 6 built-in Go providers onto Engine.
 	builtinFactories := []provider.ProviderFactory{
 		mock.NewFactory(),
 		telegram.NewBotFactory(),
 		telegram.NewMTProtoFactory(),
 		wechatoa.NewFactory(),
 		xprovider.NewFactory(),
+		tiktok.NewFactory(),
 	}
 	for _, f := range builtinFactories {
 		if _, regErr := eng.RegisterProvider(eng.RootScope(), f); regErr != nil {
@@ -238,10 +241,13 @@ func NewRuntime(ctx context.Context, opts RuntimeOptions) (_ *Runtime, retErr er
 		}
 	}
 
-	// Step 9: Register built-in Go automation & safety plugins.
+	// Step 9: Register built-in Go automation & safety plugins and restore persisted state.
 	builtins, err := builtin.DefaultRegistry(eng.RootScope(), eng)
 	if err != nil {
 		return nil, fmt.Errorf("init builtin plugins: %w", err)
+	}
+	if err := builtins.SyncFromStore(ctx); err != nil {
+		return nil, fmt.Errorf("sync builtin plugins: %w", err)
 	}
 
 	// Step 10: Sync persisted Goja plugins from storage.
@@ -365,6 +371,7 @@ func NewRuntime(ctx context.Context, opts RuntimeOptions) (_ *Runtime, retErr er
 			RequireAuth: cfg.RequireAPIAuth,
 			Now:         eng.Now,
 		}),
+		connectrpc.WithBuiltins(builtins),
 		connectrpc.WithLocale(cfg.DefaultLocale),
 	}
 
@@ -438,7 +445,11 @@ func NewRuntime(ctx context.Context, opts RuntimeOptions) (_ *Runtime, retErr er
 	servers := []*server.Server{rpcSrv}
 	var wsAddr string
 	if cfg.EnableBridgeWS {
-		wsOpts, wsTr, wsErr := bridgews.ServerOptions(cfg.WSListen, nil)
+		wsOpts, wsTr, wsErr := bridgews.ServerOptions(
+			cfg.WSListen,
+			nil,
+			ws.WithHeaderAllowList("authorization", "x-node-id", "x-bridge-token"),
+		)
 		if wsErr != nil {
 			return nil, fmt.Errorf("listen bridge ws %q: %w", cfg.WSListen, wsErr)
 		}
@@ -450,6 +461,9 @@ func NewRuntime(ctx context.Context, opts RuntimeOptions) (_ *Runtime, retErr er
 		wsSrv := server.New(wsOpts...)
 		if err := bridge.Register(wsSrv, hub); err != nil {
 			return nil, fmt.Errorf("register ws BridgeService: %w", err)
+		}
+		if err := bridgews.RegisterTunnel(wsSrv, bridge.NewService(hub).HandleTunnel); err != nil {
+			return nil, fmt.Errorf("register ws BridgeService/Tunnel: %w", err)
 		}
 		servers = append(servers, wsSrv)
 		wsAddr = wsTr.Addr()
@@ -657,13 +671,13 @@ func (p *engineHostProxy) mustEngine() *engine.Engine {
 	return e
 }
 
-func (p *engineHostProxy) EventBus() *event.Bus             { return p.mustEngine().EventBus() }
-func (p *engineHostProxy) UIRegistry() *ui.Registry         { return p.mustEngine().UIRegistry() }
-func (p *engineHostProxy) Scheduler() scheduler.Scheduler   { return p.mustEngine().Scheduler() }
-func (p *engineHostProxy) PluginKV() storage.PluginKVStore  { return p.mustEngine().PluginKV() }
-func (p *engineHostProxy) Catalog() *i18n.Catalog           { return p.mustEngine().Catalog() }
-func (p *engineHostProxy) Store() storage.Store             { return p.mustEngine().Store() }
-func (p *engineHostProxy) Now() time.Time                   { return p.mustEngine().Now() }
+func (p *engineHostProxy) EventBus() *event.Bus            { return p.mustEngine().EventBus() }
+func (p *engineHostProxy) UIRegistry() *ui.Registry        { return p.mustEngine().UIRegistry() }
+func (p *engineHostProxy) Scheduler() scheduler.Scheduler  { return p.mustEngine().Scheduler() }
+func (p *engineHostProxy) PluginKV() storage.PluginKVStore { return p.mustEngine().PluginKV() }
+func (p *engineHostProxy) Catalog() *i18n.Catalog          { return p.mustEngine().Catalog() }
+func (p *engineHostProxy) Store() storage.Store            { return p.mustEngine().Store() }
+func (p *engineHostProxy) Now() time.Time                  { return p.mustEngine().Now() }
 
 func (p *engineHostProxy) GetAccount(ctx context.Context, accountID string) (domain.Account, error) {
 	return p.mustEngine().GetAccount(ctx, accountID)

@@ -1,7 +1,10 @@
 package web
 
 import (
+	"encoding/json"
 	"fmt"
+	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/eslizn/society/core/domain"
@@ -10,16 +13,22 @@ import (
 	"github.com/eslizn/society/core/seam/ui"
 )
 
-var gojaTemplates = map[string]struct {
-	Name        string
-	Permissions []domain.PluginPermission
-	Source      string
-}{
+// GojaTemplate describes a built-in starter template for sandboxed Goja JavaScript plugins.
+type GojaTemplate struct {
+	ID           string
+	Name         string
+	Permissions  []domain.PluginPermission
+	AllowedHosts []string
+	Source       string
+}
+
+var gojaTemplates = map[string]GojaTemplate{
 	"auto-reply": {
+		ID:          "auto-reply",
 		Name:        "Keyword Auto-Reply Bot",
 		Permissions: []domain.PluginPermission{domain.PluginPermissionReadEvents, domain.PluginPermissionSendMessages, domain.PluginPermissionKVStorage},
 		Source: `// Auto-reply template (actor queue + ReentrancyGuard safe)
-export default function setup(ctx) {
+function apply(ctx) {
   ctx.events.on("message.received", function(ev) {
     if (ev.payload && ev.payload.text === "/ping") {
       var n = Number(ctx.kv.get("count") || "0") + 1;
@@ -36,24 +45,26 @@ export default function setup(ctx) {
 }`,
 	},
 	"waterfall": {
+		ID:          "waterfall",
 		Name:        "Outbound Waterfall Compliance Hook",
 		Permissions: []domain.PluginPermission{domain.PluginPermissionHooks},
 		Source: `// Synchronous Waterfall hook template (no external I/O)
-export default function setup(ctx) {
-  ctx.hooks.onOutboundSend(function(req) {
-    if (req.text && req.text.indexOf("FORBIDDEN") >= 0) {
+function apply(ctx) {
+  ctx.hooks.waterfall("hook.outbound.send_message", function(hook) {
+    if (hook.request && hook.request.text && hook.request.text.indexOf("FORBIDDEN") >= 0) {
       throw new Error("blocked by compliance policy");
     }
-    return req;
+    return hook;
   });
 }`,
 	},
 	"cron": {
+		ID:          "cron",
 		Name:        "Scheduled Digest Cron Plugin",
 		Permissions: []domain.PluginPermission{domain.PluginPermissionCron, domain.PluginPermissionKVStorage, domain.PluginPermissionUI},
 		Source: `// Scope-reversible Cron + SDUI dashboard widget template
-export default function setup(ctx) {
-  ctx.cron.add("0 * * * *", function() {
+function apply(ctx) {
+  ctx.cron.schedule("0 * * * *", function() {
     var runs = Number(ctx.kv.get("runs") || "0") + 1;
     ctx.kv.set("runs", String(runs));
   });
@@ -61,25 +72,53 @@ export default function setup(ctx) {
     id: "cron-digest-stat",
     order: 50,
     render: function() {
-      return { type: "stat_metric", label: "Hourly Runs", value: ctx.kv.get("runs") || "0" };
+      return { kind: "stat_metric", label: "Hourly Runs", value: ctx.kv.get("runs") || "0" };
     }
   });
 }`,
 	},
 	"custom-provider": {
-		Name:        "Custom Lightweight Goja Provider",
-		Permissions: []domain.PluginPermission{domain.PluginPermissionProvider, domain.PluginPermissionHTTPOutbound},
+		ID:           "custom-provider",
+		Name:         "Custom Lightweight Goja Provider",
+		Permissions:  []domain.PluginPermission{domain.PluginPermissionProvider, domain.PluginPermissionHTTPOutbound},
+		AllowedHosts: []string{"api.example.com"},
 		Source: `// Custom goja.<plugin_id> Provider template (requires allowed_hosts for HTTP)
-export default function setup(ctx) {
-  ctx.provider.register({
+function apply(ctx) {
+  ctx.providers.register({
+    id: "custom_webhook",
     display_name: "Custom Webhook Platform",
-    capabilities: ["messaging.send_text"],
-    onSendMessage: function(req) {
-      return { message_id: "custom-" + Date.now(), text: req.text };
+    capabilities: ["messaging.send"],
+    createDriver: function(cfg, host) {
+      return {
+        start: function() {},
+        stop: function() {},
+        sendMessage: function(req) {
+          return {
+            message_id: "custom-" + Date.now(),
+            target_id: req.target_id,
+            text: req.text
+          };
+        }
+      };
     }
   });
 }`,
 	},
+}
+
+// GojaTemplates returns defensive copies of all built-in Goja starter templates.
+func GojaTemplates() map[string]GojaTemplate {
+	out := make(map[string]GojaTemplate, len(gojaTemplates))
+	for k, tpl := range gojaTemplates {
+		out[k] = GojaTemplate{
+			ID:           tpl.ID,
+			Name:         tpl.Name,
+			Permissions:  slices.Clone(tpl.Permissions),
+			AllowedHosts: slices.Clone(tpl.AllowedHosts),
+			Source:       tpl.Source,
+		}
+	}
+	return out
 }
 
 func (s *Server) registerPluginsPageAndActions() {
@@ -95,16 +134,18 @@ func (s *Server) registerPluginsPageAndActions() {
 	}))
 
 	actions := map[string]ui.ActionHandler{
-		"builtin-toggle": s.actionBuiltinPluginToggle,
-		"goja-new-modal": s.actionGojaNewModal,
-		"goja-edit":      s.actionGojaEditModal,
-		"goja-validate":  s.actionGojaValidate,
-		"goja-save":      s.actionGojaSave,
-		"goja-toggle":    s.actionGojaToggle,
-		"goja-delete":    s.actionGojaDelete,
-		"goja-inspect":   s.actionGojaInspectDrawer,
-		"goja-kv-set":    s.actionGojaKVSet,
-		"goja-kv-del":    s.actionGojaKVDelete,
+		"builtin-toggle":       s.actionBuiltinPluginToggle,
+		"builtin-config-modal": s.actionBuiltinConfigModal,
+		"builtin-config-save":  s.actionBuiltinConfigSave,
+		"goja-new-modal":       s.actionGojaNewModal,
+		"goja-edit":            s.actionGojaEditModal,
+		"goja-validate":        s.actionGojaValidate,
+		"goja-save":            s.actionGojaSave,
+		"goja-toggle":          s.actionGojaToggle,
+		"goja-delete":          s.actionGojaDelete,
+		"goja-inspect":         s.actionGojaInspectDrawer,
+		"goja-kv-set":          s.actionGojaKVSet,
+		"goja-kv-del":          s.actionGojaKVDelete,
 	}
 	for name, fn := range actions {
 		s.root.Effect(s.registry.RegisterAction("plugins", name, fn))
@@ -127,16 +168,24 @@ func (s *Server) renderPluginsPage(req *ui.Request) (ui.Node, error) {
 				btnLabel = ui.T("ui.common.disable")
 			}
 			badge := ui.Badge(ui.S(statusText), tone, "light")
-			toggleBtn := ui.ActionButton(btnLabel, "outline", ui.ActionRef{
-				Plugin: "plugins",
-				Action: "builtin-toggle",
-				Params: map[string]string{"plugin_id": st.ID},
-			})
+			actStack := ui.Stack("row", 2,
+				ui.ActionButton(btnLabel, "outline", ui.ActionRef{
+					Plugin: "plugins",
+					Action: "builtin-toggle",
+					Params: map[string]string{"plugin_id": st.ID},
+				}),
+				ui.ActionButton(ui.T("ui.common.edit"), "outline", ui.ActionRef{
+					Plugin: "plugins",
+					Action: "builtin-config-modal",
+					Params: map[string]string{"plugin_id": st.ID},
+					Target: "#ui-overlay",
+				}),
+			)
 			builtinRows = append(builtinRows, []ui.TableCell{
 				{Text: st.ID, Subtitle: st.Name, Code: true},
 				{Text: st.Description},
 				{Node: &badge},
-				{Node: &toggleBtn},
+				{Node: &actStack},
 			})
 		}
 	}
@@ -267,6 +316,234 @@ func (s *Server) actionBuiltinPluginToggle(req *ui.Request) (ui.ActionResponse, 
 	}, nil
 }
 
+func (s *Server) actionBuiltinConfigModal(req *ui.Request) (ui.ActionResponse, error) {
+	if s.builtinPlugins == nil {
+		return ui.ActionResponse{}, fmt.Errorf("builtin plugin registry unavailable")
+	}
+	id := strings.TrimSpace(req.Form["plugin_id"])
+	st, ok := s.builtinPlugins.State(id)
+	if !ok {
+		return ui.ActionResponse{}, domain.WrapError(domain.ErrNotFound, fmt.Sprintf("builtin plugin %q not found", id))
+	}
+
+	rawCfg, _ := json.MarshalIndent(st.Config, "", "  ")
+	if len(st.Config) == 0 {
+		rawCfg = []byte("{}")
+	}
+
+	var fields []ui.Node
+	if len(st.ConfigSchema) > 0 {
+		type schemaProp struct {
+			Type        string `json:"type"`
+			Title       string `json:"title"`
+			Description string `json:"description"`
+			Default     any    `json:"default"`
+		}
+		type schemaDoc struct {
+			Properties map[string]schemaProp `json:"properties"`
+		}
+		var doc schemaDoc
+		if err := json.Unmarshal(st.ConfigSchema, &doc); err == nil && len(doc.Properties) > 0 {
+			keys := make([]string, 0, len(doc.Properties))
+			for k := range doc.Properties {
+				keys = append(keys, k)
+			}
+			slices.Sort(keys)
+			for _, k := range keys {
+				prop := doc.Properties[k]
+				label := prop.Title
+				if label == "" {
+					label = k
+				}
+				val := prop.Default
+				if st.Config != nil {
+					if cur, exists := st.Config[k]; exists {
+						val = cur
+					}
+				}
+				fieldName := "cfg." + k
+				switch prop.Type {
+				case "boolean":
+					checked, _ := val.(bool)
+					fields = append(fields, ui.Node{
+						Kind:        ui.KindToggle,
+						FieldName:   fieldName,
+						Label:       ui.S(label),
+						Description: ui.S(prop.Description),
+						Checked:     checked,
+					})
+				case "integer", "number":
+					strVal := ""
+					if val != nil {
+						strVal = fmt.Sprint(val)
+					}
+					fields = append(fields, ui.Node{
+						Kind:      ui.KindInput,
+						FieldName: fieldName,
+						InputType: "number",
+						Label:     ui.S(label),
+						Value:     strVal,
+						Hint:      ui.S(prop.Description),
+					})
+				case "array", "object":
+					var b []byte
+					if val != nil {
+						b, _ = json.MarshalIndent(val, "", "  ")
+					} else if prop.Type == "array" {
+						b = []byte("[]")
+					} else {
+						b = []byte("{}")
+					}
+					fields = append(fields, ui.Node{
+						Kind:      ui.KindTextarea,
+						FieldName: fieldName,
+						Label:     ui.S(label + " (JSON)"),
+						Value:     string(b),
+						Hint:      ui.S(prop.Description),
+						RowsCount: 5,
+					})
+				default:
+					strVal := ""
+					if val != nil {
+						strVal = fmt.Sprint(val)
+					}
+					fields = append(fields, ui.Node{
+						Kind:      ui.KindInput,
+						FieldName: fieldName,
+						Label:     ui.S(label),
+						Value:     strVal,
+						Hint:      ui.S(prop.Description),
+					})
+				}
+			}
+		}
+	}
+	if len(fields) == 0 {
+		fields = []ui.Node{
+			{Kind: ui.KindTextarea, FieldName: "config_json", Label: ui.S("Config JSON"), Value: string(rawCfg), RowsCount: 8},
+		}
+	}
+
+	form := ui.Node{
+		Kind:        ui.KindForm,
+		ID:          "builtin-config-form",
+		Fields:      fields,
+		SubmitLabel: ui.T("ui.common.save"),
+		Action: &ui.ActionRef{
+			Plugin: "plugins",
+			Action: "builtin-config-save",
+			Params: map[string]string{"plugin_id": id},
+			Target: "#ui-overlay",
+		},
+	}
+	modal := ui.Node{
+		Kind:  ui.KindModal,
+		Title: ui.S("Configure " + st.Name),
+		Body:  []ui.Node{form},
+	}
+	return ui.ActionResponse{Type: ui.ResponseModal, Node: &modal}, nil
+}
+
+func (s *Server) actionBuiltinConfigSave(req *ui.Request) (ui.ActionResponse, error) {
+	if s.builtinPlugins == nil {
+		return ui.ActionResponse{}, fmt.Errorf("builtin plugin registry unavailable")
+	}
+	id := strings.TrimSpace(req.Form["plugin_id"])
+	st, ok := s.builtinPlugins.State(id)
+	if !ok {
+		return ui.ActionResponse{}, domain.WrapError(domain.ErrNotFound, fmt.Sprintf("builtin plugin %q not found", id))
+	}
+
+	parsed, err := extractBuiltinConfigFromForm(req.Form, st.ConfigSchema)
+	if err != nil {
+		return ui.ActionResponse{
+			Type:     ui.ResponseToast,
+			ToastMsg: ui.S("Invalid config: " + err.Error()),
+			Tone:     "error",
+		}, nil
+	}
+	if err := s.builtinPlugins.Configure(id, parsed); err != nil {
+		return ui.ActionResponse{
+			Type:     ui.ResponseToast,
+			ToastMsg: ui.S(err.Error()),
+			Tone:     "error",
+		}, nil
+	}
+	return ui.ActionResponse{
+		Type:        ui.ResponseReload,
+		Refresh:     true,
+		RefreshPath: "/plugins",
+		ToastMsg:    ui.S("Saved config for " + id),
+		Tone:        "success",
+	}, nil
+}
+
+func extractBuiltinConfigFromForm(form map[string]string, rawSchema json.RawMessage) (map[string]any, error) {
+	if rawJSON, hasRaw := form["config_json"]; hasRaw && strings.TrimSpace(rawJSON) != "" {
+		var m map[string]any
+		if err := json.Unmarshal([]byte(rawJSON), &m); err != nil {
+			return nil, err
+		}
+		return m, nil
+	}
+	type schemaProp struct {
+		Type string `json:"type"`
+	}
+	type schemaDoc struct {
+		Properties map[string]schemaProp `json:"properties"`
+	}
+	var doc schemaDoc
+	if len(rawSchema) > 0 {
+		_ = json.Unmarshal(rawSchema, &doc)
+	}
+
+	out := make(map[string]any)
+	for k, v := range form {
+		if !strings.HasPrefix(k, "cfg.") {
+			continue
+		}
+		field := strings.TrimPrefix(k, "cfg.")
+		prop := doc.Properties[field]
+		trimmed := strings.TrimSpace(v)
+		switch prop.Type {
+		case "boolean":
+			out[field] = parseBoolForm(v)
+		case "integer":
+			if trimmed == "" {
+				continue
+			}
+			n, err := strconv.ParseInt(trimmed, 10, 64)
+			if err != nil {
+				return nil, fmt.Errorf("%s: expected integer", field)
+			}
+			out[field] = n
+		case "number":
+			if trimmed == "" {
+				continue
+			}
+			f, err := strconv.ParseFloat(trimmed, 64)
+			if err != nil {
+				return nil, fmt.Errorf("%s: expected number", field)
+			}
+			out[field] = f
+		case "array", "object":
+			if trimmed == "" {
+				continue
+			}
+			var decoded any
+			if err := json.Unmarshal([]byte(trimmed), &decoded); err != nil {
+				return nil, fmt.Errorf("%s: invalid JSON (%v)", field, err)
+			}
+			out[field] = decoded
+		default:
+			if trimmed != "" {
+				out[field] = v
+			}
+		}
+	}
+	return out, nil
+}
+
 func (s *Server) actionGojaNewModal(req *ui.Request) (ui.ActionResponse, error) {
 	tplKey := strings.TrimSpace(req.Form["template"])
 	if _, ok := gojaTemplates[tplKey]; !ok {
@@ -274,12 +551,13 @@ func (s *Server) actionGojaNewModal(req *ui.Request) (ui.ActionResponse, error) 
 	}
 	tpl := gojaTemplates[tplKey]
 	return s.buildGojaEditorModal(domain.PluginRecord{
-		PluginID:    "my-" + tplKey,
-		Name:        tpl.Name,
-		Kind:        domain.PluginKindJS,
-		Enabled:     true,
-		Permissions: tpl.Permissions,
-		SourceCode:  tpl.Source,
+		PluginID:     "my-" + tplKey,
+		Name:         tpl.Name,
+		Kind:         domain.PluginKindJS,
+		Enabled:      true,
+		Permissions:  slices.Clone(tpl.Permissions),
+		AllowedHosts: slices.Clone(tpl.AllowedHosts),
+		SourceCode:   tpl.Source,
 	}, tplKey), nil
 }
 

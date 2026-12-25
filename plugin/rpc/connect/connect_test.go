@@ -33,6 +33,7 @@ import (
 	"github.com/eslizn/society/core/seam/script"
 	"github.com/eslizn/society/core/seam/storage"
 	societyv1 "github.com/eslizn/society/gen/go/society/v1"
+	"github.com/eslizn/society/plugin/builtin"
 	connectrpc "github.com/eslizn/society/plugin/rpc/connect"
 	"google.golang.org/protobuf/types/known/structpb"
 )
@@ -59,12 +60,15 @@ func (c *fakeClock) Advance(d time.Duration) {
 }
 
 type stubStore struct {
-	mu        sync.RWMutex
-	accounts  map[string]domain.Account
-	events    []domain.EventEnvelope
-	nextCur   int64
-	earliest  int64
-	blobs     map[string]struct{ meta domain.BlobMeta; data []byte }
+	mu       sync.RWMutex
+	accounts map[string]domain.Account
+	events   []domain.EventEnvelope
+	nextCur  int64
+	earliest int64
+	blobs    map[string]struct {
+		meta domain.BlobMeta
+		data []byte
+	}
 	plugins   map[string]domain.PluginRecord
 	pluginKV  map[string]map[string]storage.PluginKVEntry
 	configs   map[string][]storage.ConfigRevision
@@ -78,8 +82,11 @@ type stubStore struct {
 
 func newStubStore() *stubStore {
 	return &stubStore{
-		accounts:  make(map[string]domain.Account),
-		blobs:     make(map[string]struct{ meta domain.BlobMeta; data []byte }),
+		accounts: make(map[string]domain.Account),
+		blobs: make(map[string]struct {
+			meta domain.BlobMeta
+			data []byte
+		}),
 		plugins:   make(map[string]domain.PluginRecord),
 		pluginKV:  make(map[string]map[string]storage.PluginKVEntry),
 		configs:   make(map[string][]storage.ConfigRevision),
@@ -1492,4 +1499,78 @@ func TestConnectRPCAPIKeyAuth(t *testing.T) {
 		t.Fatalf("expected identity store-valid, got %+v", observedIdentity)
 	}
 	idMu.Unlock()
+}
+
+func TestPluginServiceUnifiedWithBuiltins(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	clk := newFakeClock(time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC))
+	store := newStubStore()
+	eng, err := engine.New(engine.Options{Store: store, Now: clk.Now})
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+	defer eng.Shutdown(context.Background())
+
+	breg, err := builtin.DefaultRegistry(eng.RootScope(), eng)
+	if err != nil {
+		t.Fatalf("DefaultRegistry: %v", err)
+	}
+	defer breg.Close()
+
+	addr, stopSrv := startTestConnectServer(t, eng, connectrpc.WithBuiltins(breg))
+	defer stopSrv()
+
+	cli := newTestArgosClient(addr, nil)
+	defer cli.Close(context.Background())
+	plugCli := societyv1.NewPluginServiceClient(cli)
+
+	listed, err := plugCli.ListPlugins(ctx, &societyv1.ListPluginsRequest{
+		Kind: societyv1.PluginKind_PLUGIN_KIND_BUILTIN,
+	})
+	if err != nil || len(listed.Plugins) < 5 {
+		t.Fatalf("ListPlugins(builtin): len=%d err=%v", len(listed.Plugins), err)
+	}
+
+	// SavePlugin configures built-in ComplianceFilter via extras["builtin.config"].
+	extras, _ := structpb.NewStruct(map[string]any{
+		"builtin.config": map[string]any{
+			"blocked_keywords": []any{"forbidden"},
+			"suffix":           " [rpc]",
+		},
+	})
+	saved, err := plugCli.SavePlugin(ctx, &societyv1.SavePluginRequest{
+		PluginId: builtin.ComplianceFilterID,
+		Kind:     societyv1.PluginKind_PLUGIN_KIND_BUILTIN,
+		Enabled:  true,
+		Extras:   extras,
+	})
+	if err != nil || !saved.Plugin.Enabled {
+		t.Fatalf("SavePlugin(builtin): resp=%+v err=%v", saved, err)
+	}
+
+	// GetPlugin returns enabled built-in plugin with config.
+	got, err := plugCli.GetPlugin(ctx, &societyv1.GetPluginRequest{PluginId: builtin.ComplianceFilterID})
+	if err != nil || !got.Plugin.Enabled {
+		t.Fatalf("GetPlugin(builtin): resp=%+v err=%v", got, err)
+	}
+
+	// SetPluginEnabled toggles off and back on while preserving config.
+	if _, err := plugCli.SetPluginEnabled(ctx, &societyv1.SetPluginEnabledRequest{PluginId: builtin.ComplianceFilterID, Enabled: false}); err != nil {
+		t.Fatalf("disable builtin: %v", err)
+	}
+	if breg.IsEnabled(builtin.ComplianceFilterID) {
+		t.Fatal("expected builtin disabled")
+	}
+	if _, err := plugCli.SetPluginEnabled(ctx, &societyv1.SetPluginEnabledRequest{PluginId: builtin.ComplianceFilterID, Enabled: true}); err != nil {
+		t.Fatalf("re-enable builtin: %v", err)
+	}
+	if st, _ := breg.State(builtin.ComplianceFilterID); st.Config["suffix"] != " [rpc]" {
+		t.Fatalf("expected config preserved across toggle, got %+v", st.Config)
+	}
+
+	// DeletePlugin rejects built-in deletion with CodePermissionDenied.
+	if _, err := plugCli.DeletePlugin(ctx, &societyv1.DeletePluginRequest{PluginId: builtin.ComplianceFilterID}); argoserr.CodeOf(err) != argoserr.CodePermissionDenied {
+		t.Fatalf("expected CodePermissionDenied deleting built-in, got %v", err)
+	}
 }

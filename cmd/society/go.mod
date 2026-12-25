@@ -9,7 +9,9 @@ require (
 	github.com/argos-io/argos/plugin v0.0.0
 	github.com/argos-io/argos/plugin/codec/proto v0.0.0-20261222130251-d398b8e29f50
 	github.com/argos-io/argos/plugin/config/yaml v0.0.0-20261222130251-d398b8e29f50
+	github.com/argos-io/argos/plugin/transport/ws v0.0.0-20261222130251-d398b8e29f50
 	github.com/eslizn/society/core v0.0.0
+	github.com/eslizn/society/gen/go v0.0.0
 	github.com/eslizn/society/plugin v0.0.0
 	github.com/eslizn/society/plugin/bridge/ws v0.0.0
 	github.com/eslizn/society/plugin/script/goja v0.0.0
@@ -17,13 +19,14 @@ require (
 	github.com/eslizn/society/provider/mock v0.0.0
 	github.com/eslizn/society/provider/remote v0.0.0
 	github.com/eslizn/society/provider/telegram v0.0.0
+	github.com/eslizn/society/provider/tiktok v0.0.0
 	github.com/eslizn/society/provider/wechat_oa v0.0.0
 	github.com/eslizn/society/provider/x v0.0.0
+	github.com/eslizn/society/sdk v0.0.0
 	github.com/eslizn/society/sdk/connect v0.0.0
 )
 
 require (
-	github.com/argos-io/argos/plugin/transport/ws v0.0.0-20261222130251-d398b8e29f50 // indirect
 	github.com/aws/aws-sdk-go-v2 v1.42.0 // indirect
 	github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream v1.7.13 // indirect
 	github.com/aws/aws-sdk-go-v2/config v1.32.25 // indirect
@@ -46,8 +49,6 @@ require (
 	github.com/dlclark/regexp2/v2 v2.11.0 // indirect
 	github.com/dop251/goja v0.0.0-20261223170002-9bf72d1ec554 // indirect
 	github.com/eslizn/cbs v0.0.0-20261216085011-efb645bb01ee // indirect
-	github.com/eslizn/society/gen/go v0.0.0 // indirect
-	github.com/eslizn/society/sdk v0.0.0 // indirect
 	github.com/go-sourcemap/sourcemap v2.1.3+incompatible // indirect
 	github.com/google/pprof v0.0.0-20230207041349-798e818bf904 // indirect
 	golang.org/x/sys v0.40.0 // indirect
@@ -72,6 +73,7 @@ replace (
 	github.com/eslizn/society/provider/mock => ../../provider/mock
 	github.com/eslizn/society/provider/remote => ../../provider/remote
 	github.com/eslizn/society/provider/telegram => ../../provider/telegram
+	github.com/eslizn/society/provider/tiktok => ../../provider/tiktok
 	github.com/eslizn/society/provider/wechat_oa => ../../provider/wechat_oa
 	github.com/eslizn/society/provider/x => ../../provider/x
 	github.com/eslizn/society/sdk => ../../sdk

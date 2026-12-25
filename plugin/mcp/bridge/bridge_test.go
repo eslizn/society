@@ -268,8 +268,10 @@ func (s *memStore) PutIdempotency(_ context.Context, rec domain.IdempotencyRecor
 	s.idem[rec.Key] = rec
 	return nil
 }
-func (s *memStore) PruneExpiredIdempotency(_ context.Context, _ time.Time) (int64, error) { return 0, nil }
-func (s *memStore) UpsertRemoteNode(_ context.Context, _ domain.RemoteNodeInfo) error      { return nil }
+func (s *memStore) PruneExpiredIdempotency(_ context.Context, _ time.Time) (int64, error) {
+	return 0, nil
+}
+func (s *memStore) UpsertRemoteNode(_ context.Context, _ domain.RemoteNodeInfo) error { return nil }
 func (s *memStore) GetRemoteNode(_ context.Context, _ string) (domain.RemoteNodeInfo, error) {
 	return domain.RemoteNodeInfo{}, domain.ErrNotFound
 }
@@ -284,9 +286,9 @@ func (s *memStore) GetAPIKey(_ context.Context, _ string) (storage.APIKeyRecord,
 func (s *memStore) GetAPIKeyByHash(_ context.Context, _ string) (storage.APIKeyRecord, error) {
 	return storage.APIKeyRecord{}, domain.ErrNotFound
 }
-func (s *memStore) DeleteAPIKey(_ context.Context, _ string) error                   { return nil }
-func (s *memStore) ListAPIKeys(_ context.Context) ([]storage.APIKeyRecord, error)    { return nil, nil }
-func (s *memStore) SaveSchedule(_ context.Context, _ storage.ScheduleRecord) error   { return nil }
+func (s *memStore) DeleteAPIKey(_ context.Context, _ string) error                 { return nil }
+func (s *memStore) ListAPIKeys(_ context.Context) ([]storage.APIKeyRecord, error)  { return nil, nil }
+func (s *memStore) SaveSchedule(_ context.Context, _ storage.ScheduleRecord) error { return nil }
 func (s *memStore) GetSchedule(_ context.Context, _ string) (storage.ScheduleRecord, error) {
 	return storage.ScheduleRecord{}, domain.ErrNotFound
 }
@@ -383,14 +385,14 @@ type mockDriver struct {
 	host      provider.HostServices
 	eventsCh  chan domain.EventEnvelope
 
-	mu         sync.Mutex
-	targets    []domain.Target
-	messages   []domain.Message
-	comments   []domain.Comment
-	sentCount  int
-	pubCount   int
-	delPubIDs  []string
-	delCmtIDs  []string
+	mu        sync.Mutex
+	targets   []domain.Target
+	messages  []domain.Message
+	comments  []domain.Comment
+	sentCount int
+	pubCount  int
+	delPubIDs []string
+	delCmtIDs []string
 }
 
 func (d *mockDriver) Descriptor() provider.ProviderDescriptor { return d.desc }
@@ -564,7 +566,7 @@ type rpcResp struct {
 }
 
 type toolCallResult struct {
-	IsError           bool `json:"isError"`
+	IsError           bool           `json:"isError"`
 	StructuredContent map[string]any `json:"structuredContent"`
 	Content           []struct {
 		Type string `json:"type"`
@@ -1164,4 +1166,3 @@ func TestMCPBridgeUnsupportedCapabilityAndStartDisabled(t *testing.T) {
 		t.Fatalf("expected unimplemented error for unsupported AnalyticsPort, got %+v", unimplRes)
 	}
 }
-
