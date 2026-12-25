@@ -6,13 +6,13 @@
 
 ## 1. 系统愿景与设计原则
 
-Society v2 旨在打造一个**既可作为轻量 Go SDK 嵌入业务进程，又可独立部署为多协议社交中台**的统一 IM 与社交媒体管理平台。其架构演进汲取了 Wechaty v2/v3 在多协议 Puppet 抽象上的实践经验，同时针对以下痛点进行了系统性重构：
+Society v2 旨在打造一个**既可作为轻量 Go SDK 嵌入业务进程，又可独立部署为多协议社交中台**的统一 IM 与社交媒体管理平台，核心设计原则如下：
 
-1. **避免“巨无霸胖接口”**：即时通讯（微信/Telegram）与内容型社媒（公众号/小红书/视频号/X/TikTok）的能力差异巨大。Society v2 以极简 `AccountDriver` + 9 个正交可选端口（Optional Ports）+ 双层能力解析取代大一统接口。
-2. **避免依赖膨胀与 RPC 框架锁定**：内核（`core/`）、本地 SDK（`sdk/`）、根插件（`plugin/`）与 TCK（`testing/societytest/`）坚持 **0 第三方依赖**；基于 `github.com/argos-io/argos` 原生组装 ConnectRPC / gRPC / HTTP-JSON / MCP，完全消除 `grpc-go` 与 `connect-go` 的传递依赖负担。
-3. **跨语言协议生态友好**：并非所有平台都适合用 Go 直接实现（如桌面 Hook、浏览器 RPA、Python/Node 专属协议库）。`provider/remote` 与 `BridgeService` 让任何语言的外部 Worker 都能在几百行代码内接入并获得完整的队列、媒体中继、事件回放与 UI 托管能力。
-4. **零构建链控制面板与运行时可编程**：复用 `github.com/eslizn/harness` 的纯 Go SDUI AST（TailAdmin v4 + Alpine.js v3 + HTMX 2），并结合 Goja JS 沙箱，支持在不重新编译二进制的情况下实现事件自动化、消息拦截与自定义管理页面挂载。
-5. **安全默认开启（Safe-by-Default）**：写操作总开关、冷却限速、幂等键、密钥盒（`SecretBox`）、签名媒体访问、沙箱权限清单与重入保护均内建于核心引擎。
+1. **极简驱动与正交能力端口**：即时通讯（微信/Telegram）与内容型社媒（公众号/小红书/视频号/X/TikTok）的能力差异巨大。Society v2 以极简 `AccountDriver` + 9 个正交可选端口（Optional Ports）+ 双层能力解析表达异构平台能力。
+2. **零依赖内核与原生协议栈**：内核（`core/`）、本地 SDK（`sdk/`）、根插件（`plugin/`）、TCK（`testing/societytest/`）与跨平台构建工具（`tools/dev/`）坚持 **0 第三方依赖**；基于 `github.com/argos-io/argos` 原生组装 ConnectRPC / gRPC / HTTP-JSON / MCP，完全消除 `grpc-go` 与 `connect-go` 的传递依赖负担。
+3. **跨语言 Remote Bridge**：并非所有平台都适合用 Go 直接实现（如桌面 Hook、浏览器 RPA、Python/Node 专属协议库）。`provider/remote` 与 `BridgeService` 让任何语言的外部 Worker 都能通过轻量标准库 SDK 接入并获得完整的队列、媒体中继、事件回放与 UI 托管能力。
+4. **纯 Go SDUI 与运行时脚本扩展**：复用 `github.com/eslizn/harness` 的纯 Go SDUI AST（TailAdmin v4 + Alpine.js v3 + HTMX 2），并结合 Goja JS 沙箱，支持在不重新编译二进制的情况下实现事件自动化、消息拦截与自定义管理页面挂载。
+5. **默认安全护栏（Safe-by-Default）**：写操作总开关、冷却限速、幂等键、密钥盒（`SecretBox`）、签名媒体访问、沙箱权限清单与重入保护均内建于核心引擎。
 
 ---
 
@@ -27,6 +27,8 @@ flowchart TD
     SDK["sdk/ (0 external deps)"]
     PROTO["api/proto/society/v1 (10 .proto SSOT)"]
     GEN["gen/go/ (protobuf + argos/core only)"]
+    BRIDGES["bridges/ (Python/Node zero-dep SDK)"]
+    DEVTOOLS["tools/dev/ (0 external deps)"]
 
     subgraph Plugins["plugin/ (root: 0 external deps; heavy deps isolated)"]
         RPC["plugin/rpc/connect (+ errmap)"]
@@ -41,6 +43,7 @@ flowchart TD
     subgraph Providers["provider/ (<platform>.<runtime>)"]
         PMOCK["provider/mock (0 deps)"]
         PREMOTE["provider/remote (0 deps)"]
+        PTIKTOK["provider/tiktok (0 deps)"]
         PEXT["provider/{telegram,wechat_oa,x} (isolated go.mod)"]
     end
 
@@ -61,6 +64,8 @@ flowchart TD
     CMD --> Providers
     CMD --> SDK
     CMD --> Core
+    BRIDGES -.->|ConnectRPC| BRIDGE
+    DEVTOOLS -.->|Makefile| CMD
     SDK_CONN --> SDK
     SDK_CONN --> GEN
     SDK --> Core
@@ -75,7 +80,7 @@ flowchart TD
 
 1. **`core/` 是纯粹的领域与端口中心**：除 Go 标准库与 `github.com/argos-io/argos/core` 之外，**不得导入任何第三方库**，也不得反向导入 `gen/go/`、`sdk/`、`plugin/` 或 `provider/`。
 2. **`api/proto/society/v1/` 是契约单一事实来源（SSOT）**：10 个 `.proto` 文件经由 `protoc-gen-go` 与 `argos gen` 生成 `gen/go/society/v1/`，同时派生 Go 消息体、Argos Service/Client Stub、零反射绑定器、Canonical IR 与 MCP Tool Schema。
-3. **重依赖一律隔离在嵌套子模块**：`plugin/script/goja`、`plugin/storage/cbs`、`plugin/bridge/ws`、`sdk/connect`、`provider/telegram`、`provider/wechat_oa`、`provider/x` 各自维护独立 `go.mod`，确保仅嵌入 `core` + `sdk` 的轻量 Go 应用零冗余依赖。
+3. **重依赖一律隔离在嵌套子模块**：`plugin/script/goja`、`plugin/storage/cbs`、`plugin/bridge/ws`、`sdk/connect`、`provider/telegram`、`provider/wechat_oa`、`provider/x` 各自维护独立 `go.mod`；`provider/tiktok` 同样为独立子模块且保持 **0 第三方依赖**（仅依赖 `society/core`）。
 
 ---
 
@@ -99,7 +104,7 @@ flowchart TD
 Society v2 通过 `sdk.Backend` 内部抽象将业务调用与通信传输解耦：
 
 - **`sdk/`（0 第三方依赖）**：提供强类型 `*sdk.Client`、事件流迭代器与 `sdk.NewLocal(eng *engine.Engine) *sdk.Client`。Local 模式直接调用 `core/engine` 方法，无任何序列化与网络拷贝开销。
-- **`sdk/connect/`（独立 `go.mod`）**：提供 `connectsdk.Dial(endpoint string, opts ...Option) (*sdk.Client, error)`。其内部实现 `sdk.Backend`，通过 Argos 原生 ConnectRPC 客户端与 `argos/plugin/codec/proto` 序列化器调用服务端 10 个 Service 契约。
+- **`sdk/connect/`（独立 `go.mod`）**：提供 `connectsdk.Dial(ctx context.Context, endpoint string, opts ...Option) (*sdk.Client, error)`。其内部实现 `sdk.Backend`，通过 Argos 原生 ConnectRPC 客户端与 `argos/plugin/codec/proto` 序列化器调用服务端 10 个 Service 契约。
 
 由此，业务方编写的机器人、运营自动化或 Agent 工具代码只需依赖 `*sdk.Client`：本地开发/集成测试直接注入 `NewLocal`，生产分布式部署替换为 `connectsdk.Dial`，业务代码零修改。
 
@@ -123,12 +128,12 @@ Society v2 通过 `sdk.Backend` 内部抽象将业务调用与通信传输解耦
 ### 5.2 独立子模块（重依赖隔离）
 
 - **`plugin/script/goja`**：封装 `github.com/dop251/goja`，提供完整沙箱运行时（详见 [docs/plugin-goja.md](plugin-goja.md)）。
-- **`plugin/storage/cbs`**：封装 `github.com/eslizn/cbs`，实现 6 张紧凑表（DDL `< 3000B`，完整驻留 SQLite Page 1）持久化与 OCC/WAL 支持（详见 [ADR-0005](adr/0005-cbs-compact-schema-and-secretbox.md)）。
+- **`plugin/storage/cbs`**：封装 `github.com/eslizn/cbs`，实现 6 张紧凑表（`meta`、`configs`、`accounts`、`events`、`blobs`、`records` 与 3 个显式索引，单页 Page-1 约束 `DDL < 3000B`）持久化与 OCC/WAL 支持。
 - **`plugin/bridge/ws`**：封装 `argos/plugin/transport/ws`，提供可选的 Connect WebSocket（RFC 008）双向流传输，适合穿透严格代理或在浏览器/受限网络中运行 Bridge Worker。
 
 ---
 
-## 6. `provider/` 命名规范与目录规划
+## 6. `provider/` 命名规范与模块清单
 
 所有 Provider 类型标识符采用 `<platform>.<runtime>` 两段式命名，清晰区分“目标平台”与“底层协议/运行方式”：
 
@@ -143,7 +148,7 @@ Society v2 通过 `sdk.Backend` 内部抽象将业务调用与通信传输解耦
 | `telegram.mtproto` | `provider/telegram` | 独立 `go.mod` | Telegram 用户账号 MTProto 客户端 |
 | `wechat.oa` | `provider/wechat_oa` | 独立 `go.mod` | 微信公众号 / 服务号官方 API + Webhook |
 | `x.api_v2` | `provider/x` | 独立 `go.mod` | X（Twitter）官方 API v2（OAuth2 PKCE） |
-| `tiktok.api` | 独立扩展或 Remote Worker | 独立 `go.mod` | TikTok 官方 Content Posting & Research API |
+| `tiktok.api` | `provider/tiktok` | 0 外部依赖（仅 `society/core`） | TikTok 官方 Content Posting API v2 |
 | `goja.<plugin_id>` | `plugin/script/goja` | 独立 `go.mod` | 由 Goja 脚本注册的自定义轻量 Webhook/HTTP Provider |
 
 ---
@@ -157,8 +162,8 @@ Society v2 严格禁止读取任何进程环境变量，所有配置按如下固
 ```text
 1. code_default      （模块内置安全默认值）
 2. --config YAML     （可选单文档 YAML，经 argos/plugin/config/yaml 加载）
-3. persisted config  （存储层 kv_config 中保存的 Web UI / API 动态修改项）
-4. CLI --set / flags （启动命令行显式覆盖，支持点分路径如 --set server.addr=:9090）
+3. persisted config  （存储层 configs 中保存的 Web UI / API 动态修改项）
+4. CLI --set / flags （启动命令行显式覆盖，如 --set listen=:9090）
 5. code_override     （嵌入式 Go 调用方通过 WithOverride(...) 显式强制锁定）
 ```
 
@@ -196,6 +201,6 @@ sequenceDiagram
 - **`cmd/society/`（Composition Root）**：
   - `serve`：装配内核、存储、Provider、Goja 沙箱与三路复用 HTTP 服务。
   - `status`：查询节点、账号与能力健康摘要（支持 `--json`）。
-  - `config`：`explain` / `schema` / `validate` 配置自省子命令。
+  - `config`：`explain` / `schema` 配置自省子命令。
   - `doctor`：全链路环境与依赖自检（`--secret-key-file` 权限、CBS Page-1 与连接状态、Provider 配置与远端节点连通性、Goja 插件清单合法性）。
   - `call`：通用命令行 RPC 调用器，支持 JSON 入参与 `--json` 结构化响应输出。

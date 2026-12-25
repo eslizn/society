@@ -67,7 +67,7 @@ HTTP Listener (e.g. :8080)
 
 所有具有外部副作用的关键写接口（`CreateAccount`、`SendMessage`、`PublishContent`、`ReplyComment` 及 Bridge `ReportResult` 的 `command_id`）均支持 `idempotency_key`：
 
-- 首次请求在存储层 `idempotency_keys` 表登记请求指纹与结果，保留 **24 小时（24h TTL）**；
+- 首次请求在存储层 `records` 表（`dom="idempotency"`）登记请求指纹与结果，保留 **24 小时（24h TTL）**；
 - 相同 `idempotency_key` + 相同请求指纹重放时，直接返回缓存的成功结果，避免向真实社交平台重复发消息或重复发帖；
 - 相同 `idempotency_key` + 不同请求指纹时，返回 `domain.ErrIdempotencyConflict`（经 `errmap` 映射为 `ALREADY_EXISTS` / `FAILED_PRECONDITION`）。
 
@@ -104,6 +104,7 @@ sequenceDiagram
 2. **`command_id` 幂等回传**：每条下行指令携带全局唯一 `command_id`。若 Worker 上报 `ReportResult` 时遭遇网络抖动重试，服务端依据 `command_id` 幂等去重，不重复触发副作用。
 3. **可选 Connect WebSocket（RFC 008）**：对于极端受限的代理环境或浏览器侧 Worker，可通过独立子模块 `plugin/bridge/ws`（基于 `argos/plugin/transport/ws`）开启标准 Connect WebSocket 传输，应用层契约保持完全不变。
 4. **原生 Driver 投影**：`provider/remote`（0 外部依赖）将每个注册到远端节点的账号封装为标准 `AccountDriver`，无缝享有引擎的写开关、冷却保护、能力解析、事件落盘与 SDUI 展示。
+5. **零依赖跨语言 SDK**：仓库内置基于标准库的 Python 3.12+ SDK（`bridges/python/`）与 Node.js 22+ / TypeScript SDK（`bridges/typescript/`），包含参考 RPA Worker 与端到端测试（通过 `make test-bridges` 运行）。
 
 ---
 
@@ -134,7 +135,7 @@ sequenceDiagram
 账号 Token、OAuth Client Secret、Webhook Secret、Cookie 等高敏凭据绝不允许明文落盘（默认生产配置下）或以环境变量传递：
 
 - **密钥加载**：通过 `--secret-key-file /path/to/master.key` 显式加载主密钥文件（`society doctor` 会检查文件权限，建议为 `0600`）。
-- **密钥派生与加密**：使用 HKDF-SHA256 按用途与实体 ID（例如 `purpose="account-secret"`, `info=account_id`）派生独立数据加密密钥（DEK），再以随机 96-bit Nonce 执行 **AES-256-GCM** 认证加密，密文携带版本头存储于 `accounts` 或 `kv_config` 中。
+- **密钥派生与加密**：使用 HKDF-SHA256 按用途与实体 ID（例如 `purpose="account-secret"`, `info=account_id`）派生独立数据加密密钥（DEK），再以随机 96-bit Nonce 执行 **AES-256-GCM** 认证加密，密文携带版本头存储于 `accounts` 或 `configs` 中。
 - **开发明文降级模式（Dev Plaintext Mode）**：当未指定 `--secret-key-file`（零配置本地开发）时，`SecretBox` 显式运行于 `plaintext-dev` 模式：
   - 启动日志必须输出醒目 `WARNING` 提示；
   - Web SDUI 顶栏持续展示醒目的安全告警 Banner；
@@ -157,5 +158,5 @@ sequenceDiagram
 `core/seam/ui` 与 `plugin/ui/web` 与 [`github.com/eslizn/harness`](https://github.com/eslizn/harness) 的纯 Go Server-Driven UI 体系保持 **100% AST 兼容**：
 
 - **零前端构建链**：基于内嵌静态资源 + 纯 Go 模板渲染 **TailAdmin v4 + Alpine.js v3 + HTMX 2**，图表由纯 Go SVG 引擎生成（`line_chart`、`bar_chart`、`pie_chart`、`radial_chart`、`radar_chart`），单二进制开箱即用。
-- **核心 AST 完整复刻**：兼容 Harness 全套布局、导航、数据展示、表单（含 Argos ConfigSchema 自动表单编译）、弹窗/抽屉、时间线、代码/Diff 视图、DAG 图及逃生舱（`html_fragment`、`sandbox_island`），以及 `PageSpec`、`SlotEntry`、`ActionHandler`、`ActionResponse`（`replace`/`modal`/`drawer`/`toast`/`reload`）与 `DeclarativePluginManifest`。
-- **IM 与社媒增量组件**：在不破坏既有 AST 字段的前提下，按需增量扩展面向社交运营的专业组件（如多平台账号能力徽章条 `capability_chips`、扫码/OAuth/2FA 分步认证卡片 `auth_flow_card`、跨平台图文/视频发布预览器 `publish_preview`、实时会话流与事件游标检视器），确保未来与 `harness` UI 生态双向复用组件与插件清单零摩擦。
+- **核心 AST 完整复刻**：兼容 Harness 全套 72 个标准组件 Kind（布局、导航、数据展示、表单及 Argos ConfigSchema 自动表单编译、弹窗/抽屉、时间线、代码/Diff 视图、DAG 图及逃生舱 `html_fragment`、`sandbox_island`），以及 `PageSpec`、`SlotEntry`、`ActionHandler`、`ActionResponse`（`replace`/`modal`/`drawer`/`toast`/`reload`）与 `DeclarativePluginManifest`。
+- **IM 与社媒增量组件**：在不破坏既有 AST 字段的前提下，增量扩展 5 个 Society v2 专属组件 Kind：`capability_matrix`、`qr_auth`、`activity_feed`、`permission_badges`、`publish_preview`（共 77 个规范 AST Kind；声明式插件路径由 `SanitizeDeclarativeNode` 拒绝 `raw_html` / `html_fragment` 等危险原语）。

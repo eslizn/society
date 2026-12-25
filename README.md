@@ -1,12 +1,12 @@
 # Society v2
 
-**Society v2** 是面向全平台即时通讯（IM）与社交媒体管理的 **Go SDK + ConnectRPC 服务平台**。它汲取 Wechaty v2/v3 的多平台抽象经验，以 [`github.com/argos-io/argos`](https://github.com/argos-io/argos) 作为通信与契约基座、以兼容 [`github.com/eslizn/harness`](https://github.com/eslizn/harness) 的纯 Go Server-Driven UI（SDUI）作为控制面板，将微信（个人号/公众号/视频号）、Telegram（Bot/MTProto）、X、小红书、TikTok 等异构平台统一到一套**零外部依赖内核、能力感知、安全可控、可脚本化**的架构之上。
+**Society v2** 是面向全平台即时通讯（IM）与社交媒体管理的 **Go SDK + ConnectRPC 服务平台**。它以 [`github.com/argos-io/argos`](https://github.com/argos-io/argos) 作为通信与契约基座、以兼容 [`github.com/eslizn/harness`](https://github.com/eslizn/harness) 的纯 Go Server-Driven UI（SDUI）作为控制面板，将微信（个人号/公众号/视频号）、Telegram（Bot/MTProto）、X、小红书、TikTok 等异构平台统一到一套**零外部依赖内核、能力感知、安全可控、可脚本化**的架构之上。
 
 ---
 
 ## 核心特性
 
-- **双栈统一 SDK（Local + Remote 同构）**：同一套 `*sdk.Client` 代码既可以通过 `sdk.NewLocal(engine)` 零网络开销嵌入进程内运行，也可以通过独立子模块 `connectsdk.Dial(url)` 透明切换至远程 ConnectRPC 服务。
+- **双栈统一 SDK（Local + Remote 同构）**：同一套 `*sdk.Client` 代码既可以通过 `sdk.NewLocal(engine)` 零网络开销嵌入进程内运行，也可以通过独立子模块 `connectsdk.Dial(ctx, url)` 透明切换至远程 ConnectRPC 服务。
 - **六边形能力模型（Minimal Driver + 9 Optional Ports）**：`AccountDriver` 仅保留最小生命周期与事件流，按需实现 9 个高度解耦的可选端口（认证、消息、通讯录、群管、内容发布、互动、媒体、数据分析、Webhook 入站），并提供**静态能力 + 运行时状态**双层解析。
 - **单端口三路复用（Argos `MuxServerTransport`）**：单一 HTTP 端口同时承载：
   1. 纯 Go SDUI Web 管理台（TailAdmin v4 / Alpine.js v3 / HTMX 2，无需 Node 构建链）；
@@ -43,7 +43,7 @@
 
 ## 快速开始
 
-### 0. 跨平台 Makefile 工具链（Windows / macOS / Linux）
+### 1. 跨平台 Makefile 工具链（Windows / macOS / Linux）
 
 根目录 `Makefile` 将全部复杂逻辑委托给零第三方依赖的 `go run ./tools/dev`，不依赖 bash 循环或外部脚本：
 
@@ -58,7 +58,7 @@ make keygen             # 生成 32B hex SecretBox 主密钥（.society/secret.k
 make check              # 完整校验：fmt-check -> vet -> test-race -> doctor -> test-bridges
 ```
 
-### 1. 零配置启动服务
+### 2. 零配置启动服务
 
 Society v2 奉行**零配置文件、零环境变量**一等公民设计。不提供任何配置文件即可使用内置内存存储与 `mock.memory` 驱动直接启动：
 
@@ -68,13 +68,13 @@ go run ./cmd/society serve
 
 # 使用 YAML 配置与独立主密钥文件启动（生产推荐）
 go run ./cmd/society serve \
-  --config ./society.yaml \
+  --config ./examples/society.yaml \
   --secret-key-file ./secrets/master.key \
-  --set storage.driver=cbs \
-  --set storage.cbs.dsn=./data/society.db
+  --set storage=cbs \
+  --set dsn=./data/society.db
 ```
 
-### 2. CLI 常用子命令
+### 3. CLI 常用子命令
 
 ```bash
 # 环境与配置健康自检（支持 --json 机器可读输出）
@@ -90,29 +90,36 @@ go run ./cmd/society config explain
 go run ./cmd/society call society.v1.AccountService/ListAccounts '{}'
 ```
 
-### 3. Go SDK 双栈用法
+### 4. Go SDK 双栈用法
 
 ```go
 // 模式 A：进程内直连（零网络、零外部依赖，适合嵌入式应用与单元测试）
 localClient := sdk.NewLocal(eng)
 
 // 模式 B：远程 ConnectRPC（使用独立子模块 sdk/connect，与 Local 共享同一 *sdk.Client API）
-remoteClient, err := connectsdk.Dial("http://127.0.0.1:8080")
+remoteClient, err := connectsdk.Dial(ctx, "http://127.0.0.1:8080")
 if err != nil {
     return err
 }
 
 // 统一的业务代码（无需关心底层是 Local 还是 ConnectRPC）
-res, err := localClient.SendMessage(ctx, domain.SendMessageInput{
-    AccountID:      "acc_demo",
+acc, err := localClient.Account(ctx, "acc_demo")
+if err != nil {
+    return err
+}
+messaging, ok := acc.Messaging()
+if !ok {
+    return nil
+}
+res, err := messaging.SendMessage(ctx, provider.SendMessageRequest{
     TargetID:       "room_general",
-    IdempotencyKey: "msg-20261224-001",
-    Kind:           domain.MessageText,
+    IdempotencyKey: "msg-001",
+    Kind:           domain.MessageKindText,
     Text:           "Hello from Society v2!",
 })
 ```
 
-### 4. 运行测试与一致性套件
+### 5. 运行测试与一致性套件
 
 ```bash
 # 全仓静态检查与竞态测试（跨平台）
@@ -129,10 +136,5 @@ make test-race
 - **能力模型、9 大可选端口与平台能力矩阵**：[docs/capability-model.md](docs/capability-model.md)
 - **Goja 脚本沙箱、并发安全与插件模型**：[docs/plugin-goja.md](docs/plugin-goja.md)
 - **通信协议、Remote Bridge、媒体中继与安全体系**：[docs/protocol-and-bridge.md](docs/protocol-and-bridge.md)
-- **架构决策记录（ADR）**：[docs/adr/README.md](docs/adr/README.md)
-  - [ADR-0001：六边形核心与 9 个可选能力端口](docs/adr/0001-hexagonal-capability-ports.md)
-  - [ADR-0002：双栈同构 SDK 与原生 ConnectRPC 协议栈](docs/adr/0002-dual-stack-sdk-and-connectrpc.md)
-  - [ADR-0003：Remote Bridge 下行流/上行单向模型与三态媒体中继](docs/adr/0003-remote-bridge-and-media-relay.md)
-  - [ADR-0004：Goja 脚本沙箱、有界 Actor 与重入保护](docs/adr/0004-goja-sandbox-and-concurrency.md)
-  - [ADR-0005：CBS 六表紧凑 Schema（Page-1 < 3000B）与 SecretBox](docs/adr/0005-cbs-compact-schema-and-secretbox.md)
-  - [ADR-0006：100% Harness 兼容的纯 Go SDUI 架构](docs/adr/0006-harness-compatible-sdui.md)
+- **Python Remote Bridge SDK**：[bridges/python/README.md](bridges/python/README.md)
+- **TypeScript / Node.js Remote Bridge SDK**：[bridges/typescript/README.md](bridges/typescript/README.md)

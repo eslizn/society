@@ -352,12 +352,13 @@ func TestBridgeEndToEndConnectRPCXhsRPAWorker(t *testing.T) {
 		t.Fatalf("worker.Run did not exit after cancel")
 	}
 
-	waitUntil(t, 3*time.Second, func() bool { return !hub.IsNodeOnline("worker-xhs-1") }, "hub marks worker offline after WatchCommands disconnect")
-
-	offlineNode, err := store.GetRemoteNode(ctx, "worker-xhs-1")
-	if err != nil || offlineNode.Status != domain.BridgeNodeStatusOffline {
-		t.Fatalf("expected offline node in store, got %+v err=%v", offlineNode, err)
-	}
+	waitUntil(t, 3*time.Second, func() bool {
+		if hub.IsNodeOnline("worker-xhs-1") {
+			return false
+		}
+		n, err := store.GetRemoteNode(ctx, "worker-xhs-1")
+		return err == nil && n.Status == domain.BridgeNodeStatusOffline
+	}, "hub and store mark worker offline after WatchCommands disconnect")
 
 	rep, err := eng.GetCapabilities(ctx, acc.AccountID)
 	if err != nil {

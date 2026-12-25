@@ -91,7 +91,12 @@ func cmdTestBridges(ctx context.Context, args []string) error {
 	}
 	binPath := strings.TrimSpace(*bin)
 	if binPath == "" {
-		binPath = filepath.Join(root, "bin", exeName("society", runtime.GOOS))
+		tmpDir, err := os.MkdirTemp("", "society-bridge-e2e-*")
+		if err != nil {
+			return fmt.Errorf("create temp dir for bridge E2E binary: %w", err)
+		}
+		defer func() { _ = os.RemoveAll(tmpDir) }()
+		binPath = filepath.Join(tmpDir, exeName("society", runtime.GOOS))
 		if err := cmdBuild(ctx, []string{"--out", binPath}); err != nil {
 			return err
 		}
@@ -109,7 +114,7 @@ func cmdTestBridges(ctx context.Context, args []string) error {
 	}
 
 	fmt.Printf("=== Python bridge E2E (%s) ===\n", pyCmd)
-	allPyArgs := append(pyArgs, filepath.Join("bridges", "python", "test_bridge_e2e.py"), binPath)
+	allPyArgs := append(append([]string{}, pyArgs...), "-B", filepath.Join("bridges", "python", "test_bridge_e2e.py"), binPath)
 	if err := runCmd(ctx, root, nil, pyCmd, allPyArgs...); err != nil {
 		return fmt.Errorf("python bridge E2E failed: %w", err)
 	}

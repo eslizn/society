@@ -6,7 +6,7 @@
 
 ## 1. 项目定位与技术基座
 
-**Society v2** 是面向全平台即时通讯（IM）与社交媒体管理的 **Go SDK + ConnectRPC 服务平台**（灵感源自 Wechaty v2/v3，并面向现代多平台、跨语言桥接与 Agent 时代重构）：
+**Society v2** 是面向全平台即时通讯（IM）与社交媒体管理的 **Go SDK + ConnectRPC 服务平台**：
 
 - **通信与插件基座**：[`github.com/argos-io/argos`](https://github.com/argos-io/argos)（原生协议组装、Canonical IR、ConnectRPC / gRPC / HTTP-JSON / MCP、零环境变量配置、DAG 生命周期与 `errmap` 领域错误映射）。
 - **控制面板 UI 基座**：对齐 [`github.com/eslizn/harness`](https://github.com/eslizn/harness) 的纯 Go Server-Driven UI（SDUI）体系（TailAdmin v4 / Alpine.js v3 / HTMX 2 / 纯 Go SVG 图表 / 可逆 `Scope` 注册）。
@@ -19,7 +19,7 @@
 
 ### 铁律 1：严格模块边界与依赖隔离（Zero-Dependency Core & Isolated Sub-Modules）
 
-仓库使用多模块 Go Workspace（`go.work`），各模块的依赖边界必须通过自动化守卫脚本与 `go.mod` 审计严格强制执行：
+仓库使用多模块 Go Workspace（`go.work`），各模块的依赖边界必须通过 `make doctor` 与 `go.mod` 守卫审计严格强制执行：
 
 | 模块路径 | 允许的外部依赖 | 严禁引入 | 职责范围 |
 |---|---|---|---|
@@ -67,7 +67,7 @@ code_default  <  --config YAML 文件  <  persisted config（存储层持久化�
 
 ### 铁律 4：CBS Page-1 紧凑 Schema 守卫（DDL `< 3000B`）
 
-- `plugin/storage/cbs` 严格控制在 **6 张紧凑表** 内（`meta`、`configs`、`accounts`、`events`、`blobs`、`records`，配 3 个显式索引），其中 `records` 按 `(dom, k, ver, cur)` 多态承载 `plugins`、`plugin_kv`、`idempotency`、`remote_nodes`、`api_keys`、`schedules`、`drafts` 领域数据。所有 DDL 语句写入 SQLite `sqlite_schema` 的总字节数必须严格 **`< 3000B`**（当前实测 `851B`），确保全部 schema 定义稳定装入单页 Page 1（4 KiB 减去 100B 文件头与 B-tree 单元开销），避免 CBS 初始元数据跨页分裂。
+- `plugin/storage/cbs` 严格控制在 **6 张紧凑表** 内（`meta`、`configs`、`accounts`、`events`、`blobs`、`records`，配 3 个显式索引），其中 `records` 按 `(dom, k, ver, cur)` 多态承载 `plugins`、`plugin_kv`、`idempotency`、`remote_nodes`、`api_keys`、`schedules`、`drafts` 领域数据。所有 DDL 语句写入 SQLite `sqlite_schema` 的总字节数必须严格 **`< 3000B`**，确保全部 schema 定义稳定装入单页 Page 1（4 KiB 减去 100B 文件头与 B-tree 单元开销），避免 CBS 初始元数据跨页分裂。
 - 任何修改 `plugin/storage/cbs` DDL 的提交必须附带单元测试断言 `len(ddl) < 3000` 并通过 CBS 真实建表验证。
 
 ### 铁律 5：Go 1.27 工具链、并发安全与确定性测试
@@ -145,21 +145,21 @@ society/
 ├── testing/societytest/            # 0 外部依赖：CoreSuite + PortSuites TCK
 ├── tools/dev/                      # 0 外部依赖：跨平台 Makefile Go 工具链（go run ./tools/dev）
 ├── cmd/society/                    # Composition Root（serve/status/config/doctor/call）
-└── docs/                           # 架构文档与 ADR
+└── docs/                           # 架构与协议文档
 ```
 
 ---
 
 ## 4. 变更与提交前验收清单（Definition of Done）
 
-1. **契约优先**：任何 RPC / 事件 / DTO 变更必须先修改 `api/proto/society/v1/*.proto`，再执行代码生成脚本同步 `gen/go/`，严禁手改生成代码。
+1. **契约优先**：任何 RPC / 事件 / DTO 变更必须先修改 `api/proto/society/v1/*.proto`，再执行 `make gen` 同步 `gen/go/`，严禁手改生成代码。
 2. **依赖守卫检查**：
-   - 验证 `core/`、`sdk/`、`plugin/`（根模块）、`provider/mock/`、`provider/remote/`、`testing/societytest/` 无任何禁止的第三方依赖。
+   - 验证 `core/`、`sdk/`、`plugin/`（根模块）、`provider/mock/`、`provider/remote/`、`provider/tiktok/`、`testing/societytest/`、`tools/dev/` 无任何禁止的第三方依赖。
    - 验证全仓无 `google.golang.org/grpc` 与 `connectrpc.com/connect`。
-3. **竞态与静态检查**：运行 `go vet ./...` 与 `go test -race ./...`，所有模块全部通过。
+3. **竞态与静态检查**：运行 `make check`（`fmt-check`、`vet`、`test-race`、`doctor`、`test-bridges`），所有模块全部通过。
 4. **CBS Schema 预算检查**：若修改 `plugin/storage/cbs`，确认 DDL 总长度 `< 3000B` 且迁移/建表测试通过。
 5. **TCK 校验**：若修改 Provider 或 Port 接口，运行 `testing/societytest` 的 `CoreSuite` 与对应 `PortSuites`。
-6. **文档与 ADR 同步**：修改架构边界、能力端口、安全模型或协议格式时，同步更新 `docs/` 与 `docs/adr/`。
+6. **文档同步**：修改架构边界、能力端口、安全模型或协议格式时，同步更新 `docs/` 与 `README.md`。
 
 ---
 
@@ -170,4 +170,3 @@ society/
 - 能力模型、9 大可选端口与平台能力矩阵：[docs/capability-model.md](docs/capability-model.md)
 - Goja 脚本沙箱、并发隔离与插件模型：[docs/plugin-goja.md](docs/plugin-goja.md)
 - 通信协议、Remote Bridge、媒体中继与安全模型：[docs/protocol-and-bridge.md](docs/protocol-and-bridge.md)
-- 架构决策记录索引（ADR 0001–0006）：[docs/adr/README.md](docs/adr/README.md)

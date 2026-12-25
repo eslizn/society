@@ -16,7 +16,7 @@ type ProviderFactory interface {
     Descriptor() ProviderDescriptor
 
     // NewDriver 根据解密后的账号配置与运行时宿主依赖构造一个 AccountDriver。
-    NewDriver(ctx context.Context, cfg AccountConfig, deps DriverDeps) (AccountDriver, error)
+    NewDriver(ctx context.Context, cfg AccountConfig, host HostServices) (AccountDriver, error)
 }
 
 // AccountDriver 是每个账号实例的最小生命周期接口，不包含任何业务写操作。
@@ -32,7 +32,7 @@ type AccountDriver interface {
 
 ### 核心设计约束
 
-1. **严格禁止重载式 Getter/Setter**：沿用清晰对称的显式动词规范，禁止类似 Wechaty 早期 `room.topic()`（无参读、有参写）的重载方法，统一采用 `Get*` / `Set*` / `List*` / `Send*` / `Reply*` / `Add*` / `Remove*` / `Publish*` / `Delete*`。
+1. **严格禁止重载式 Getter/Setter**：沿用清晰对称的显式动词规范，严禁重载式 Getter/Setter（如无参读、有参写的同名方法），统一采用 `Get*` / `Set*` / `List*` / `Send*` / `Reply*` / `Add*` / `Remove*` / `Publish*` / `Delete*`。
 2. **端口按需组合**：`AccountDriver` 实现体通过 Go 组合按需实现下列 9 个可选接口中的任意子集；`core/engine` 在执行调用前先校验端口实现与运行时能力状态，缺失时统一返回 `domain.ErrUnsupportedCapability`。
 3. **Provider 命名规范**：统一采用 `<platform>.<runtime>`（如 `mock.memory`、`telegram.bot`、`telegram.mtproto`、`wechat.oa`、`x.api_v2`、`wechat.personal`、`xhs.rpa`、`wechat.channels`、`tiktok.api`、`tiktok.rpa`、`goja.<plugin_id>`）。
 
@@ -40,17 +40,17 @@ type AccountDriver interface {
 
 ## 2. 9 大可选隔离端口（Optional Segregated Ports）
 
-| # | 端口接口 | 典型能力标识（Capability Keys） | 核心方法（对称动词） |
+| # | 端口接口 | 规范能力标识（`core/capability`） | 核心方法（对称动词） |
 |---|---|---|---|
-| 1 | `AuthPort` | `auth.qrcode`、`auth.oauth2`、`auth.token`、`auth.sms_code`、`auth.password_2fa` | `StartAuth`、`SubmitAuth`、`WatchAuth`、`Logout` |
-| 2 | `MessagingPort` | `msg.send.text`、`msg.send.media`、`msg.reply`、`msg.recall`、`msg.edit`、`msg.forward`、`msg.history`、`msg.mark_read` | `SendMessage`、`ReplyMessage`、`RecallMessage`、`EditMessage`、`ForwardMessage`、`ListMessages`、`MarkRead` |
-| 3 | `DirectoryPort` | `dir.targets.list`、`dir.contact.get`、`dir.contact.search`、`dir.contact.alias`、`dir.sync`、`dir.friendship.handle` | `ListTargets`、`GetContact`、`SearchContacts`、`SetContactAlias`、`SyncDirectory`、`HandleFriendship` |
-| 4 | `RoomModerationPort` | `room.get`、`room.members.list`、`room.members.add`、`room.members.remove`、`room.topic.set`、`room.announce.set`、`room.member.restrict`、`room.message.pin` | `GetRoom`、`ListRoomMembers`、`AddRoomMembers`、`RemoveRoomMembers`、`SetRoomTopic`、`SetRoomAnnounce`、`RestrictMember`、`PinMessage` |
-| 5 | `PublishingPort` | `pub.article`、`pub.image_post`、`pub.short_video`、`pub.draft.save`、`pub.schedule`、`pub.delete` | `PublishContent`、`SaveDraft`、`SchedulePublish`、`GetPublishStatus`、`DeletePublication` |
-| 6 | `EngagementPort` | `eng.comments.list`、`eng.comments.reply`、`eng.comments.delete`、`eng.comments.pin`、`eng.reaction.set` | `ListComments`、`ReplyComment`、`DeleteComment`、`PinComment`、`SetReaction` |
-| 7 | `MediaPort` | `media.upload`、`media.download`、`media.fetch_remote`、`media.max_bytes` | `UploadMedia`、`DownloadMedia`、`ResolveMediaRef` |
+| 1 | `AuthPort` | `auth.qr`、`auth.code`、`auth.oauth` | `StartAuth`、`SubmitAuth`、`WatchAuth`、`Logout` |
+| 2 | `MessagingPort` | `messaging.send`、`messaging.reply`、`messaging.recall`、`messaging.edit`、`messaging.forward`、`messaging.history`、`messaging.mark_read` | `SendMessage`、`ReplyMessage`、`RecallMessage`、`EditMessage`、`ForwardMessage`、`ListMessages`、`MarkRead` |
+| 3 | `DirectoryPort` | `directory.targets`、`directory.contacts`、`directory.alias`、`directory.sync`、`room.friendship` | `ListTargets`、`GetContact`、`SearchContacts`、`SetContactAlias`、`SyncDirectory`、`HandleFriendship` |
+| 4 | `RoomModerationPort` | `room.read`、`room.members`、`room.topic`、`room.announce`、`room.moderate`、`room.pin` | `GetRoom`、`ListRoomMembers`、`AddRoomMembers`、`RemoveRoomMembers`、`SetRoomTopic`、`SetRoomAnnounce`、`RestrictMember`、`PinMessage` |
+| 5 | `PublishingPort` | `publish.text`、`publish.image`、`publish.gallery`、`publish.video`、`publish.article_html`、`publish.draft`、`publish.schedule`、`publish.delete` | `PublishContent`、`SaveDraft`、`SchedulePublish`、`GetPublishStatus`、`DeletePublication` |
+| 6 | `EngagementPort` | `engage.comments_read`、`engage.comments_reply`、`engage.comments_delete`、`engage.comments_pin`、`engage.reaction` | `ListComments`、`ReplyComment`、`DeleteComment`、`PinComment`、`SetReaction` |
+| 7 | `MediaPort` | `media.upload`、`media.download` | `UploadMedia`、`DownloadMedia`、`ResolveMediaRef` |
 | 8 | `AnalyticsPort` | `analytics.account`、`analytics.content` | `GetAccountMetrics`、`GetContentMetrics` |
-| 9 | `WebhookInboundPort` | `webhook.inbound`、`webhook.verify_signature` | `WebhookSpec`、`HandleWebhook`（由 `core/engine` 经 `core/scope` 动态挂载至 `/webhooks/{provider}/{account}`） |
+| 9 | `WebhookInboundPort` | `webhook.inbound` | `WebhookSpec`、`HandleWebhook`（由 `core/engine` 经 `core/scope` 动态挂载至 `/webhooks/{provider}/{account}`） |
 
 ### 端口调用与引擎护栏联动
 
@@ -77,19 +77,19 @@ type AccountDriver interface {
 ```go
 type Report struct {
     // StaticCaps 为 ProviderDescriptor 声明的理论能力集合。
-    StaticCaps []CapKey
+    StaticCaps Set
 
     // ActiveCaps 为结合当前账号状态解析后、此刻真实可用的能力集合。
-    ActiveCaps []CapKey
+    ActiveCaps Set
 
-    // DisabledReasons 说明哪些静态能力当前不可用及原因（含结构化 i18n 文案与修复建议）。
-    DisabledReasons map[CapKey]DisabledReason
+    // DisabledReasons 说明哪些静态能力当前不可用及原因（含结构化 i18n 文案）。
+    DisabledReasons map[Cap]i18n.Text
 
     // Notes 为面向运营人员或 AI Agent 的补充说明（如配额窗口、48h 客服限制等）。
     Notes []i18n.Text
 
     // SummaryChips 为供 SDUI 账号卡片与顶部状态栏直接渲染的高密度能力徽章摘要。
-    SummaryChips []Chip
+    SummaryChips []SummaryChip
 }
 ```
 
@@ -132,6 +132,6 @@ flowchart LR
 | **Telegram Bot** (`telegram.bot`) | 独立 `go.mod` API | `●` (Bot Token) | `●` | `◐` (已交互会话) | `●` | `●` (频道发布) | `◐` (Reaction) | `●` (<=50MB) | `○` | `●` (Secret Header) | `telegram.parse_mode`、`telegram.reply_markup`；群管受管理员权限约束 |
 | **Telegram 用户号** (`telegram.mtproto`) | 独立 `go.mod` MTProto | `●` (Phone/2FA/QR) | `●` | `●` | `●` | `●` (频道) | `●` | `●` (大文件) | `◐` | `○` | 支持历史拉取与完整通讯录；受 FloodWait 动态冷却保护 |
 | **X (Twitter)** (`x.api_v2`) | 独立 `go.mod` API | `●` (OAuth2 PKCE) | `◐` (DM 权限) | `◐` | `○` | `●` (Tweet/Thread) | `●` (回复/点赞/转推) | `●` (分片上传) | `◐` (按套餐) | `◐` (Enterprise) | `x.reply_settings`、`x.poll_options`；Free/Basic/Pro 套餐动态裁剪 `ActiveCaps` |
-| **TikTok 官方** (`tiktok.api`) | 独立 `go.mod` API | `●` (OAuth2) | `○` | `○` | `○` | `●` (视频/草稿箱) | `◐` | `●` | `●` | `●` | `tiktok.privacy_level`、`tiktok.disable_duet`；未审核应用仅允许发至草稿/私有 |
+| **TikTok 官方** (`tiktok.api`) | 0 外部依赖 API（`provider/tiktok`） | `●` (OAuth2) | `○` | `○` | `○` | `●` (视频/草稿箱) | `◐` | `●` | `●` | `●` | `tiktok.privacy_level`、`tiktok.disable_duet`；未审核应用仅允许发至草稿/私有 |
 | **TikTok 自动化** (`tiktok.rpa`) | Remote Bridge / RPA | `●` (Cookie/QR) | `◐` (私信) | `○` | `○` | `●` | `●` | `●` | `◐` | `○` | 与 `tiktok.api` 互补，覆盖评论回复与私信互动 |
 | **Goja 自定义** (`goja.<plugin_id>`) | 脚本沙箱 | `◐` | `◐` | `◐` | `○` | `◐` | `◐` | `◐` | `○` | `●` | 适合飞书/钉钉/企微群机器人、Slack、自定义 Webhook 或内部系统桥接 |

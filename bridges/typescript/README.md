@@ -18,6 +18,5 @@ node bridges/typescript/rpa_worker.mjs --hub http://127.0.0.1:8080 --node-id ts-
 ## Run E2E Test
 
 ```bash
-go build -o /tmp/society-bin ./cmd/society
-node bridges/typescript/test_bridge_e2e.mjs /tmp/society-bin
+make test-bridges
 ```

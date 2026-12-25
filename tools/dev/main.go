@@ -109,7 +109,7 @@ Build & Release:
   build-all        Cross-compile release binaries into dist/ with SHA-256 checksums.txt
   install          Install society binary into GOPATH/bin
   docker           Build container image (IMAGE=society:dev)
-  clean            Remove bin/, dist/, and coverage files
+  clean            Remove bin/, dist/, coverage files, and Python __pycache__
 
 Run & Operations:
   run / serve      Run society serve (LISTEN, STORAGE, DSN, CONFIG, SECRET_KEY_FILE, ARGS)
@@ -344,14 +344,14 @@ func cmdClean() error {
 	if err != nil {
 		return err
 	}
-	targets := []string{"bin", "dist", "coverage.out", "coverage.txt"}
+	targets := []string{"bin", "dist", "coverage.out", "coverage.txt", filepath.Join("bridges", "python", "__pycache__")}
 	for _, rel := range targets {
 		p := filepath.Join(root, rel)
 		if err := os.RemoveAll(p); err != nil {
 			return fmt.Errorf("remove %s: %w", p, err)
 		}
 	}
-	fmt.Println("clean: removed bin/, dist/, and coverage files")
+	fmt.Println("clean: removed bin/, dist/, coverage files, and Python __pycache__")
 	return nil
 }
 

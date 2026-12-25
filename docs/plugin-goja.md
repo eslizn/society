@@ -25,21 +25,21 @@ Society v2 同时支持 **Go 原生内置插件**（编译期静态装配）与 
 - 在异步 Actor 队列中执行业务逻辑（例如关键词自动回复、跨平台转发、消息归档、告警通知）。
 
 ### 2.2 Waterfall 拦截（Waterfall Interception）
-- 挂载同步拦截钩子（如 `before.message.send`、`before.content.publish`、`before.comment.reply`）。
+- 通过 `ctx.hooks.waterfall(...)` 挂载同步拦截钩子（`hook.inbound.message`、`hook.outbound.send_message`、`hook.outbound.publish`、`hook.outbound.reply_comment`）。
 - 可执行敏感词检测、自动追加签名/免责声明、内容脱敏改写，或直接拒绝本次发送并返回结构化提示。
-- **严格约束**：Waterfall 钩子执行路径**禁止发起任何外部网络 I/O（禁止调用 `http.fetch`）**，且受更严格的 CPU 超时上限保护，避免拖慢主发送链路。
+- **严格约束**：Waterfall 钩子执行路径**禁止发起任何外部网络 I/O（禁止调用 `ctx.http.fetch`）**，且受更严格的 CPU 超时上限保护，避免拖慢主发送链路。
 
 ### 2.3 声明式 Harness 兼容 SDUI 挂载
-- 通过 `ui.registerPage(...)` / `ui.registerSlot(...)` 与 `ui.onAction(...)` 挂载独立页面或向现有页面插槽注入组件（使用与 `eslizn/harness` 100% 兼容的 SDUI JSON AST，如 `card`、`stat_metric`、`data_table`、`form`、`badge`、`line_chart` 等）。
+- 通过 `ctx.ui.mount(...)` / `ctx.ui.registerPage(...)` / `ctx.ui.registerSlot(...)` 与 `ctx.ui.onAction(...)` 挂载独立页面或向现有页面插槽注入组件（使用与 `eslizn/harness` 100% 兼容的 SDUI JSON AST，如 `card`、`stat_metric`、`data_table`、`form`、`badge`、`line_chart` 等）。
 - 当用户在 Web 端点击按钮或提交表单时，HTMX POST 触发对应 Goja `ActionHandler`，返回标准 `ActionResponse`（`replace` / `modal` / `drawer` / `toast` / `reload`）。
 
 ### 2.4 Cron 定时任务 + 隔离 KV 存储
-- 通过 `cron.schedule(expr, fn)` 注册定时任务（例如每日早报定时发布、定时巡检账号健康、定期汇总互动指标）。
-- 通过 `kv.get / kv.set / kv.delete / kv.list` 访问仅属于本 `plugin_id` 命名空间的持久化 KV 存储（受单插件键数量与值大小配额约束）。
+- 通过 `ctx.scheduler.cron(expr, fn)` / `ctx.scheduler.schedule(expr, fn)` / `ctx.scheduler.after(ms, fn)`（别名 `ctx.cron`）注册定时或延迟任务（例如每日早报定时发布、定时巡检账号健康、定期汇总互动指标）。
+- 通过 `ctx.kv.get / set / delete / list` 访问仅属于本 `plugin_id` 命名空间的持久化 KV 存储（受单插件键数量与值大小配额约束）。
 
 ### 2.5 自定义轻量 Provider（`goja.<plugin_id>`）
 - 适合快速对接 Webhook 型机器人或私有 HTTP 平台（如企业微信群机器人、钉钉/飞书自定义机器人、内部工单系统）。
-- 脚本通过 `provider.register({ id, capabilities, configSchema, createDriver })` 注册标准 `ProviderFactory`，自动获得账号管理、写开关、冷却护栏、能力矩阵与 SDUI 配置表单支持。
+- 脚本通过 `ctx.providers.register({ id, capabilities, configSchema, createDriver })`（别名 `ctx.provider`）注册标准 `ProviderFactory`，自动获得账号管理、写开关、冷却护栏、能力矩阵与 SDUI 配置表单支持。
 
 ---
 
@@ -92,20 +92,26 @@ Goja 插件遵循**最小权限原则（Least Privilege）**：任何未在插�
 
 ### 4.1 权限列表
 
-| 权限标识 | 对应 `PluginPermission` | 授权能力 |
+| 权限标识 | 简写别名（Goja Manifest） | 授权能力 |
 |---|---|---|
-| `events` | `PLUGIN_PERMISSION_EVENTS` | 订阅平台事件（只读观察） |
-| `hooks` | `PLUGIN_PERMISSION_HOOKS` | 注册同步 Waterfall 拦截钩子（禁止外部 I/O） |
-| `accounts:write` | `PLUGIN_PERMISSION_ACCOUNTS_WRITE` | 调用发消息、发帖、回复评论等写操作（仍受账号级 `WriteEnabled` 与冷却护栏约束） |
-| `ui` | `PLUGIN_PERMISSION_UI` | 挂载 SDUI 页面、Slot 组件与 Action 处理函数 |
-| `kv` | `PLUGIN_PERMISSION_KV` | 读写本插件命名空间下的隔离 KV 存储 |
-| `cron` | `PLUGIN_PERMISSION_CRON` | 注册定时调度任务 |
-| `http` | `PLUGIN_PERMISSION_HTTP` | 发起受限外网 HTTP 请求（必须同时声明 `allowed_hosts` 域名白名单） |
-| `provider` | `PLUGIN_PERMISSION_PROVIDER` | 注册 `goja.<plugin_id>` 自定义轻量 Provider 与 Webhook 入站处理 |
+| `read_events` | `events` | 订阅平台事件（只读观察） |
+| `send_messages` | `accounts:write`（组合） | 发送/回复消息（仍受账号级 `WriteEnabled` 与冷却护栏约束） |
+| `publish_content` | `accounts:write`（组合） | 发布内容/草稿/排程（受写开关与冷却护栏约束） |
+| `engage` | `accounts:write`（组合） | 回复评论与互动操作（受写开关与冷却护栏约束） |
+| `manage_accounts` | `accounts:read` | 读取/管理账号信息 |
+| `access_media` | — | 访问与处理媒体资源 |
+| `kv_storage` | `kv` | 读写本插件命名空间下的隔离 KV 存储 |
+| `http_outbound` | `http` | 发起受限外网 HTTP 请求（必须同时声明 `allowed_hosts` 域名白名单） |
+| `hooks` | — | 注册同步 Waterfall 拦截钩子（禁止外部 I/O） |
+| `ui` | — | 挂载 SDUI 页面、Slot 组件与 Action 处理函数 |
+| `cron` | — | 注册定时与延迟调度任务 |
+| `provider` | — | 注册 `goja.<plugin_id>` 自定义轻量 Provider 与 Webhook 入站处理 |
+
+> 组合简写别名 `accounts:write` 会展开为 `send_messages` + `publish_content` + `engage`。
 
 ### 4.2 HTTP 出站 SSRF 防护与域名白名单
 
-开启 `http` 权限时，宿主 `http.fetch` 强制经过安全 `DialContext` 校验：
+开启 `http_outbound`（别名 `http`）权限时，宿主 `ctx.http.fetch` 强制经过安全 `DialContext` 校验：
 
 1. **域名白名单强制匹配（Domain Allowlist）**：请求的 Host 必须精确匹配或通配匹配 Manifest 中声明的 `allowed_hosts`（严禁全局 `*` 通配，除非管理员显式覆盖策略）；重定向（3xx）后的目标域名同样重新执行白名单校验。
 2. **DNS 解析后 IP 黑名单（防 DNS Rebinding & SSRF）**：在真实建连前解析目标 IP，一律阻断环回地址（`127.0.0.0/8`、`::1`）、RFC1918 私网段（`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`）、链路本地与云厂商元数据地址（`169.254.0.0/16`、`fe80::/10`、`fc00::/7`）。

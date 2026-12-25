@@ -17,6 +17,5 @@ python3 bridges/python/rpa_worker.py --hub http://127.0.0.1:8080 --node-id py-rp
 ## Run E2E Test
 
 ```bash
-go build -o /tmp/society-bin ./cmd/society
-python3 bridges/python/test_bridge_e2e.py /tmp/society-bin
+make test-bridges
 ```
