@@ -44,3 +44,7 @@ Thumbs.db
 *.swp
 *.swo
 *~
+
+# Python cache artifacts
+__pycache__/
+*.py[cod]
