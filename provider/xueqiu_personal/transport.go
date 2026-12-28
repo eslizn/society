@@ -1,0 +1,59 @@
+package xueqiupersonal
+
+import (
+	"context"
+	"io"
+
+	"github.com/eslizn/society/core/domain"
+	"github.com/eslizn/society/core/seam/provider"
+)
+
+// Transport abstracts Xueqiu Web/App API calls so unit tests can exercise the
+// driver with either the seeded in-memory backend or a live HTTP wire stub.
+type Transport interface {
+	// Session & Cookie management
+	SetCookie(ctx context.Context, cookie string) error
+	ClearCookie(ctx context.Context) error
+	HasLoginSession() bool
+	SelfUserID() string
+
+	// Directory & Profile
+	GetUser(ctx context.Context, userID string) (domain.Contact, error)
+	SearchUsers(ctx context.Context, query string, page, size int32) ([]domain.Contact, string, error)
+	GetOwnProfile(ctx context.Context) (domain.OwnProfile, error)
+
+	// Feed & Articles
+	ListHotFeed(ctx context.Context, pageSize int32, pageToken string) ([]domain.Publication, string, error)
+	ListUserTimeline(ctx context.Context, userID string, feedKind string, pageSize int32, pageToken string) ([]domain.Publication, string, error)
+	ListStockTimeline(ctx context.Context, symbol string, pageSize int32, pageToken string) ([]domain.Publication, string, error)
+	SearchPosts(ctx context.Context, query string, symbol string, pageSize int32, pageToken string) ([]domain.Publication, string, error)
+	GetPost(ctx context.Context, postID string) (domain.Publication, error)
+	ReadArticle(ctx context.Context, postID string) (domain.ArticleContent, error)
+
+	// Subscriptions
+	ListSubscriptions(ctx context.Context, query string) ([]domain.Subscription, error)
+	FollowUser(ctx context.Context, userID string) (domain.Subscription, error)
+	UnfollowUser(ctx context.Context, userID string) error
+
+	// Publishing
+	PublishPost(ctx context.Context, req provider.PublishContentRequest) (domain.Publication, error)
+	GetPostStatus(ctx context.Context, postID string) (domain.Publication, error)
+	DeletePost(ctx context.Context, postID string) error
+
+	// Engagement
+	ListComments(ctx context.Context, postID string, pageSize int32, pageToken string) ([]domain.Comment, string, error)
+	ReplyComment(ctx context.Context, req provider.ReplyCommentRequest) (domain.Comment, error)
+	DeleteComment(ctx context.Context, commentID string) error
+	SetLike(ctx context.Context, postID string, active bool) (bool, error)
+
+	// Collections (Favorites)
+	ListFavorites(ctx context.Context, pageSize int32, pageToken string) ([]domain.CollectionItem, string, error)
+	GetFavorite(ctx context.Context, itemID string) (domain.CollectionItem, error)
+	AddFavorite(ctx context.Context, req provider.SaveCollectionRequest) (domain.CollectionItem, error)
+	DeleteFavorite(ctx context.Context, itemID string) error
+
+	// Media
+	UploadPhoto(ctx context.Context, filename, mimeType string, data []byte) (domain.MediaRef, error)
+	DownloadMedia(ctx context.Context, ref domain.MediaRef) (io.ReadCloser, domain.BlobMeta, error)
+	ResolveMediaRef(ctx context.Context, ref domain.MediaRef) (domain.MediaRef, error)
+}

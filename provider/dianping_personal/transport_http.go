@@ -1,0 +1,661 @@
+package dianpingpersonal
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/eslizn/society/core/domain"
+)
+
+// HTTPTransport talks to Dianping C-side Web/H5 endpoints with optional
+// data_gateway_url fallback. Final redirect URLs and Content-Type are checked
+// BEFORE JSON decoding so login/yoda/error redirects map cleanly to domain
+// sentinel errors without ever attempting anti-bot or WOFF font bypasses.
+type HTTPTransport struct {
+	client            *http.Client
+	now               func() time.Time
+	webBaseURL        string
+	mobileBaseURL     string
+	userAgent         string
+	dataGatewayURL    string
+	dataGatewayAPIKey string
+
+	mu     sync.RWMutex
+	cookie string
+	selfID string
+}
+
+// NewHTTPTransport creates a live HTTP Dianping transport using Proxy: nil when
+// client is nil.
+func NewHTTPTransport(cfg Config, client *http.Client, now func() time.Time) *HTTPTransport {
+	if client == nil {
+		client = newDefaultHTTPClient()
+	}
+	if now == nil {
+		now = time.Now
+	}
+	return &HTTPTransport{
+		client:            client,
+		now:               now,
+		webBaseURL:        strings.TrimRight(defaultStr(cfg.WebBaseURL, defaultWebBaseURL), "/"),
+		mobileBaseURL:     strings.TrimRight(defaultStr(cfg.MobileBaseURL, defaultMobileBaseURL), "/"),
+		userAgent:         defaultStr(cfg.UserAgent, defaultUserAgent),
+		dataGatewayURL:    strings.TrimRight(cfg.DataGatewayURL, "/"),
+		dataGatewayAPIKey: cfg.DataGatewayAPIKey,
+		cookie:            cfg.Cookie,
+		selfID:            cfg.MemberID,
+	}
+}
+
+func (t *HTTPTransport) SetCookie(_ context.Context, cookie string) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.cookie = strings.TrimSpace(cookie)
+	return nil
+}
+
+func (t *HTTPTransport) ClearCookie(_ context.Context) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.cookie = ""
+	return nil
+}
+
+func (t *HTTPTransport) HasSession() bool {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return hasSessionCookie(t.cookie)
+}
+
+func (t *HTTPTransport) SelfMemberID() string {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.selfID
+}
+
+func (t *HTTPTransport) getJSON(ctx context.Context, fullURL string, gatewayPath string, out any) error {
+	err := t.doDirectJSON(ctx, fullURL, out)
+	if err == nil {
+		return nil
+	}
+	if t.dataGatewayURL != "" && gatewayPath != "" && (errors.Is(err, domain.ErrPermissionDenied) || errors.Is(err, domain.ErrAuthRequired)) {
+		return t.doGatewayJSON(ctx, gatewayPath, out)
+	}
+	return err
+}
+
+func (t *HTTPTransport) doDirectJSON(ctx context.Context, fullURL string, out any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL, nil)
+	if err != nil {
+		return wrapTransportError("build dianping request", err)
+	}
+	t.mu.RLock()
+	cookie := t.cookie
+	t.mu.RUnlock()
+	req.Header.Set("User-Agent", t.userAgent)
+	req.Header.Set("Accept", "application/json, text/plain, */*")
+	req.Header.Set("Referer", t.mobileBaseURL+"/")
+	if cookie != "" {
+		req.Header.Set("Cookie", cookie)
+	}
+
+	resp, err := t.client.Do(req)
+	if err != nil {
+		return wrapTransportError("execute dianping request", err)
+	}
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	_ = resp.Body.Close()
+	if readErr != nil {
+		return wrapTransportError("read dianping response", readErr)
+	}
+
+	finalURL := fullURL
+	if resp.Request != nil && resp.Request.URL != nil {
+		finalURL = resp.Request.URL.String()
+	}
+	if err := classifyRedirectOrBody(finalURL, resp.StatusCode, resp.Header.Get("Content-Type"), body, resp.Header, t.now().UTC()); err != nil {
+		return err
+	}
+	if out == nil {
+		return nil
+	}
+	if err := json.Unmarshal(body, out); err != nil {
+		return domain.WrapError(domain.ErrUpstreamTemporary, "failed to decode Dianping JSON response",
+			domain.WithRetryable(true, 0))
+	}
+	return nil
+}
+
+func (t *HTTPTransport) doGatewayJSON(ctx context.Context, gatewayPath string, out any) error {
+	fullURL := t.dataGatewayURL + "/" + strings.TrimLeft(gatewayPath, "/")
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL, nil)
+	if err != nil {
+		return wrapTransportError("build dianping gateway request", err)
+	}
+	req.Header.Set("User-Agent", t.userAgent)
+	req.Header.Set("Accept", "application/json")
+	if t.dataGatewayAPIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+t.dataGatewayAPIKey)
+	}
+	resp, err := t.client.Do(req)
+	if err != nil {
+		return wrapTransportError("execute dianping gateway request", err)
+	}
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	_ = resp.Body.Close()
+	if readErr != nil {
+		return wrapTransportError("read dianping gateway response", readErr)
+	}
+	if resp.StatusCode >= 400 {
+		return classifyRedirectOrBody(fullURL, resp.StatusCode, resp.Header.Get("Content-Type"), body, resp.Header, t.now().UTC())
+	}
+	if out == nil {
+		return nil
+	}
+	if err := json.Unmarshal(body, out); err != nil {
+		return domain.WrapError(domain.ErrUpstreamTemporary, "failed to decode Dianping gateway JSON response",
+			domain.WithRetryable(true, 0))
+	}
+	return nil
+}
+
+func (t *HTTPTransport) GetMember(ctx context.Context, memberID string) (domain.Contact, error) {
+	id := strings.TrimSpace(memberID)
+	if id == "" {
+		return domain.Contact{}, domain.WrapError(domain.ErrInvalidArgument, "member_id is required")
+	}
+	q := url.Values{"memberId": {id}}
+	var resp struct {
+		Code int `json:"code"`
+		Data *struct {
+			MemberID     string `json:"memberId"`
+			NickName     string `json:"nickName"`
+			UserFace     string `json:"userFace"`
+			UserDesc     string `json:"userDesc"`
+			VIPLevel     int64  `json:"vipLevel"`
+			ReviewCount  int64  `json:"reviewCount"`
+			CheckinCount int64  `json:"checkinCount"`
+			Followers    int64  `json:"fansCount"`
+		} `json:"data"`
+	}
+	if err := t.getJSON(ctx, t.mobileBaseURL+"/member/ajax/memberInfo?"+q.Encode(), "/dianping/member?"+q.Encode(), &resp); err != nil {
+		return domain.Contact{}, err
+	}
+	if resp.Data == nil {
+		return domain.Contact{}, domain.WrapError(domain.ErrAuthRequired, "Dianping memberInfo returned null data",
+			domain.WithRetryable(false, 0),
+			domain.WithRemediation("provide a fresh logged-in Dianping Cookie (dper) or configure data_gateway_url"))
+	}
+	d := resp.Data
+	return domain.Contact{
+		ContactID: defaultStr(d.MemberID, id),
+		Platform:  Platform,
+		Name:      d.NickName,
+		Handle:    defaultStr(d.MemberID, id),
+		AvatarURL: d.UserFace,
+		Bio:       stripHTML(d.UserDesc),
+		Extras: domain.Extras{
+			"dianping.vip_level":     d.VIPLevel,
+			"dianping.review_count":  d.ReviewCount,
+			"dianping.checkin_count": d.CheckinCount,
+			"dianping.followers":     d.Followers,
+		},
+	}, nil
+}
+
+func (t *HTTPTransport) SearchMembers(_ context.Context, _ string, _ int32) ([]domain.Contact, error) {
+	return []domain.Contact{}, nil
+}
+
+func (t *HTTPTransport) GetOwnProfile(ctx context.Context) (domain.OwnProfile, error) {
+	uid := t.SelfMemberID()
+	if uid == "" {
+		return domain.OwnProfile{}, domain.WrapError(domain.ErrAuthRequired, "member_id is required to fetch Dianping profile")
+	}
+	c, err := t.GetMember(ctx, uid)
+	if err != nil {
+		return domain.OwnProfile{}, err
+	}
+	return domain.OwnProfile{
+		UserID:      c.ContactID,
+		Platform:    Platform,
+		Handle:      c.Handle,
+		DisplayName: c.Name,
+		AvatarURL:   c.AvatarURL,
+		Bio:         c.Bio,
+		SyncedAt:    t.now().UTC(),
+		Extras:      c.Extras,
+	}, nil
+}
+
+type nobleFeedItem struct {
+	FeedID    json.RawMessage `json:"feedId"`
+	FeedType  int             `json:"feedType"`
+	Title     string          `json:"title"`
+	Content   string          `json:"content"`
+	MainText  string          `json:"mainText"`
+	AddTime   int64           `json:"addTime"`
+	Star      int             `json:"star"`
+	AvgPrice  float64         `json:"avgPrice"`
+	ShopID    json.RawMessage `json:"shopId"`
+	ShopName  string          `json:"shopName"`
+	AuthorID  json.RawMessage `json:"userId"`
+	Author    string          `json:"userNickName"`
+	AvatarURL string          `json:"userFace"`
+	Pics      []string        `json:"pics"`
+	URL       string          `json:"url"`
+}
+
+func (it nobleFeedItem) toPublication(webBaseURL, fallbackAuthorID string) domain.Publication {
+	id := strings.Trim(strings.TrimSpace(string(it.FeedID)), `"`)
+	shopID := strings.Trim(strings.TrimSpace(string(it.ShopID)), `"`)
+	authorID := defaultStr(strings.Trim(strings.TrimSpace(string(it.AuthorID)), `"`), fallbackAuthorID)
+	body := stripHTML(defaultStr(it.Content, it.MainText))
+	title := stripHTML(it.Title)
+
+	kind := domain.ContentKindPost
+	switch it.FeedType {
+	case 1101:
+		kind = domain.ContentKindMoment
+	case 4208:
+		kind = domain.ContentKindArticle
+	default:
+		kind = domain.ContentKindPost
+	}
+	var pubTime time.Time
+	if it.AddTime > 1e12 {
+		pubTime = time.UnixMilli(it.AddTime).UTC()
+	} else if it.AddTime > 0 {
+		pubTime = time.Unix(it.AddTime, 0).UTC()
+	}
+	var media []domain.MediaRef
+	for _, p := range it.Pics {
+		if isValidHTTPURL(p) {
+			media = append(media, domain.MediaRef{RemoteURL: p, MimeType: "image/jpeg"})
+		}
+	}
+	remoteURL := it.URL
+	if remoteURL == "" && id != "" {
+		remoteURL = fmt.Sprintf("%s/review/%s", webBaseURL, id)
+	}
+	extras := domain.Extras{
+		"dianping.feed_type":       int64(it.FeedType),
+		"dianping.text_obfuscated": containsPUA(title) || containsPUA(body),
+	}
+	if shopID != "" {
+		extras["dianping.shop_id"] = shopID
+	}
+	if it.ShopName != "" {
+		extras["dianping.shop_name"] = it.ShopName
+	}
+	if it.Star > 0 {
+		extras["dianping.star"] = normalizeStar(it.Star)
+	}
+	if it.AvgPrice > 0 {
+		extras["dianping.avg_price"] = it.AvgPrice
+	}
+	return domain.Publication{
+		PublicationID:   id,
+		RemoteID:        id,
+		RemoteURL:       remoteURL,
+		Platform:        Platform,
+		Kind:            kind,
+		Status:          domain.PublishStatusPublished,
+		AuthorID:        authorID,
+		AuthorName:      it.Author,
+		AuthorHandle:    authorID,
+		AuthorAvatarURL: it.AvatarURL,
+		Title:           title,
+		Body:            body,
+		Media:           media,
+		PublishedAt:     pubTime,
+		CreatedAt:       pubTime,
+		UpdatedAt:       pubTime,
+		Extras:          extras,
+	}
+}
+
+func (t *HTTPTransport) ListUserFeeds(ctx context.Context, memberID string, feedKind string, pageSize int32, pageToken string) ([]domain.Publication, string, error) {
+	id := strings.TrimSpace(memberID)
+	if id == "" {
+		id = t.SelfMemberID()
+	}
+	if id == "" {
+		return nil, "", domain.WrapError(domain.ErrInvalidArgument, "author_id or member_id is required")
+	}
+	page, _ := strconv.Atoi(pageToken)
+	if page <= 0 {
+		page = 1
+	}
+	q := url.Values{
+		"memberId": {id},
+		"page":     {strconv.Itoa(page)},
+	}
+	if pageSize > 0 {
+		q.Set("pageSize", strconv.Itoa(int(pageSize)))
+	}
+	var resp struct {
+		Code int `json:"code"`
+		Data *struct {
+			List    []nobleFeedItem `json:"list"`
+			Feeds   []nobleFeedItem `json:"feeds"`
+			HasMore bool            `json:"hasMore"`
+		} `json:"data"`
+	}
+	if err := t.getJSON(ctx, t.mobileBaseURL+"/member/ajax/NobleUserFeeds?"+q.Encode(), "/dianping/user_feeds?"+q.Encode(), &resp); err != nil {
+		return nil, "", err
+	}
+	if resp.Data == nil {
+		return nil, "", domain.WrapError(domain.ErrAuthRequired, "Dianping NobleUserFeeds returned null data (unauthenticated session)",
+			domain.WithRetryable(false, 0),
+			domain.WithRemediation("provide a fresh logged-in Dianping Cookie (dper) or configure data_gateway_url"))
+	}
+	raw := resp.Data.List
+	if len(raw) == 0 {
+		raw = resp.Data.Feeds
+	}
+	out := make([]domain.Publication, 0, len(raw))
+	for _, it := range raw {
+		pub := it.toPublication(t.webBaseURL, id)
+		if pub.PublicationID == "" {
+			continue
+		}
+		if feedKind == "checkin" && pub.Kind != domain.ContentKindMoment {
+			continue
+		}
+		if feedKind == "guide" && pub.Kind != domain.ContentKindArticle {
+			continue
+		}
+		if feedKind == "review" && pub.Kind != domain.ContentKindPost {
+			continue
+		}
+		out = append(out, pub)
+	}
+	next := ""
+	if resp.Data.HasMore {
+		next = strconv.Itoa(page + 1)
+	}
+	return out, next, nil
+}
+
+func (t *HTTPTransport) GetFeedItem(ctx context.Context, itemID string) (domain.Publication, error) {
+	id := strings.TrimSpace(itemID)
+	if id == "" {
+		return domain.Publication{}, domain.WrapError(domain.ErrInvalidArgument, "item_id is required")
+	}
+	q := url.Values{"feedId": {id}}
+	var resp struct {
+		Code int            `json:"code"`
+		Data *nobleFeedItem `json:"data"`
+	}
+	if err := t.getJSON(ctx, t.mobileBaseURL+"/member/ajax/feedDetail?"+q.Encode(), "/dianping/feed?"+q.Encode(), &resp); err != nil {
+		return domain.Publication{}, err
+	}
+	if resp.Data == nil {
+		return domain.Publication{}, domain.WrapError(domain.ErrNotFound, fmt.Sprintf("dianping feed item %q not found", id))
+	}
+	return resp.Data.toPublication(t.webBaseURL, ""), nil
+}
+
+func (t *HTTPTransport) ListShopReviews(ctx context.Context, shopID string, pageSize int32, pageToken string) ([]domain.Comment, string, error) {
+	id := strings.TrimSpace(shopID)
+	if id == "" {
+		return nil, "", domain.WrapError(domain.ErrInvalidArgument, "content_id (shop_id) is required")
+	}
+	page, _ := strconv.Atoi(pageToken)
+	if page <= 0 {
+		page = 1
+	}
+	q := url.Values{
+		"shopId": {id},
+		"page":   {strconv.Itoa(page)},
+	}
+	if pageSize > 0 {
+		q.Set("pageSize", strconv.Itoa(int(pageSize)))
+	}
+	var resp struct {
+		Reviews []struct {
+			ReviewID   json.RawMessage `json:"reviewId"`
+			AuthorID   json.RawMessage `json:"userId"`
+			AuthorName string          `json:"userNickName"`
+			AvatarURL  string          `json:"userFace"`
+			Text       string          `json:"reviewBody"`
+			Star       int             `json:"star"`
+			AvgPrice   float64         `json:"avgPrice"`
+			LikeCount  int64           `json:"flowerTotal"`
+			AddTime    int64           `json:"addTime"`
+		} `json:"reviews"`
+		HasMore bool `json:"hasMore"`
+	}
+	if err := t.getJSON(ctx, t.webBaseURL+"/ajax/json/shopDynamic/allReview?"+q.Encode(), "/dianping/shop_reviews?"+q.Encode(), &resp); err != nil {
+		return nil, "", err
+	}
+	out := make([]domain.Comment, 0, len(resp.Reviews))
+	for _, r := range resp.Reviews {
+		rid := strings.Trim(strings.TrimSpace(string(r.ReviewID)), `"`)
+		text := stripHTML(r.Text)
+		var ts time.Time
+		if r.AddTime > 1e12 {
+			ts = time.UnixMilli(r.AddTime).UTC()
+		} else if r.AddTime > 0 {
+			ts = time.Unix(r.AddTime, 0).UTC()
+		}
+		extras := domain.Extras{
+			"dianping.text_obfuscated": containsPUA(text),
+		}
+		if r.Star > 0 {
+			extras["dianping.star"] = normalizeStar(r.Star)
+		}
+		if r.AvgPrice > 0 {
+			extras["dianping.avg_price"] = r.AvgPrice
+		}
+		out = append(out, domain.Comment{
+			CommentID:       rid,
+			Platform:        Platform,
+			ContentID:       id,
+			AuthorID:        strings.Trim(strings.TrimSpace(string(r.AuthorID)), `"`),
+			AuthorName:      r.AuthorName,
+			AuthorAvatarURL: r.AvatarURL,
+			Text:            text,
+			LikeCount:       r.LikeCount,
+			CreatedAt:       ts,
+			Extras:          extras,
+		})
+	}
+	next := ""
+	if resp.HasMore {
+		next = strconv.Itoa(page + 1)
+	}
+	return out, next, nil
+}
+
+func (t *HTTPTransport) ListCollections(ctx context.Context, pageSize int32, pageToken string) ([]domain.CollectionItem, string, error) {
+	page, _ := strconv.Atoi(pageToken)
+	if page <= 0 {
+		page = 1
+	}
+	q := url.Values{
+		"page": {strconv.Itoa(page)},
+	}
+	if pageSize > 0 {
+		q.Set("pageSize", strconv.Itoa(int(pageSize)))
+	}
+	var resp struct {
+		Data *struct {
+			List []struct {
+				ShopID   json.RawMessage `json:"shopId"`
+				ShopName string          `json:"shopName"`
+				Address  string          `json:"address"`
+				AvgPrice float64         `json:"avgPrice"`
+				Star     int             `json:"star"`
+			} `json:"list"`
+			HasMore bool `json:"hasMore"`
+		} `json:"data"`
+	}
+	if err := t.getJSON(ctx, t.mobileBaseURL+"/member/ajax/favorShops?"+q.Encode(), "/dianping/collections?"+q.Encode(), &resp); err != nil {
+		return nil, "", err
+	}
+	if resp.Data == nil {
+		return nil, "", domain.WrapError(domain.ErrAuthRequired, "Dianping collections returned null data",
+			domain.WithRetryable(false, 0))
+	}
+	out := make([]domain.CollectionItem, 0, len(resp.Data.List))
+	for _, s := range resp.Data.List {
+		sid := strings.Trim(strings.TrimSpace(string(s.ShopID)), `"`)
+		out = append(out, domain.CollectionItem{
+			ItemID:     sid,
+			Platform:   Platform,
+			Kind:       "shop",
+			Title:      s.ShopName,
+			Text:       s.Address,
+			SourceID:   sid,
+			SourceName: "大众点评",
+			URL:        fmt.Sprintf("%s/shop/%s", t.webBaseURL, sid),
+		})
+	}
+	next := ""
+	if resp.Data.HasMore {
+		next = strconv.Itoa(page + 1)
+	}
+	return out, next, nil
+}
+
+func (t *HTTPTransport) GetCollection(ctx context.Context, itemID string) (domain.CollectionItem, error) {
+	items, _, err := t.ListCollections(ctx, 50, "1")
+	if err != nil {
+		return domain.CollectionItem{}, err
+	}
+	for _, it := range items {
+		if it.ItemID == strings.TrimSpace(itemID) {
+			return it, nil
+		}
+	}
+	return domain.CollectionItem{}, domain.WrapError(domain.ErrNotFound, fmt.Sprintf("dianping collection %q not found", itemID))
+}
+
+func (t *HTTPTransport) GetAccountMetrics(ctx context.Context) (domain.MetricSnapshot, error) {
+	uid := t.SelfMemberID()
+	if uid == "" {
+		return domain.MetricSnapshot{}, domain.WrapError(domain.ErrAuthRequired, "member_id is required for Dianping account metrics")
+	}
+	c, err := t.GetMember(ctx, uid)
+	if err != nil {
+		return domain.MetricSnapshot{}, err
+	}
+	counters := make(map[string]float64)
+	for _, key := range []string{"vip_level", "review_count", "checkin_count", "followers"} {
+		if v, ok := c.Extras["dianping."+key].(int64); ok {
+			counters[key] = float64(v)
+		}
+	}
+	return domain.MetricSnapshot{
+		SubjectID:  c.ContactID,
+		Platform:   Platform,
+		CapturedAt: t.now().UTC(),
+		Counters:   counters,
+	}, nil
+}
+
+func (t *HTTPTransport) GetShopMetrics(ctx context.Context, shopID string) (domain.MetricSnapshot, error) {
+	id := strings.TrimSpace(shopID)
+	if id == "" {
+		return domain.MetricSnapshot{}, domain.WrapError(domain.ErrInvalidArgument, "content_id (shop_id) is required")
+	}
+	q := url.Values{"shopId": {id}}
+	var resp struct {
+		ShopName    string  `json:"shopName"`
+		Star        int     `json:"shopPower"`
+		ReviewCount float64 `json:"reviewCount"`
+		AvgPrice    float64 `json:"avgPrice"`
+		Taste       float64 `json:"tasteScore"`
+		Environment float64 `json:"envScore"`
+		Service     float64 `json:"serviceScore"`
+	}
+	if err := t.getJSON(ctx, t.webBaseURL+"/ajax/json/shopDynamic/reviewAndStar?"+q.Encode(), "/dianping/shop_metrics?"+q.Encode(), &resp); err != nil {
+		return domain.MetricSnapshot{}, err
+	}
+	counters := map[string]float64{
+		"star":         normalizeStar(resp.Star),
+		"review_count": resp.ReviewCount,
+		"avg_price":    resp.AvgPrice,
+		"taste_score":  resp.Taste,
+		"env_score":    resp.Environment,
+		"svc_score":    resp.Service,
+	}
+	extras := domain.Extras{}
+	if resp.ShopName != "" {
+		extras["dianping.shop_name"] = resp.ShopName
+	}
+	return domain.MetricSnapshot{
+		SubjectID:  id,
+		Platform:   Platform,
+		CapturedAt: t.now().UTC(),
+		Counters:   counters,
+		Extras:     extras,
+	}, nil
+}
+
+func (t *HTTPTransport) DownloadMedia(ctx context.Context, ref domain.MediaRef) (io.ReadCloser, domain.BlobMeta, error) {
+	if len(ref.InlineBytes) > 0 {
+		return io.NopCloser(bytes.NewReader(ref.InlineBytes)), domain.BlobMeta{
+			BlobSHA256: sha256Hex(ref.InlineBytes),
+			MimeType:   defaultStr(ref.MimeType, "application/octet-stream"),
+			Filename:   ref.Filename,
+			SizeBytes:  int64(len(ref.InlineBytes)),
+			CreatedAt:  t.now().UTC(),
+		}, nil
+	}
+	if !isValidHTTPURL(ref.RemoteURL) {
+		return nil, domain.BlobMeta{}, domain.WrapError(domain.ErrInvalidArgument, "valid remote_url or inline_bytes is required")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ref.RemoteURL, nil)
+	if err != nil {
+		return nil, domain.BlobMeta{}, wrapTransportError("build media download request", err)
+	}
+	req.Header.Set("User-Agent", t.userAgent)
+	req.Header.Set("Referer", t.webBaseURL+"/")
+	resp, err := t.client.Do(req)
+	if err != nil {
+		return nil, domain.BlobMeta{}, wrapTransportError("download dianping media", err)
+	}
+	if resp.StatusCode >= 400 {
+		_ = resp.Body.Close()
+		return nil, domain.BlobMeta{}, classifyRedirectOrBody(ref.RemoteURL, resp.StatusCode, resp.Header.Get("Content-Type"), nil, resp.Header, t.now().UTC())
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxMediaBytes+1))
+	_ = resp.Body.Close()
+	if err != nil {
+		return nil, domain.BlobMeta{}, wrapTransportError("read dianping media", err)
+	}
+	if len(data) > maxMediaBytes {
+		return nil, domain.BlobMeta{}, domain.WrapError(domain.ErrPayloadTooLarge, "dianping media exceeds 32 MiB limit")
+	}
+	mime := defaultStr(resp.Header.Get("Content-Type"), defaultStr(ref.MimeType, "application/octet-stream"))
+	return io.NopCloser(bytes.NewReader(data)), domain.BlobMeta{
+		BlobSHA256: sha256Hex(data),
+		MimeType:   mime,
+		Filename:   ref.Filename,
+		SizeBytes:  int64(len(data)),
+		CreatedAt:  t.now().UTC(),
+	}, nil
+}
+
+func (t *HTTPTransport) ResolveMediaRef(_ context.Context, ref domain.MediaRef) (domain.MediaRef, error) {
+	if err := ref.Validate(); err != nil {
+		return domain.MediaRef{}, domain.WrapError(domain.ErrInvalidArgument, err.Error())
+	}
+	if ref.RemoteURL != "" && !isValidHTTPURL(ref.RemoteURL) {
+		return domain.MediaRef{}, domain.WrapError(domain.ErrInvalidArgument, "invalid remote_url scheme")
+	}
+	return ref, nil
+}

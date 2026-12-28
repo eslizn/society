@@ -5,6 +5,7 @@ toolchain go1.27.5
 use (
 	.
 	./core
+	./provider/dianping_personal
 	./provider/douyin_open
 	./provider/douyin_personal
 	./provider/mock
@@ -13,7 +14,9 @@ use (
 	./provider/wechat_oa
 	./provider/wechat_personal
 	./provider/x
+	./provider/x_guest
 	./provider/xiaohongshu_personal
+	./provider/xueqiu_personal
 	./sdk
 	./testing/societytest
 	./tools/dev

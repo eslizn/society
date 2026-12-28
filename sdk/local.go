@@ -443,6 +443,27 @@ func (l *localBackend) GetBlobMeta(ctx context.Context, sha256 string) (domain.B
 	return l.eng.GetBlobMeta(ctx, sha256)
 }
 
+func (l *localBackend) UploadMedia(ctx context.Context, accountID string, req provider.UploadMediaRequest) (domain.MediaRef, error) {
+	if err := l.requireEngine(); err != nil {
+		return domain.MediaRef{}, err
+	}
+	return l.eng.UploadMedia(ctx, accountID, req)
+}
+
+func (l *localBackend) DownloadMedia(ctx context.Context, accountID string, ref domain.MediaRef) (io.ReadCloser, domain.BlobMeta, error) {
+	if err := l.requireEngine(); err != nil {
+		return nil, domain.BlobMeta{}, err
+	}
+	return l.eng.DownloadMedia(ctx, accountID, ref)
+}
+
+func (l *localBackend) ResolveMediaRef(ctx context.Context, accountID string, ref domain.MediaRef) (domain.MediaRef, error) {
+	if err := l.requireEngine(); err != nil {
+		return domain.MediaRef{}, err
+	}
+	return l.eng.ResolveMediaRef(ctx, accountID, ref)
+}
+
 func (l *localBackend) CreateSignedURL(ctx context.Context, sha256 string, ttl time.Duration) (string, time.Time, error) {
 	if err := l.requireEngine(); err != nil {
 		return "", time.Time{}, err

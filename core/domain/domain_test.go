@@ -253,3 +253,32 @@ func TestModelsSummaryExpiryAndJSON(t *testing.T) {
 		t.Fatalf("unexpected decoded Account: %+v", decoded)
 	}
 }
+
+func TestPublicationAuthorFieldsAndInboundTopic(t *testing.T) {
+	if EventTopicInboundPublication != "event.inbound.publication" {
+		t.Fatalf("EventTopicInboundPublication = %q", EventTopicInboundPublication)
+	}
+	pub := Publication{
+		PublicationID:   "pub-1",
+		AccountID:       "acc-1",
+		Platform:        "x",
+		Kind:            ContentKindPost,
+		Status:          PublishStatusPublished,
+		AuthorID:        "11348282",
+		AuthorName:      "NASA",
+		AuthorHandle:    "@NASA",
+		AuthorAvatarURL: "https://pbs.twimg.com/profile_images/nasa.jpg",
+		Body:            "liftoff",
+	}
+	raw, err := json.Marshal(pub)
+	if err != nil {
+		t.Fatalf("marshal Publication: %v", err)
+	}
+	var got Publication
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("unmarshal Publication: %v", err)
+	}
+	if got.AuthorID != pub.AuthorID || got.AuthorName != pub.AuthorName || got.AuthorHandle != pub.AuthorHandle || got.AuthorAvatarURL != pub.AuthorAvatarURL {
+		t.Fatalf("author mismatch: got %+v want %+v", got, pub)
+	}
+}

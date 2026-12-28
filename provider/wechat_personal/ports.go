@@ -788,12 +788,12 @@ func (d *Driver) DownloadMedia(ctx context.Context, ref domain.MediaRef) (io.Rea
 		sz = ref.SizeBytes
 	}
 	return rc, domain.BlobMeta{
-		BlobSHA256: strconv.FormatInt(sz, 16) + "-" + mediaID,
-		MimeType:   mt,
-		Filename:   fn,
-		SizeBytes:  sz,
-		AccountID:  d.cfg.AccountID,
-		CreatedAt:  d.now().UTC(),
+		MimeType:  mt,
+		Filename:  fn,
+		SizeBytes: sz,
+		AccountID: d.cfg.AccountID,
+		CreatedAt: d.now().UTC(),
+		Extras:    domain.Extras{"wechat.media_id": mediaID},
 	}, nil
 }
 

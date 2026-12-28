@@ -63,9 +63,12 @@ func TestValidateProviderType(t *testing.T) {
 		"telegram.bot",
 		"wechat_oa.api",
 		"x.api_v2",
+		"x.guest_web",
 		"douyin.open_api",
 		"douyin.personal_web",
 		"xiaohongshu.personal_web",
+		"xueqiu.personal_web",
+		"dianping.personal_web",
 		"custom.webhook",
 	} {
 		if err := ValidateProviderType(valid); err != nil {
@@ -98,6 +101,7 @@ func TestAccessChannelAndAccountKindValid(t *testing.T) {
 		AccountKindEnterprise,
 		AccountKindMerchant,
 		AccountKindOpenAuthorized,
+		AccountKindGuest,
 		AccountKindMock,
 	} {
 		if !kind.Valid() {

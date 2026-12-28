@@ -133,27 +133,36 @@ type ContentDraft struct {
 	Extras     Extras      `json:"extras,omitempty"`
 }
 
+// EventTopicInboundPublication is the canonical topic emitted when a provider
+// ingests a new post/publication from a subscribed external user or feed.
+// Distinct from outbound "event.publication" emitted by PublishingPort.
+const EventTopicInboundPublication = "event.inbound.publication"
+
 // Publication represents a scheduled, in-flight, or published social content item.
 type Publication struct {
-	PublicationID string        `json:"publication_id"`
-	DraftID       string        `json:"draft_id,omitempty"`
-	AccountID     string        `json:"account_id"`
-	Platform      string        `json:"platform,omitempty"`
-	Kind          ContentKind   `json:"kind"`
-	Status        PublishStatus `json:"status"`
-	RemoteID      string        `json:"remote_id,omitempty"`
-	RemoteURL     string        `json:"remote_url,omitempty"`
-	Title         string        `json:"title,omitempty"`
-	Body          string        `json:"body,omitempty"`
-	Media         []MediaRef    `json:"media,omitempty"`
-	Cover         *MediaRef     `json:"cover,omitempty"`
-	Tags          []string      `json:"tags,omitempty"`
-	ErrorMessage  string        `json:"error_message,omitempty"`
-	ScheduledAt   time.Time     `json:"scheduled_at,omitempty"`
-	PublishedAt   time.Time     `json:"published_at,omitempty"`
-	CreatedAt     time.Time     `json:"created_at,omitempty"`
-	UpdatedAt     time.Time     `json:"updated_at,omitempty"`
-	Extras        Extras        `json:"extras,omitempty"`
+	PublicationID   string        `json:"publication_id"`
+	DraftID         string        `json:"draft_id,omitempty"`
+	AccountID       string        `json:"account_id"`
+	Platform        string        `json:"platform,omitempty"`
+	Kind            ContentKind   `json:"kind"`
+	Status          PublishStatus `json:"status"`
+	RemoteID        string        `json:"remote_id,omitempty"`
+	RemoteURL       string        `json:"remote_url,omitempty"`
+	AuthorID        string        `json:"author_id,omitempty"`
+	AuthorName      string        `json:"author_name,omitempty"`
+	AuthorHandle    string        `json:"author_handle,omitempty"`
+	AuthorAvatarURL string        `json:"author_avatar_url,omitempty"`
+	Title           string        `json:"title,omitempty"`
+	Body            string        `json:"body,omitempty"`
+	Media           []MediaRef    `json:"media,omitempty"`
+	Cover           *MediaRef     `json:"cover,omitempty"`
+	Tags            []string      `json:"tags,omitempty"`
+	ErrorMessage    string        `json:"error_message,omitempty"`
+	ScheduledAt     time.Time     `json:"scheduled_at,omitempty"`
+	PublishedAt     time.Time     `json:"published_at,omitempty"`
+	CreatedAt       time.Time     `json:"created_at,omitempty"`
+	UpdatedAt       time.Time     `json:"updated_at,omitempty"`
+	Extras          Extras        `json:"extras,omitempty"`
 }
 
 // Comment represents a comment or reply on a published content item.

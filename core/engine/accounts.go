@@ -107,14 +107,21 @@ func (e *Engine) GetAccount(ctx context.Context, accountID string) (domain.Accou
 
 // ListAccounts returns accounts matching filter with live status and masked secrets.
 func (e *Engine) ListAccounts(ctx context.Context, filter storage.AccountFilter) ([]domain.Account, error) {
-	list, err := e.store.ListAccounts(ctx, filter)
+	list, err := e.store.ListAccounts(ctx, storage.AccountFilter{
+		Platform:   filter.Platform,
+		ProviderID: filter.ProviderID,
+	})
 	if err != nil {
 		return nil, err
 	}
-	out := make([]domain.Account, len(list))
-	for i, acc := range list {
+	out := make([]domain.Account, 0, len(list))
+	for _, acc := range list {
 		desc, _ := e.GetProvider(acc.ProviderID)
-		out[i] = e.presentAccount(ctx, acc, desc)
+		p := e.presentAccount(ctx, acc, desc)
+		if filter.Status != "" && p.Status != filter.Status {
+			continue
+		}
+		out = append(out, p)
 	}
 	return out, nil
 }
@@ -505,6 +512,7 @@ func (e *Engine) SubmitAuth(ctx context.Context, accountID string, sub domain.Au
 		ch.AccountID = accountID
 	}
 	e.emitAuthChallengeEvent(ctx, accountID, ch)
+	e.syncRuntimeAccountStatus(ctx, accountID, rt)
 	return ch, nil
 }
 
@@ -542,6 +550,7 @@ func (e *Engine) WatchAuth(ctx context.Context, accountID, sessionID string) (<-
 					ch.AccountID = accountID
 				}
 				e.emitAuthChallengeEvent(ctx, accountID, ch)
+				e.syncRuntimeAccountStatus(ctx, accountID, rt)
 				select {
 				case out <- ch:
 				case <-ctx.Done():
@@ -580,6 +589,29 @@ func (e *Engine) LogoutAccount(ctx context.Context, accountID string) (domain.Ac
 	presented := e.presentAccount(ctx, acc, desc)
 	e.emitAccountStatusEvent(ctx, presented)
 	return presented, nil
+}
+
+func (e *Engine) syncRuntimeAccountStatus(ctx context.Context, accountID string, rt *accountRuntime) {
+	acc, err := e.store.GetAccount(ctx, accountID)
+	if err != nil {
+		return
+	}
+	h := rt.driver.Health(ctx)
+	if h.Status == domain.AccountStatusUnspecified {
+		return
+	}
+	if acc.Status == h.Status && acc.StatusMessage == h.Message {
+		return
+	}
+	now := e.Now()
+	acc.Status = h.Status
+	acc.StatusMessage = h.Message
+	acc.UpdatedAt = now
+	acc.LastSeenAt = now
+	_ = e.store.UpdateAccount(ctx, acc)
+	desc, _ := e.GetProvider(acc.ProviderID)
+	presented := e.presentAccount(ctx, acc, desc)
+	e.emitAccountStatusEvent(ctx, presented)
 }
 
 func (e *Engine) runningRuntime(ctx context.Context, accountID string) (*accountRuntime, error) {

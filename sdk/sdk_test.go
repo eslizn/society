@@ -165,6 +165,28 @@ func (d *chatOnlyDriver) WatchAuth(_ context.Context, sid string) (<-chan domain
 }
 func (d *chatOnlyDriver) Logout(_ context.Context) error { return nil }
 
+func (d *chatOnlyDriver) UploadMedia(_ context.Context, req provider.UploadMediaRequest) (domain.MediaRef, error) {
+	return domain.MediaRef{
+		RemoteURL: "https://cdn.chat.test/uploaded/" + req.Ref.Filename,
+		MimeType:  req.Ref.MimeType,
+		Filename:  req.Ref.Filename,
+		SizeBytes: int64(len(req.Ref.InlineBytes)),
+	}, nil
+}
+func (d *chatOnlyDriver) DownloadMedia(_ context.Context, ref domain.MediaRef) (io.ReadCloser, domain.BlobMeta, error) {
+	return io.NopCloser(strings.NewReader("remote-media:" + ref.RemoteURL)), domain.BlobMeta{
+		AccountID: d.accountID,
+		MimeType:  ref.MimeType,
+		Filename:  ref.Filename,
+	}, nil
+}
+func (d *chatOnlyDriver) ResolveMediaRef(_ context.Context, ref domain.MediaRef) (domain.MediaRef, error) {
+	if err := ref.Validate(); err != nil {
+		return domain.MediaRef{}, err
+	}
+	return ref, nil
+}
+
 // -----------------------------------------------------------------------------
 // Unit Tests
 // -----------------------------------------------------------------------------
@@ -305,6 +327,28 @@ func TestSDKLocalFluentAndCapabilityGating(t *testing.T) {
 		t.Fatalf("CreateSignedURL: %q err=%v", signedURL, err)
 	}
 
+	// Provider MediaPort via AccountMediaClient
+	upRef, err := mediaCli.UploadMedia(ctx, provider.UploadMediaRequest{
+		Ref:     domain.MediaRef{InlineBytes: []byte("img"), Filename: "pic.png", MimeType: "image/png"},
+		Purpose: "message",
+	})
+	if err != nil || !strings.HasSuffix(upRef.RemoteURL, "/pic.png") {
+		t.Fatalf("UploadMedia: %+v err=%v", upRef, err)
+	}
+	resolvedRef, err := mediaCli.ResolveMediaRef(ctx, upRef)
+	if err != nil || resolvedRef.RemoteURL != upRef.RemoteURL {
+		t.Fatalf("ResolveMediaRef: %+v err=%v", resolvedRef, err)
+	}
+	mediaRC, mediaMeta, err := mediaCli.DownloadMedia(ctx, upRef)
+	if err != nil {
+		t.Fatalf("DownloadMedia: %v", err)
+	}
+	mediaBytes, _ := io.ReadAll(mediaRC)
+	_ = mediaRC.Close()
+	if !strings.Contains(string(mediaBytes), upRef.RemoteURL) || mediaMeta.AccountID != "a1" {
+		t.Fatalf("DownloadMedia mismatch: meta=%+v data=%q", mediaMeta, mediaBytes)
+	}
+
 	// OnMessage live subscription
 	gotMsgCh := make(chan domain.Message, 1)
 	stopListener, err := cli.OnMessage(storage.EventFilter{AccountIDs: []string{"a1"}}, func(_ context.Context, msg domain.Message, _ domain.EventEnvelope) {
@@ -337,4 +381,47 @@ func TestSDKLocalFluentAndCapabilityGating(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for OnMessage callback")
 	}
+
+	// OnPublication live subscription (ignores outbound TopicPublication by default)
+	if _, err := cli.OnPublication(storage.EventFilter{}, nil); !errors.Is(err, domain.ErrInvalidArgument) {
+		t.Fatalf("expected ErrInvalidArgument for nil OnPublication handler, got %v", err)
+	}
+	gotPubCh := make(chan domain.Publication, 2)
+	stopPub, err := cli.OnPublication(storage.EventFilter{AccountIDs: []string{"a1"}}, func(_ context.Context, pub domain.Publication, _ domain.EventEnvelope) {
+		gotPubCh <- pub
+	})
+	if err != nil {
+		t.Fatalf("OnPublication: %v", err)
+	}
+	// Outbound TopicPublication must NOT trigger OnPublication default filter.
+	if _, err := eng.IngestEvent(ctx, domain.EventEnvelope{
+		Topic:       engine.TopicPublication.Name(),
+		AccountID:   "a1",
+		Platform:    "x",
+		Publication: &domain.Publication{PublicationID: "out-1", Body: "self post"},
+	}); err != nil {
+		t.Fatalf("IngestEvent outbound: %v", err)
+	}
+	// Inbound TopicInboundPublication MUST trigger OnPublication.
+	if _, err := eng.IngestEvent(ctx, domain.EventEnvelope{
+		Topic:     engine.TopicInboundPublication.Name(),
+		AccountID: "a1",
+		Platform:  "x",
+		Publication: &domain.Publication{
+			PublicationID: "in-pub-1",
+			AuthorHandle:  "@NASA",
+			Body:          "hello orbit",
+		},
+	}); err != nil {
+		t.Fatalf("IngestEvent inbound: %v", err)
+	}
+	select {
+	case p := <-gotPubCh:
+		if p.PublicationID != "in-pub-1" || p.AuthorHandle != "@NASA" {
+			t.Fatalf("unexpected OnPublication payload: %+v", p)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for OnPublication callback")
+	}
+	stopPub()
 }

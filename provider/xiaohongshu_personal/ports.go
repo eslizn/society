@@ -282,11 +282,35 @@ func (d *Driver) SchedulePublish(ctx context.Context, req provider.SchedulePubli
 	return d.createNoteInternal(ctx, req.Kind, req.Title, req.Body, req.Media, req.Tags, false, req.ScheduledAt, req.DraftID)
 }
 
+func (d *Driver) resolveMediaBytes(ctx context.Context, ref domain.MediaRef) ([]byte, string, string, error) {
+	data := ref.InlineBytes
+	filename := ref.Filename
+	mimeType := ref.MimeType
+	if len(data) == 0 && ref.BlobSHA256 != "" && d.host.ResolveBlob != nil {
+		resolved, meta, err := d.host.ResolveBlob(ctx, ref.BlobSHA256)
+		if err != nil {
+			return nil, "", "", err
+		}
+		data = resolved
+		if filename == "" {
+			filename = meta.Filename
+		}
+		if mimeType == "" {
+			mimeType = meta.MimeType
+		}
+	}
+	return data, filename, mimeType, nil
+}
+
 func (d *Driver) createNoteInternal(ctx context.Context, kind domain.ContentKind, title, body string, media []domain.MediaRef, tags []string, isPrivate bool, scheduledAt time.Time, draftID string) (domain.Publication, error) {
 	mediaIDs := make([]string, 0, len(media))
 	for _, ref := range media {
-		if len(ref.InlineBytes) > 0 {
-			obj, err := d.transport.UploadMedia(ctx, ref.Filename, ref.MimeType, ref.InlineBytes, string(kind))
+		if len(ref.InlineBytes) > 0 || (ref.BlobSHA256 != "" && d.host.ResolveBlob != nil) {
+			data, filename, mimeType, err := d.resolveMediaBytes(ctx, ref)
+			if err != nil {
+				return domain.Publication{}, err
+			}
+			obj, err := d.transport.UploadMedia(ctx, filename, mimeType, data, string(kind))
 			if err != nil {
 				return domain.Publication{}, err
 			}
@@ -459,15 +483,27 @@ func (d *Driver) UploadMedia(ctx context.Context, req provider.UploadMediaReques
 	if err := d.requireOnline(); err != nil {
 		return domain.MediaRef{}, err
 	}
-	data := req.Ref.InlineBytes
-	obj, err := d.transport.UploadMedia(ctx, req.Ref.Filename, req.Ref.MimeType, data, req.Purpose)
+	if len(req.Ref.InlineBytes) == 0 && req.Ref.BlobSHA256 == "" && req.Ref.RemoteURL != "" {
+		if err := req.Ref.Validate(); err != nil {
+			return domain.MediaRef{}, err
+		}
+		return req.Ref, nil
+	}
+	data, filename, mimeType, err := d.resolveMediaBytes(ctx, req.Ref)
+	if err != nil {
+		return domain.MediaRef{}, err
+	}
+	if len(data) == 0 {
+		return domain.MediaRef{}, domain.WrapError(domain.ErrInvalidArgument, "inline_bytes or resolvable blob_sha256 is required for UploadMedia")
+	}
+	obj, err := d.transport.UploadMedia(ctx, filename, mimeType, data, req.Purpose)
 	if err != nil {
 		return domain.MediaRef{}, err
 	}
 	return domain.MediaRef{
 		RemoteURL: obj.URL,
-		MimeType:  defaultStr(obj.MimeType, req.Ref.MimeType),
-		Filename:  defaultStr(obj.Filename, req.Ref.Filename),
+		MimeType:  defaultStr(obj.MimeType, mimeType),
+		Filename:  defaultStr(obj.Filename, filename),
 		SizeBytes: int64(len(data)),
 	}, nil
 }
@@ -475,6 +511,34 @@ func (d *Driver) UploadMedia(ctx context.Context, req provider.UploadMediaReques
 func (d *Driver) DownloadMedia(ctx context.Context, ref domain.MediaRef) (io.ReadCloser, domain.BlobMeta, error) {
 	if err := d.requireOnline(); err != nil {
 		return nil, domain.BlobMeta{}, err
+	}
+	if len(ref.InlineBytes) > 0 {
+		return io.NopCloser(bytes.NewReader(ref.InlineBytes)), domain.BlobMeta{
+			MimeType:  ref.MimeType,
+			Filename:  ref.Filename,
+			SizeBytes: int64(len(ref.InlineBytes)),
+			AccountID: d.cfg.AccountID,
+			CreatedAt: d.now(),
+		}, nil
+	}
+	if ref.BlobSHA256 != "" && d.host.ResolveBlob != nil {
+		data, meta, err := d.host.ResolveBlob(ctx, ref.BlobSHA256)
+		if err != nil {
+			return nil, domain.BlobMeta{}, err
+		}
+		if meta.MimeType == "" {
+			meta.MimeType = ref.MimeType
+		}
+		if meta.Filename == "" {
+			meta.Filename = ref.Filename
+		}
+		if meta.SizeBytes == 0 {
+			meta.SizeBytes = int64(len(data))
+		}
+		if meta.AccountID == "" {
+			meta.AccountID = d.cfg.AccountID
+		}
+		return io.NopCloser(bytes.NewReader(data)), meta, nil
 	}
 	target := ref.RemoteURL
 	if target == "" {
@@ -488,11 +552,16 @@ func (d *Driver) DownloadMedia(ctx context.Context, ref domain.MediaRef) (io.Rea
 		MimeType:  defaultStr(obj.MimeType, ref.MimeType),
 		Filename:  defaultStr(obj.Filename, ref.Filename),
 		SizeBytes: int64(len(obj.Data)),
+		AccountID: d.cfg.AccountID,
+		CreatedAt: d.now(),
 	}, nil
 }
 
 func (d *Driver) ResolveMediaRef(_ context.Context, ref domain.MediaRef) (domain.MediaRef, error) {
 	if err := d.requireOnline(); err != nil {
+		return domain.MediaRef{}, err
+	}
+	if err := ref.Validate(); err != nil {
 		return domain.MediaRef{}, err
 	}
 	return ref, nil

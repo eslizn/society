@@ -255,7 +255,7 @@ func (d *Driver) runEventPump(ctx context.Context) {
 				if !ok {
 					goto reconnect
 				}
-				d.handleStreamEvent(ctx, ev)
+				d.handleStreamEvent(ev)
 			}
 		}
 	reconnect:
@@ -267,7 +267,7 @@ func (d *Driver) runEventPump(ctx context.Context) {
 	}
 }
 
-func (d *Driver) handleStreamEvent(ctx context.Context, ev StreamEvent) {
+func (d *Driver) handleStreamEvent(ev StreamEvent) {
 	if ev.Cursor != "" {
 		d.mu.Lock()
 		d.lastCursor = ev.Cursor
@@ -284,9 +284,6 @@ func (d *Driver) handleStreamEvent(ctx context.Context, ev StreamEvent) {
 		if d.host.Logger != nil {
 			d.host.Logger.Warn("wechat.personal dropped inbound event due to full buffer", "topic", env.Topic, "event_id", env.EventID)
 		}
-	}
-	if d.host.EmitEvent != nil {
-		_ = d.host.EmitEvent(ctx, env)
 	}
 }
 

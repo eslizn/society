@@ -77,7 +77,10 @@ type Backend interface {
 	GetAccountMetrics(ctx context.Context, accountID string, req provider.GetAccountMetricsRequest) (domain.MetricSnapshot, error)
 	GetContentMetrics(ctx context.Context, accountID string, req provider.GetContentMetricsRequest) (domain.MetricSnapshot, error)
 
-	// Media Blobs
+	// Media & Blobs
+	UploadMedia(ctx context.Context, accountID string, req provider.UploadMediaRequest) (domain.MediaRef, error)
+	DownloadMedia(ctx context.Context, accountID string, ref domain.MediaRef) (io.ReadCloser, domain.BlobMeta, error)
+	ResolveMediaRef(ctx context.Context, accountID string, ref domain.MediaRef) (domain.MediaRef, error)
 	UploadBlob(ctx context.Context, meta domain.BlobMeta, r io.Reader) (domain.BlobMeta, bool, error)
 	DownloadBlob(ctx context.Context, sha256 string) (io.ReadCloser, domain.BlobMeta, error)
 	GetBlobMeta(ctx context.Context, sha256 string) (domain.BlobMeta, error)

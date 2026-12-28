@@ -506,6 +506,18 @@ type AccountMediaClient struct {
 	accountID string
 }
 
+func (m *AccountMediaClient) UploadMedia(ctx context.Context, req provider.UploadMediaRequest) (domain.MediaRef, error) {
+	return m.b.UploadMedia(ctx, m.accountID, req)
+}
+
+func (m *AccountMediaClient) DownloadMedia(ctx context.Context, ref domain.MediaRef) (io.ReadCloser, domain.BlobMeta, error) {
+	return m.b.DownloadMedia(ctx, m.accountID, ref)
+}
+
+func (m *AccountMediaClient) ResolveMediaRef(ctx context.Context, ref domain.MediaRef) (domain.MediaRef, error) {
+	return m.b.ResolveMediaRef(ctx, m.accountID, ref)
+}
+
 func (m *AccountMediaClient) UploadBlob(ctx context.Context, meta domain.BlobMeta, r io.Reader) (domain.BlobMeta, bool, error) {
 	if meta.AccountID == "" {
 		meta.AccountID = m.accountID

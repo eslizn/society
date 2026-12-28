@@ -194,8 +194,74 @@ func (c *Client) OnMessage(filter storage.EventFilter, fn MessageHandler) (stop 
 	return stopFn, nil
 }
 
-// Close cancels all active OnMessage listeners, waits for them to drain, and
-// closes the underlying Backend.
+// PublicationHandler processes inbound subscribed publications delivered via OnPublication.
+type PublicationHandler func(ctx context.Context, pub domain.Publication, env domain.EventEnvelope)
+
+// OnPublication registers a live listener for subscribed inbound publications
+// matching filter. If filter.Topics is empty, it automatically subscribes to
+// engine.TopicInboundPublication (distinct from outbound PublishContent events
+// on engine.TopicPublication). Returns a stop function that cleanly cancels
+// the subscription and waits for the listener goroutine to exit.
+func (c *Client) OnPublication(filter storage.EventFilter, fn PublicationHandler) (stop func(), err error) {
+	if fn == nil {
+		return func() {}, domain.WrapError(domain.ErrInvalidArgument, "publication handler must not be nil")
+	}
+	if len(filter.Topics) == 0 {
+		filter.Topics = []string{engine.TopicInboundPublication.Name()}
+	}
+
+	subCtx, cancel := context.WithCancel(context.Background())
+	ch, err := c.backend.SubscribeEvents(subCtx, engine.SubscribeOptions{
+		Filter: filter,
+	})
+	if err != nil {
+		cancel()
+		return func() {}, err
+	}
+
+	c.subMu.Lock()
+	c.nextID++
+	id := c.nextID
+	c.cancels[id] = cancel
+	c.subMu.Unlock()
+
+	done := make(chan struct{})
+	c.subWG.Add(1)
+	go func() {
+		defer c.subWG.Done()
+		defer close(done)
+		defer func() {
+			c.subMu.Lock()
+			delete(c.cancels, id)
+			c.subMu.Unlock()
+		}()
+		for {
+			select {
+			case <-subCtx.Done():
+				return
+			case frame, ok := <-ch:
+				if !ok {
+					return
+				}
+				if frame.Event != nil && frame.Event.Publication != nil {
+					fn(subCtx, *frame.Event.Publication, *frame.Event)
+				}
+			}
+		}
+	}()
+
+	var once sync.Once
+	stopFn := func() {
+		once.Do(func() {
+			cancel()
+			<-done
+		})
+	}
+	return stopFn, nil
+}
+
+// Close cancels all active OnMessage and OnPublication listeners, waits for
+// them to drain, and closes the underlying Backend.
 func (c *Client) Close(ctx context.Context) error {
 	c.subMu.Lock()
 	cancels := make([]context.CancelFunc, 0, len(c.cancels))

@@ -14,6 +14,7 @@ func TestParseGoWorkRealWorkspace(t *testing.T) {
 	want := []string{
 		".",
 		"./core",
+		"./provider/dianping_personal",
 		"./provider/douyin_open",
 		"./provider/douyin_personal",
 		"./provider/mock",
@@ -22,7 +23,9 @@ func TestParseGoWorkRealWorkspace(t *testing.T) {
 		"./provider/wechat_oa",
 		"./provider/wechat_personal",
 		"./provider/x",
+		"./provider/x_guest",
 		"./provider/xiaohongshu_personal",
+		"./provider/xueqiu_personal",
 		"./sdk",
 		"./testing/societytest",
 		"./tools/dev",

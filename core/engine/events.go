@@ -87,6 +87,8 @@ func (e *Engine) dispatchBusTopic(ctx context.Context, ev domain.EventEnvelope) 
 	switch ev.Topic {
 	case TopicInboundMessage.Name():
 		_ = event.Emit(ctx, e.eventBus, TopicInboundMessage, ev)
+	case TopicInboundPublication.Name():
+		_ = event.Emit(ctx, e.eventBus, TopicInboundPublication, ev)
 	case TopicAccountStatus.Name():
 		_ = event.Emit(ctx, e.eventBus, TopicAccountStatus, ev)
 	case TopicAuthChallenge.Name():

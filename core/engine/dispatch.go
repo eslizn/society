@@ -501,7 +501,11 @@ func (e *Engine) PublishContent(ctx context.Context, accountID string, req provi
 	}
 	defer release()
 
-	port, err := requirePort[provider.PublishingPort](ctx, rt.driver, "PublishingPort", publishCapForKind(req.Kind))
+	reqCap, err := resolvePublishCap(ctx, rt.driver, req.Kind, len(req.Media))
+	if err != nil {
+		return domain.Publication{}, err
+	}
+	port, err := requirePort[provider.PublishingPort](ctx, rt.driver, "PublishingPort", reqCap)
 	if err != nil {
 		return domain.Publication{}, err
 	}
@@ -607,6 +611,22 @@ func (e *Engine) GetPublishStatus(ctx context.Context, accountID, publicationID 
 	if err != nil {
 		return domain.Publication{}, err
 	}
+	rep := rt.driver.ResolveCapabilities(ctx)
+	if rep.StaticCaps.Len() > 0 && !rep.HasAny(
+		capability.PublishText,
+		capability.PublishImage,
+		capability.PublishGallery,
+		capability.PublishVideo,
+		capability.PublishArticleHTML,
+		capability.PublishDraft,
+		capability.PublishSchedule,
+		capability.PublishDelete,
+	) {
+		return domain.Publication{}, domain.WrapError(
+			domain.ErrUnsupportedCapability,
+			fmt.Sprintf("provider %q has no active publishing capabilities", rt.driver.Descriptor().Type),
+		)
+	}
 	return port.GetPublishStatus(ctx, publicationID)
 }
 
@@ -629,19 +649,38 @@ func (e *Engine) DeletePublication(ctx context.Context, accountID string, req pr
 	return nil
 }
 
-func publishCapForKind(kind domain.ContentKind) capability.Cap {
-	switch kind {
-	case domain.ContentKindArticle:
-		return capability.PublishArticleHTML
-	case domain.ContentKindImageGallery:
-		return capability.PublishGallery
-	case domain.ContentKindShortVideo, domain.ContentKindVideo:
-		return capability.PublishVideo
-	case domain.ContentKindPost, domain.ContentKindThread, domain.ContentKindStory, domain.ContentKindMoment:
-		return capability.PublishText
-	default:
-		return ""
+func resolvePublishCap(ctx context.Context, drv provider.AccountDriver, kind domain.ContentKind, mediaCount int) (capability.Cap, error) {
+	if kind != "" && !kind.Valid() {
+		return "", domain.WrapError(domain.ErrInvalidArgument, fmt.Sprintf("invalid content kind %q", kind))
 	}
+	var candidates []capability.Cap
+	switch kind {
+	case domain.ContentKindShortVideo, domain.ContentKindVideo:
+		candidates = []capability.Cap{capability.PublishVideo}
+	case domain.ContentKindImageGallery:
+		candidates = []capability.Cap{capability.PublishGallery, capability.PublishImage}
+	case domain.ContentKindArticle:
+		candidates = []capability.Cap{capability.PublishArticleHTML, capability.PublishText}
+	case domain.ContentKindPost, domain.ContentKindThread, domain.ContentKindStory, domain.ContentKindMoment, "":
+		if mediaCount > 1 {
+			candidates = []capability.Cap{capability.PublishGallery, capability.PublishImage, capability.PublishText}
+		} else if mediaCount == 1 {
+			candidates = []capability.Cap{capability.PublishImage, capability.PublishGallery, capability.PublishText}
+		} else {
+			candidates = []capability.Cap{capability.PublishText}
+		}
+	default:
+		candidates = []capability.Cap{capability.PublishText}
+	}
+	rep := drv.ResolveCapabilities(ctx)
+	if rep.StaticCaps.Len() > 0 {
+		for _, c := range candidates {
+			if rep.Has(c) {
+				return c, nil
+			}
+		}
+	}
+	return candidates[0], nil
 }
 
 // -----------------------------------------------------------------------------

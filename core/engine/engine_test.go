@@ -1093,3 +1093,240 @@ func TestExtraSchemasValidationInEngineDispatch(t *testing.T) {
 		t.Fatalf("expected valid comment extras to succeed, got %v", err)
 	}
 }
+
+func TestInboundPublicationTopicIsolation(t *testing.T) {
+	now := time.Date(2026, 12, 28, 4, 0, 0, 0, time.UTC)
+	eng, _, _ := newTestEngine(t, &now)
+	defer eng.Shutdown(context.Background())
+
+	var gotInbound, gotOutbound []string
+	event.On(eng.EventBus(), eng.RootScope(), TopicInboundPublication, func(_ context.Context, ev domain.EventEnvelope) error {
+		if ev.Publication != nil {
+			gotInbound = append(gotInbound, ev.Publication.PublicationID)
+		}
+		return nil
+	})
+	event.On(eng.EventBus(), eng.RootScope(), TopicPublication, func(_ context.Context, ev domain.EventEnvelope) error {
+		if ev.Publication != nil {
+			gotOutbound = append(gotOutbound, ev.Publication.PublicationID)
+		}
+		return nil
+	})
+
+	if _, err := eng.IngestEvent(context.Background(), domain.EventEnvelope{
+		Topic:       domain.EventTopicInboundPublication,
+		AccountID:   "acc-1",
+		Platform:    "x",
+		Publication: &domain.Publication{PublicationID: "in-1", AuthorHandle: "@NASA"},
+	}); err != nil {
+		t.Fatalf("IngestEvent inbound: %v", err)
+	}
+	if _, err := eng.IngestEvent(context.Background(), domain.EventEnvelope{
+		AccountID:   "acc-1",
+		Platform:    "x",
+		Publication: &domain.Publication{PublicationID: "out-1"},
+	}); err != nil {
+		t.Fatalf("IngestEvent outbound default topic: %v", err)
+	}
+
+	if len(gotInbound) != 1 || gotInbound[0] != "in-1" {
+		t.Fatalf("gotInbound = %v, want [in-1]", gotInbound)
+	}
+	if len(gotOutbound) != 1 || gotOutbound[0] != "out-1" {
+		t.Fatalf("gotOutbound = %v, want [out-1]", gotOutbound)
+	}
+}
+
+type imageOnlyFactory struct{}
+
+func (imageOnlyFactory) Descriptor() provider.ProviderDescriptor {
+	return provider.ProviderDescriptor{
+		Type:          "imgonly.test",
+		Platform:      "imgonly",
+		AccessChannel: provider.AccessChannelOfficial,
+		AccountKind:   provider.AccountKindCreator,
+		StaticCaps:    capability.NewSet(capability.RuntimeOfficialAPI, capability.PublishImage, capability.PublishGallery),
+	}
+}
+
+func (f imageOnlyFactory) NewDriver(_ context.Context, cfg provider.AccountConfig, _ provider.HostServices) (provider.AccountDriver, error) {
+	return &imageOnlyDriver{desc: f.Descriptor(), accountID: cfg.AccountID, events: make(chan domain.EventEnvelope, 4)}, nil
+}
+
+type imageOnlyDriver struct {
+	desc      provider.ProviderDescriptor
+	accountID string
+	events    chan domain.EventEnvelope
+}
+
+func (d *imageOnlyDriver) Descriptor() provider.ProviderDescriptor { return d.desc }
+func (d *imageOnlyDriver) Start(context.Context) error             { return nil }
+func (d *imageOnlyDriver) Stop(context.Context) error              { return nil }
+func (d *imageOnlyDriver) Health(context.Context) provider.HealthReport {
+	return provider.HealthReport{Status: domain.AccountStatusOnline}
+}
+func (d *imageOnlyDriver) ResolveCapabilities(context.Context) capability.Report {
+	return capability.NewReport(d.desc.StaticCaps.Slice()...)
+}
+func (d *imageOnlyDriver) Events() <-chan domain.EventEnvelope { return d.events }
+func (d *imageOnlyDriver) PublishContent(_ context.Context, req provider.PublishContentRequest) (domain.Publication, error) {
+	return domain.Publication{PublicationID: "pub-img-1", AccountID: d.accountID, Platform: "imgonly", Kind: req.Kind, Status: domain.PublishStatusPublished, Media: req.Media}, nil
+}
+func (d *imageOnlyDriver) SaveDraft(context.Context, provider.SaveDraftRequest) (domain.ContentDraft, error) {
+	return domain.ContentDraft{}, domain.ErrUnsupportedCapability
+}
+func (d *imageOnlyDriver) SchedulePublish(context.Context, provider.SchedulePublishRequest) (domain.Publication, error) {
+	return domain.Publication{}, domain.ErrUnsupportedCapability
+}
+func (d *imageOnlyDriver) GetPublishStatus(_ context.Context, id string) (domain.Publication, error) {
+	return domain.Publication{PublicationID: id, AccountID: d.accountID, Status: domain.PublishStatusPublished}, nil
+}
+func (d *imageOnlyDriver) DeletePublication(context.Context, provider.DeletePublicationRequest) error {
+	return domain.ErrUnsupportedCapability
+}
+
+func TestPublishContentImageOnlyAndEmptyKindGating(t *testing.T) {
+	now := time.Date(2026, 12, 28, 4, 0, 0, 0, time.UTC)
+	eng, _, _ := newTestEngine(t, &now)
+	defer eng.Shutdown(context.Background())
+
+	if _, err := eng.RegisterProvider(nil, imageOnlyFactory{}); err != nil {
+		t.Fatalf("RegisterProvider: %v", err)
+	}
+	if _, err := eng.CreateAccount(context.Background(), CreateAccountRequest{
+		AccountID: "acc-img", ProviderID: "imgonly.test", WriteEnabled: true,
+	}); err != nil {
+		t.Fatalf("CreateAccount: %v", err)
+	}
+	if _, err := eng.StartAccount(context.Background(), "acc-img"); err != nil {
+		t.Fatalf("StartAccount: %v", err)
+	}
+
+	// Single image with ContentKindPost matches PublishImage.
+	if pub, err := eng.PublishContent(context.Background(), "acc-img", provider.PublishContentRequest{
+		Kind:  domain.ContentKindPost,
+		Media: []domain.MediaRef{{RemoteURL: "https://example.com/1.jpg"}},
+	}); err != nil || pub.PublicationID != "pub-img-1" {
+		t.Fatalf("expected 1-image post to succeed, got pub=%+v err=%v", pub, err)
+	}
+
+	// Multiple images with ContentKindPost matches PublishGallery.
+	if pub, err := eng.PublishContent(context.Background(), "acc-img", provider.PublishContentRequest{
+		Kind: domain.ContentKindPost,
+		Media: []domain.MediaRef{
+			{RemoteURL: "https://example.com/1.jpg"},
+			{RemoteURL: "https://example.com/2.jpg"},
+		},
+	}); err != nil || pub.PublicationID != "pub-img-1" {
+		t.Fatalf("expected 2-image post to succeed, got pub=%+v err=%v", pub, err)
+	}
+
+	// Text-only post must fail with ErrUnsupportedCapability on image-only provider.
+	if _, err := eng.PublishContent(context.Background(), "acc-img", provider.PublishContentRequest{
+		Kind: domain.ContentKindPost,
+		Body: "text only",
+	}); !errors.Is(err, domain.ErrUnsupportedCapability) {
+		t.Fatalf("expected ErrUnsupportedCapability for text-only post, got %v", err)
+	}
+
+	// Empty kind with no media must NOT bypass capability check.
+	if _, err := eng.PublishContent(context.Background(), "acc-img", provider.PublishContentRequest{
+		Body: "empty kind text only",
+	}); !errors.Is(err, domain.ErrUnsupportedCapability) {
+		t.Fatalf("expected ErrUnsupportedCapability for empty-kind text-only post, got %v", err)
+	}
+
+	// Invalid non-empty kind must fail with ErrInvalidArgument.
+	if _, err := eng.PublishContent(context.Background(), "acc-img", provider.PublishContentRequest{
+		Kind: domain.ContentKind("bogus"),
+		Body: "invalid kind",
+	}); !errors.Is(err, domain.ErrInvalidArgument) {
+		t.Fatalf("expected ErrInvalidArgument for bogus kind, got %v", err)
+	}
+}
+
+type authTransitionFactory struct{}
+
+func (authTransitionFactory) Descriptor() provider.ProviderDescriptor {
+	return provider.ProviderDescriptor{
+		Type:          "authtrans.test",
+		Platform:      "authtrans",
+		AccessChannel: provider.AccessChannelOfficial,
+		AccountKind:   provider.AccountKindPersonal,
+		StaticCaps:    capability.NewSet(capability.RuntimeOfficialAPI, capability.AuthCode),
+	}
+}
+
+func (f authTransitionFactory) NewDriver(_ context.Context, cfg provider.AccountConfig, _ provider.HostServices) (provider.AccountDriver, error) {
+	return &authTransitionDriver{desc: f.Descriptor(), accountID: cfg.AccountID, events: make(chan domain.EventEnvelope, 4)}, nil
+}
+
+type authTransitionDriver struct {
+	desc      provider.ProviderDescriptor
+	accountID string
+	events    chan domain.EventEnvelope
+	mu        sync.Mutex
+	online    bool
+}
+
+func (d *authTransitionDriver) Descriptor() provider.ProviderDescriptor { return d.desc }
+func (d *authTransitionDriver) Start(context.Context) error             { return nil }
+func (d *authTransitionDriver) Stop(context.Context) error              { return nil }
+func (d *authTransitionDriver) Events() <-chan domain.EventEnvelope     { return d.events }
+func (d *authTransitionDriver) Health(context.Context) provider.HealthReport {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.online {
+		return provider.HealthReport{Status: domain.AccountStatusOnline}
+	}
+	return provider.HealthReport{Status: domain.AccountStatusAuthRequired}
+}
+func (d *authTransitionDriver) ResolveCapabilities(context.Context) capability.Report {
+	return capability.NewReport(d.desc.StaticCaps.Slice()...)
+}
+func (d *authTransitionDriver) StartAuth(context.Context, provider.StartAuthRequest) (domain.AuthChallenge, error) {
+	return domain.AuthChallenge{SessionID: "s1", AccountID: d.accountID, Kind: domain.AuthStepKindSMSCode}, nil
+}
+func (d *authTransitionDriver) SubmitAuth(_ context.Context, sub domain.AuthSubmission) (domain.AuthChallenge, error) {
+	d.mu.Lock()
+	d.online = true
+	d.mu.Unlock()
+	return domain.AuthChallenge{SessionID: sub.SessionID, AccountID: d.accountID, Kind: domain.AuthStepKindCompleted}, nil
+}
+func (d *authTransitionDriver) WatchAuth(context.Context, string) (<-chan domain.AuthChallenge, error) {
+	ch := make(chan domain.AuthChallenge)
+	close(ch)
+	return ch, nil
+}
+func (d *authTransitionDriver) Logout(context.Context) error {
+	d.mu.Lock()
+	d.online = false
+	d.mu.Unlock()
+	return nil
+}
+
+func TestListAccountsLiveStatusFilterAfterSubmitAuth(t *testing.T) {
+	now := time.Date(2026, 12, 28, 4, 0, 0, 0, time.UTC)
+	eng, _, _ := newTestEngine(t, &now)
+	defer eng.Shutdown(context.Background())
+
+	if _, err := eng.RegisterProvider(nil, authTransitionFactory{}); err != nil {
+		t.Fatalf("RegisterProvider: %v", err)
+	}
+	if _, err := eng.CreateAccount(context.Background(), CreateAccountRequest{
+		AccountID: "acc-auth", ProviderID: "authtrans.test",
+	}); err != nil {
+		t.Fatalf("CreateAccount: %v", err)
+	}
+	started, err := eng.StartAccount(context.Background(), "acc-auth")
+	if err != nil || started.Status != domain.AccountStatusAuthRequired {
+		t.Fatalf("expected auth_required on start, got %+v err=%v", started, err)
+	}
+	if _, err := eng.SubmitAuth(context.Background(), "acc-auth", domain.AuthSubmission{SessionID: "s1", Code: "123456"}); err != nil {
+		t.Fatalf("SubmitAuth: %v", err)
+	}
+	onlineList, err := eng.ListAccounts(context.Background(), storage.AccountFilter{Status: domain.AccountStatusOnline})
+	if err != nil || len(onlineList) != 1 || onlineList[0].AccountID != "acc-auth" {
+		t.Fatalf("expected acc-auth in Online ListAccounts filter, got %+v err=%v", onlineList, err)
+	}
+}

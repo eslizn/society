@@ -1,6 +1,6 @@
 # 能力模型与 14 大可选端口（Capability Model & Segregated Ports）
 
-Society v2 面向跨平台即时通讯（IM）与社交/内容平台协议（涵盖**公有官方 API 与私有协议**）的整合，核心目标是将异构平台的认证、消息、群组治理、内容发布、互动、媒体、数据、订阅、收藏与支付等能力抽象为统一契约。通过**极简核心驱动 + 14 个正交可选端口（Optional Segregated Ports）+ 双层能力解析 + 命名空间 `Extras`**，宿主应用只需依赖抽象端口，各平台（Telegram、微信个人号/公众号、X、TikTok、抖音、小红书及自定义平台）均作为可插拔的 `Provider` 模块按需实现与装配。
+Society v2 面向跨平台即时通讯（IM）与社交/内容平台协议（涵盖**公有官方 API 与私有协议**）的整合，核心目标是将异构平台的认证、消息、群组治理、内容发布、互动、媒体、数据、订阅、收藏与支付等能力抽象为统一契约。通过**极简核心驱动 + 14 个正交可选端口（Optional Segregated Ports）+ 双层能力解析 + 命名空间 `Extras`**，宿主应用只需依赖抽象端口，各平台（Telegram、微信个人号/公众号、X 官方 API 与零账号访客订阅、TikTok、抖音、小红书、雪球、大众点评及自定义平台）均作为可插拔的 `Provider` 模块按需实现与装配。
 
 ---
 
@@ -34,7 +34,7 @@ type AccountDriver interface {
 
 1. **严格禁止重载式 Getter/Setter**：沿用清晰对称的显式动词规范，严禁重载式 Getter/Setter（如无参读、有参写的同名方法），统一采用 `Get*` / `Set*` / `List*` / `Send*` / `Reply*` / `Add*` / `Remove*` / `Publish*` / `Delete*`。
 2. **端口按需组合**：`AccountDriver` 实现体按需实现下列 14 个可选接口中的任意子集；`core/engine` 在执行调用前校验端口实现与运行时能力状态，缺失时统一返回 `domain.ErrUnsupportedCapability`。
-3. **Provider 命名与结构化元信息**：统一采用两段式 `<platform>.<runtime>`（区分官方/私有途径与账号类型时采用 `<platform>.<account>_<channel>`，如 `mock.memory`、`telegram.bot`、`telegram.mtproto`、`wechat.oa`、`wechat.personal`、`x.api_v2`、`tiktok.api`、`douyin.open_api`、`douyin.personal_web`、`xiaohongshu.personal_web`）。同时在 `ProviderDescriptor` 中声明强类型字段 `AccessChannel`（`official` / `private` / `mock`）与 `AccountKind`（`personal` / `creator` / `official_account` / `bot` / `enterprise` / `merchant` / `open_authorized` / `mock`），无需解析字符串即可按接入途径和账号类型筛选。
+3. **Provider 命名与结构化元信息**：统一采用两段式 `<platform>.<runtime>`（区分官方/私有途径与账号类型时采用 `<platform>.<account>_<channel>`，如 `mock.memory`、`telegram.bot`、`telegram.mtproto`、`wechat.oa`、`wechat.personal`、`x.api_v2`、`x.guest_web`、`tiktok.api`、`douyin.open_api`、`douyin.personal_web`、`xiaohongshu.personal_web`、`xueqiu.personal_web`、`dianping.personal_web`）。同时在 `ProviderDescriptor` 中声明强类型字段 `AccessChannel`（`official` / `private` / `mock`）与 `AccountKind`（`personal` / `creator` / `official_account` / `bot` / `enterprise` / `merchant` / `open_authorized` / `guest` / `mock`），无需解析字符串即可按接入途径和账号类型筛选。
 4. **运行时层级能力标识**：内置 5 个运行时层级常量：`runtime.official_api`（`RuntimeOfficialAPI`）、`runtime.bot_api`（`RuntimeBotAPI`）、`runtime.mtproto`（`RuntimeMTProto`）、`runtime.native_protocol`（`RuntimeNativeProtocol`）、`runtime.private_web`（`RuntimePrivateWeb`）。
 
 ---
@@ -95,7 +95,9 @@ type AccountDriver interface {
 | `Collections()` | `*CollectionClient` | `CollectionPort` | `collection.read`、`collection.write` | 6 |
 | `Payments()` | `*PaymentClient` | `PaymentPort` | `payment.read`、`payment.act` | 3 |
 
-> **说明**：`PaymentPort.HandlePayment` 在 `core/engine` 与 `provider/wechat_personal` 双重校验 `Confirm: true`，同时受 `WriteEnabled`、`Cooldown` 与 24h `idempotency_key` 护栏约束。
+> **说明**：
+> - `PaymentPort.HandlePayment` 在 `core/engine` 与 `provider/wechat_personal` 双重校验 `Confirm: true`，同时受 `WriteEnabled`、`Cooldown` 与 24h `idempotency_key` 护栏约束。
+> - 为统一支持跨平台公开动态与用户订阅，`core/domain.Publication` 新增可选作者元信息字段（`AuthorID`、`AuthorName`、`AuthorHandle`、`AuthorAvatarURL`），同时引入规范入站主题 `domain.EventTopicInboundPublication`（`"event.inbound.publication"`，对应 `engine.TopicInboundPublication` 与 `sdk.Client.OnPublication`），与出站 `PublishingPort` 发布的 `event.publication` 严格隔离。
 
 ---
 
@@ -139,7 +141,7 @@ flowchart LR
 
 为了避免单平台特有字段污染核心领域结构体，Society v2 在 `Message`、`ContentDraft`、`Publication`、`Account`、`EventEnvelope` 等对象上统一提供 **`Extras`** 映射与声明式 **`ExtraSchemas`**：
 
-- **命名规范**：所有扩展键强制采用 `<platform>.<field>` 前缀（如 `telegram.parse_mode`、`wechat_oa.need_open_comment`、`x.reply_settings`、`tiktok.privacy_level`、`douyin.visibility`、`xiaohongshu.xsec_token`），未带命名空间前缀的键在校验阶段被拒绝。
+- **命名规范**：所有扩展键强制采用 `<platform>.<field>` 前缀（如 `telegram.parse_mode`、`wechat_oa.need_open_comment`、`x.reply_settings`、`x.rest_id`、`tiktok.privacy_level`、`douyin.visibility`、`xiaohongshu.xsec_token`、`xueqiu.symbol`、`xueqiu.is_long_article`、`dianping.feed_type`、`dianping.text_obfuscated`），未带命名空间前缀的键在校验阶段被拒绝。
 - **自描述 Schema**：每个 `ProviderDescriptor` 通过 `ExtraSchemas` 声明接受和产出的字段类型、枚举值、默认值与多语言说明，便于宿主应用进行校验与动态配置渲染。
 
 ---
@@ -156,10 +158,13 @@ flowchart LR
 | **Telegram Bot** (`telegram.bot`) | `official` / `bot` | `provider/telegram`（独立 `go.mod`） | `●` (Bot Token) | `●` | `◐` (已交互会话) | `●` | `●` (频道发布) | `◐` (Reaction) | `●` (<=50MB) | `○` | `●` (Secret Header) | `telegram.parse_mode`、`telegram.reply_markup`；群管受管理员权限约束 |
 | **Telegram 用户号** (`telegram.mtproto`) | `official` / `personal` | `provider/telegram`（独立 `go.mod`） | `●` (Phone/2FA/QR) | `●` | `●` | `●` | `●` (频道) | `●` | `●` (大文件) | `◐` | `○` | 支持历史拉取与完整通讯录；受 FloodWait 动态冷却保护 |
 | **X (Twitter)** (`x.api_v2`) | `official` / `open_authorized` | `provider/x`（独立 `go.mod`） | `●` (OAuth2 PKCE) | `◐` (DM 权限) | `◐` | `○` | `●` (Tweet/Thread) | `●` (回复/点赞/转推) | `●` (分片上传) | `◐` (按套餐) | `◐` (Enterprise) | `x.reply_settings`、`x.poll_options`；Free/Basic/Pro 套餐动态裁剪 `ActiveCaps` |
-| **TikTok 官方** (`tiktok.api`) | `official` / `creator` | `provider/tiktok`（0 外部依赖） | `●` (OAuth2) | `○` | `○` | `○` | `●` (视频/草稿箱) | `◐` | `●` | `●` | `●` | `tiktok.privacy_level`、`tiktok.disable_duet`；未审核应用仅允许发至草稿/私有 |
+| **X 零账号订阅** (`x.guest_web`) | `private` / `guest` | `provider/x_guest`（0 外部依赖） | `○` (免登录) | `○` | `◐` (仅用户查询) | `○` | `○` | `○` | `◐` (仅下载) | `◐` (单帖指标) | `○` | `runtime.private_web`；零账号/零 Cookie/零 API Key；`x.rest_id`、`x.view_count`、`x.is_retweet`；`feed_mode`: `originals`（默认时间序 `UserTweets` 过滤转推 + 游标分页，首页 `429` 自动回退 `UserOriginalsTimeline`）/ `all` / `highlights`；默认零第三方 CDN 请求（`query_id_manifest_url` 严格可选），兼容置顶旧推文 |
+| **TikTok 官方** (`tiktok.api`) | `official` / `creator` | `provider/tiktok`（0 外部依赖） | `●` (OAuth2) | `○` | `○` | `○` | `●` (视频/草稿箱) | `◐` | `●` | `●` | `●` | `tiktok.privacy_level`、`tiktok.disable_duet`；未审核应用仅限草稿/私有 |
 | **抖音开放平台** (`douyin.open_api`) | `official` / `open_authorized` | `provider/douyin_open`（0 外部依赖） | `◐` (OAuth2) | `○` | `○` | `○` | `◐` (图文/视频/删除) | `◐` (评论/回复/置顶) | `●` | `●` | `●` (SHA-1) | `runtime.official_api`；声明 14 项静态能力，支持 `X-Douyin-Signature` 验签，不含私有协议代码 |
 | **抖音个人 Web** (`douyin.personal_web`) | `private` / `personal` | `provider/douyin_personal`（0 外部依赖） | `◐` (QR) | `◐` | `◐` | `○` | `◐` (图文/视频/定时/删除) | `◐` (无置顶评论) | `●` | `●` | `○` | `runtime.private_web`；纯 Go `SM3`/`a_bogus`/`X-Bogus`/火山 `ImageX`/`VOD` SigV4；`douyin.visibility`、`douyin.feed_source`、`douyin.search_sort`、`douyin.collect_folder_id`；支持 `use_in_memory_transport`，风控统一映射领域错误 |
 | **小红书个人 Web** (`xiaohongshu.personal_web`) | `private` / `personal` | `provider/xiaohongshu_personal`（0 外部依赖） | `◐` (QR/Code) | `○` | `◐` | `○` | `◐` (图文/视频/草稿/定时/删除) | `◐` (无置顶评论) | `●` | `●` | `○` | `runtime.private_web`；纯 Go `xhshow` 签名（`XYS_`/`XYW_`/`x-s-common`/`x-rap-param`）+ 可选 `rnote.dev` 数据网关回退；`xiaohongshu.xsec_token`、`xiaohongshu.note_type`、`xiaohongshu.search_sort`；支持 `use_in_memory_transport` |
+| **雪球个人 Web** (`xueqiu.personal_web`) | `private` / `personal` | `provider/xueqiu_personal`（0 外部依赖） | `◐` (Cookie) | `○` | `◐` | `○` | `◐` (图文/删除) | `◐` (无置顶评论) | `●` | `○` | `○` | `runtime.private_web`；`xueqiu.symbol`、`xueqiu.is_original`、`xueqiu.is_long_article`；未登录无阻塞降级为 10 项只读能力（惰性 `/hq` 刷新 `xq_a_token`），绝不绕过阿里云 WAF |
+| **大众点评个人 Web** (`dianping.personal_web`) | `private` / `personal` | `provider/dianping_personal`（0 外部依赖） | `◐` (Cookie) | `○` | `◐` | `○` | `○` | `◐` (仅读评价) | `◐` (仅下载) | `●` | `○` | `runtime.private_web`；`dianping.feed_type`、`dianping.shop_id`、`dianping.star`、`dianping.text_obfuscated`；JSON 解码前识别登录/`yoda` 跳转，透明标记 PUA 混淆，可选 `data_gateway_url` 回退 |
 
 ### 扩展端口能力矩阵（Ports #10–#14）
 
@@ -169,4 +174,7 @@ flowchart LR
 | **微信个人号** (`wechat.personal`) | `●` | `●` | `●` | `●` | `●` | 实现 12 个可选端口（不含 `AnalyticsPort` 与 `WebhookInboundPort`），声明 50 项静态能力；`HandlePayment` 强制 `Confirm: true` |
 | **抖音个人 Web** (`douyin.personal_web`) | `◐` | `○` | `◐` | `●` | `○` | 实现 10 个可选端口，声明 28 项静态能力；`ProfileRead`、`FeedRead`/`Subscription*`、`CollectionRead`/`CollectionWrite` |
 | **小红书个人 Web** (`xiaohongshu.personal_web`) | `◐` | `○` | `◐` | `●` | `○` | 实现 9 个可选端口，声明 26 项静态能力；`ProfileRead`、`FeedRead`/`Subscription*`、`CollectionRead`/`CollectionWrite` |
+| **雪球个人 Web** (`xueqiu.personal_web`) | `◐` | `○` | `◐` | `●` | `○` | 实现 8 个可选端口，声明 **22 项**静态能力；未登录默认降级 **10 项只读能力**（12 项写/个人能力禁用并附原因），支持 `SubmitAuth` 热升级与 `watch_users`/`watch_symbols` 轮询 |
+| **大众点评个人 Web** (`dianping.personal_web`) | `◐` | `○` | `◐` | `◐` | `○` | 实现 8 个可选端口，声明 **14 项**静态能力；`ProfileRead`、`FeedRead`/`Subscription*`、`CollectionRead`（只读） |
+| **X 零账号订阅** (`x.guest_web`) | `○` | `○` | `◐` | `○` | `○` | 实现 4 个可选端口（无 `AuthPort`），声明 **7 项**静态能力；`FeedRead`/`SubscriptionRead`/`SubscriptionWrite` 驱动 `watch_users` 增量轮询（`WriteEnabled: false` 亦可执行声明式订阅） |
 | 其他内置 Provider（`wechat.oa`、`telegram.*`、`x.api_v2`、`tiktok.api`、`douyin.open_api`） | `○` | `○` | `○` | `○` | `○` | 按需扩展实现 |

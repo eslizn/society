@@ -50,10 +50,11 @@ var (
 
 // Canonical domain event broadcast topics.
 var (
-	TopicInboundMessage = event.NewTopic[domain.EventEnvelope]("event.inbound.message")
-	TopicAccountStatus  = event.NewTopic[domain.EventEnvelope]("event.account.status")
-	TopicAuthChallenge  = event.NewTopic[domain.EventEnvelope]("event.auth.challenge")
-	TopicEngagement     = event.NewTopic[domain.EventEnvelope]("event.engagement")
-	TopicPublication    = event.NewTopic[domain.EventEnvelope]("event.publication")
-	TopicSystem         = event.NewTopic[domain.EventEnvelope]("event.system")
+	TopicInboundMessage     = event.NewTopic[domain.EventEnvelope]("event.inbound.message")
+	TopicInboundPublication = event.NewTopic[domain.EventEnvelope](domain.EventTopicInboundPublication)
+	TopicAccountStatus      = event.NewTopic[domain.EventEnvelope]("event.account.status")
+	TopicAuthChallenge      = event.NewTopic[domain.EventEnvelope]("event.auth.challenge")
+	TopicEngagement         = event.NewTopic[domain.EventEnvelope]("event.engagement")
+	TopicPublication        = event.NewTopic[domain.EventEnvelope]("event.publication")
+	TopicSystem             = event.NewTopic[domain.EventEnvelope]("event.system")
 )

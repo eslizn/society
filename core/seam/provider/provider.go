@@ -83,6 +83,7 @@ const (
 	AccountKindEnterprise      AccountKind = "enterprise"
 	AccountKindMerchant        AccountKind = "merchant"
 	AccountKindOpenAuthorized  AccountKind = "open_authorized"
+	AccountKindGuest           AccountKind = "guest"
 	AccountKindMock            AccountKind = "mock"
 )
 
@@ -96,6 +97,7 @@ func (k AccountKind) Valid() bool {
 		AccountKindEnterprise,
 		AccountKindMerchant,
 		AccountKindOpenAuthorized,
+		AccountKindGuest,
 		AccountKindMock:
 		return true
 	default:

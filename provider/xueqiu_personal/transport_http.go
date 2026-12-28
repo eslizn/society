@@ -1,0 +1,1128 @@
+package xueqiupersonal
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"net/textproto"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/eslizn/society/core/domain"
+	"github.com/eslizn/society/core/seam/provider"
+)
+
+const anonTokenCooldown = 5 * time.Second
+
+// HTTPTransport communicates directly with Xueqiu Web/App endpoints.
+// In anonymous mode it lazily fetches xq_a_token from /hq (with mutex + 5s cooldown)
+// and retries once on error_code "400016". WAF HTML challenges are surfaced as
+// non-retryable ErrAuthRequired and are never bypassed.
+type HTTPTransport struct {
+	client     *http.Client
+	now        func() time.Time
+	apiBaseURL string
+	webBaseURL string
+	userAgent  string
+
+	mu            sync.Mutex
+	cookie        string
+	anonToken     string
+	lastAnonFetch time.Time
+	selfID        string
+}
+
+// NewHTTPTransport creates a live HTTP Xueqiu transport using Proxy: nil when
+// client is nil.
+func NewHTTPTransport(cfg Config, client *http.Client, now func() time.Time) *HTTPTransport {
+	if client == nil {
+		client = newDefaultHTTPClient()
+	}
+	if now == nil {
+		now = time.Now
+	}
+	selfID := cfg.UserID
+	if selfID == "" {
+		selfID = extractCookieValue(cfg.Cookie, "u")
+	}
+	return &HTTPTransport{
+		client:     client,
+		now:        now,
+		apiBaseURL: strings.TrimRight(defaultStr(cfg.APIBaseURL, defaultAPIBaseURL), "/"),
+		webBaseURL: strings.TrimRight(defaultStr(cfg.WebBaseURL, defaultWebBaseURL), "/"),
+		userAgent:  defaultStr(cfg.UserAgent, defaultUserAgent),
+		cookie:     cfg.Cookie,
+		anonToken:  extractCookieValue(cfg.Cookie, "xq_a_token"),
+		selfID:     selfID,
+	}
+}
+
+func (t *HTTPTransport) SetCookie(_ context.Context, cookie string) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.cookie = strings.TrimSpace(cookie)
+	if a := extractCookieValue(t.cookie, "xq_a_token"); a != "" {
+		t.anonToken = a
+	}
+	if u := extractCookieValue(t.cookie, "u"); u != "" {
+		t.selfID = u
+	}
+	return nil
+}
+
+func (t *HTTPTransport) ClearCookie(_ context.Context) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.cookie = ""
+	t.anonToken = ""
+	t.lastAnonFetch = time.Time{}
+	t.selfID = ""
+	return nil
+}
+
+func (t *HTTPTransport) HasLoginSession() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return hasLoginCookie(t.cookie)
+}
+
+func (t *HTTPTransport) SelfUserID() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.selfID
+}
+
+func (t *HTTPTransport) effectiveCookie(ctx context.Context, forceAnonRefresh bool) (string, bool, error) {
+	t.mu.Lock()
+	cookie := t.cookie
+	loggedIn := hasLoginCookie(cookie)
+	anonTok := t.anonToken
+	lastFetch := t.lastAnonFetch
+	t.mu.Unlock()
+
+	if loggedIn {
+		return cookie, true, nil
+	}
+	if anonTok != "" && !forceAnonRefresh {
+		return mergeCookieHeader(cookie, map[string]string{"xq_a_token": anonTok}), false, nil
+	}
+	now := t.now().UTC()
+	if !lastFetch.IsZero() && now.Sub(lastFetch) < anonTokenCooldown {
+		if anonTok != "" {
+			return mergeCookieHeader(cookie, map[string]string{"xq_a_token": anonTok}), false, nil
+		}
+		return cookie, false, domain.WrapError(domain.ErrAuthRequired, "anonymous xq_a_token refresh is cooling down",
+			domain.WithRemediation("provide a logged-in Xueqiu browser Cookie or wait before retrying anonymous read"))
+	}
+
+	t.mu.Lock()
+	t.lastAnonFetch = now
+	t.mu.Unlock()
+
+	fetched, err := t.fetchAnonToken(ctx)
+	if err != nil {
+		return cookie, false, err
+	}
+	if fetched != "" {
+		t.mu.Lock()
+		t.anonToken = fetched
+		t.cookie = mergeCookieHeader(t.cookie, map[string]string{"xq_a_token": fetched})
+		updated := t.cookie
+		t.mu.Unlock()
+		return updated, false, nil
+	}
+	return cookie, false, nil
+}
+
+func (t *HTTPTransport) fetchAnonToken(ctx context.Context) (string, error) {
+	paths := []string{"/hq", "/", "/hq"}
+	for _, p := range paths {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, t.webBaseURL+p, nil)
+		if err != nil {
+			return "", wrapTransportError("build xueqiu anon bootstrap request", err)
+		}
+		req.Header.Set("User-Agent", t.userAgent)
+		req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+		resp, err := t.client.Do(req)
+		if err != nil {
+			return "", wrapTransportError("fetch xueqiu anonymous token", err)
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBodyBytes))
+		_ = resp.Body.Close()
+		for _, c := range resp.Cookies() {
+			if c.Name == "xq_a_token" && strings.TrimSpace(c.Value) != "" {
+				return strings.TrimSpace(c.Value), nil
+			}
+		}
+	}
+	return "", domain.WrapError(domain.ErrAuthRequired, "failed to obtain anonymous xq_a_token from Xueqiu",
+		domain.WithRemediation("provide a valid logged-in Xueqiu browser Cookie (xq_a_token, xq_id_token, u)"))
+}
+
+func (t *HTTPTransport) doJSON(ctx context.Context, method, fullURL string, form url.Values, requireLogin bool, out any) error {
+	for attempt := 0; attempt < 2; attempt++ {
+		cookie, loggedIn, err := t.effectiveCookie(ctx, attempt > 0)
+		if err != nil && requireLogin {
+			return err
+		}
+		if requireLogin && !loggedIn {
+			return domain.WrapError(domain.ErrAuthRequired, "operation requires a logged-in Xueqiu session",
+				domain.WithRemediation("provide a fresh logged-in Xueqiu browser Cookie via SubmitAuth or account config"))
+		}
+
+		var bodyReader io.Reader
+		if form != nil {
+			bodyReader = strings.NewReader(form.Encode())
+		}
+		req, err := http.NewRequestWithContext(ctx, method, fullURL, bodyReader)
+		if err != nil {
+			return wrapTransportError("build xueqiu request", err)
+		}
+		req.Header.Set("User-Agent", t.userAgent)
+		req.Header.Set("Accept", "application/json, text/plain, */*")
+		req.Header.Set("Referer", t.webBaseURL+"/")
+		req.Header.Set("Origin", t.webBaseURL)
+		if form != nil {
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+		}
+		if cookie != "" {
+			req.Header.Set("Cookie", cookie)
+		}
+
+		resp, err := t.client.Do(req)
+		if err != nil {
+			return wrapTransportError("execute xueqiu request", err)
+		}
+		data, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		_ = resp.Body.Close()
+		if readErr != nil {
+			return wrapTransportError("read xueqiu response", readErr)
+		}
+
+		if isWAFHTML(data) {
+			return domain.WrapError(domain.ErrAuthRequired, "Xueqiu returned WAF/HTML verification page",
+				domain.WithRemediation("provide a valid logged-in browser Cookie from a trusted session; Society never bypasses Aliyun WAF"))
+		}
+
+		errCode, errDesc := extractXueqiuError(data)
+		if errCode == "400016" && !loggedIn && attempt == 0 {
+			continue
+		}
+		if resp.StatusCode >= 400 || (errCode != "" && errCode != "0") {
+			return mapHTTPError(resp.StatusCode, errCode, errDesc, resp.Header, t.now().UTC())
+		}
+		if out == nil || len(bytes.TrimSpace(data)) == 0 {
+			return nil
+		}
+		if err := json.Unmarshal(data, out); err != nil {
+			return domain.WrapError(domain.ErrUpstreamTemporary, "failed to decode xueqiu JSON response",
+				domain.WithRetryable(true, 0))
+		}
+		return nil
+	}
+	return domain.WrapError(domain.ErrAuthRequired, "anonymous xueqiu session rejected with error_code 400016",
+		domain.WithRemediation("provide a logged-in Xueqiu browser Cookie (xq_a_token, xq_id_token, u)"))
+}
+
+func extractXueqiuError(body []byte) (string, string) {
+	var env struct {
+		ErrorCode        json.RawMessage `json:"error_code"`
+		ErrorDescription string          `json:"error_description"`
+		Message          string          `json:"message"`
+	}
+	if err := json.Unmarshal(body, &env); err != nil {
+		return "", ""
+	}
+	code := strings.Trim(strings.TrimSpace(string(env.ErrorCode)), `"`)
+	if code == "null" {
+		code = ""
+	}
+	desc := strings.TrimSpace(env.ErrorDescription)
+	if desc == "" {
+		desc = strings.TrimSpace(env.Message)
+	}
+	return code, desc
+}
+
+type xqUser struct {
+	ID              json.RawMessage `json:"id"`
+	ScreenName      string          `json:"screen_name"`
+	ProfileImageURL string          `json:"profile_image_url"`
+	PhotoDomain     string          `json:"photo_domain"`
+	Description     string          `json:"description"`
+	FollowersCount  int64           `json:"followers_count"`
+	FriendsCount    int64           `json:"friends_count"`
+	Verified        bool            `json:"verified"`
+	VerifiedDesc    string          `json:"verified_description"`
+	StatusCount     int64           `json:"status_count"`
+}
+
+func (u xqUser) idString() string {
+	return strings.Trim(strings.TrimSpace(string(u.ID)), `"`)
+}
+
+func (u xqUser) avatar() string {
+	img := strings.TrimSpace(u.ProfileImageURL)
+	if img == "" {
+		return ""
+	}
+	first := strings.TrimSpace(strings.Split(img, ",")[0])
+	if strings.HasPrefix(first, "http://") || strings.HasPrefix(first, "https://") {
+		return first
+	}
+	if strings.HasPrefix(first, "//") {
+		return "https:" + first
+	}
+	dom := strings.TrimRight(strings.TrimSpace(u.PhotoDomain), "/")
+	if dom == "" {
+		return first
+	}
+	if strings.HasPrefix(dom, "//") {
+		dom = "https:" + dom
+	}
+	return dom + "/" + strings.TrimLeft(first, "/")
+}
+
+func (u xqUser) toContact() domain.Contact {
+	id := u.idString()
+	return domain.Contact{
+		ContactID: id,
+		Platform:  Platform,
+		Name:      u.ScreenName,
+		Handle:    id,
+		AvatarURL: u.avatar(),
+		Bio:       stripHTML(u.Description),
+		Extras: domain.Extras{
+			"xueqiu.followers_count": u.FollowersCount,
+			"xueqiu.friends_count":   u.FriendsCount,
+			"xueqiu.verified":        u.Verified,
+		},
+	}
+}
+
+type xqStatus struct {
+	ID            json.RawMessage `json:"id"`
+	UserID        json.RawMessage `json:"user_id"`
+	Title         string          `json:"title"`
+	Text          string          `json:"text"`
+	Description   string          `json:"description"`
+	Target        string          `json:"target"`
+	CreatedAt     int64           `json:"created_at"`
+	EditedAt      int64           `json:"edited_at"`
+	ReplyCount    int64           `json:"reply_count"`
+	RetweetCount  int64           `json:"retweet_count"`
+	LikeCount     int64           `json:"like_count"`
+	FavCount      int64           `json:"fav_count"`
+	IsOriginal    bool            `json:"is_original"`
+	IsColumn      bool            `json:"is_column"`
+	Mark          int             `json:"mark"`
+	Pic           string          `json:"pic"`
+	User          *xqUser         `json:"user"`
+	Retweeted     *xqStatus       `json:"retweeted_status"`
+	RewardAmount  float64         `json:"reward_amount"`
+	Source        string          `json:"source"`
+	PicSizes      []any           `json:"pic_sizes"`
+	FirstImg      string          `json:"firstImg"`
+	StockSymbol   string          `json:"symbol"`
+	StockList     []string        `json:"symbols"`
+	LongArticle   bool            `json:"is_long_text"`
+	Expanded      bool            `json:"expanded"`
+	ViewCount     int64           `json:"view_count"`
+	TimeBefore    string          `json:"timeBefore"`
+	StatusType    int             `json:"type"`
+	Column        string          `json:"column"`
+	AnswerUserID  json.RawMessage `json:"answer_user_id"`
+	AnswerComment string          `json:"answer_comment"`
+}
+
+func (s xqStatus) idString() string {
+	return strings.Trim(strings.TrimSpace(string(s.ID)), `"`)
+}
+
+func (s xqStatus) authorID() string {
+	if s.User != nil && s.User.idString() != "" {
+		return s.User.idString()
+	}
+	return strings.Trim(strings.TrimSpace(string(s.UserID)), `"`)
+}
+
+func (s xqStatus) toPublication(webBaseURL string) domain.Publication {
+	id := s.idString()
+	authorID := s.authorID()
+	body := stripHTML(defaultStr(s.Text, s.Description))
+	isLong := s.IsColumn || s.LongArticle || s.Title != "" || len([]rune(body)) > 300
+	kind := domain.ContentKindPost
+	if isLong {
+		kind = domain.ContentKindArticle
+	}
+	remoteURL := ""
+	if s.Target != "" {
+		if strings.HasPrefix(s.Target, "http") {
+			remoteURL = s.Target
+		} else {
+			remoteURL = webBaseURL + "/" + strings.TrimLeft(s.Target, "/")
+		}
+	} else if authorID != "" && id != "" {
+		remoteURL = fmt.Sprintf("%s/%s/%s", webBaseURL, authorID, id)
+	}
+	var media []domain.MediaRef
+	for _, raw := range strings.Split(s.Pic, ",") {
+		if u := strings.TrimSpace(raw); isValidHTTPURL(u) {
+			media = append(media, domain.MediaRef{RemoteURL: u, MimeType: "image/jpeg"})
+		}
+	}
+	if len(media) == 0 && isValidHTTPURL(s.FirstImg) {
+		media = append(media, domain.MediaRef{RemoteURL: s.FirstImg, MimeType: "image/jpeg"})
+	}
+	pubTime := timeFromMillis(s.CreatedAt)
+	updTime := pubTime
+	if s.EditedAt > 0 {
+		updTime = timeFromMillis(s.EditedAt)
+	}
+	pub := domain.Publication{
+		PublicationID: id,
+		RemoteID:      id,
+		RemoteURL:     remoteURL,
+		Platform:      Platform,
+		Kind:          kind,
+		Status:        domain.PublishStatusPublished,
+		AuthorID:      authorID,
+		Title:         stripHTML(s.Title),
+		Body:          body,
+		Media:         media,
+		Tags:          s.StockList,
+		PublishedAt:   pubTime,
+		CreatedAt:     pubTime,
+		UpdatedAt:     updTime,
+		Extras: domain.Extras{
+			"xueqiu.like_count":      s.LikeCount,
+			"xueqiu.reply_count":     s.ReplyCount,
+			"xueqiu.retweet_count":   s.RetweetCount,
+			"xueqiu.is_original":     s.IsOriginal,
+			"xueqiu.is_long_article": isLong,
+		},
+	}
+	if s.StockSymbol != "" {
+		pub.Extras["xueqiu.symbol"] = s.StockSymbol
+	}
+	if s.User != nil {
+		pub.AuthorName = s.User.ScreenName
+		pub.AuthorHandle = s.User.idString()
+		pub.AuthorAvatarURL = s.User.avatar()
+	}
+	return pub
+}
+
+func (t *HTTPTransport) GetUser(ctx context.Context, userID string) (domain.Contact, error) {
+	id := strings.TrimSpace(userID)
+	if id == "" {
+		return domain.Contact{}, domain.WrapError(domain.ErrInvalidArgument, "user_id is required")
+	}
+	q := url.Values{"user_id": {id}}
+	var resp struct {
+		User xqUser `json:"user"`
+	}
+	if err := t.doJSON(ctx, http.MethodGet, t.apiBaseURL+"/statuses/original/show.json?"+q.Encode(), nil, false, &resp); err != nil {
+		return domain.Contact{}, err
+	}
+	if resp.User.idString() == "" {
+		// Some responses return user fields at root.
+		var root xqUser
+		q2 := url.Values{"id": {id}}
+		if err := t.doJSON(ctx, http.MethodGet, t.apiBaseURL+"/users/show.json?"+q2.Encode(), nil, false, &root); err != nil {
+			return domain.Contact{}, err
+		}
+		if root.idString() == "" {
+			return domain.Contact{}, domain.WrapError(domain.ErrNotFound, fmt.Sprintf("xueqiu user %q not found", id))
+		}
+		return root.toContact(), nil
+	}
+	return resp.User.toContact(), nil
+}
+
+func (t *HTTPTransport) SearchUsers(ctx context.Context, query string, page, size int32) ([]domain.Contact, string, error) {
+	if page <= 0 {
+		page = 1
+	}
+	if size <= 0 {
+		size = 20
+	}
+	q := url.Values{
+		"q":     {strings.TrimSpace(query)},
+		"page":  {strconv.Itoa(int(page))},
+		"count": {strconv.Itoa(int(size))},
+	}
+	var resp struct {
+		List    []xqUser `json:"list"`
+		MaxPage int      `json:"maxPage"`
+	}
+	if err := t.doJSON(ctx, http.MethodGet, t.apiBaseURL+"/query/v1/search/user.json?"+q.Encode(), nil, false, &resp); err != nil {
+		return nil, "", err
+	}
+	out := make([]domain.Contact, 0, len(resp.List))
+	for _, u := range resp.List {
+		if u.idString() != "" {
+			out = append(out, u.toContact())
+		}
+	}
+	next := ""
+	if int(page) < resp.MaxPage {
+		next = strconv.Itoa(int(page + 1))
+	}
+	return out, next, nil
+}
+
+func (t *HTTPTransport) GetOwnProfile(ctx context.Context) (domain.OwnProfile, error) {
+	uid := t.SelfUserID()
+	if !t.HasLoginSession() {
+		return domain.OwnProfile{}, domain.WrapError(domain.ErrAuthRequired, "xueqiu profile requires login")
+	}
+	if uid == "" {
+		return domain.OwnProfile{}, domain.WrapError(domain.ErrAuthRequired, "xueqiu cookie is missing user id (u)")
+	}
+	c, err := t.GetUser(ctx, uid)
+	if err != nil {
+		return domain.OwnProfile{}, err
+	}
+	return domain.OwnProfile{
+		UserID:      c.ContactID,
+		Platform:    Platform,
+		Handle:      c.Handle,
+		DisplayName: c.Name,
+		AvatarURL:   c.AvatarURL,
+		Bio:         c.Bio,
+		SyncedAt:    t.now().UTC(),
+		Extras:      c.Extras,
+	}, nil
+}
+
+func (t *HTTPTransport) ListHotFeed(ctx context.Context, pageSize int32, pageToken string) ([]domain.Publication, string, error) {
+	if pageSize <= 0 {
+		pageSize = 20
+	}
+	maxID := defaultStr(strings.TrimSpace(pageToken), "-1")
+	q := url.Values{
+		"since_id": {"-1"},
+		"max_id":   {maxID},
+		"size":     {strconv.Itoa(int(pageSize))},
+	}
+	var resp struct {
+		Items      []xqStatus `json:"items"`
+		NextMaxID  int64      `json:"next_max_id"`
+		List       []xqStatus `json:"list"`
+		Statuses   []xqStatus `json:"statuses"`
+		RawWrapped []struct {
+			Data string `json:"data"`
+		} `json:"items_data"`
+	}
+	if err := t.doJSON(ctx, http.MethodGet, t.apiBaseURL+"/statuses/hot/listV2.json?"+q.Encode(), nil, false, &resp); err != nil {
+		return nil, "", err
+	}
+	rawList := resp.Items
+	if len(rawList) == 0 {
+		rawList = resp.List
+	}
+	if len(rawList) == 0 {
+		rawList = resp.Statuses
+	}
+	out := make([]domain.Publication, 0, len(rawList))
+	for _, st := range rawList {
+		if st.idString() != "" {
+			out = append(out, st.toPublication(t.webBaseURL))
+		}
+	}
+	next := ""
+	if resp.NextMaxID > 0 {
+		next = strconv.FormatInt(resp.NextMaxID, 10)
+	}
+	return out, next, nil
+}
+
+func (t *HTTPTransport) ListUserTimeline(ctx context.Context, userID string, feedKind string, pageSize int32, pageToken string) ([]domain.Publication, string, error) {
+	id := strings.TrimSpace(userID)
+	if id == "" {
+		return nil, "", domain.WrapError(domain.ErrInvalidArgument, "author_id is required")
+	}
+	if pageSize <= 0 {
+		pageSize = 20
+	}
+	page, _ := strconv.Atoi(pageToken)
+	if page <= 0 {
+		page = 1
+	}
+	q := url.Values{
+		"user_id": {id},
+		"page":    {strconv.Itoa(page)},
+		"count":   {strconv.Itoa(int(pageSize))},
+	}
+	endpoint := "/v4/statuses/user_timeline.json"
+	if feedKind == "column" || feedKind == "article" {
+		endpoint = "/statuses/original/timeline.json"
+	} else {
+		q.Set("type", "1")
+	}
+	var resp struct {
+		Statuses []xqStatus `json:"statuses"`
+		List     []xqStatus `json:"list"`
+		MaxPage  int        `json:"maxPage"`
+	}
+	if err := t.doJSON(ctx, http.MethodGet, t.apiBaseURL+endpoint+"?"+q.Encode(), nil, false, &resp); err != nil {
+		return nil, "", err
+	}
+	items := resp.Statuses
+	if len(items) == 0 {
+		items = resp.List
+	}
+	out := make([]domain.Publication, 0, len(items))
+	for _, st := range items {
+		if st.idString() != "" {
+			out = append(out, st.toPublication(t.webBaseURL))
+		}
+	}
+	next := ""
+	if page < resp.MaxPage {
+		next = strconv.Itoa(page + 1)
+	}
+	return out, next, nil
+}
+
+func (t *HTTPTransport) ListStockTimeline(ctx context.Context, symbol string, pageSize int32, pageToken string) ([]domain.Publication, string, error) {
+	sym := strings.ToUpper(strings.TrimSpace(symbol))
+	if sym == "" {
+		return nil, "", domain.WrapError(domain.ErrInvalidArgument, "xueqiu.symbol is required")
+	}
+	if pageSize <= 0 {
+		pageSize = 20
+	}
+	q := url.Values{
+		"symbol_id": {sym},
+		"count":     {strconv.Itoa(int(pageSize))},
+		"source":    {"all"},
+	}
+	if tok := strings.TrimSpace(pageToken); tok != "" {
+		q.Set("max_id", tok)
+	}
+	var resp struct {
+		List      []xqStatus `json:"list"`
+		NextMaxID int64      `json:"next_max_id"`
+	}
+	if err := t.doJSON(ctx, http.MethodGet, t.apiBaseURL+"/statuses/stock_timeline.json?"+q.Encode(), nil, false, &resp); err != nil {
+		return nil, "", err
+	}
+	out := make([]domain.Publication, 0, len(resp.List))
+	for _, st := range resp.List {
+		if st.idString() != "" {
+			pub := st.toPublication(t.webBaseURL)
+			pub.Extras["xueqiu.symbol"] = sym
+			out = append(out, pub)
+		}
+	}
+	next := ""
+	if resp.NextMaxID > 0 {
+		next = strconv.FormatInt(resp.NextMaxID, 10)
+	}
+	return out, next, nil
+}
+
+func (t *HTTPTransport) SearchPosts(ctx context.Context, query string, symbol string, pageSize int32, pageToken string) ([]domain.Publication, string, error) {
+	if pageSize <= 0 {
+		pageSize = 20
+	}
+	page, _ := strconv.Atoi(pageToken)
+	if page <= 0 {
+		page = 1
+	}
+	q := url.Values{
+		"q":     {strings.TrimSpace(query)},
+		"page":  {strconv.Itoa(page)},
+		"count": {strconv.Itoa(int(pageSize))},
+		"sort":  {"time"},
+	}
+	endpoint := "/query/v1/search/status.json"
+	if sym := strings.ToUpper(strings.TrimSpace(symbol)); sym != "" {
+		endpoint = "/query/v1/symbol/search/status.json"
+		q.Set("symbol", sym)
+	}
+	var resp struct {
+		List    []xqStatus `json:"list"`
+		MaxPage int        `json:"maxPage"`
+	}
+	if err := t.doJSON(ctx, http.MethodGet, t.apiBaseURL+endpoint+"?"+q.Encode(), nil, false, &resp); err != nil {
+		return nil, "", err
+	}
+	out := make([]domain.Publication, 0, len(resp.List))
+	for _, st := range resp.List {
+		if st.idString() != "" {
+			out = append(out, st.toPublication(t.webBaseURL))
+		}
+	}
+	next := ""
+	if page < resp.MaxPage {
+		next = strconv.Itoa(page + 1)
+	}
+	return out, next, nil
+}
+
+func (t *HTTPTransport) GetPost(ctx context.Context, postID string) (domain.Publication, error) {
+	id := strings.TrimSpace(postID)
+	if id == "" {
+		return domain.Publication{}, domain.WrapError(domain.ErrInvalidArgument, "item_id is required")
+	}
+	q := url.Values{"id": {id}}
+	var st xqStatus
+	if err := t.doJSON(ctx, http.MethodGet, t.apiBaseURL+"/statuses/show.json?"+q.Encode(), nil, false, &st); err != nil {
+		return domain.Publication{}, err
+	}
+	if st.idString() == "" {
+		return domain.Publication{}, domain.WrapError(domain.ErrNotFound, fmt.Sprintf("xueqiu post %q not found", id))
+	}
+	return st.toPublication(t.webBaseURL), nil
+}
+
+func (t *HTTPTransport) ReadArticle(ctx context.Context, postID string) (domain.ArticleContent, error) {
+	pub, err := t.GetPost(ctx, postID)
+	if err != nil {
+		return domain.ArticleContent{}, err
+	}
+	title := pub.Title
+	if title == "" {
+		title = "雪球长文 " + pub.PublicationID
+	}
+	return domain.ArticleContent{
+		Title:       title,
+		Author:      pub.AuthorName,
+		SourceName:  "雪球",
+		URL:         pub.RemoteURL,
+		Markdown:    "# " + title + "\n\n" + pub.Body,
+		PublishedAt: pub.PublishedAt,
+		Media:       pub.Media,
+		Extras:      pub.Extras,
+	}, nil
+}
+
+func (t *HTTPTransport) ListSubscriptions(ctx context.Context, query string) ([]domain.Subscription, error) {
+	uid := t.SelfUserID()
+	if uid == "" {
+		return nil, nil
+	}
+	q := url.Values{
+		"uid":   {uid},
+		"page":  {"1"},
+		"count": {"50"},
+	}
+	var resp struct {
+		Users []xqUser `json:"users"`
+	}
+	if err := t.doJSON(ctx, http.MethodGet, t.apiBaseURL+"/friendships/groups/members.json?"+q.Encode(), nil, true, &resp); err != nil {
+		return nil, err
+	}
+	needle := strings.ToLower(strings.TrimSpace(query))
+	out := make([]domain.Subscription, 0, len(resp.Users))
+	for _, u := range resp.Users {
+		id := u.idString()
+		if id == "" {
+			continue
+		}
+		if needle != "" && !strings.Contains(strings.ToLower(u.ScreenName+" "+id), needle) {
+			continue
+		}
+		out = append(out, domain.Subscription{
+			SubscriptionID: id,
+			Platform:       Platform,
+			Name:           u.ScreenName,
+			Handle:         id,
+			Description:    stripHTML(u.Description),
+			AvatarURL:      u.avatar(),
+			Kind:           "user",
+			Verified:       u.Verified,
+		})
+	}
+	return out, nil
+}
+
+func (t *HTTPTransport) FollowUser(ctx context.Context, userID string) (domain.Subscription, error) {
+	id := strings.TrimSpace(userID)
+	if id == "" {
+		return domain.Subscription{}, domain.WrapError(domain.ErrInvalidArgument, "user_id is required")
+	}
+	if err := t.doJSON(ctx, http.MethodPost, t.webBaseURL+"/friendships/create/"+url.PathEscape(id)+".json", url.Values{}, true, nil); err != nil {
+		return domain.Subscription{}, err
+	}
+	return domain.Subscription{SubscriptionID: id, Platform: Platform, Handle: id, Kind: "user"}, nil
+}
+
+func (t *HTTPTransport) UnfollowUser(ctx context.Context, userID string) error {
+	id := strings.TrimSpace(userID)
+	if id == "" {
+		return domain.WrapError(domain.ErrInvalidArgument, "user_id is required")
+	}
+	return t.doJSON(ctx, http.MethodPost, t.webBaseURL+"/friendships/destroy/"+url.PathEscape(id)+".json", url.Values{}, true, nil)
+}
+
+func (t *HTTPTransport) PublishPost(ctx context.Context, req provider.PublishContentRequest) (domain.Publication, error) {
+	form := url.Values{"status": {req.Body}}
+	if req.Title != "" {
+		form.Set("title", req.Title)
+	}
+	if len(req.Media) > 0 {
+		var pics []string
+		for _, m := range req.Media {
+			if m.RemoteURL != "" {
+				pics = append(pics, m.RemoteURL)
+			}
+		}
+		if len(pics) > 0 {
+			form.Set("pic", strings.Join(pics, ","))
+		}
+	}
+	var st xqStatus
+	if err := t.doJSON(ctx, http.MethodPost, t.webBaseURL+"/statuses/update.json", form, true, &st); err != nil {
+		return domain.Publication{}, err
+	}
+	if st.idString() == "" {
+		return domain.Publication{}, domain.WrapError(domain.ErrUpstreamTemporary, "xueqiu update returned empty post id")
+	}
+	return st.toPublication(t.webBaseURL), nil
+}
+
+func (t *HTTPTransport) GetPostStatus(ctx context.Context, postID string) (domain.Publication, error) {
+	return t.GetPost(ctx, postID)
+}
+
+func (t *HTTPTransport) DeletePost(ctx context.Context, postID string) error {
+	id := strings.TrimSpace(postID)
+	if id == "" {
+		return domain.WrapError(domain.ErrInvalidArgument, "publication_id is required")
+	}
+	return t.doJSON(ctx, http.MethodPost, t.webBaseURL+"/statuses/destroy/"+url.PathEscape(id)+".json", url.Values{}, true, nil)
+}
+
+func (t *HTTPTransport) ListComments(ctx context.Context, postID string, pageSize int32, pageToken string) ([]domain.Comment, string, error) {
+	id := strings.TrimSpace(postID)
+	if id == "" {
+		return nil, "", domain.WrapError(domain.ErrInvalidArgument, "content_id is required")
+	}
+	if pageSize <= 0 {
+		pageSize = 20
+	}
+	page, _ := strconv.Atoi(pageToken)
+	if page <= 0 {
+		page = 1
+	}
+	q := url.Values{
+		"id":    {id},
+		"count": {strconv.Itoa(int(pageSize))},
+		"page":  {strconv.Itoa(page)},
+		"asc":   {"false"},
+	}
+	var resp struct {
+		Comments []struct {
+			ID        json.RawMessage `json:"id"`
+			Text      string          `json:"text"`
+			CreatedAt int64           `json:"created_at"`
+			LikeCount int64           `json:"like_count"`
+			User      *xqUser         `json:"user"`
+		} `json:"comments"`
+		MaxPage int `json:"maxPage"`
+	}
+	if err := t.doJSON(ctx, http.MethodGet, t.apiBaseURL+"/statuses/comments.json?"+q.Encode(), nil, false, &resp); err != nil {
+		return nil, "", err
+	}
+	out := make([]domain.Comment, 0, len(resp.Comments))
+	for _, c := range resp.Comments {
+		cid := strings.Trim(strings.TrimSpace(string(c.ID)), `"`)
+		item := domain.Comment{
+			CommentID: cid,
+			Platform:  Platform,
+			ContentID: id,
+			Text:      stripHTML(c.Text),
+			LikeCount: c.LikeCount,
+			CreatedAt: timeFromMillis(c.CreatedAt),
+		}
+		if c.User != nil {
+			item.AuthorID = c.User.idString()
+			item.AuthorName = c.User.ScreenName
+			item.AuthorAvatarURL = c.User.avatar()
+		}
+		out = append(out, item)
+	}
+	next := ""
+	if page < resp.MaxPage {
+		next = strconv.Itoa(page + 1)
+	}
+	return out, next, nil
+}
+
+func (t *HTTPTransport) ReplyComment(ctx context.Context, req provider.ReplyCommentRequest) (domain.Comment, error) {
+	form := url.Values{
+		"id":      {strings.TrimSpace(req.ContentID)},
+		"comment": {req.Text},
+	}
+	if req.ParentCommentID != "" {
+		form.Set("cid", req.ParentCommentID)
+	}
+	var resp struct {
+		ID        json.RawMessage `json:"id"`
+		Text      string          `json:"text"`
+		CreatedAt int64           `json:"created_at"`
+		User      *xqUser         `json:"user"`
+	}
+	if err := t.doJSON(ctx, http.MethodPost, t.webBaseURL+"/statuses/reply.json", form, true, &resp); err != nil {
+		return domain.Comment{}, err
+	}
+	cid := strings.Trim(strings.TrimSpace(string(resp.ID)), `"`)
+	out := domain.Comment{
+		CommentID:       cid,
+		Platform:        Platform,
+		ContentID:       req.ContentID,
+		ParentCommentID: req.ParentCommentID,
+		Text:            defaultStr(stripHTML(resp.Text), req.Text),
+		CreatedAt:       timeFromMillis(resp.CreatedAt),
+	}
+	if resp.User != nil {
+		out.AuthorID = resp.User.idString()
+		out.AuthorName = resp.User.ScreenName
+		out.AuthorAvatarURL = resp.User.avatar()
+	}
+	return out, nil
+}
+
+func (t *HTTPTransport) DeleteComment(ctx context.Context, commentID string) error {
+	id := strings.TrimSpace(commentID)
+	if id == "" {
+		return domain.WrapError(domain.ErrInvalidArgument, "comment_id is required")
+	}
+	return t.doJSON(ctx, http.MethodPost, t.webBaseURL+"/comments/destroy/"+url.PathEscape(id)+".json", url.Values{}, true, nil)
+}
+
+func (t *HTTPTransport) SetLike(ctx context.Context, postID string, active bool) (bool, error) {
+	id := strings.TrimSpace(postID)
+	if id == "" {
+		return false, domain.WrapError(domain.ErrInvalidArgument, "subject_id is required")
+	}
+	endpoint := "/statuses/like.json"
+	if !active {
+		endpoint = "/statuses/unlike.json"
+	}
+	if err := t.doJSON(ctx, http.MethodPost, t.webBaseURL+endpoint, url.Values{"id": {id}}, true, nil); err != nil {
+		return false, err
+	}
+	return active, nil
+}
+
+func (t *HTTPTransport) ListFavorites(ctx context.Context, pageSize int32, pageToken string) ([]domain.CollectionItem, string, error) {
+	if pageSize <= 0 {
+		pageSize = 20
+	}
+	page, _ := strconv.Atoi(pageToken)
+	if page <= 0 {
+		page = 1
+	}
+	q := url.Values{
+		"page": {strconv.Itoa(page)},
+		"size": {strconv.Itoa(int(pageSize))},
+	}
+	var resp struct {
+		List    []xqStatus `json:"list"`
+		MaxPage int        `json:"maxPage"`
+	}
+	if err := t.doJSON(ctx, http.MethodGet, t.apiBaseURL+"/favorites.json?"+q.Encode(), nil, true, &resp); err != nil {
+		return nil, "", err
+	}
+	out := make([]domain.CollectionItem, 0, len(resp.List))
+	for _, st := range resp.List {
+		pub := st.toPublication(t.webBaseURL)
+		out = append(out, domain.CollectionItem{
+			ItemID:     pub.PublicationID,
+			Platform:   Platform,
+			Kind:       "post",
+			Title:      pub.Title,
+			Text:       pub.Body,
+			SourceID:   pub.AuthorID,
+			SourceName: pub.AuthorName,
+			URL:        pub.RemoteURL,
+			Media:      pub.Media,
+			CreatedAt:  pub.PublishedAt,
+			UpdatedAt:  pub.UpdatedAt,
+		})
+	}
+	next := ""
+	if page < resp.MaxPage {
+		next = strconv.Itoa(page + 1)
+	}
+	return out, next, nil
+}
+
+func (t *HTTPTransport) GetFavorite(ctx context.Context, itemID string) (domain.CollectionItem, error) {
+	pub, err := t.GetPost(ctx, itemID)
+	if err != nil {
+		return domain.CollectionItem{}, err
+	}
+	return domain.CollectionItem{
+		ItemID:     pub.PublicationID,
+		Platform:   Platform,
+		Kind:       "post",
+		Title:      pub.Title,
+		Text:       pub.Body,
+		SourceID:   pub.AuthorID,
+		SourceName: pub.AuthorName,
+		URL:        pub.RemoteURL,
+		Media:      pub.Media,
+		CreatedAt:  pub.PublishedAt,
+		UpdatedAt:  pub.UpdatedAt,
+	}, nil
+}
+
+func (t *HTTPTransport) AddFavorite(ctx context.Context, req provider.SaveCollectionRequest) (domain.CollectionItem, error) {
+	id := strings.TrimSpace(req.SourceMessageID)
+	if id == "" {
+		return domain.CollectionItem{}, domain.WrapError(domain.ErrInvalidArgument, "source_message_id (Xueqiu post ID) is required to bookmark")
+	}
+	if err := t.doJSON(ctx, http.MethodPost, t.webBaseURL+"/favorites/create.json", url.Values{"id": {id}}, true, nil); err != nil {
+		return domain.CollectionItem{}, err
+	}
+	return domain.CollectionItem{
+		ItemID:    id,
+		Platform:  Platform,
+		Kind:      defaultStr(req.Kind, "post"),
+		Title:     req.Title,
+		Text:      req.Text,
+		CreatedAt: t.now().UTC(),
+		UpdatedAt: t.now().UTC(),
+	}, nil
+}
+
+func (t *HTTPTransport) DeleteFavorite(ctx context.Context, itemID string) error {
+	id := strings.TrimSpace(itemID)
+	if id == "" {
+		return domain.WrapError(domain.ErrInvalidArgument, "item_id is required")
+	}
+	return t.doJSON(ctx, http.MethodPost, t.webBaseURL+"/favorites/destroy/"+url.PathEscape(id)+".json", url.Values{}, true, nil)
+}
+
+func (t *HTTPTransport) UploadPhoto(ctx context.Context, filename, mimeType string, data []byte) (domain.MediaRef, error) {
+	cookie, loggedIn, err := t.effectiveCookie(ctx, false)
+	if err != nil || !loggedIn {
+		return domain.MediaRef{}, domain.WrapError(domain.ErrAuthRequired, "uploading photos requires a logged-in Xueqiu session")
+	}
+	var buf bytes.Buffer
+	w := multipart.NewWriter(&buf)
+	hdr := make(textproto.MIMEHeader)
+	hdr.Set("Content-Disposition", fmt.Sprintf(`form-data; name="file"; filename="%s"`, defaultStr(filename, "photo.jpg")))
+	hdr.Set("Content-Type", defaultStr(mimeType, "image/jpeg"))
+	part, err := w.CreatePart(hdr)
+	if err != nil {
+		return domain.MediaRef{}, wrapTransportError("create multipart photo field", err)
+	}
+	if _, err := part.Write(data); err != nil {
+		return domain.MediaRef{}, wrapTransportError("write multipart photo bytes", err)
+	}
+	if err := w.Close(); err != nil {
+		return domain.MediaRef{}, wrapTransportError("close multipart writer", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, t.webBaseURL+"/photo/upload.json", &buf)
+	if err != nil {
+		return domain.MediaRef{}, wrapTransportError("build photo upload request", err)
+	}
+	req.Header.Set("User-Agent", t.userAgent)
+	req.Header.Set("Content-Type", w.FormDataContentType())
+	req.Header.Set("Referer", t.webBaseURL+"/")
+	req.Header.Set("Cookie", cookie)
+
+	resp, err := t.client.Do(req)
+	if err != nil {
+		return domain.MediaRef{}, wrapTransportError("upload xueqiu photo", err)
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
+	_ = resp.Body.Close()
+	if isWAFHTML(body) {
+		return domain.MediaRef{}, domain.WrapError(domain.ErrAuthRequired, "Xueqiu returned WAF/HTML verification page")
+	}
+	if resp.StatusCode >= 400 {
+		code, desc := extractXueqiuError(body)
+		return domain.MediaRef{}, mapHTTPError(resp.StatusCode, code, desc, resp.Header, t.now().UTC())
+	}
+	var parsed struct {
+		URL      string `json:"url"`
+		Filename string `json:"filename"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return domain.MediaRef{}, domain.WrapError(domain.ErrUpstreamTemporary, "failed to decode photo upload response", domain.WithRetryable(true, 0))
+	}
+	remoteURL := parsed.URL
+	if remoteURL == "" && parsed.Filename != "" {
+		remoteURL = "https://xqimg.imedao.com/" + strings.TrimLeft(parsed.Filename, "/")
+	}
+	if remoteURL == "" {
+		return domain.MediaRef{}, domain.WrapError(domain.ErrUpstreamTemporary, "photo upload response missing url")
+	}
+	return domain.MediaRef{
+		RemoteURL: remoteURL,
+		MimeType:  defaultStr(mimeType, "image/jpeg"),
+		Filename:  filename,
+		SizeBytes: int64(len(data)),
+	}, nil
+}
+
+func (t *HTTPTransport) DownloadMedia(ctx context.Context, ref domain.MediaRef) (io.ReadCloser, domain.BlobMeta, error) {
+	if len(ref.InlineBytes) > 0 {
+		return io.NopCloser(bytes.NewReader(ref.InlineBytes)), domain.BlobMeta{
+			BlobSHA256: sha256Hex(ref.InlineBytes),
+			MimeType:   defaultStr(ref.MimeType, "application/octet-stream"),
+			Filename:   ref.Filename,
+			SizeBytes:  int64(len(ref.InlineBytes)),
+			CreatedAt:  t.now().UTC(),
+		}, nil
+	}
+	if !isValidHTTPURL(ref.RemoteURL) {
+		return nil, domain.BlobMeta{}, domain.WrapError(domain.ErrInvalidArgument, "valid remote_url or inline_bytes is required")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ref.RemoteURL, nil)
+	if err != nil {
+		return nil, domain.BlobMeta{}, wrapTransportError("build media download request", err)
+	}
+	req.Header.Set("User-Agent", t.userAgent)
+	req.Header.Set("Referer", t.webBaseURL+"/")
+	resp, err := t.client.Do(req)
+	if err != nil {
+		return nil, domain.BlobMeta{}, wrapTransportError("download xueqiu media", err)
+	}
+	if resp.StatusCode >= 400 {
+		_ = resp.Body.Close()
+		return nil, domain.BlobMeta{}, mapHTTPError(resp.StatusCode, "", "", resp.Header, t.now().UTC())
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxMediaBytes+1))
+	_ = resp.Body.Close()
+	if err != nil {
+		return nil, domain.BlobMeta{}, wrapTransportError("read xueqiu media", err)
+	}
+	if len(data) > maxMediaBytes {
+		return nil, domain.BlobMeta{}, domain.WrapError(domain.ErrPayloadTooLarge, "xueqiu media exceeds 32 MiB limit")
+	}
+	mime := defaultStr(resp.Header.Get("Content-Type"), defaultStr(ref.MimeType, "application/octet-stream"))
+	return io.NopCloser(bytes.NewReader(data)), domain.BlobMeta{
+		BlobSHA256: sha256Hex(data),
+		MimeType:   mime,
+		Filename:   ref.Filename,
+		SizeBytes:  int64(len(data)),
+		CreatedAt:  t.now().UTC(),
+	}, nil
+}
+
+func (t *HTTPTransport) ResolveMediaRef(_ context.Context, ref domain.MediaRef) (domain.MediaRef, error) {
+	if err := ref.Validate(); err != nil {
+		return domain.MediaRef{}, domain.WrapError(domain.ErrInvalidArgument, err.Error())
+	}
+	if ref.RemoteURL != "" && !isValidHTTPURL(ref.RemoteURL) {
+		return domain.MediaRef{}, domain.WrapError(domain.ErrInvalidArgument, "invalid remote_url scheme")
+	}
+	return ref, nil
+}

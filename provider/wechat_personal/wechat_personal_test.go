@@ -15,7 +15,10 @@ import (
 
 	"github.com/eslizn/society/core/capability"
 	"github.com/eslizn/society/core/domain"
+	"github.com/eslizn/society/core/engine"
+	"github.com/eslizn/society/core/event"
 	"github.com/eslizn/society/core/seam/provider"
+	"github.com/eslizn/society/core/storage/memory"
 	wechatpersonal "github.com/eslizn/society/provider/wechat_personal"
 	"github.com/eslizn/society/testing/societytest"
 )
@@ -639,5 +642,80 @@ func TestHTTPTransportPathValidation(t *testing.T) {
 		AccountID: "../evil",
 	}); !errors.Is(err, domain.ErrInvalidArgument) {
 		t.Fatalf("expected ErrInvalidArgument for bad account_id, got %v", err)
+	}
+}
+
+func TestEngineSingleSSEDeliveryAndDownloadBlobMeta(t *testing.T) {
+	ctx := context.Background()
+	var mem *wechatpersonal.InMemoryTransport
+	f := wechatpersonal.NewFactory(wechatpersonal.WithTransportFactory(func(cfg provider.AccountConfig) wechatpersonal.Transport {
+		mem = wechatpersonal.NewInMemoryTransport(cfg.AccountID, nil)
+		return mem
+	}))
+	eng, err := engine.New(engine.Options{Store: memory.New()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Shutdown(ctx)
+	if _, err := eng.RegisterProvider(eng.RootScope(), f); err != nil {
+		t.Fatal(err)
+	}
+
+	got := make(chan string, 4)
+	event.On(eng.EventBus(), eng.RootScope(), engine.TopicInboundMessage, func(_ context.Context, ev domain.EventEnvelope) error {
+		if ev.Message != nil {
+			got <- ev.Message.MessageID
+		}
+		return nil
+	})
+
+	if _, err := eng.CreateAccount(ctx, engine.CreateAccountRequest{
+		AccountID:    "wx-single-1",
+		ProviderID:   wechatpersonal.ProviderType,
+		WriteEnabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.StartAccount(ctx, "wx-single-1"); err != nil {
+		t.Fatal(err)
+	}
+
+	time.Sleep(25 * time.Millisecond)
+	mem.EmitStreamEvent(wechatpersonal.StreamEvent{
+		Kind:     "message.committed",
+		ThreadID: "wxid_alice",
+		Data:     json.RawMessage(`{"id":"m-once-1","threadId":"wxid_alice","kind":"text","text":"once"}`),
+	})
+
+	select {
+	case id := <-got:
+		if id != "m-once-1" {
+			t.Fatalf("got message id %q, want m-once-1", id)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for inbound message")
+	}
+	select {
+	case dup := <-got:
+		t.Fatalf("duplicate inbound message delivered: %q", dup)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	up, err := eng.UploadMedia(ctx, "wx-single-1", provider.UploadMediaRequest{
+		Ref: domain.MediaRef{InlineBytes: []byte("abc"), Filename: "a.bin", MimeType: "application/octet-stream"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc, meta, err := eng.DownloadMedia(ctx, "wx-single-1", up)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = rc.Close()
+	if meta.BlobSHA256 != "" && len(meta.BlobSHA256) != 64 {
+		t.Fatalf("invalid BlobSHA256 %q returned by DownloadMedia", meta.BlobSHA256)
+	}
+	if meta.Extras["wechat.media_id"] == "" {
+		t.Fatalf("expected wechat.media_id extra on BlobMeta, got %+v", meta.Extras)
 	}
 }

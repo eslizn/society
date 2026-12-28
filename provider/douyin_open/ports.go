@@ -130,6 +130,17 @@ func (d *Driver) Logout(_ context.Context) error {
 // 5. PublishingPort
 // -----------------------------------------------------------------------------
 
+func (d *Driver) resolvePublishedMediaID(ctx context.Context, ref domain.MediaRef, purpose string) (string, error) {
+	if len(ref.InlineBytes) > 0 || (ref.BlobSHA256 != "" && d.host.ResolveBlob != nil) {
+		uploaded, err := d.UploadMedia(ctx, provider.UploadMediaRequest{Ref: ref, Purpose: purpose})
+		if err != nil {
+			return "", err
+		}
+		return strings.TrimPrefix(uploaded.RemoteURL, d.apiBaseURL+"/media/"), nil
+	}
+	return strings.TrimPrefix(defaultStr(ref.RemoteURL, ref.BlobSHA256), d.apiBaseURL+"/media/"), nil
+}
+
 func (d *Driver) PublishContent(ctx context.Context, req provider.PublishContentRequest) (domain.Publication, error) {
 	if err := d.requireOnline(); err != nil {
 		return domain.Publication{}, err
@@ -138,13 +149,21 @@ func (d *Driver) PublishContent(ctx context.Context, req provider.PublishContent
 	payload := map[string]any{"text": req.Body}
 	if req.Kind == domain.ContentKindVideo {
 		if len(req.Media) > 0 {
-			payload["video_id"] = defaultStr(req.Media[0].RemoteURL, req.Media[0].BlobSHA256)
+			id, err := d.resolvePublishedMediaID(ctx, req.Media[0], "video")
+			if err != nil {
+				return domain.Publication{}, err
+			}
+			payload["video_id"] = id
 		}
 	} else {
 		path = "/api/douyin/v1/video/create_image_text/"
 		imgs := make([]string, 0, len(req.Media))
 		for _, m := range req.Media {
-			imgs = append(imgs, defaultStr(m.RemoteURL, m.BlobSHA256))
+			id, err := d.resolvePublishedMediaID(ctx, m, "image")
+			if err != nil {
+				return domain.Publication{}, err
+			}
+			imgs = append(imgs, id)
 		}
 		payload["image_list"] = imgs
 		if req.Title != "" {
@@ -342,7 +361,26 @@ func (d *Driver) UploadMedia(ctx context.Context, req provider.UploadMediaReques
 	if err := d.requireOnline(); err != nil {
 		return domain.MediaRef{}, err
 	}
-	isVideo := strings.HasPrefix(strings.ToLower(req.Ref.MimeType), "video/")
+	data := req.Ref.InlineBytes
+	mimeType := req.Ref.MimeType
+	filename := req.Ref.Filename
+	if len(data) == 0 && req.Ref.BlobSHA256 != "" && d.host.ResolveBlob != nil {
+		resolved, meta, err := d.host.ResolveBlob(ctx, req.Ref.BlobSHA256)
+		if err != nil {
+			return domain.MediaRef{}, err
+		}
+		data = resolved
+		if mimeType == "" {
+			mimeType = meta.MimeType
+		}
+		if filename == "" {
+			filename = meta.Filename
+		}
+	}
+	if len(data) == 0 {
+		return domain.MediaRef{}, domain.WrapError(domain.ErrInvalidArgument, "inline_bytes or resolvable blob_sha256 is required for UploadMedia")
+	}
+	isVideo := strings.HasPrefix(strings.ToLower(mimeType), "video/")
 	path := "/api/douyin/v1/video/upload_image/"
 	fieldName := "image"
 	if isVideo {
@@ -351,11 +389,11 @@ func (d *Driver) UploadMedia(ctx context.Context, req provider.UploadMediaReques
 	}
 	var buf bytes.Buffer
 	mw := multipart.NewWriter(&buf)
-	part, err := mw.CreateFormFile(fieldName, defaultStr(req.Ref.Filename, "upload.bin"))
+	part, err := mw.CreateFormFile(fieldName, defaultStr(filename, "upload.bin"))
 	if err != nil {
 		return domain.MediaRef{}, domain.WrapError(domain.ErrUpstreamTemporary, "failed to create multipart upload")
 	}
-	if _, err := part.Write(req.Ref.InlineBytes); err != nil {
+	if _, err := part.Write(data); err != nil {
 		return domain.MediaRef{}, domain.WrapError(domain.ErrUpstreamTemporary, "failed to write upload payload")
 	}
 	_ = mw.Close()
@@ -403,9 +441,9 @@ func (d *Driver) UploadMedia(ctx context.Context, req provider.UploadMediaReques
 	mediaID := defaultStr(parsed.Data.Video.VideoID, parsed.Data.Image.ImageID)
 	return domain.MediaRef{
 		RemoteURL: d.apiBaseURL + "/media/" + mediaID,
-		MimeType:  req.Ref.MimeType,
-		Filename:  req.Ref.Filename,
-		SizeBytes: int64(len(req.Ref.InlineBytes)),
+		MimeType:  mimeType,
+		Filename:  filename,
+		SizeBytes: int64(len(data)),
 	}, nil
 }
 
