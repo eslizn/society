@@ -28,6 +28,13 @@ type AccountStore interface {
 	CreateAccount(ctx context.Context, acc domain.Account) error
 	GetAccount(ctx context.Context, accountID string) (domain.Account, error)
 	UpdateAccount(ctx context.Context, acc domain.Account) error
+	// MutateAccount serializes read-modify-write against all account updates.
+	// The callback must not call the store. An error aborts the mutation.
+	MutateAccount(ctx context.Context, id string, change func(*domain.Account) error) (domain.Account, error)
+	// TryLockWrite reserves an account across engines sharing this store.
+	// Return ErrCooldownActive immediately on contention. The caller releases
+	// the reservation after committing the cooldown or abandoning the write.
+	TryLockWrite(ctx context.Context, id string) (release func(), err error)
 	DeleteAccount(ctx context.Context, accountID string) error
 	ListAccounts(ctx context.Context, filter AccountFilter) ([]domain.Account, error)
 }
@@ -61,9 +68,11 @@ func (f EventFilter) Matches(ev domain.EventEnvelope) bool {
 // and explicit cursor expiration checks.
 type EventStore interface {
 	// AppendEvent assigns the next monotonic cursor (> 0) and persists ev.
+	// Publishing a cursor must make all earlier retained events readable.
 	AppendEvent(ctx context.Context, ev domain.EventEnvelope) (domain.EventEnvelope, error)
 
-	// ListEventsAfter returns events with cursor > afterCursor matching filter.
+	// ListEventsAfter returns matching events in strictly increasing cursor order
+	// after afterCursor. An empty page means no further matching events.
 	// If afterCursor > 0 and afterCursor < EarliestCursor()-1 (when retained events
 	// exist and earlier cursors were pruned), implementations MUST return
 	// domain.ErrCursorExpired (optionally wrapped with earliest_cursor details).
@@ -99,6 +108,10 @@ type BlobStore interface {
 
 // IdempotencyStore caches 24h idempotency fingerprints and serialized results.
 type IdempotencyStore interface {
+	// CompareAndSwapIdempotency atomically checks the expected attempt and state
+	// and replaces it. Empty expected.Key matches only absent or expired records.
+	// Contention returns false, nil. Pending and unknown never expire.
+	CompareAndSwapIdempotency(ctx context.Context, expected, next domain.IdempotencyRecord, now time.Time) (bool, error)
 	GetIdempotency(ctx context.Context, key string, now time.Time) (domain.IdempotencyRecord, error)
 	PutIdempotency(ctx context.Context, rec domain.IdempotencyRecord) error
 	PruneExpiredIdempotency(ctx context.Context, now time.Time) (int64, error)

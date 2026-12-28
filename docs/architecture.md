@@ -83,7 +83,7 @@ flowchart TD
 | `core/i18n` | Lock-free multilingual text primitives (`i18n.Text`, `i18n.Catalog`) for capability disable reasons and structured messages. |
 | `core/capability` | Dual-layer capability resolver merging static `StaticCaps` with runtime account health, write toggle, and cooldown state into `Report{StaticCaps, ActiveCaps, DisabledReasons, Notes, SummaryChips}`. Defines 65 canonical capability keys (5 runtime tiers including `runtime.native_protocol` and `runtime.private_web` + 60 port capabilities). |
 | `core/domain` | Pure domain models (`Account`, `Target`, `Contact`, `Room`, `RoomMember`, `Message`, `ContentDraft`, `Publication` with optional author metadata `AuthorID`/`AuthorName`/`AuthorHandle`/`AuthorAvatarURL`, `Comment`, `MetricSnapshot`, `BlobMeta`, `EventEnvelope` with `EventTopicInboundPublication = "event.inbound.publication"`, plus extended port models `OwnProfile`, `TextStatus`, `ContactLabel`, `FriendRequest`, `MessageTranslation`, `MessageTranscript`, `ArticleContent`, `Subscription`, `CollectionItem`, `CollectionTag`, `PaymentItem`, `PaymentActionResult`), extended message kinds (`Pat`, `GroupNote`, `MiniProgram`, `ChatHistory`, `Payment`), enums (`TypingMode`, `SubscriptionAction`, `PaymentAction`), 24-hour `IdempotencyRecord`, namespaced `Extras`, three-state `MediaRef`, and platform-agnostic sentinel errors. |
-| `core/security` | 1. **`SecretBox`**: AES-256-GCM + HKDF-SHA256 with context-derived DEKs. Without a key file, explicitly runs in `plaintext` dev mode with a warning. Masks secret fields as `***` on read and preserves stored ciphertext on empty or masked updates.<br>2. **`MediaSigner`**: Mints and constant-time verifies expiry- and `blob_sha256`-bound HMAC-SHA256 signed media URL tokens. |
+| `core/security` | 1. **`SecretBox`**: AES-256-GCM + HKDF-SHA256 with context-derived DEKs. The default facade uses a fresh key per owned memory store. Both `WithStore` and direct `engine.New` require an explicit SecretBox. Use a stable key for persistent data; explicit development plaintext mode logs a warning. Auth events contain only account/session IDs, step and expiration; obtain challenge details via the auth API. Masks secret fields as `***` on read and preserves stored ciphertext on empty or masked updates.<br>2. **`MediaSigner`**: Mints and constant-time verifies expiry- and `blob_sha256`-bound HMAC-SHA256 signed media URL tokens. |
 | `core/engine` | Core orchestration engine: provider registry, account lifecycle, write-toggle and cooldown guardrails, 24-hour idempotency interception, isolated dispatch of `TopicInboundPublication` vs `TopicPublication`, and graceful shutdown drain (`BeginShutdown` / `Shutdown`). |
 | `core/seam/provider` | `ProviderFactory`, `AccountDriver`, `ProviderDescriptor` (with structured `AccessChannel` and `AccountKind` including `AccountKindGuest`), 14 optional segregated ports, and stdlib-only secret field inspection (`SecretFieldNames` / `IsSecretField`). |
 | `core/seam/storage` | Minimal 5-interface persistence seam (see Section 5). |
@@ -98,7 +98,7 @@ flowchart TD
 
 Host applications can inject any persistence adapter implementing these 5 sub-interfaces (plus `Ping` and `Close`):
 
-1. `AccountStore`: Account records, write/cooldown settings, and encrypted `Config`.
+1. `AccountStore`: Account records, write/cooldown settings, and encrypted `Config`. Implementations must provide atomic `MutateAccount` (rollback on callback error) and nonblocking `TryLockWrite` reservations shared by engines using that store. Reservations span the provider call and cooldown commit, not a database transaction. Lifecycle transitions are serialized per account within each engine.
 2. `EventStore`: Monotonically increasing `cursor` event log, filtered replay, and trimming (`ErrCursorExpired`).
 3. `BlobStore`: Content-addressed media blob deduplication keyed by lowercase SHA-256 digest.
 4. `IdempotencyStore`: 24-hour TTL write-operation request fingerprints and cached serialized responses.
@@ -115,8 +115,9 @@ Host applications can inject any persistence adapter implementing these 5 sub-in
 ### 5.3 Event Replay & `ErrCursorExpired`
 
 - `EventStore.AppendEvent` assigns each event a monotonically increasing integer `cursor` starting at `1`.
-- `client.SubscribeEvents(ctx, filter, cursor, opts...)` replays persisted events from `cursor` and seamlessly switches to live delivery.
-- If the requested `cursor` precedes the earliest retained cursor after trimming, the store returns `domain.ErrCursorExpired`, allowing callers to emit an expiry control frame and resynchronize state.
+- `client.SubscribeEvents` replays events strictly after a positive cursor. Zero means live only unless `sdk.WithIncludeBackfill(true)` is set. Replay reads ordered pages up to the subscription snapshot and then emits `replay_complete`. Live delivery uses the same cursor loop. Notifications may coalesce; a periodic store check also catches external appends even when heartbeat frames are disabled.
+- `LatestCursor` is the store snapshot, while `DeliveredCursor` is the last matching event sent on this stream, not a consumer acknowledgement. Persist each event cursor only after processing. Use the same filter on resume. A cursor immediately before the earliest available event remains valid.
+- If retention overtakes the consumer, `cursor_expired` signals a gap before delivery resumes at the earliest retained event. Resynchronize missing state separately. Store read failures during streaming produce `backpressure` and retry without declaring replay complete. Use the frame API rather than callback helpers when control notifications matter.
 
 ---
 
@@ -124,15 +125,25 @@ Host applications can inject any persistence adapter implementing these 5 sub-in
 
 ### 6.1 Graceful Shutdown Drain
 
-Calling `client.Close(ctx)` (or `engine.Shutdown(ctx)`) executes strictly in this order:
+Closing starts a single background cleanup. Each call to `client.Close(ctx)` or `engine.Shutdown(ctx)` waits for at most the shorter of its caller deadline and the configured drain timeout (default 15 seconds). Cancellation ends only that wait. Repeat the call to obtain the final result. `CloseAsync()` and `ShutdownAsync()` return the shared completion channel.
 
-1. Close all active event/auth subscription streams and set `draining` to reject new operations;
-2. Wait for all admitted in-flight operations to complete (bounded by `ctx` / `DrainTimeout`);
-3. Stop each running account driver and drain its event pump;
-4. Dispose `RootScope` in **LIFO** order (unmounting all providers, Waterfall hooks, and webhook routes);
-5. Close the owned in-memory store if created by `society.New`.
+- The SDK refuses new subscriptions and cancels existing streams. Listener stop functions request cancellation without joining the goroutine, so callbacks may stop themselves. Use Close outside the callback to wait for callback completion.
+- Independently, an owned engine rejects new dispatches, cancels streams and waits for admitted work. Drivers stop with fresh cleanup contexts. Root scope disposal precedes owned store closure. A blocked application callback does not delay driver cleanup.
+- `NewFromEngine` never shuts down its borrowed engine. Custom stores remain caller-owned. Background completion requires cooperation from callbacks, stores and drivers; Go cannot forcibly terminate arbitrary user code.
 
 ### 6.2 `testing/societytest` TCK
 
 - `CoreSuite`: Validates `ProviderDescriptor`, `Start`/`Stop` idempotency, `Health` transitions, `ResolveCapabilities` consistency, `Events()` channel handling, and `domain.ErrUnsupportedCapability` for unimplemented capabilities.
 - `PortSuites`: Auto-discovers implemented optional ports via interface assertions and executes only the corresponding contract suites.
+
+### Keyed write recovery
+
+Stores must implement atomic `CompareAndSwapIdempotency` across all engines. An empty expected key means absent or expired; otherwise match the key, attempt ID, state and request hash. Pending and unknown records never expire. Successful and definitively failed attempts expire 24 hours after completion. Keyed activity opportunistically prunes expired records at most hourly per engine. A failed attempt permits a new attempt with the same fingerprint. A successful result is committed independently of caller cancellation. Unkeyed operations do not receive these guarantees.
+
+A pending operation blocks duplicate execution. After 24 hours it is treated as unknown for manual review, not as a cache miss. A lost commit acknowledgement may leave a pending, unknown or already completed record; inspect the stored status before taking action. This is not an exactly-once guarantee for external providers.
+
+Use `client.GetIdempotencyStatus(ctx, engine.IdempotencyRef{AccountID: id, Operation: "PublishContent", Key: key})` (account ID `global` for CreateAccount). Only after verifying the external outcome and confirming the original worker has stopped, call `client.ResolveIdempotency(ctx, ref, status.AttemptID, outcome)` on an unknown attempt. Use `domain.IdempotencyFailed` only if nothing executed. Use `domain.IdempotencySucceeded` to block repeats for 24 hours without fabricating a response; replay returns ErrIdempotencyConflict with state succeeded. Stale attempt IDs cannot change newer decisions. Implementations of remote backends can opt into sdk.IdempotencyBackend.
+
+### Account snapshots and errors
+
+Account handles synchronize access to their last fetched snapshot. Use Refresh to observe changes made elsewhere. Config and Extras clone nested map and slice containers while retaining typed values; treat host-specific opaque objects as immutable. Engine storage and port adapters normalize external errors to domain sentinels and preserve context cancellation and deadlines.

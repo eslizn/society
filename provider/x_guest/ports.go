@@ -148,35 +148,10 @@ func (d *Driver) ListFeed(ctx context.Context, req provider.ListFeedRequest) (pr
 
 	// Empty AuthorID aggregates latest items across watched users (newest first).
 	handles := d.watchHandles()
-	var agg []domain.Publication
-	seen := make(map[string]struct{})
-	for _, h := range handles {
-		items, _, err := d.transport.ListUserTweets(ctx, h, mode, size, "")
-		if err != nil {
-			continue
-		}
-		for _, it := range items {
-			if _, dup := seen[it.PublicationID]; dup {
-				continue
-			}
-			seen[it.PublicationID] = struct{}{}
-			it.AccountID = d.cfg.AccountID
-			agg = append(agg, it)
-		}
-	}
-	slices.SortFunc(agg, func(a, b domain.Publication) int {
-		if !a.PublishedAt.Equal(b.PublishedAt) {
-			if a.PublishedAt.After(b.PublishedAt) {
-				return -1
-			}
-			return 1
-		}
-		return strings.Compare(b.PublicationID, a.PublicationID)
+	return provider.AggregateFeed(ctx, d.cfg.AccountID, handles, size, func(ctx context.Context, target string) ([]domain.Publication, error) {
+		items, _, err := d.transport.ListUserTweets(ctx, target, mode, size, "")
+		return items, err
 	})
-	if int(size) < len(agg) {
-		agg = agg[:size]
-	}
-	return provider.ListFeedResult{Items: agg}, nil
 }
 
 func (d *Driver) GetFeedItem(ctx context.Context, req provider.GetFeedItemRequest) (domain.Publication, error) {

@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
-	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -46,6 +45,7 @@ type Store struct {
 	closed bool
 	now    func() time.Time
 
+	writing  map[string]bool
 	accounts map[string]domain.Account
 
 	events       []domain.EventEnvelope
@@ -121,7 +121,7 @@ func (s *Store) CreateAccount(ctx context.Context, acc domain.Account) error {
 	if _, exists := s.accounts[acc.AccountID]; exists {
 		return domain.WrapError(domain.ErrAlreadyExists, fmt.Sprintf("account %q already exists", acc.AccountID))
 	}
-	s.accounts[acc.AccountID] = cloneAccount(acc)
+	s.accounts[acc.AccountID] = acc.Clone()
 	return nil
 }
 
@@ -135,7 +135,7 @@ func (s *Store) GetAccount(ctx context.Context, accountID string) (domain.Accoun
 	if !ok {
 		return domain.Account{}, domain.WrapError(domain.ErrNotFound, fmt.Sprintf("account %q not found", accountID))
 	}
-	return cloneAccount(acc), nil
+	return acc.Clone(), nil
 }
 
 func (s *Store) UpdateAccount(ctx context.Context, acc domain.Account) error {
@@ -150,8 +150,51 @@ func (s *Store) UpdateAccount(ctx context.Context, acc domain.Account) error {
 	if _, exists := s.accounts[acc.AccountID]; !exists {
 		return domain.WrapError(domain.ErrNotFound, fmt.Sprintf("account %q not found", acc.AccountID))
 	}
-	s.accounts[acc.AccountID] = cloneAccount(acc)
+	s.accounts[acc.AccountID] = acc.Clone()
 	return nil
+}
+
+func (s *Store) MutateAccount(ctx context.Context, id string, change func(*domain.Account) error) (domain.Account, error) {
+	if change == nil {
+		return domain.Account{}, domain.ErrInvalidArgument
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return domain.Account{}, err
+	}
+	a, ok := s.accounts[id]
+	if !ok {
+		return domain.Account{}, domain.ErrNotFound
+	}
+	a = a.Clone()
+	if err := change(&a); err != nil {
+		return domain.Account{}, err
+	}
+	if a.AccountID != id {
+		return domain.Account{}, domain.ErrInvalidArgument
+	}
+	s.accounts[id] = a.Clone()
+	return a, nil
+}
+
+func (s *Store) TryLockWrite(ctx context.Context, id string) (func(), error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if _, ok := s.accounts[id]; !ok {
+		return nil, domain.ErrNotFound
+	}
+	if s.writing[id] {
+		return nil, domain.WrapError(domain.ErrCooldownActive, "another write is in progress", domain.WithRetryable(true, time.Second))
+	}
+	if s.writing == nil {
+		s.writing = make(map[string]bool)
+	}
+	s.writing[id] = true
+	return sync.OnceFunc(func() { s.mu.Lock(); delete(s.writing, id); s.mu.Unlock() }), nil
 }
 
 func (s *Store) DeleteAccount(ctx context.Context, accountID string) error {
@@ -184,7 +227,7 @@ func (s *Store) ListAccounts(ctx context.Context, filter storage.AccountFilter) 
 		if filter.Status != "" && acc.Status != filter.Status {
 			continue
 		}
-		out = append(out, cloneAccount(acc))
+		out = append(out, acc.Clone())
 	}
 	slices.SortFunc(out, func(a, b domain.Account) int {
 		return strings.Compare(a.AccountID, b.AccountID)
@@ -419,6 +462,27 @@ func (s *Store) GetIdempotency(ctx context.Context, key string, now time.Time) (
 	return rec, nil
 }
 
+func (s *Store) CompareAndSwapIdempotency(ctx context.Context, expected, next domain.IdempotencyRecord, now time.Time) (bool, error) {
+	if next.Key == "" || next.AttemptID == "" || (expected.Key != "" && expected.Key != next.Key) {
+		return false, domain.ErrInvalidArgument
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := checkCtx(ctx); err != nil {
+		return false, err
+	}
+	current, ok := s.idempotency[next.Key]
+	if !ok || current.IsExpired(now) {
+		if expected.Key != "" {
+			return false, nil
+		}
+	} else if expected.Key == "" || current.AttemptID != expected.AttemptID || current.State != expected.State || current.RequestHash != expected.RequestHash {
+		return false, nil
+	}
+	s.idempotency[next.Key] = next
+	return true, nil
+}
+
 func (s *Store) PutIdempotency(ctx context.Context, rec domain.IdempotencyRecord) error {
 	if err := checkCtx(ctx); err != nil {
 		return err
@@ -537,22 +601,6 @@ func (s *Store) ListDrafts(ctx context.Context, accountID string) ([]domain.Cont
 // Defensive deep-clone helpers
 // -----------------------------------------------------------------------------
 
-func cloneAccount(in domain.Account) domain.Account {
-	out := in
-	if in.Labels != nil {
-		out.Labels = maps.Clone(in.Labels)
-	}
-	if in.Config != nil {
-		out.Config = maps.Clone(in.Config)
-	}
-	if in.Capabilities != nil {
-		cp := in.Capabilities.Clone()
-		out.Capabilities = &cp
-	}
-	out.Extras = in.Extras.Clone()
-	return out
-}
-
 func cloneMediaSlice(in []domain.MediaRef) []domain.MediaRef {
 	if len(in) == 0 {
 		return nil
@@ -606,7 +654,7 @@ func cloneEventEnvelope(in domain.EventEnvelope) domain.EventEnvelope {
 		out.Publication = &cp
 	}
 	if in.Account != nil {
-		cp := cloneAccount(*in.Account)
+		cp := in.Account.Clone()
 		out.Account = &cp
 	}
 	out.Extras = in.Extras.Clone()

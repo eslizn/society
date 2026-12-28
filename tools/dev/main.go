@@ -58,6 +58,8 @@ func dispatch(ctx context.Context, args []string) error {
 		return cmdDoctor(rest)
 	case "demo":
 		return cmdDemo(ctx)
+	case "smoke-published":
+		return smokeConsumer(ctx, true)
 	case "smoke-consumer":
 		return cmdSmokeConsumer(ctx)
 	case "release-prepare":
@@ -89,6 +91,7 @@ Targets:
   test-race       Run go test -race -count=1 across workspace modules (MOD, RUN, COVER, VERBOSE)
   doctor          Audit module boundaries, zero-env AST rule, UI imports, and release metadata
   demo            Run examples/sdk-demo/main.go
+  smoke-published Verify published modules in a clean cache without local replacements
   smoke-consumer  Build & run an external standalone consumer with GOWORK=off
   release-prepare Align internal github.com/eslizn/society require versions (VERSION=v0.1.0)
   release-tags    Preview or create/push dependency-ordered module tags (VERSION, APPLY, PUSH, REMOTE)

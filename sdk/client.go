@@ -45,16 +45,19 @@ type Client struct {
 	backend        Backend
 	maxUploadBytes int64
 
-	subMu   sync.Mutex
-	cancels map[uint64]context.CancelFunc
-	nextID  uint64
-	subWG   sync.WaitGroup
+	closeDone    chan struct{}
+	closeErr     error
+	closeTimeout time.Duration
+	subMu        sync.Mutex
+	cancels      map[uint64]context.CancelFunc
+	nextID       uint64
+	subWG        sync.WaitGroup
 }
 
 // NewFromBackend wraps any Backend implementation in a unified *Client.
 func NewFromBackend(b Backend, opts ...Option) *Client {
 	c := &Client{
-		backend: b,
+		backend: b, closeTimeout: 15 * time.Second,
 		cancels: make(map[uint64]context.CancelFunc),
 	}
 	for _, opt := range opts {
@@ -90,7 +93,7 @@ func (c *Client) Account(ctx context.Context, accountID string) (*AccountHandle,
 	}
 	return &AccountHandle{
 		b:   c.backend,
-		acc: acc,
+		acc: acc.Clone(),
 	}, nil
 }
 
@@ -126,7 +129,17 @@ func (c *Client) SubscribeEvents(ctx context.Context, filter storage.EventFilter
 			opt(&subOpts)
 		}
 	}
-	return c.backend.SubscribeEvents(ctx, subOpts)
+	out := make(chan engine.EventFrame)
+	_, err := c.listen(ctx, subOpts, func(ctx context.Context, f engine.EventFrame) {
+		select {
+		case out <- f:
+		case <-ctx.Done():
+		}
+	}, func() { close(out) })
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // MessageHandler processes inbound or outbound chat messages delivered via OnMessage.
@@ -134,8 +147,7 @@ type MessageHandler func(ctx context.Context, msg domain.Message, env domain.Eve
 
 // OnMessage registers a Wechaty-style live message listener matching filter.
 // If filter.Topics is empty, it automatically subscribes to TopicInboundMessage.
-// Returns a stop function that cleanly cancels the subscription and waits for
-// the listener goroutine to exit. All active listeners are also stopped by Close.
+// The returned stop function cancels without waiting, including inside fn.
 func (c *Client) OnMessage(filter storage.EventFilter, fn MessageHandler) (stop func(), err error) {
 	if fn == nil {
 		return func() {}, domain.WrapError(domain.ErrInvalidArgument, "message handler must not be nil")
@@ -144,54 +156,11 @@ func (c *Client) OnMessage(filter storage.EventFilter, fn MessageHandler) (stop 
 		filter.Topics = []string{engine.TopicInboundMessage.Name()}
 	}
 
-	subCtx, cancel := context.WithCancel(context.Background())
-	ch, err := c.backend.SubscribeEvents(subCtx, engine.SubscribeOptions{
-		Filter: filter,
-	})
-	if err != nil {
-		cancel()
-		return func() {}, err
-	}
-
-	c.subMu.Lock()
-	c.nextID++
-	id := c.nextID
-	c.cancels[id] = cancel
-	c.subMu.Unlock()
-
-	done := make(chan struct{})
-	c.subWG.Add(1)
-	go func() {
-		defer c.subWG.Done()
-		defer close(done)
-		defer func() {
-			c.subMu.Lock()
-			delete(c.cancels, id)
-			c.subMu.Unlock()
-		}()
-		for {
-			select {
-			case <-subCtx.Done():
-				return
-			case frame, ok := <-ch:
-				if !ok {
-					return
-				}
-				if frame.Event != nil && frame.Event.Message != nil {
-					fn(subCtx, *frame.Event.Message, *frame.Event)
-				}
-			}
+	return c.listen(context.Background(), engine.SubscribeOptions{Filter: filter}, func(ctx context.Context, f engine.EventFrame) {
+		if f.Event != nil && f.Event.Message != nil {
+			fn(ctx, *f.Event.Message, *f.Event)
 		}
-	}()
-
-	var once sync.Once
-	stopFn := func() {
-		once.Do(func() {
-			cancel()
-			<-done
-		})
-	}
-	return stopFn, nil
+	}, nil)
 }
 
 // PublicationHandler processes inbound subscribed publications delivered via OnPublication.
@@ -200,8 +169,7 @@ type PublicationHandler func(ctx context.Context, pub domain.Publication, env do
 // OnPublication registers a live listener for subscribed inbound publications
 // matching filter. If filter.Topics is empty, it automatically subscribes to
 // engine.TopicInboundPublication (distinct from outbound PublishContent events
-// on engine.TopicPublication). Returns a stop function that cleanly cancels
-// the subscription and waits for the listener goroutine to exit.
+// on engine.TopicPublication). The returned stop function cancels without waiting.
 func (c *Client) OnPublication(filter storage.EventFilter, fn PublicationHandler) (stop func(), err error) {
 	if fn == nil {
 		return func() {}, domain.WrapError(domain.ErrInvalidArgument, "publication handler must not be nil")
@@ -210,74 +178,119 @@ func (c *Client) OnPublication(filter storage.EventFilter, fn PublicationHandler
 		filter.Topics = []string{engine.TopicInboundPublication.Name()}
 	}
 
-	subCtx, cancel := context.WithCancel(context.Background())
-	ch, err := c.backend.SubscribeEvents(subCtx, engine.SubscribeOptions{
-		Filter: filter,
-	})
-	if err != nil {
-		cancel()
-		return func() {}, err
-	}
+	return c.listen(context.Background(), engine.SubscribeOptions{Filter: filter}, func(ctx context.Context, f engine.EventFrame) {
+		if f.Event != nil && f.Event.Publication != nil {
+			fn(ctx, *f.Event.Publication, *f.Event)
+		}
+	}, nil)
+}
 
+// Reserve the registration before calling the backend. Close cannot start
+// waiting between registration and WaitGroup.Add, or miss a pending listener.
+func (c *Client) listen(parent context.Context, opts engine.SubscribeOptions, fn func(context.Context, engine.EventFrame), finished func()) (func(), error) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithCancel(parent)
 	c.subMu.Lock()
+	if c.closeDone != nil {
+		c.subMu.Unlock()
+		cancel()
+		return func() {}, domain.ErrAccountNotReady
+	}
 	c.nextID++
 	id := c.nextID
 	c.cancels[id] = cancel
-	c.subMu.Unlock()
-
-	done := make(chan struct{})
 	c.subWG.Add(1)
+	c.subMu.Unlock()
+	release := func() {
+		cancel()
+		c.subMu.Lock()
+		delete(c.cancels, id)
+		c.subMu.Unlock()
+		if finished != nil {
+			finished()
+		}
+		c.subWG.Done()
+	}
+	ch, err := c.backend.SubscribeEvents(ctx, opts)
+	if err != nil {
+		release()
+		return func() {}, err
+	}
 	go func() {
-		defer c.subWG.Done()
-		defer close(done)
-		defer func() {
-			c.subMu.Lock()
-			delete(c.cancels, id)
-			c.subMu.Unlock()
-		}()
+		defer release()
 		for {
 			select {
-			case <-subCtx.Done():
+			case <-ctx.Done():
 				return
 			case frame, ok := <-ch:
-				if !ok {
+				if !ok || ctx.Err() != nil {
 					return
 				}
-				if frame.Event != nil && frame.Event.Publication != nil {
-					fn(subCtx, *frame.Event.Publication, *frame.Event)
-				}
+				fn(ctx, frame)
 			}
 		}
 	}()
-
-	var once sync.Once
-	stopFn := func() {
-		once.Do(func() {
-			cancel()
-			<-done
-		})
-	}
-	return stopFn, nil
+	return cancel, nil
 }
 
-// Close cancels all active OnMessage and OnPublication listeners, waits for
-// them to drain, and closes the underlying Backend.
-func (c *Client) Close(ctx context.Context) error {
+// CloseAsync cancels subscriptions immediately and returns a shared completion signal.
+func (c *Client) CloseAsync() <-chan struct{} {
 	c.subMu.Lock()
-	cancels := make([]context.CancelFunc, 0, len(c.cancels))
-	for _, fn := range c.cancels {
-		cancels = append(cancels, fn)
+	defer c.subMu.Unlock()
+	if c.closeDone == nil {
+		c.closeDone = make(chan struct{})
+		for _, cancel := range c.cancels {
+			cancel()
+		}
+		go func() {
+			defer close(c.closeDone)
+			c.subWG.Wait()
+			if c.backend != nil {
+				ctx, cancel := context.WithTimeout(context.Background(), c.closeTimeout)
+				defer cancel()
+				c.closeErr = c.backend.Close(ctx)
+			}
+		}()
 	}
-	c.cancels = make(map[uint64]context.CancelFunc)
-	c.subMu.Unlock()
+	return c.closeDone
+}
 
-	for _, fn := range cancels {
-		fn()
+// Close waits for callbacks and the backend. A timeout does not abandon cleanup.
+func (c *Client) Close(ctx context.Context) error {
+	done := c.CloseAsync()
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	c.subWG.Wait()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, c.closeTimeout)
+	defer cancel()
+	select {
+	case <-done:
+		return c.closeErr
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
 
-	if c.backend != nil {
-		return c.backend.Close(ctx)
+// GetIdempotencyStatus returns metadata for a keyed operation.
+func (c *Client) GetIdempotencyStatus(ctx context.Context, ref engine.IdempotencyRef) (engine.IdempotencyStatus, error) {
+	b, ok := c.backend.(IdempotencyBackend)
+	if !ok {
+		return engine.IdempotencyStatus{}, domain.ErrUnsupportedCapability
 	}
-	return nil
+	return b.GetIdempotencyStatus(ctx, ref)
+}
+
+// ResolveIdempotency records an independently verified success or failure.
+// Before permitting a retry, ensure the original worker has stopped.
+func (c *Client) ResolveIdempotency(ctx context.Context, ref engine.IdempotencyRef, attemptID string, outcome domain.IdempotencyState) error {
+	b, ok := c.backend.(IdempotencyBackend)
+	if !ok {
+		return domain.ErrUnsupportedCapability
+	}
+	return b.ResolveIdempotency(ctx, ref, attemptID, outcome)
 }

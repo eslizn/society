@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/eslizn/society/core/security"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -652,7 +653,7 @@ func TestEngineSingleSSEDeliveryAndDownloadBlobMeta(t *testing.T) {
 		mem = wechatpersonal.NewInMemoryTransport(cfg.AccountID, nil)
 		return mem
 	}))
-	eng, err := engine.New(engine.Options{Store: memory.New()})
+	eng, err := engine.New(engine.Options{SecretBox: security.NewPlaintextBox(), Store: memory.New()})
 	if err != nil {
 		t.Fatal(err)
 	}

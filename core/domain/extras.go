@@ -75,14 +75,12 @@ func (e Extras) Validate() error {
 	return nil
 }
 
-// Clone returns a shallow copy of e.
+// Clone returns an isolated copy of e.
 func (e Extras) Clone() Extras {
 	if len(e) == 0 {
 		return nil
 	}
-	out := make(Extras, len(e))
-	maps.Copy(out, e)
-	return out
+	return cloneContainers(e).(Extras)
 }
 
 // Set validates key and stores val into e.

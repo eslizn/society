@@ -123,3 +123,15 @@ replace (
 		t.Fatalf("replace block should remain untouched:\n%s", got)
 	}
 }
+
+func TestPublishedConsumerOmitsReplacements(t *testing.T) {
+	req := []string{"github.com/eslizn/society/core v0.1.0"}
+	repl := []string{"github.com/eslizn/society/core => /local/core"}
+	published := consumerModule(req, repl, true)
+	if strings.Contains(published, "replace") || strings.Contains(published, "/local/") || !strings.Contains(published, req[0]) {
+		t.Fatal(published)
+	}
+	if !strings.Contains(consumerModule(req, repl, false), repl[0]) {
+		t.Fatal("local smoke lost replacements")
+	}
+}

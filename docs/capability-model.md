@@ -58,6 +58,10 @@ type AccountDriver interface {
 | 13 | `CollectionPort` | `collection.read`, `collection.write` | `ListCollections`, `GetCollection`, `SaveCollection`, `UpdateCollection`, `DeleteCollection`, `ListCollectionTags` (6 methods) |
 | 14 | `PaymentPort` | `payment.read`, `payment.act` | `ListPayments`, `GetPayment`, `HandlePayment` (3 methods; requires `Confirm: true`, guarded by write toggle, cooldown, and idempotency) |
 
+### Aggregate feed failures
+
+`ListFeedResult.Failures` reports the target ID, stable domain code, canonical message, retryability and retry delay. Use `Failure.Sentinel()` to map codes to domain errors. A successful empty page counts as success. If every target fails, the error carries sanitized failures in its details; mixed categories use `ErrUpstreamTemporary`. Results use deterministic target order for deduplication and newest-first publication order.
+
 ### Engine Guardrail Pipeline for Port Dispatch
 
 Every write operation dispatched through `core/engine` (such as `SendMessage`, `PublishContent`, `ReplyComment`, or `RemoveRoomMembers`) passes through a uniform guardrail pipeline:
@@ -66,7 +70,7 @@ Every write operation dispatched through `core/engine` (such as `SendMessage`, `
 2. **Write toggle check**: Verifies `WriteEnabled` is `true` on the account (otherwise returns `domain.ErrWriteDisabled`).
 3. **Idempotency check**: When `idempotency_key` is provided, replays the cached result within the 24-hour window or returns `domain.ErrIdempotencyConflict` on payload mismatch.
 4. **Cooldown check**: Enforces per-account `Cooldown` to prevent burst risk-control triggers (returns `domain.ErrCooldownActive` with `RetryAfter`).
-5. **Waterfall interception**: Runs synchronous `core/event` Waterfall hooks so host middleware can inspect, mutate, or reject the operation.
+5. **Waterfall interception**: Runs synchronous `core/event` Waterfall hooks so host middleware can inspect, mutate, or reject the operation. Modified media, extras and publication capabilities are validated again before dispatch.
 6. **Execution & event logging**: Invokes the driver method and appends the ordered `EventEnvelope`.
 
 ### 2.1 Extended Ports (Ports #10–#14): Capabilities, Domain Models & SDK Sub-Clients
@@ -85,7 +89,7 @@ Every write operation dispatched through `core/engine` (such as `SendMessage`, `
   - `PaymentAction`: `PaymentActionAcceptTransfer` (`"accept_transfer"`), `PaymentActionRefuseTransfer` (`"refuse_transfer"`), `PaymentActionOpenRedPacket` (`"open_red_packet"`)
 - **12 models**: `OwnProfile`, `TextStatus`, `ContactLabel`, `FriendRequest`, `MessageTranslation`, `MessageTranscript`, `ArticleContent`, `Subscription`, `CollectionItem`, `CollectionTag`, `PaymentItem`, `PaymentActionResult`
 
-**Typed SDK sub-clients (`sdk/handles.go`, 31 methods total)**:
+**Typed SDK sub-clients (`sdk/social.go`, 31 methods total)**:
 
 | `AccountHandle` Accessor | Returned Sub-Client | Port | Gating Capabilities | Methods |
 |---|---|---|---|---|

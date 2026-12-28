@@ -3,7 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
-	"fmt"
+	"slices"
 	"time"
 
 	"github.com/eslizn/society/core/domain"
@@ -60,7 +60,7 @@ func (e *Engine) IngestEvent(ctx context.Context, ev domain.EventEnvelope) (doma
 
 	stored, err := e.store.AppendEvent(ctx, ev)
 	if err != nil {
-		return domain.EventEnvelope{}, err
+		return domain.EventEnvelope{}, domain.NormalizeError(err)
 	}
 
 	e.broadcastEvent(stored)
@@ -136,30 +136,32 @@ func (e *Engine) broadcastEvent(ev domain.EventEnvelope) {
 			continue
 		}
 		select {
-		case sub.ch <- ev:
+		case sub.wake <- struct{}{}:
 		default:
-			// Slow subscriber: drop non-blocking so ingestion never stalls.
+			// A wakeup is already queued. Events remain in the store.
 		}
 	}
 }
 
-func (e *Engine) addSubscriber(filter storage.EventFilter) *eventSubscriber {
+func (e *Engine) addSubscriber(filter storage.EventFilter, cancel context.CancelFunc) *eventSubscriber {
 	e.subMu.Lock()
 	defer e.subMu.Unlock()
 	if e.subClosed {
 		return nil
 	}
+	e.streamWG.Add(1)
 	e.nextSubID++
 	sub := &eventSubscriber{
 		id:     e.nextSubID,
 		filter: filter,
-		ch:     make(chan domain.EventEnvelope, 64),
+		wake:   make(chan struct{}, 1), cancel: cancel,
 	}
 	e.subscribers[sub.id] = sub
 	return sub
 }
 
 func (e *Engine) removeSubscriber(id uint64) {
+	defer e.streamWG.Done()
 	e.subMu.Lock()
 	sub, ok := e.subscribers[id]
 	if ok {
@@ -167,7 +169,7 @@ func (e *Engine) removeSubscriber(id uint64) {
 	}
 	e.subMu.Unlock()
 	if ok {
-		close(sub.ch)
+		sub.cancel()
 	}
 }
 
@@ -181,153 +183,191 @@ func (e *Engine) closeAllSubscribers() {
 	e.subscribers = make(map[uint64]*eventSubscriber)
 	e.subMu.Unlock()
 	for _, sub := range subs {
-		close(sub.ch)
+		sub.cancel()
 	}
 }
 
-// SubscribeEvents opens a cursor-resumable event stream.
-// It always emits an initial ControlFrame with EventControlKindReplayComplete
-// immediately after registering the live subscription (and after any optional
-// cursor replay) so callers and streaming transports observe deterministic
-// readiness without subscribe-before-emit races.
-// If opts.Cursor > 0 and earlier than EventStore.EarliestCursor() (when events
-// have been pruned), it first emits a ControlFrame with
-// EventControlKindCursorExpired carrying EarliestCursor and LatestCursor.
+// SubscribeEvents snapshots the replay boundary before returning. Live notifications
+// are hints only: both history and live events are read in durable cursor order.
 func (e *Engine) SubscribeEvents(ctx context.Context, opts SubscribeOptions) (<-chan EventFrame, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-
-	// Register live subscriber BEFORE reading backfill so no event is missed
-	// between replay and live tail.
-	sub := e.addSubscriber(opts.Filter)
+	if opts.Cursor < 0 {
+		return nil, domain.WrapError(domain.ErrInvalidArgument, "negative event cursor")
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	filter := storage.EventFilter{AccountIDs: slices.Clone(opts.Filter.AccountIDs), Platforms: slices.Clone(opts.Filter.Platforms), Topics: slices.Clone(opts.Filter.Topics)}
+	sub := e.addSubscriber(filter, cancel)
 	if sub == nil {
+		cancel()
 		return nil, domain.WrapError(domain.ErrAccountNotReady, "engine is shutting down")
 	}
-	out := make(chan EventFrame, 64)
-
-	hbInterval := opts.HeartbeatInterval
-	if hbInterval == 0 {
-		hbInterval = e.defaultHeartbeatInterval
+	latest, err := e.store.LatestCursor(ctx)
+	if err != nil {
+		e.removeSubscriber(sub.id)
+		return nil, domain.WrapError(domain.ErrUpstreamTemporary, "cannot read event cursor", domain.WithRetryable(true, time.Second))
 	}
+	after := opts.Cursor
+	if after == 0 && !opts.IncludeBackfill {
+		after = latest
+	}
+	interval := opts.HeartbeatInterval
+	if interval == 0 {
+		interval = e.defaultHeartbeatInterval
+	}
+	out := make(chan EventFrame, 64)
+	stream := eventStream{engine: e, ctx: ctx, sub: sub, out: out, after: after, latest: latest}
+	go stream.run(interval)
+	return out, nil
+}
 
-	go func() {
-		defer close(out)
-		defer e.removeSubscriber(sub.id)
+type eventStream struct {
+	engine                             *Engine
+	ctx                                context.Context
+	sub                                *eventSubscriber
+	out                                chan EventFrame
+	after, delivered, latest, earliest int64
+}
 
-		sendFrame := func(frame EventFrame) bool {
+func (s *eventStream) send(frame EventFrame) bool {
+	select {
+	case <-s.ctx.Done():
+		return false
+	case s.out <- frame:
+		return true
+	}
+}
+
+func (s *eventStream) control(kind domain.EventControlKind, message string) bool {
+	return s.send(EventFrame{Control: &domain.ControlFrame{
+		Kind: kind, Message: message, Timestamp: s.engine.Now(),
+		LatestCursor: s.latest, EarliestCursor: s.earliest, DeliveredCursor: s.delivered,
+	}})
+}
+
+// catchUp stops at a fixed snapshot even when producers continuously append.
+// after tracks scanned rows; delivered advances only after a successful send.
+func (s *eventStream) catchUp() error {
+	for {
+		earliest, err := s.engine.store.EarliestCursor(s.ctx)
+		if err != nil {
+			return domain.NormalizeError(err)
+		}
+		s.earliest = earliest
+		if s.after >= s.latest {
+			return nil
+		}
+		if (earliest > 0 && s.after < earliest-1) || earliest == 0 {
+			if !s.control(domain.EventControlKindCursorExpired, "history was pruned; resynchronize missing events") {
+				return s.ctx.Err()
+			}
+			if earliest == 0 {
+				s.after = s.latest
+				return nil
+			}
+			s.after = earliest - 1
+			if s.after >= s.latest {
+				return nil
+			}
+		}
+		page, err := s.engine.store.ListEventsAfter(s.ctx, s.after, s.sub.filter, 256)
+		if errors.Is(err, domain.ErrCursorExpired) {
+			// Retention advanced between the bounds check and the page read.
+			next, readErr := s.engine.store.EarliestCursor(s.ctx)
+			if readErr != nil {
+				return readErr
+			}
+			if next != earliest {
+				continue
+			}
+		}
+		if err != nil {
+			return err
+		}
+		// Cursor zero is a special "from beginning" query: stores may
+		// silently skip pruned rows, so verify retention after the read.
+		if s.after == 0 {
+			current, readErr := s.engine.store.EarliestCursor(s.ctx)
+			if readErr != nil {
+				return readErr
+			}
+			if current != earliest {
+				continue
+			}
+		}
+		if len(page) == 0 {
+			s.after = s.latest
+			return nil
+		}
+		for i := range page {
+			ev := page[i]
+			if ev.Cursor > s.latest {
+				s.after = s.latest
+				return nil
+			}
+			if ev.Cursor <= s.after {
+				return domain.ErrUpstreamTemporary
+			}
+			if !s.send(EventFrame{Event: &ev}) {
+				return s.ctx.Err()
+			}
+			s.after = ev.Cursor
+			s.delivered = ev.Cursor
+		}
+	}
+}
+
+func (s *eventStream) run(interval time.Duration) {
+	defer close(s.out)
+	defer s.engine.removeSubscriber(s.sub.id)
+	// Poll even when heartbeat frames are disabled: another engine may append
+	// through the same store without sending a local notification.
+	poll := interval
+	if poll <= 0 {
+		poll = defaultHeartbeatInterval
+	}
+	ticker := time.NewTicker(poll)
+	defer ticker.Stop()
+	replay, heartbeat := true, false
+	for s.ctx.Err() == nil {
+		var err error
+		if !replay {
+			var high int64
+			high, err = s.engine.store.LatestCursor(s.ctx)
+			if err == nil {
+				s.latest = high
+			}
+		}
+		if err == nil {
+			err = s.catchUp()
+		}
+		if err != nil {
+			if s.ctx.Err() != nil || !s.control(domain.EventControlKindBackpressure, "event store unavailable; retrying from last cursor") {
+				return
+			}
 			select {
-			case out <- frame:
-				return true
-			case <-ctx.Done():
-				return false
-			case <-e.shutdownCh:
-				return false
+			case <-s.ctx.Done():
+				return
+			case <-time.After(time.Second):
 			}
+			continue
 		}
-
-		var lastCursor int64
-		earliest, _ := e.store.EarliestCursor(ctx)
-		latest, _ := e.store.LatestCursor(ctx)
-
-		if opts.Cursor > 0 || opts.IncludeBackfill {
-			if opts.Cursor > 0 && earliest > 0 && opts.Cursor < earliest {
-				if !sendFrame(EventFrame{
-					Control: &domain.ControlFrame{
-						Kind:           domain.EventControlKindCursorExpired,
-						EarliestCursor: earliest,
-						LatestCursor:   latest,
-						Message:        fmt.Sprintf("requested cursor %d expired; earliest available cursor is %d", opts.Cursor, earliest),
-						Timestamp:      e.Now(),
-					},
-				}) {
-					return
-				}
+		if replay {
+			if !s.control(domain.EventControlKindReplayComplete, "") {
+				return
 			}
-
-			replayCursor := opts.Cursor
-			if replayCursor > 0 && earliest > 0 && replayCursor < earliest {
-				replayCursor = earliest - 1
-			}
-			backfill, err := e.store.ListEventsAfter(ctx, replayCursor, opts.Filter, 1000)
-			if errors.Is(err, domain.ErrCursorExpired) {
-				if !sendFrame(EventFrame{
-					Control: &domain.ControlFrame{
-						Kind:           domain.EventControlKindCursorExpired,
-						EarliestCursor: earliest,
-						LatestCursor:   latest,
-						Message:        "requested cursor expired; resync or resume from earliest_cursor",
-						Timestamp:      e.Now(),
-					},
-				}) {
-					return
-				}
-			} else if err == nil {
-				for i := range backfill {
-					ev := backfill[i]
-					if ev.Cursor > lastCursor {
-						lastCursor = ev.Cursor
-					}
-					if !sendFrame(EventFrame{Event: &ev}) {
-						return
-					}
-				}
-			}
-		}
-
-		// Always emit an initial REPLAY_COMPLETE control frame after registering
-		// the live subscription (and finishing any requested replay) so remote
-		// streams flush headers immediately and callers have a deterministic ready barrier.
-		if !sendFrame(EventFrame{
-			Control: &domain.ControlFrame{
-				Kind:           domain.EventControlKindReplayComplete,
-				EarliestCursor: earliest,
-				LatestCursor:   max(lastCursor, latest),
-				Timestamp:      e.Now(),
-			},
-		}) {
+			replay = false
+		} else if heartbeat && !s.control(domain.EventControlKindHeartbeat, "") {
 			return
 		}
-
-		var hbCh <-chan time.Time
-		if hbInterval > 0 {
-			ticker := time.NewTicker(hbInterval)
-			defer ticker.Stop()
-			hbCh = ticker.C
+		heartbeat = false
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-s.sub.wake:
+		case <-ticker.C:
+			heartbeat = interval > 0
 		}
-
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-e.shutdownCh:
-				return
-			case ev, ok := <-sub.ch:
-				if !ok {
-					return
-				}
-				if ev.Cursor <= lastCursor {
-					continue
-				}
-				lastCursor = ev.Cursor
-				evCopy := ev
-				if !sendFrame(EventFrame{Event: &evCopy}) {
-					return
-				}
-			case <-hbCh:
-				latest, _ := e.store.LatestCursor(ctx)
-				if !sendFrame(EventFrame{
-					Control: &domain.ControlFrame{
-						Kind:         domain.EventControlKindHeartbeat,
-						LatestCursor: max(lastCursor, latest),
-						Timestamp:    e.Now(),
-					},
-				}) {
-					return
-				}
-			}
-		}
-	}()
-
-	return out, nil
+	}
 }

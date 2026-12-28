@@ -1,0 +1,254 @@
+package engine
+
+import (
+	"context"
+	"fmt"
+	"maps"
+	"time"
+
+	"github.com/eslizn/society/core/domain"
+	"github.com/eslizn/society/core/seam/provider"
+	"github.com/eslizn/society/core/seam/webhook"
+)
+
+// StartAccount decrypts account secrets, instantiates its AccountDriver inside a
+// child Scope, mounts any WebhookInboundPort under /webhooks/{provider}/{account},
+// starts the driver, and begins pumping inbound events.
+func (e *Engine) StartAccount(ctx context.Context, accountID string) (domain.Account, error) {
+	unlock, err := e.enterTransition(ctx, accountID, "starting")
+	if err != nil {
+		return domain.Account{}, err
+	}
+	defer unlock()
+
+	acc, err := e.store.GetAccount(ctx, accountID)
+	if err != nil {
+		return domain.Account{}, domain.NormalizeError(err)
+	}
+
+	e.mu.Lock()
+	if e.draining || e.closed {
+		e.mu.Unlock()
+		return domain.Account{}, domain.WrapError(domain.ErrAccountNotReady, "engine is shutting down")
+	}
+	if _, already := e.runtimes[accountID]; already {
+		e.mu.Unlock()
+		desc, _ := e.GetProvider(acc.ProviderID)
+		return e.presentAccount(ctx, acc, desc), nil
+	}
+	factory, ok := e.providers[acc.ProviderID]
+	e.mu.Unlock()
+	if !ok {
+		return domain.Account{}, domain.WrapError(
+			domain.ErrNotFound,
+			fmt.Sprintf("provider %q for account %q is not registered", acc.ProviderID, accountID),
+		)
+	}
+
+	desc := factory.Descriptor()
+	decryptedCfg, err := e.decryptConfig(acc.AccountID, desc.ConfigSchema, acc.Config)
+	if err != nil {
+		return domain.Account{}, err
+	}
+
+	accScope := e.rootScope.Child("account:" + acc.AccountID)
+	host := provider.HostServices{
+		Scope:       accScope,
+		Logger:      e.logger.With("account_id", acc.AccountID, "provider", desc.Type),
+		Now:         e.now,
+		WebhookBase: e.baseURL + e.webhooks.Prefix() + "/" + desc.Type + "/" + acc.AccountID,
+		EmitEvent: func(evCtx context.Context, ev domain.EventEnvelope) error {
+			if ev.AccountID == "" {
+				ev.AccountID = acc.AccountID
+			}
+			if ev.Platform == "" {
+				ev.Platform = acc.Platform
+			}
+			_, err := e.IngestEvent(evCtx, ev)
+			return err
+		},
+		ResolveBlob: func(bCtx context.Context, sha256 string) ([]byte, domain.BlobMeta, error) {
+			rc, meta, err := e.DownloadBlob(bCtx, sha256)
+			if err != nil {
+				return nil, domain.BlobMeta{}, err
+			}
+			defer rc.Close()
+			data, err := readAllLimit(rc, 64<<20)
+			return data, meta, err
+		},
+		StoreBlob: func(bCtx context.Context, meta domain.BlobMeta, data []byte) (domain.BlobMeta, error) {
+			if meta.AccountID == "" {
+				meta.AccountID = acc.AccountID
+			}
+			stored, _, err := e.UploadBlob(bCtx, meta, data)
+			return stored, err
+		},
+		CreateSignURL: func(sCtx context.Context, sha256 string, ttl time.Duration) (string, time.Time, error) {
+			return e.CreateSignedMediaURL(sCtx, sha256, ttl)
+		},
+	}
+
+	drvCfg := provider.AccountConfig{
+		AccountID:    acc.AccountID,
+		ProviderType: desc.Type,
+		Platform:     acc.Platform,
+		DisplayName:  acc.DisplayName,
+		Handle:       acc.Handle,
+		WriteEnabled: acc.WriteEnabled,
+		Cooldown:     acc.Cooldown,
+		Labels:       maps.Clone(acc.Labels),
+		Config:       decryptedCfg,
+		Extras:       acc.Extras.Clone(),
+	}
+
+	drv, err := factory.NewDriver(ctx, drvCfg, host)
+	if err != nil {
+		accScope.Close()
+		return domain.Account{}, domain.NormalizeError(err)
+	}
+
+	// Mount WebhookInboundPort dynamically bound to accScope.
+	if whPort, ok := provider.As[provider.WebhookInboundPort](drv); ok {
+		mountPath := e.webhooks.Prefix() + "/" + desc.Type + "/" + acc.AccountID
+		if _, err := e.webhooks.Register(accScope, desc.Type, acc.AccountID, webhook.AdaptProvider(whPort, mountPath)); err != nil {
+			accScope.Close()
+			return domain.Account{}, domain.NormalizeError(err)
+		}
+	}
+
+	if err := drv.Start(ctx); err != nil {
+		accScope.Close()
+		return domain.Account{}, domain.NormalizeError(err)
+	}
+
+	pumpCtx, cancelPump := context.WithCancel(context.Background())
+	rt := &accountRuntime{
+		accountID:    acc.AccountID,
+		providerType: desc.Type,
+		scope:        accScope,
+		driver:       drv,
+		cancelPump:   cancelPump,
+		pumpDone:     make(chan struct{}),
+	}
+
+	e.mu.Lock()
+	if e.draining || e.closed {
+		e.mu.Unlock()
+		cancelPump()
+		stopCtx, stopCancel := context.WithTimeout(context.WithoutCancel(ctx), e.drainTimeout)
+		_ = drv.Stop(stopCtx)
+		stopCancel()
+		accScope.Close()
+		return domain.Account{}, domain.WrapError(domain.ErrAccountNotReady, "engine is shutting down")
+	}
+	e.runtimes[acc.AccountID] = rt
+	e.mu.Unlock()
+
+	go e.pumpDriverEvents(pumpCtx, acc.AccountID, acc.Platform, rt)
+
+	health := drv.Health(ctx)
+	status := health.Status
+	if status == domain.AccountStatusUnspecified {
+		status = domain.AccountStatusOnline
+	}
+	now := e.Now()
+	acc.Status = status
+	acc.StatusMessage = health.Message
+	acc.UpdatedAt = now
+	acc.LastSeenAt = now
+	acc, err = e.persistStatus(ctx, acc)
+	if err != nil {
+		e.mu.Lock()
+		delete(e.runtimes, accountID)
+		e.mu.Unlock()
+		cancelPump()
+		stopCtx, stopCancel := context.WithTimeout(context.WithoutCancel(ctx), e.drainTimeout)
+		_ = drv.Stop(stopCtx)
+		stopCancel()
+		<-rt.pumpDone
+		accScope.Close()
+		return domain.Account{}, err
+	}
+
+	presented := e.presentAccount(ctx, acc, desc)
+	unlock()
+	e.emitAccountStatusEvent(ctx, presented)
+	return presented, nil
+}
+
+// StopAccount gracefully drains in-flight operations on accountID, stops its
+// AccountDriver, closes its Scope (unmounting webhooks/effects in LIFO order),
+// and persists Stopped status.
+func (e *Engine) StopAccount(ctx context.Context, accountID string) (domain.Account, error) {
+	return e.stopAccountInternal(ctx, accountID)
+}
+
+func (e *Engine) stopAccountInternal(ctx context.Context, accountID string) (domain.Account, error) {
+	unlock, err := e.enterTransition(ctx, accountID, "stopping")
+	if err != nil {
+		return domain.Account{}, err
+	}
+	defer unlock()
+	acc, err := e.stopAccountLocked(ctx, accountID)
+	unlock()
+	if err == nil {
+		e.emitAccountStatusEvent(ctx, acc)
+	}
+	return acc, err
+}
+func (e *Engine) stopAccountLocked(ctx context.Context, accountID string) (domain.Account, error) {
+	e.mu.RLock()
+	rt := e.runtimes[accountID]
+	e.mu.RUnlock()
+	if rt == nil {
+		acc, err := e.store.GetAccount(ctx, accountID)
+		if err != nil {
+			return domain.Account{}, domain.NormalizeError(err)
+		}
+		desc, _ := e.GetProvider(acc.ProviderID)
+		if acc.Status != domain.AccountStatusStopped {
+			acc.Status = domain.AccountStatusStopped
+			acc.UpdatedAt = e.Now()
+			acc, err = e.persistStatus(ctx, acc)
+			if err != nil {
+				return domain.Account{}, domain.NormalizeError(err)
+			}
+		}
+		return e.presentAccount(ctx, acc, desc), nil
+	}
+
+	rt.mu.Lock()
+	rt.draining = true
+	rt.mu.Unlock()
+
+	// A canceled explicit stop must not race an admitted operation.
+	done := make(chan struct{})
+	go func() { rt.inflight.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		rt.mu.Lock()
+		rt.draining = false
+		rt.mu.Unlock()
+		return domain.Account{}, ctx.Err()
+	}
+	e.mu.Lock()
+	delete(e.runtimes, accountID)
+	e.mu.Unlock()
+
+	rt.cancelPump()
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), e.drainTimeout)
+	defer cancel()
+	stopErr := rt.driver.Stop(cleanup)
+	<-rt.pumpDone
+	rt.scope.Close()
+
+	acc, err := e.persistStatus(cleanup, domain.Account{AccountID: accountID, Status: domain.AccountStatusStopped})
+	desc, _ := e.GetProvider(acc.ProviderID)
+	if err != nil {
+		return domain.Account{}, domain.NormalizeError(err)
+	}
+
+	presented := e.presentAccount(ctx, acc, desc)
+	return presented, domain.NormalizeError(stopErr)
+}

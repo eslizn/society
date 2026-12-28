@@ -60,10 +60,45 @@ type accountRuntime struct {
 	inflight sync.WaitGroup
 }
 
+type accountTransition struct {
+	phase string
+	done  chan struct{}
+}
+
+// Serialize only lifecycle work for the same account. Never hold the engine
+// mutex across driver calls, storage operations or callbacks.
+func (e *Engine) enterTransition(ctx context.Context, id, phase string) (func(), error) {
+	for {
+		e.mu.Lock()
+		if prior, ok := e.transitions[id]; ok {
+			e.mu.Unlock()
+			select {
+			case <-prior.done:
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		if e.transitions == nil {
+			e.transitions = make(map[string]accountTransition)
+		}
+		t := accountTransition{phase, make(chan struct{})}
+		e.transitions[id] = t
+		e.mu.Unlock()
+		return sync.OnceFunc(func() {
+			e.mu.Lock()
+			delete(e.transitions, id)
+			close(t.done)
+			e.mu.Unlock()
+		}), nil
+	}
+}
+
 type eventSubscriber struct {
 	id     uint64
 	filter storage.EventFilter
-	ch     chan domain.EventEnvelope
+	wake   chan struct{}
+	cancel context.CancelFunc
 }
 
 // Engine is the core Society v2 orchestration runtime.
@@ -81,22 +116,26 @@ type Engine struct {
 	drainTimeout             time.Duration
 	defaultHeartbeatInterval time.Duration
 
-	mu        sync.RWMutex
-	draining  bool
-	closed    bool
-	providers map[string]provider.ProviderFactory
-	runtimes  map[string]*accountRuntime
+	mu          sync.RWMutex
+	draining    bool
+	closed      bool
+	providers   map[string]provider.ProviderFactory
+	runtimes    map[string]*accountRuntime
+	transitions map[string]accountTransition
 
 	inflightWG sync.WaitGroup
 
-	idemMu    sync.Mutex
-	idemLocks map[string]*sync.Mutex
+	nextIdemPrune atomic.Int64
 
 	subMu       sync.RWMutex
 	nextSubID   uint64
 	subscribers map[uint64]*eventSubscriber
 	subClosed   bool
+	streamWG    sync.WaitGroup
 
+	cleanupOnce  sync.Once
+	cleanupDone  chan struct{}
+	cleanupErr   error
 	shutdownOnce sync.Once
 	shutdownCh   chan struct{}
 
@@ -119,7 +158,14 @@ func New(opts Options) (*Engine, error) {
 	}
 	secretBox := opts.SecretBox
 	if secretBox == nil {
-		secretBox = security.NewPlaintextBox()
+		return nil, domain.WrapError(domain.ErrInvalidArgument, "an explicit SecretBox is required for an injected store")
+	}
+	for _, warning := range secretBox.Warnings() {
+		if opts.Logger == nil {
+			slog.Warn(warning)
+		} else {
+			logger.Warn(warning)
+		}
 	}
 
 	mediaSigner := opts.MediaSigner
@@ -127,17 +173,17 @@ func New(opts Options) (*Engine, error) {
 		if !secretBox.IsPlaintext() {
 			s, err := security.NewMediaSignerFromBox(secretBox)
 			if err != nil {
-				return nil, fmt.Errorf("engine: derive media signer: %w", err)
+				return nil, domain.WrapError(domain.ErrAccountNotReady, "cannot derive media signer")
 			}
 			mediaSigner = s
 		} else {
 			ephemeral := make([]byte, 32)
 			if _, err := io.ReadFull(rand.Reader, ephemeral); err != nil {
-				return nil, fmt.Errorf("engine: generate ephemeral media signer key: %w", err)
+				return nil, domain.WrapError(domain.ErrAccountNotReady, "cannot generate ephemeral media signer key")
 			}
 			s, err := security.NewMediaSigner(ephemeral)
 			if err != nil {
-				return nil, fmt.Errorf("engine: init media signer: %w", err)
+				return nil, domain.WrapError(domain.ErrAccountNotReady, "cannot init media signer")
 			}
 			mediaSigner = s
 		}
@@ -183,8 +229,8 @@ func New(opts Options) (*Engine, error) {
 		defaultHeartbeatInterval: hbInterval,
 		providers:                make(map[string]provider.ProviderFactory),
 		runtimes:                 make(map[string]*accountRuntime),
-		idemLocks:                make(map[string]*sync.Mutex),
 		subscribers:              make(map[uint64]*eventSubscriber),
+		cleanupDone:              make(chan struct{}),
 		shutdownCh:               make(chan struct{}),
 	}, nil
 }
@@ -313,69 +359,67 @@ func (e *Engine) BeginShutdown() {
 	e.closeAllSubscribers()
 }
 
-// Shutdown performs graceful engine drain:
-//  1. Marks engine draining so no new operations or writes are admitted.
-//  2. Closes all long-lived event/auth streams so streaming callers exit cleanly.
-//  3. Waits for all in-flight operations to finish (bounded by ctx / DrainTimeout).
-//  4. Stops every running account driver and drains its event pump.
-//  5. Closes RootScope in strict LIFO reverse order.
+// DrainTimeout is the maximum time a caller waits for shutdown.
+func (e *Engine) DrainTimeout() time.Duration { return e.drainTimeout }
+
+// ShutdownAsync starts one cleanup independent of every caller's deadline.
+func (e *Engine) ShutdownAsync() <-chan struct{} {
+	e.cleanupOnce.Do(func() {
+		e.BeginShutdown()
+		go e.cleanup()
+	})
+	return e.cleanupDone
+}
+
+// Shutdown bounds each wait, not the lifetime of the shared cleanup worker.
 func (e *Engine) Shutdown(ctx context.Context) error {
+	done := e.ShutdownAsync()
 	if ctx == nil {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(context.Background(), e.drainTimeout)
-		defer cancel()
+		ctx = context.Background()
 	}
-
-	e.mu.Lock()
-	if e.closed {
-		e.mu.Unlock()
-		return nil
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	e.draining = true
-	accountIDs := make([]string, 0, len(e.runtimes))
-	for id := range e.runtimes {
-		accountIDs = append(accountIDs, id)
-	}
-	e.mu.Unlock()
-
-	// Signal long-lived streams to close immediately while in-flight unary work drains.
-	e.closeAllSubscribers()
-
-	var firstErr error
-	recordErr := func(err error) {
-		if err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
-
-	// Wait for all admitted in-flight operations to drain.
-	drainDone := make(chan struct{})
-	go func() {
-		e.inflightWG.Wait()
-		close(drainDone)
-	}()
+	ctx, cancel := context.WithTimeout(ctx, e.drainTimeout)
+	defer cancel()
 	select {
-	case <-drainDone:
+	case <-done:
+		return e.cleanupErr
 	case <-ctx.Done():
-		recordErr(ctx.Err())
+		return ctx.Err()
 	}
+}
 
-	// Stop all active accounts cleanly.
-	slices.Sort(accountIDs)
-	for _, id := range accountIDs {
-		if _, err := e.stopAccountInternal(ctx, id); err != nil {
-			recordErr(err)
+func (e *Engine) cleanup() {
+	defer close(e.cleanupDone)
+	// After BeginShutdown, no new runtime or admitted operation can appear.
+	// Include unfinished starts so their rollback precedes root disposal.
+	e.mu.RLock()
+	ids := make([]string, 0, len(e.runtimes))
+	for id := range e.runtimes {
+		ids = append(ids, id)
+	}
+	var transitions []<-chan struct{}
+	for _, tr := range e.transitions {
+		transitions = append(transitions, tr.done)
+	}
+	e.mu.RUnlock()
+	for _, done := range transitions {
+		<-done
+	}
+	e.inflightWG.Wait()
+	e.streamWG.Wait()
+	slices.Sort(ids)
+	for _, id := range ids {
+		ctx, cancel := context.WithTimeout(context.Background(), e.drainTimeout)
+		_, err := e.stopAccountInternal(ctx, id)
+		cancel()
+		if err != nil && e.cleanupErr == nil {
+			e.cleanupErr = err
 		}
 	}
-
-	// Close live event subscriber channels.
-	e.closeAllSubscribers()
-
+	e.rootScope.Close()
 	e.mu.Lock()
 	e.closed = true
 	e.mu.Unlock()
-
-	// LIFO unwind of all registered providers, hooks, and webhooks.
-	e.rootScope.Close()
-	return firstErr
 }

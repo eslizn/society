@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -22,6 +23,7 @@ import (
 	"github.com/eslizn/society/core/seam/provider"
 	"github.com/eslizn/society/core/seam/storage"
 	"github.com/eslizn/society/core/security"
+	"github.com/eslizn/society/core/storage/memory"
 )
 
 // -----------------------------------------------------------------------------
@@ -29,13 +31,14 @@ import (
 // -----------------------------------------------------------------------------
 
 type memStore struct {
-	mu          sync.RWMutex
-	accounts    map[string]domain.Account
-	events      []domain.EventEnvelope
-	nextCursor  int64
-	blobs       map[string]blobItem
-	idempotency map[string]domain.IdempotencyRecord
-	drafts      map[string]domain.ContentDraft
+	mu         sync.RWMutex
+	writing    map[string]bool
+	accounts   map[string]domain.Account
+	events     []domain.EventEnvelope
+	nextCursor int64
+	blobs      map[string]blobItem
+	storage.IdempotencyStore
+	drafts map[string]domain.ContentDraft
 }
 
 type blobItem struct {
@@ -45,10 +48,10 @@ type blobItem struct {
 
 func newMemStore() *memStore {
 	return &memStore{
-		accounts:    make(map[string]domain.Account),
-		blobs:       make(map[string]blobItem),
-		idempotency: make(map[string]domain.IdempotencyRecord),
-		drafts:      make(map[string]domain.ContentDraft),
+		accounts:         make(map[string]domain.Account),
+		blobs:            make(map[string]blobItem),
+		IdempotencyStore: memory.New(),
+		drafts:           make(map[string]domain.ContentDraft),
 	}
 }
 
@@ -83,6 +86,49 @@ func (s *memStore) UpdateAccount(_ context.Context, acc domain.Account) error {
 	}
 	s.accounts[acc.AccountID] = acc
 	return nil
+}
+
+func (s *memStore) MutateAccount(ctx context.Context, id string, change func(*domain.Account) error) (domain.Account, error) {
+	if change == nil {
+		return domain.Account{}, domain.ErrInvalidArgument
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return domain.Account{}, err
+	}
+	a, ok := s.accounts[id]
+	if !ok {
+		return domain.Account{}, domain.ErrNotFound
+	}
+	a.Labels = maps.Clone(a.Labels)
+	if err := change(&a); err != nil {
+		return domain.Account{}, err
+	}
+	if a.AccountID != id {
+		return domain.Account{}, domain.ErrInvalidArgument
+	}
+	s.accounts[id] = a
+	return a, nil
+}
+
+func (s *memStore) TryLockWrite(ctx context.Context, id string) (func(), error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if _, ok := s.accounts[id]; !ok {
+		return nil, domain.ErrNotFound
+	}
+	if s.writing[id] {
+		return nil, domain.WrapError(domain.ErrCooldownActive, "another write is in progress", domain.WithRetryable(true, time.Second))
+	}
+	if s.writing == nil {
+		s.writing = make(map[string]bool)
+	}
+	s.writing[id] = true
+	return sync.OnceFunc(func() { s.mu.Lock(); delete(s.writing, id); s.mu.Unlock() }), nil
 }
 
 func (s *memStore) DeleteAccount(_ context.Context, id string) error {
@@ -215,37 +261,6 @@ func (s *memStore) DeleteBlob(_ context.Context, digest string) error {
 	defer s.mu.Unlock()
 	delete(s.blobs, digest)
 	return nil
-}
-
-func (s *memStore) GetIdempotency(_ context.Context, key string, now time.Time) (domain.IdempotencyRecord, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	rec, ok := s.idempotency[key]
-	if !ok || rec.IsExpired(now) {
-		return domain.IdempotencyRecord{}, domain.ErrNotFound
-	}
-	return rec, nil
-}
-func (s *memStore) PutIdempotency(_ context.Context, rec domain.IdempotencyRecord) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if existing, ok := s.idempotency[rec.Key]; ok && !existing.IsExpired(rec.CreatedAt) {
-		return domain.ErrAlreadyExists
-	}
-	s.idempotency[rec.Key] = rec
-	return nil
-}
-func (s *memStore) PruneExpiredIdempotency(_ context.Context, now time.Time) (int64, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var n int64
-	for k, v := range s.idempotency {
-		if v.IsExpired(now) {
-			delete(s.idempotency, k)
-			n++
-		}
-	}
-	return n, nil
 }
 
 func (s *memStore) SaveDraft(_ context.Context, d domain.ContentDraft) error {
@@ -1328,5 +1343,120 @@ func TestListAccountsLiveStatusFilterAfterSubmitAuth(t *testing.T) {
 	onlineList, err := eng.ListAccounts(context.Background(), storage.AccountFilter{Status: domain.AccountStatusOnline})
 	if err != nil || len(onlineList) != 1 || onlineList[0].AccountID != "acc-auth" {
 		t.Fatalf("expected acc-auth in Online ListAccounts filter, got %+v err=%v", onlineList, err)
+	}
+}
+
+func TestAuthEventMetadataOnly(t *testing.T) {
+	ctx := context.Background()
+	st := newMemStore()
+	box, err := security.NewEphemeralSecretBox()
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng, err := New(Options{Store: st, SecretBox: box})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Shutdown(ctx)
+	eng.emitAuthChallengeEvent(ctx, "a", domain.AuthChallenge{SessionID: "s", Kind: domain.AuthStepKindCompleted, Extras: domain.Extras{"telegram.session_data": "fixture"}, Prompt: "fixture", OAuthURL: "fixture"})
+	events, err := st.ListEventsAfter(ctx, 0, storage.EventFilter{}, 10)
+	if err != nil || len(events) != 1 {
+		t.Fatalf("events: %d, %v", len(events), err)
+	}
+	var ch domain.AuthChallenge
+	if err := json.Unmarshal([]byte(events[0].PayloadJSON), &ch); err != nil || ch.SessionID != "s" || ch.Extras != nil || ch.Prompt != "" || ch.OAuthURL != "" {
+		t.Fatal("unexpected auth event payload")
+	}
+}
+
+func TestLifecyclePreservesConcurrentPolicy(t *testing.T) {
+	now := time.Now()
+	eng, _, f := newTestEngine(t, &now)
+	ctx := context.Background()
+	defer eng.Shutdown(ctx)
+	entered, resume := make(chan struct{}), make(chan struct{})
+	var made atomic.Int32
+	f.onCreate = func(provider.AccountConfig) *testDriver {
+		if made.Add(1) == 1 {
+			close(entered)
+			<-resume
+		}
+		return &testDriver{desc: f.desc}
+	}
+	if _, err := eng.CreateAccount(ctx, CreateAccountRequest{AccountID: "a", ProviderID: f.desc.Type, WriteEnabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	results := make(chan error, 2)
+	start := func() { _, err := eng.StartAccount(ctx, "a"); results <- err }
+	go start()
+	<-entered
+	go start()
+	_, err := eng.SetWriteEnabled(ctx, "a", false, "disabled during start")
+	close(resume)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := <-results; err != nil {
+			t.Fatal(err)
+		}
+	}
+	a, err := eng.GetAccount(ctx, "a")
+	if err != nil || a.WriteEnabled || made.Load() != 1 {
+		t.Fatalf("write=%v drivers=%d err=%v", a.WriteEnabled, made.Load(), err)
+	}
+}
+
+func TestSharedStoreWriteReservationAndReplay(t *testing.T) {
+	ctx := context.Background()
+	st := memory.New()
+	box, err := security.NewEphemeralSecretBox()
+	if err != nil {
+		t.Fatal(err)
+	}
+	newEngine := func() *Engine {
+		eng, err := New(Options{Store: st, SecretBox: box})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f := &testFactory{desc: provider.ProviderDescriptor{Type: "test.shared", Platform: "test", StaticCaps: capability.NewSet(capability.MessagingSend)}}
+		if _, err := eng.RegisterProvider(nil, f); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { eng.Shutdown(ctx) })
+		return eng
+	}
+	a, b := newEngine(), newEngine()
+	if _, err := a.CreateAccount(ctx, CreateAccountRequest{ProviderID: "test.shared", AccountID: "a", Cooldown: time.Hour, WriteEnabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	for _, eng := range []*Engine{a, b} {
+		if _, err := eng.StartAccount(ctx, "a"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	entered, resume := make(chan struct{}), make(chan struct{})
+	event.OnWaterfall(a.EventBus(), nil, TopicHookOutboundSendMessage, func(_ context.Context, h OutboundSendMessageHook) (OutboundSendMessageHook, error) {
+		close(entered)
+		<-resume
+		return h, nil
+	})
+	req := provider.SendMessageRequest{TargetID: "t", Text: "one", IdempotencyKey: "one"}
+	done := make(chan error, 1)
+	go func() { _, err := a.SendMessage(ctx, "a", req); done <- err }()
+	<-entered
+	_, err = b.SendMessage(ctx, "a", provider.SendMessageRequest{TargetID: "t", Text: "two", IdempotencyKey: "two"})
+	close(resume)
+	if !errors.Is(err, domain.ErrCooldownActive) {
+		t.Fatalf("second engine: %v", err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.SendMessage(ctx, "a", req); err != nil {
+		t.Fatalf("replay: %v", err)
+	}
+	if _, err := b.SendMessage(ctx, "a", provider.SendMessageRequest{TargetID: "t", Text: "two"}); !errors.Is(err, domain.ErrCooldownActive) {
+		t.Fatalf("committed cooldown: %v", err)
 	}
 }

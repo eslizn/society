@@ -12,6 +12,7 @@ import (
 	"github.com/eslizn/society/core/domain"
 	"github.com/eslizn/society/core/engine"
 	"github.com/eslizn/society/core/seam/provider"
+	"github.com/eslizn/society/core/security"
 )
 
 // RunCoreSuite executes all mandatory conformance assertions required of every
@@ -162,7 +163,7 @@ func RunCoreSuite(t *testing.T, opts TCKOptions) {
 		_, hasWebhook := provider.As[provider.WebhookInboundPort](probe)
 		cleanupProbe()
 
-		eng, err := engine.New(engine.Options{
+		eng, err := engine.New(engine.Options{SecretBox: security.NewPlaintextBox(),
 			Store: newTCKStore(),
 			Now:   opts.Now,
 		})
@@ -270,7 +271,7 @@ func RunCoreSuite(t *testing.T, opts TCKOptions) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 
-		eng, err := engine.New(engine.Options{
+		eng, err := engine.New(engine.Options{SecretBox: security.NewPlaintextBox(),
 			Store:        newTCKStore(),
 			Now:          opts.Now,
 			DrainTimeout: 2 * time.Second,

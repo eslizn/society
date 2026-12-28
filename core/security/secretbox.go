@@ -69,6 +69,15 @@ func NewSecretBox(key []byte) (*SecretBox, error) {
 	}, nil
 }
 
+// NewEphemeralSecretBox generates a fresh key for a single disposable store.
+// Never use it for data that must survive a restart.
+func NewEphemeralSecretBox() (*SecretBox, error) {
+	var key [32]byte
+	defer clear(key[:])
+	rand.Read(key[:])
+	return NewSecretBox(key[:])
+}
+
 // LoadSecretBoxFromFile loads a master secret key from path without reading
 // any environment variables. If the file permissions are wider than 0600
 // (i.e. group or world bits are set), the box still loads and records a
@@ -152,7 +161,7 @@ func (b *SecretBox) PermissionWarning() string {
 // or overly permissive key file permissions).
 func (b *SecretBox) Warnings() []string {
 	if b == nil || b.plaintext {
-		return []string{"SecretBox is running in development plaintext mode; configure --secret-key-file for production"}
+		return []string{"SecretBox is running in development plaintext mode; inject a keyed SecretBox for production"}
 	}
 	if b.permWarning != "" {
 		return []string{b.permWarning}

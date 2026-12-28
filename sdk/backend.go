@@ -133,3 +133,9 @@ type Backend interface {
 	// Lifecycle
 	Close(ctx context.Context) error
 }
+
+// IdempotencyBackend is an optional reconciliation extension for backends.
+type IdempotencyBackend interface {
+	GetIdempotencyStatus(context.Context, engine.IdempotencyRef) (engine.IdempotencyStatus, error)
+	ResolveIdempotency(context.Context, engine.IdempotencyRef, string, domain.IdempotencyState) error
+}

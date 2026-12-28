@@ -201,10 +201,24 @@ _ = acc.Start(ctx)
 
 ---
 
+## Aggregated feeds
+
+X Guest and Dianping watch-list queries return successful items with `Partial: true` and sanitized `Failures` if some targets fail. Check both the returned error and `result.Partial`. A successful empty feed is distinct from all targets failing, which returns a domain error. Cancellation stops further queries.
+
+## Event delivery
+
+`SubscribeEvents` reads retained history and live events in store cursor order. Save the cursor of the last successfully processed event for recovery, not the latest store cursor. Slow consumers catch up while history is retained. Use the stream API to observe retention gaps; `OnMessage` and `OnPublication` remain live callback helpers.
+
+## Shutdown
+
+Listener stop functions cancel without waiting and can be called inside callbacks. Call `Close(ctx)` outside callbacks to wait for cleanup. On timeout, cleanup continues; call again to wait for completion. `NewFromEngine` leaves the supplied engine running.
+
 ## Built-in Safety
 
-- **Controlled writes**: Accounts can start in read-only mode to prevent accidental messages or posts. When writes are enabled, per-account cooldowns and duplicate-send protection are enforced automatically.
-- **Protected credentials**: Session cookies, tokens, and secrets are encrypted at rest and masked whenever accounts are inspected.
+Custom stores must implement `MutateAccount`, `TryLockWrite` and `CompareAndSwapIdempotency` (see [storage contracts](docs/architecture.md)). Engines sharing a store must use the same encryption key.
+
+- **Controlled writes**: Accounts can start in read-only mode to prevent accidental messages or posts. When writes are enabled, per-account cooldowns apply. Supply an idempotency key for duplicate protection on supported operations. Unknown outcomes block retries until [manual reconciliation](docs/architecture.md#keyed-write-recovery).
+- **Protected credentials**: The default memory store uses a fresh encryption key. With `society.WithStore(st)`, supply `society.WithSecretBox(box)` using a stable key for persistent accounts. Direct `engine.New` also requires a box. Only explicit `security.NewPlaintextBox()` opts out of encryption for development. Authentication events carry status metadata only; use the direct auth API for challenge details.
 - **Transparent errors**: Unauthenticated sessions, rate limits, verification challenges, and deleted items are surfaced as clear domain errors with actionable guidance—never silently swallowed or bypassed.
 
 ---

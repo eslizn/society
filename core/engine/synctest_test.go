@@ -10,12 +10,13 @@ import (
 	"github.com/eslizn/society/core/capability"
 	"github.com/eslizn/society/core/domain"
 	"github.com/eslizn/society/core/seam/provider"
+	"github.com/eslizn/society/core/security"
 )
 
 func TestCooldownExpiryWithSynctest(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		store := newMemStore()
-		eng, err := New(Options{
+		eng, err := New(Options{SecretBox: security.NewPlaintextBox(),
 			Store: store,
 			Now:   time.Now,
 		})
@@ -77,7 +78,7 @@ func TestCooldownExpiryWithSynctest(t *testing.T) {
 func TestGracefulDrainWithSynctest(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		store := newMemStore()
-		eng, err := New(Options{
+		eng, err := New(Options{SecretBox: security.NewPlaintextBox(),
 			Store: store,
 			Now:   time.Now,
 		})
@@ -157,6 +158,31 @@ func TestGracefulDrainWithSynctest(t *testing.T) {
 		}
 		if err := <-shutdownErrCh; err != nil {
 			t.Fatalf("Shutdown failed: %v", err)
+		}
+	})
+}
+
+func TestCanceledShutdownStillStopsDriver(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		now := time.Now()
+		e, _, f := newTestEngine(t, &now)
+		ctx := context.Background()
+		if _, err := e.CreateAccount(ctx, CreateAccountRequest{AccountID: "a", ProviderID: f.desc.Type}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.StartAccount(ctx, "a"); err != nil {
+			t.Fatal(err)
+		}
+		canceled, cancel := context.WithCancel(ctx)
+		cancel()
+		if err := e.Shutdown(canceled); !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+		if err := e.Shutdown(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if !f.lastDriver.stopped.Load() || !e.RootScope().Closed() {
+			t.Fatal("cleanup skipped")
 		}
 	})
 }

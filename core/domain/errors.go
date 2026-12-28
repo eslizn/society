@@ -4,6 +4,7 @@
 package domain
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -161,4 +162,67 @@ func RetryAfterOf(err error) time.Duration {
 		return de.RetryAfter
 	}
 	return 0
+}
+
+// TargetFailure is safe to serialize: messages are canonical, not transport text.
+type TargetFailure struct {
+	TargetID   string        `json:"target_id"`
+	Code       string        `json:"code"`
+	Message    string        `json:"message"`
+	Retryable  bool          `json:"retryable"`
+	RetryAfter time.Duration `json:"retry_after,omitempty"`
+}
+
+var failureCodes = []struct {
+	sentinel error
+	code     string
+}{
+	{ErrRateLimited, "rate_limited"}, {ErrAuthRequired, "auth_required"}, {ErrPermissionDenied, "permission_denied"},
+	{ErrNotFound, "not_found"}, {ErrInvalidArgument, "invalid_argument"}, {ErrUnsupportedCapability, "unsupported_capability"},
+	{ErrAccountNotReady, "account_not_ready"}, {ErrWriteDisabled, "write_disabled"}, {ErrCooldownActive, "cooldown_active"},
+	{ErrIdempotencyConflict, "idempotency_conflict"}, {ErrCursorExpired, "cursor_expired"}, {ErrAlreadyExists, "already_exists"},
+	{ErrPayloadTooLarge, "payload_too_large"}, {ErrMaxReentrancyDepth, "max_reentrancy_depth"}, {ErrUpstreamTemporary, "upstream_temporary"},
+}
+
+// NewTargetFailure strips arbitrary transport messages, remediation and details.
+func NewTargetFailure(id string, err error) TargetFailure {
+	for _, entry := range failureCodes {
+		if errors.Is(err, entry.sentinel) {
+			return TargetFailure{TargetID: id, Code: entry.code, Message: entry.sentinel.Error(), Retryable: IsRetryable(err), RetryAfter: RetryAfterOf(err)}
+		}
+	}
+	return TargetFailure{TargetID: id, Code: "upstream_temporary", Message: ErrUpstreamTemporary.Error(), Retryable: true}
+}
+
+// Sentinel maps the stable wire code back to the matching domain error.
+func (f TargetFailure) Sentinel() error {
+	for _, entry := range failureCodes {
+		if entry.code == f.Code {
+			return entry.sentinel
+		}
+	}
+	return ErrUpstreamTemporary
+}
+
+// NormalizeError preserves domain semantics and caller cancellation without
+// exposing messages from unknown transports, stores or readers.
+func NormalizeError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, context.Canceled) {
+		return context.Canceled
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return context.DeadlineExceeded
+	}
+	for _, entry := range failureCodes {
+		if errors.Is(err, entry.sentinel) {
+			if de, ok := AsDomainError(err); ok && de.Sentinel == entry.sentinel {
+				return de
+			}
+			return entry.sentinel
+		}
+	}
+	return WrapError(ErrUpstreamTemporary, "external operation failed")
 }

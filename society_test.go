@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/eslizn/society"
@@ -14,6 +16,7 @@ import (
 	"github.com/eslizn/society/core/engine"
 	"github.com/eslizn/society/core/seam/provider"
 	"github.com/eslizn/society/core/seam/storage"
+	"github.com/eslizn/society/core/security"
 )
 
 type stubFactory struct {
@@ -196,7 +199,7 @@ func TestNewFromEngineDoesNotOwnShutdown(t *testing.T) {
 	st := society.NewMemoryStore()
 	defer func() { _ = st.Close() }()
 
-	eng, err := engine.New(engine.Options{Store: st})
+	eng, err := engine.New(engine.Options{SecretBox: security.NewPlaintextBox(), Store: st})
 	if err != nil {
 		t.Fatalf("engine.New: %v", err)
 	}
@@ -215,4 +218,137 @@ func TestNewFromEngineDoesNotOwnShutdown(t *testing.T) {
 	if eng.IsDraining() {
 		t.Fatal("NewFromEngine.Close must not shut down caller-owned engine")
 	}
+}
+
+func TestSecretBoxPolicy(t *testing.T) {
+	ctx := context.Background()
+	c, err := society.New(society.WithProvider(stubFactory{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close(ctx)
+	a, err := c.Accounts().Create(ctx, engine.CreateAccountRequest{ProviderID: "stub.memory", Config: map[string]any{"api_token": "fixture"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored, err := c.Engine().Store().GetAccount(ctx, a.AccountID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.Config["api_token"] != "***" || !security.IsEncrypted(stored.Config["api_token"].(string)) {
+		t.Fatal("expected masked API and encrypted storage")
+	}
+	st := society.NewMemoryStore()
+	defer st.Close()
+	if _, err := society.New(society.WithStore(st)); !errors.Is(err, domain.ErrInvalidArgument) {
+		t.Fatalf("missing box: %v", err)
+	}
+}
+
+func TestCloseTimeoutContinuesAndRejectsListeners(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, err := society.New(society.WithDrainTimeout(time.Second))
+		if err != nil {
+			t.Fatal(err)
+		}
+		entered, resume := make(chan struct{}), make(chan struct{})
+		_, err = c.OnMessage(storage.EventFilter{}, func(context.Context, domain.Message, domain.EventEnvelope) { close(entered); <-resume })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = c.Engine().IngestEvent(context.Background(), domain.EventEnvelope{Message: &domain.Message{}}); err != nil {
+			t.Fatal(err)
+		}
+		<-entered
+		if err = c.Close(context.Background()); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("blocked callback: %v", err)
+		}
+		if _, err = c.OnPublication(storage.EventFilter{}, func(context.Context, domain.Publication, domain.EventEnvelope) {}); !errors.Is(err, domain.ErrAccountNotReady) {
+			t.Fatal(err)
+		}
+		if _, err = c.SubscribeEvents(context.Background(), storage.EventFilter{}, 0); !errors.Is(err, domain.ErrAccountNotReady) {
+			t.Fatal(err)
+		}
+		close(resume)
+		if err = c.Close(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestListenerCanCancelItself(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, err := society.New()
+		if err != nil {
+			t.Fatal(err)
+		}
+		ready, done := make(chan struct{}), make(chan struct{})
+		var stop func()
+		stop, err = c.OnMessage(storage.EventFilter{}, func(ctx context.Context, _ domain.Message, _ domain.EventEnvelope) {
+			<-ready
+			stop()
+			<-ctx.Done()
+			close(done)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		close(ready)
+		if _, err = c.Engine().IngestEvent(context.Background(), domain.EventEnvelope{Message: &domain.Message{}}); err != nil {
+			t.Fatal(err)
+		}
+		<-done
+		if err = c.Close(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+type failingReader struct{}
+
+func (failingReader) Read([]byte) (int, error) { return 0, errors.New("PRIVATE READER") }
+
+func TestSnapshotIsolationAndConcurrentRefresh(t *testing.T) {
+	ctx := context.Background()
+	c, err := society.New(society.WithProvider(stubFactory{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close(ctx)
+	if _, _, err := c.UploadBlob(ctx, domain.BlobMeta{}, failingReader{}); !errors.Is(err, domain.ErrUpstreamTemporary) || strings.Contains(err.Error(), "PRIVATE") {
+		t.Fatal(err)
+	}
+	values := []string{"initial"}
+	_, err = c.Accounts().Create(ctx, engine.CreateAccountRequest{AccountID: "a", ProviderID: "stub.memory", Config: map[string]any{"nested": map[string]any{"values": values}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	values[0] = "changed"
+	h, err := c.Account(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	get := func() []string { return h.Info().Config["nested"].(map[string]any)["values"].([]string) }
+	if get()[0] != "initial" {
+		t.Fatal("storage shares caller-owned data")
+	}
+	get()[0] = "changed"
+	if get()[0] != "initial" {
+		t.Fatal("handle shares caller-owned data")
+	}
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for range 50 {
+				if err := h.Refresh(ctx); err != nil {
+					t.Error(err)
+					return
+				}
+				h.Messaging()
+				h.Capabilities()
+				get()[0] = "local"
+			}
+		})
+	}
+	wg.Wait()
 }

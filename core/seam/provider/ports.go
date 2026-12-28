@@ -664,8 +664,10 @@ type ListFeedRequest struct {
 
 // ListFeedResult holds a paginated slice of feed publications.
 type ListFeedResult struct {
-	Items         []domain.Publication `json:"items"`
-	NextPageToken string               `json:"next_page_token,omitempty"`
+	Partial       bool                   `json:"partial,omitempty"`
+	Failures      []domain.TargetFailure `json:"failures,omitempty"`
+	Items         []domain.Publication   `json:"items"`
+	NextPageToken string                 `json:"next_page_token,omitempty"`
 }
 
 // GetFeedItemRequest retrieves a single feed post by ID.

@@ -2,12 +2,7 @@ package engine
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
-	"errors"
 	"fmt"
-	"sync"
 	"time"
 
 	"github.com/eslizn/society/core/capability"
@@ -19,11 +14,20 @@ import (
 // beginOp admits an operation on accountID, tracking in-flight execution for
 // graceful drain and enforcing unbypassable write & cooldown guardrails.
 func (e *Engine) beginOp(ctx context.Context, accountID string, writeOp bool) (func(), domain.Account, *accountRuntime, error) {
+	return e.admitOp(ctx, accountID, writeOp, false)
+}
+
+// Idempotent writes reserve a cooldown slot only on a cache miss.
+func (e *Engine) beginKeyedWrite(ctx context.Context, accountID string) (func(), domain.Account, *accountRuntime, error) {
+	return e.admitOp(ctx, accountID, true, true)
+}
+
+func (e *Engine) admitRuntime(ctx context.Context, accountID string) (func(), *accountRuntime, error) {
 	if accountID == "" {
-		return nil, domain.Account{}, nil, domain.WrapError(domain.ErrInvalidArgument, "account_id must not be empty")
+		return nil, nil, domain.WrapError(domain.ErrInvalidArgument, "account_id must not be empty")
 	}
 	if err := event.CheckReentrancy(ctx); err != nil {
-		return nil, domain.Account{}, nil, domain.WrapError(
+		return nil, nil, domain.WrapError(
 			domain.ErrMaxReentrancyDepth,
 			"plugin reentrancy depth limit exceeded",
 			domain.WithRemediation("Break recursive plugin event/write loops; max depth is 4"),
@@ -33,20 +37,24 @@ func (e *Engine) beginOp(ctx context.Context, accountID string, writeOp bool) (f
 	e.mu.RLock()
 	if e.draining || e.closed {
 		e.mu.RUnlock()
-		return nil, domain.Account{}, nil, domain.WrapError(
+		return nil, nil, domain.WrapError(
 			domain.ErrAccountNotReady,
 			"engine is draining or shut down",
 			domain.WithRetryable(true, time.Second),
 		)
+	}
+	if transition, busy := e.transitions[accountID]; busy {
+		e.mu.RUnlock()
+		return nil, nil, domain.WrapError(domain.ErrAccountNotReady, "account is "+transition.phase, domain.WithRetryable(true, time.Second))
 	}
 	rt := e.runtimes[accountID]
 	if rt == nil {
 		e.mu.RUnlock()
 		// Distinguish not-found from stopped account.
 		if _, err := e.store.GetAccount(ctx, accountID); err != nil {
-			return nil, domain.Account{}, nil, err
+			return nil, nil, domain.NormalizeError(err)
 		}
-		return nil, domain.Account{}, nil, domain.WrapError(
+		return nil, nil, domain.WrapError(
 			domain.ErrAccountNotReady,
 			fmt.Sprintf("account %q is not running", accountID),
 			domain.WithRemediation("Call StartAccount before executing operations on this account"),
@@ -56,7 +64,7 @@ func (e *Engine) beginOp(ctx context.Context, accountID string, writeOp bool) (f
 	if rt.draining {
 		rt.mu.Unlock()
 		e.mu.RUnlock()
-		return nil, domain.Account{}, nil, domain.WrapError(
+		return nil, nil, domain.WrapError(
 			domain.ErrAccountNotReady,
 			fmt.Sprintf("account %q is stopping/draining", accountID),
 			domain.WithRetryable(true, time.Second),
@@ -72,10 +80,18 @@ func (e *Engine) beginOp(ctx context.Context, accountID string, writeOp bool) (f
 		e.inflightWG.Done()
 	}
 
+	return release, rt, nil
+}
+
+func (e *Engine) admitOp(ctx context.Context, accountID string, writeOp, keyed bool) (func(), domain.Account, *accountRuntime, error) {
+	release, rt, err := e.admitRuntime(ctx, accountID)
+	if err != nil {
+		return nil, domain.Account{}, nil, err
+	}
 	acc, err := e.store.GetAccount(ctx, accountID)
 	if err != nil {
 		release()
-		return nil, domain.Account{}, nil, err
+		return nil, domain.Account{}, nil, domain.NormalizeError(err)
 	}
 
 	health := rt.driver.Health(ctx)
@@ -105,34 +121,64 @@ func (e *Engine) beginOp(ctx context.Context, accountID string, writeOp bool) (f
 				domain.WithDetail("account_id", accountID),
 			)
 		}
-		now := e.Now()
-		if !acc.CoolingDownUntil.IsZero() && acc.CoolingDownUntil.After(now) {
-			remaining := acc.CoolingDownUntil.Sub(now)
-			release()
-			return nil, domain.Account{}, nil, domain.WrapError(
-				domain.ErrCooldownActive,
-				fmt.Sprintf("account %q is in cooldown (%s remaining)", accountID, remaining.Round(time.Millisecond)),
-				domain.WithRetryable(true, remaining),
-				domain.WithRemediation("Wait until cooldown expires or adjust cooldown via SetCooldown"),
-				domain.WithDetail("account_id", accountID),
-				domain.WithDetail("cooling_down_until", acc.CoolingDownUntil.UTC().Format(time.RFC3339Nano)),
-			)
+		if !keyed {
+			unlock, err := e.reserveWrite(ctx, accountID)
+			if err != nil {
+				release()
+				return nil, domain.Account{}, nil, domain.NormalizeError(err)
+			}
+			return func() { unlock(); release() }, acc, rt, nil
 		}
 	}
-
 	return release, acc, rt, nil
 }
 
-// recordWriteCooldown advances CoolingDownUntil after a write succeeds when Cooldown > 0.
-func (e *Engine) recordWriteCooldown(ctx context.Context, accountID string) {
-	acc, err := e.store.GetAccount(ctx, accountID)
-	if err != nil || acc.Cooldown <= 0 {
-		return
+func (e *Engine) reserveWrite(ctx context.Context, id string) (func(), error) {
+	acc, err := e.store.GetAccount(ctx, id)
+	if err != nil {
+		return nil, domain.NormalizeError(err)
 	}
-	now := e.Now()
-	acc.CoolingDownUntil = now.Add(acc.Cooldown)
-	acc.UpdatedAt = now
-	_ = e.store.UpdateAccount(ctx, acc)
+	if !acc.WriteEnabled {
+		return nil, domain.ErrWriteDisabled
+	}
+	if acc.Cooldown <= 0 {
+		return func() {}, nil
+	}
+	unlock, err := e.store.TryLockWrite(ctx, id)
+	if err != nil {
+		return nil, domain.NormalizeError(err)
+	}
+	// A previous writer may have committed between the snapshot and reservation.
+	acc, err = e.store.GetAccount(ctx, id)
+	if err != nil {
+		unlock()
+		return nil, domain.NormalizeError(err)
+	}
+	if !acc.WriteEnabled {
+		unlock()
+		return nil, domain.ErrWriteDisabled
+	}
+	if remaining := acc.CoolingDownUntil.Sub(e.Now()); remaining > 0 {
+		unlock()
+		return nil, domain.WrapError(domain.ErrCooldownActive, fmt.Sprintf("account %q is in cooldown", id), domain.WithRetryable(true, remaining), domain.WithRemediation("Wait until the cooldown expires"), domain.WithDetail("account_id", id), domain.WithDetail("cooling_down_until", acc.CoolingDownUntil.UTC().Format(time.RFC3339Nano)))
+	}
+	return unlock, nil
+}
+
+// Keep the reservation through the post-success commit even if the caller left.
+func (e *Engine) recordWriteCooldown(ctx context.Context, id string) {
+	commit, cancel := context.WithTimeout(context.WithoutCancel(ctx), e.drainTimeout)
+	defer cancel()
+	_, err := e.store.MutateAccount(commit, id, func(a *domain.Account) error {
+		if a.Cooldown > 0 {
+			a.UpdatedAt = e.Now()
+			a.CoolingDownUntil = a.UpdatedAt.Add(a.Cooldown)
+		}
+		return nil
+	})
+	if err != nil {
+		e.logger.Error("cannot persist write cooldown", "account_id", id)
+	}
 }
 
 // requirePort asserts that driver implements segregated optional port P and
@@ -172,100 +218,6 @@ func requirePort[P any](ctx context.Context, driver provider.AccountDriver, port
 	return port, nil
 }
 
-func (e *Engine) lockIdempotencyKey(scopedKey string) func() {
-	e.idemMu.Lock()
-	mu, ok := e.idemLocks[scopedKey]
-	if !ok {
-		mu = &sync.Mutex{}
-		e.idemLocks[scopedKey] = mu
-	}
-	e.idemMu.Unlock()
-
-	mu.Lock()
-	return mu.Unlock
-}
-
-// runIdempotent executes fn with 24h idempotency deduplication when key is non-empty.
-// Replaying the same key + request fingerprint returns the cached result without
-// re-invoking fn; replaying the same key with a different fingerprint returns
-// domain.ErrIdempotencyConflict.
-func runIdempotent[T any](
-	ctx context.Context,
-	e *Engine,
-	accountID string,
-	operation string,
-	key string,
-	fingerprintPayload any,
-	fn func() (T, error),
-) (T, error) {
-	var zero T
-	if key == "" {
-		return fn()
-	}
-
-	scopedKey := operation + ":" + accountID + ":" + key
-	unlock := e.lockIdempotencyKey(scopedKey)
-	defer unlock()
-
-	reqHash, err := fingerprintJSON(fingerprintPayload)
-	if err != nil {
-		return zero, domain.WrapError(domain.ErrInvalidArgument, fmt.Sprintf("hash idempotency request: %v", err))
-	}
-
-	now := e.Now()
-	if existing, err := e.store.GetIdempotency(ctx, scopedKey, now); err == nil {
-		if !existing.IsExpired(now) {
-			if existing.RequestHash != reqHash {
-				return zero, domain.WrapError(
-					domain.ErrIdempotencyConflict,
-					fmt.Sprintf("idempotency_key %q was already used with a different request payload", key),
-					domain.WithRemediation("Supply a fresh idempotency_key for distinct request parameters"),
-					domain.WithDetail("idempotency_key", key),
-					domain.WithDetail("operation", operation),
-				)
-			}
-			var cached T
-			if err := json.Unmarshal([]byte(existing.ResponseJSON), &cached); err != nil {
-				return zero, fmt.Errorf("engine: decode cached idempotency response: %w", err)
-			}
-			return cached, nil
-		}
-	} else if !errors.Is(err, domain.ErrNotFound) {
-		return zero, err
-	}
-
-	res, err := fn()
-	if err != nil {
-		return zero, err
-	}
-	rawResp, err := json.Marshal(res)
-	if err != nil {
-		return res, fmt.Errorf("engine: encode idempotency response: %w", err)
-	}
-	rec := domain.IdempotencyRecord{
-		Key:          scopedKey,
-		AccountID:    accountID,
-		Operation:    operation,
-		RequestHash:  reqHash,
-		ResponseJSON: string(rawResp),
-		CreatedAt:    now,
-		ExpiresAt:    now.Add(domain.DefaultIdempotencyTTL),
-	}
-	if err := e.store.PutIdempotency(ctx, rec); err != nil && !errors.Is(err, domain.ErrAlreadyExists) {
-		return res, err
-	}
-	return res, nil
-}
-
-func fingerprintJSON(v any) (string, error) {
-	raw, err := json.Marshal(v)
-	if err != nil {
-		return "", err
-	}
-	sum := sha256.Sum256(raw)
-	return hex.EncodeToString(sum[:]), nil
-}
-
 func validateMediaRefs(refs []domain.MediaRef, cover *domain.MediaRef) error {
 	for i, ref := range refs {
 		if err := ref.Validate(); err != nil {
@@ -291,4 +243,10 @@ func unwrapSentinel(err error) error {
 		return de.Sentinel
 	}
 	return domain.ErrInvalidArgument
+}
+
+// Normalize external results before crossing the public engine boundary.
+func checked[T any](value T, err error) (T, error) { return value, domain.NormalizeError(err) }
+func checkedPair[T, U any](a T, b U, err error) (T, U, error) {
+	return a, b, domain.NormalizeError(err)
 }

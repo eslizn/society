@@ -30,6 +30,9 @@ func NewLocal(eng *engine.Engine, opts ...Option) *Client {
 		maxUploadBytes: defaultLocalMaxUploadBytes,
 	}
 	c := NewFromBackend(lb, opts...)
+	if eng != nil {
+		c.closeTimeout = eng.DrainTimeout()
+	}
 	if c.maxUploadBytes > 0 {
 		lb.maxUploadBytes = c.maxUploadBytes
 	}
@@ -418,7 +421,7 @@ func (l *localBackend) UploadBlob(ctx context.Context, meta domain.BlobMeta, r i
 	}
 	data, err := io.ReadAll(io.LimitReader(r, limit+1))
 	if err != nil {
-		return domain.BlobMeta{}, false, err
+		return domain.BlobMeta{}, false, domain.NormalizeError(err)
 	}
 	if int64(len(data)) > limit {
 		return domain.BlobMeta{}, false, domain.WrapError(
@@ -709,3 +712,16 @@ func (l *localBackend) HandlePayment(ctx context.Context, accountID string, req 
 
 // Close is a no-op for localBackend because the caller owns Engine.Shutdown.
 func (l *localBackend) Close(_ context.Context) error { return nil }
+
+func (l *localBackend) GetIdempotencyStatus(ctx context.Context, ref engine.IdempotencyRef) (engine.IdempotencyStatus, error) {
+	if err := l.requireEngine(); err != nil {
+		return engine.IdempotencyStatus{}, err
+	}
+	return l.eng.GetIdempotencyStatus(ctx, ref)
+}
+func (l *localBackend) ResolveIdempotency(ctx context.Context, ref engine.IdempotencyRef, attemptID string, outcome domain.IdempotencyState) error {
+	if err := l.requireEngine(); err != nil {
+		return err
+	}
+	return l.eng.ResolveIdempotency(ctx, ref, attemptID, outcome)
+}

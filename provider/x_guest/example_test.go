@@ -3,6 +3,7 @@ package xguest_test
 import (
 	"context"
 	"fmt"
+	"github.com/eslizn/society/core/security"
 
 	"github.com/eslizn/society/core/engine"
 	"github.com/eslizn/society/core/seam/provider"
@@ -12,7 +13,11 @@ import (
 
 func ExampleNewFactory() {
 	ctx := context.Background()
-	eng, err := engine.New(engine.Options{Store: memory.New()})
+	box, err := security.NewEphemeralSecretBox()
+	if err != nil {
+		panic(err)
+	}
+	eng, err := engine.New(engine.Options{SecretBox: box, Store: memory.New()})
 	if err != nil {
 		panic(err)
 	}

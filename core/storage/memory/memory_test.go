@@ -16,6 +16,7 @@ import (
 	"github.com/eslizn/society/core/domain"
 	"github.com/eslizn/society/core/engine"
 	"github.com/eslizn/society/core/seam/storage"
+	"github.com/eslizn/society/core/security"
 	"github.com/eslizn/society/core/storage/memory"
 )
 
@@ -420,7 +421,7 @@ func TestStoreConcurrentRaceSafety(t *testing.T) {
 func TestMemoryStoreIntegratesWithCoreEngine(t *testing.T) {
 	ctx := context.Background()
 	st := memory.New()
-	eng, err := engine.New(engine.Options{Store: st})
+	eng, err := engine.New(engine.Options{SecretBox: security.NewPlaintextBox(), Store: st})
 	if err != nil {
 		t.Fatalf("engine.New: %v", err)
 	}
@@ -430,4 +431,41 @@ func TestMemoryStoreIntegratesWithCoreEngine(t *testing.T) {
 	if err != nil || dedup || meta.BlobSHA256 == "" {
 		t.Fatalf("UploadBlob = %+v, dedup=%v, err=%v", meta, dedup, err)
 	}
+}
+
+func TestAccountMutationRollbackAndReservation(t *testing.T) {
+	st := memory.New()
+	ctx := context.Background()
+	for _, id := range []string{"a", "b"} {
+		if err := st.CreateAccount(ctx, domain.Account{AccountID: id, Labels: map[string]string{"key": "old"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, err := st.MutateAccount(ctx, "a", func(a *domain.Account) error { a.Labels["key"] = "new"; return domain.ErrInvalidArgument })
+	if !errors.Is(err, domain.ErrInvalidArgument) {
+		t.Fatal(err)
+	}
+	a, err := st.GetAccount(ctx, "a")
+	if err != nil || a.Labels["key"] != "old" {
+		t.Fatalf("rollback: %v %v", a, err)
+	}
+	release, err := st.TryLockWrite(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := st.TryLockWrite(ctx, "b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other()
+	release()
+	again, err := st.TryLockWrite(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+	if _, err := st.TryLockWrite(ctx, "a"); !errors.Is(err, domain.ErrCooldownActive) {
+		t.Fatal(err)
+	}
+	again()
 }

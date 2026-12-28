@@ -328,39 +328,14 @@ func (d *Driver) ListFeed(ctx context.Context, req provider.ListFeedRequest) (pr
 	}
 	size := maxInt32(req.PageSize, 20)
 	if strings.TrimSpace(req.AuthorID) == "" && d.transport.SelfMemberID() == "" {
-		targets := d.watchTargets()
-		if len(targets) == 0 {
-			return provider.ListFeedResult{Items: []domain.Publication{}}, nil
+		var handles []string
+		for _, wt := range d.watchTargets() {
+			handles = append(handles, wt.ref)
 		}
-		var agg []domain.Publication
-		seen := make(map[string]struct{})
-		for _, wt := range targets {
-			items, _, err := d.transport.ListUserFeeds(ctx, wt.ref, req.FeedKind, size, "")
-			if err != nil {
-				continue
-			}
-			for _, it := range items {
-				if _, dup := seen[it.PublicationID]; dup {
-					continue
-				}
-				seen[it.PublicationID] = struct{}{}
-				it.AccountID = d.cfg.AccountID
-				agg = append(agg, it)
-			}
-		}
-		slices.SortFunc(agg, func(a, b domain.Publication) int {
-			if !a.PublishedAt.Equal(b.PublishedAt) {
-				if a.PublishedAt.After(b.PublishedAt) {
-					return -1
-				}
-				return 1
-			}
-			return strings.Compare(b.PublicationID, a.PublicationID)
+		return provider.AggregateFeed(ctx, d.cfg.AccountID, handles, size, func(ctx context.Context, target string) ([]domain.Publication, error) {
+			items, _, err := d.transport.ListUserFeeds(ctx, target, req.FeedKind, size, "")
+			return items, err
 		})
-		if int(size) < len(agg) {
-			agg = agg[:size]
-		}
-		return provider.ListFeedResult{Items: agg}, nil
 	}
 	items, next, err := d.transport.ListUserFeeds(ctx, req.AuthorID, req.FeedKind, size, req.PageToken)
 	if err != nil {

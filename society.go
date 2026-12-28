@@ -6,7 +6,9 @@ package society
 
 import (
 	"context"
+	"errors"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/eslizn/society/core/domain"
@@ -29,6 +31,9 @@ type Client struct {
 	eng        *engine.Engine
 	ownedStore storage.Store
 	ownsEngine bool
+	closeOnce  sync.Once
+	closeDone  chan struct{}
+	closeErr   error
 }
 
 type config struct {
@@ -49,7 +54,7 @@ type config struct {
 // Option configures a Client constructed by New.
 type Option func(*config)
 
-// WithStore injects a custom persistence Store. If omitted, New creates and
+// WithStore injects a custom persistence Store and requires WithSecretBox. If omitted, New creates and
 // owns an in-memory store via NewMemoryStore().
 func WithStore(st storage.Store) Option {
 	return func(c *config) {
@@ -154,6 +159,13 @@ func New(opts ...Option) (*Client, error) {
 	st := cfg.store
 	var ownedStore storage.Store
 	if st == nil {
+		if cfg.secretBox == nil {
+			box, err := security.NewEphemeralSecretBox()
+			if err != nil {
+				return nil, domain.WrapError(domain.ErrAccountNotReady, "cannot initialize ephemeral account encryption")
+			}
+			cfg.secretBox = box
+		}
 		var memOpts []memory.Option
 		if cfg.now != nil {
 			memOpts = append(memOpts, memory.WithClock(cfg.now))
@@ -247,29 +259,57 @@ func (c *Client) RegisterProvider(factory provider.ProviderFactory) (scope.Dispo
 	return c.eng.RegisterProvider(c.eng.RootScope(), factory)
 }
 
-// Close stops active event subscriptions, shuts down the engine (when created
-// by New), and closes the default memory store (when created by New).
+// CloseAsync starts owned engine cleanup independently of slow callbacks.
+func (c *Client) CloseAsync() <-chan struct{} {
+	c.closeOnce.Do(func() {
+		c.closeDone = make(chan struct{})
+		var listeners, drivers <-chan struct{}
+		if c.Client != nil {
+			listeners = c.Client.CloseAsync()
+		}
+		if c.ownsEngine && c.eng != nil {
+			drivers = c.eng.ShutdownAsync()
+		}
+		go func() {
+			defer close(c.closeDone)
+			if drivers != nil {
+				<-drivers
+				c.closeErr = c.eng.Shutdown(context.Background())
+			}
+			if c.ownedStore != nil {
+				c.closeErr = errors.Join(c.closeErr, c.ownedStore.Close())
+			}
+			if listeners != nil {
+				<-listeners
+				c.closeErr = errors.Join(c.closeErr, c.Client.Close(context.Background()))
+			}
+		}()
+	})
+	return c.closeDone
+}
+
+// Close waits for shared cleanup up to the earlier of ctx and DrainTimeout.
+// A subsequent call may wait again. Caller-owned engines are never stopped.
 func (c *Client) Close(ctx context.Context) error {
 	if c == nil {
 		return nil
 	}
+	done := c.CloseAsync()
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	var firstErr error
-	record := func(err error) {
-		if err != nil && firstErr == nil {
-			firstErr = err
-		}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	if c.Client != nil {
-		record(c.Client.Close(ctx))
+	if c.eng != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, c.eng.DrainTimeout())
+		defer cancel()
 	}
-	if c.ownsEngine && c.eng != nil {
-		record(c.eng.Shutdown(ctx))
+	select {
+	case <-done:
+		return c.closeErr
+	case <-ctx.Done():
+		return ctx.Err()
 	}
-	if c.ownedStore != nil {
-		record(c.ownedStore.Close())
-	}
-	return firstErr
 }

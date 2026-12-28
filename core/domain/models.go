@@ -230,11 +230,13 @@ type EventEnvelope struct {
 // ControlFrame carries stream lifecycle signals such as heartbeats or cursor
 // expiration notices on EventService and BridgeService streams.
 type ControlFrame struct {
-	Kind           EventControlKind `json:"kind"`
-	EarliestCursor int64            `json:"earliest_cursor,omitempty"`
-	LatestCursor   int64            `json:"latest_cursor,omitempty"`
-	Message        string           `json:"message,omitempty"`
-	Timestamp      time.Time        `json:"timestamp,omitempty"`
+	// DeliveredCursor is the last matching event sent on this stream, not an ACK.
+	DeliveredCursor int64            `json:"delivered_cursor,omitempty"`
+	Kind            EventControlKind `json:"kind"`
+	EarliestCursor  int64            `json:"earliest_cursor,omitempty"`
+	LatestCursor    int64            `json:"latest_cursor,omitempty"`
+	Message         string           `json:"message,omitempty"`
+	Timestamp       time.Time        `json:"timestamp,omitempty"`
 }
 
 // AuthChallenge describes one interactive step or challenge in an account
@@ -278,21 +280,33 @@ type BlobMeta struct {
 	Extras     Extras    `json:"extras,omitempty"`
 }
 
+// IdempotencyState describes one attempt. Only terminal outcomes expire.
+type IdempotencyState string
+
+const (
+	IdempotencyPending   IdempotencyState = "pending"
+	IdempotencySucceeded IdempotencyState = "succeeded"
+	IdempotencyFailed    IdempotencyState = "failed"
+	IdempotencyUnknown   IdempotencyState = "unknown"
+)
+
 // IdempotencyRecord caches the request fingerprint and serialized result of an
 // idempotent write operation for deduplication within its TTL window (default 24h).
 type IdempotencyRecord struct {
-	Key          string    `json:"key"`
-	AccountID    string    `json:"account_id,omitempty"`
-	Operation    string    `json:"operation"`
-	RequestHash  string    `json:"request_hash"`
-	ResponseJSON string    `json:"response_json,omitempty"`
-	CreatedAt    time.Time `json:"created_at"`
-	ExpiresAt    time.Time `json:"expires_at"`
+	State        IdempotencyState `json:"state,omitempty"`
+	AttemptID    string           `json:"attempt_id,omitempty"`
+	Key          string           `json:"key"`
+	AccountID    string           `json:"account_id,omitempty"`
+	Operation    string           `json:"operation"`
+	RequestHash  string           `json:"request_hash"`
+	ResponseJSON string           `json:"response_json,omitempty"`
+	CreatedAt    time.Time        `json:"created_at"`
+	ExpiresAt    time.Time        `json:"expires_at"`
 }
 
 // IsExpired reports whether r has expired at or before now.
 func (r IdempotencyRecord) IsExpired(now time.Time) bool {
-	if r.ExpiresAt.IsZero() {
+	if r.State == IdempotencyUnknown || r.State == IdempotencyPending || r.ExpiresAt.IsZero() {
 		return false
 	}
 	return !now.Before(r.ExpiresAt)

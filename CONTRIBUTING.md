@@ -68,3 +68,7 @@ make release-tags VERSION=v0.1.0 APPLY=1 PUSH=1
 ```
 
 > Note: The root module path is `github.com/eslizn/society` (no `/v2` suffix), so valid tags are `v0.x.y` or `v1.x.y` per Go Semantic Import Versioning.
+
+### Post-publication verification
+
+After publishing all tags, run `make smoke-published` from the release checkout. Unlike the offline `make smoke-consumer` used by CI, this uses the configured Go module source, a fresh module cache, no local replacements and GOWORK=off. It downloads and verifies all workspace modules at the release version before building and running the consumer. This command does not publish or push anything. It requires read access to the release modules.

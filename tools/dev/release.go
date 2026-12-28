@@ -358,7 +358,9 @@ func cmdReleaseTags(ctx context.Context, args []string) error {
 	return nil
 }
 
-func cmdSmokeConsumer(ctx context.Context) error {
+func cmdSmokeConsumer(ctx context.Context) error { return smokeConsumer(ctx, false) }
+
+func smokeConsumer(ctx context.Context, published bool) error {
 	root, err := repoRoot()
 	if err != nil {
 		return err
@@ -379,7 +381,7 @@ func cmdSmokeConsumer(ctx context.Context) error {
 	var replaces []string
 	for _, m := range mods {
 		norm := normalizeModPath(m)
-		if norm == "./tools/dev" || norm == "./testing/societytest" {
+		if !published && (norm == "./tools/dev" || norm == "./testing/societytest") {
 			continue
 		}
 		modName := rootModulePrefix
@@ -395,10 +397,7 @@ func cmdSmokeConsumer(ctx context.Context) error {
 	slices.Sort(requires)
 	slices.Sort(replaces)
 
-	goMod := fmt.Sprintf("module example.com/society-smoke-consumer\n\ngo 1.27\n\nrequire (\n%s\n)\n\nreplace (\n%s\n)\n",
-		strings.Join(requires, "\n"),
-		strings.Join(replaces, "\n"),
-	)
+	goMod := consumerModule(requires, replaces, published)
 	if err := os.WriteFile(filepath.Join(tmpDir, "go.mod"), []byte(goMod), 0o644); err != nil {
 		return fmt.Errorf("write smoke go.mod: %w", err)
 	}
@@ -492,6 +491,22 @@ func main() {
 	}
 
 	env := append(os.Environ(), "GOWORK=off")
+	if published {
+		// Isolate dependency selection from the checkout, cached copies and GOFLAGS.
+		cache, err := os.MkdirTemp("", "society-published-cache-*")
+		if err != nil {
+			return fmt.Errorf("create module cache: %w", err)
+		}
+		defer os.RemoveAll(cache)
+		env = append(env, "GOMODCACHE="+cache, "GOFLAGS=-modcacherw -buildvcs=false")
+		if err := runCmd(ctx, tmpDir, env, "go", "mod", "download", "all"); err != nil {
+			return fmt.Errorf("download release modules: %w", err)
+		}
+		if err := runCmd(ctx, tmpDir, env, "go", "mod", "verify"); err != nil {
+			return fmt.Errorf("verify release modules: %w", err)
+		}
+		fmt.Printf("smoke-published: %d modules, no local replacements\n", len(requires))
+	}
 	if err := runCmd(ctx, tmpDir, env, "go", "build", "./..."); err != nil {
 		return fmt.Errorf("external consumer go build failed: %w", err)
 	}
@@ -499,4 +514,12 @@ func main() {
 		return fmt.Errorf("external consumer go run failed: %w", err)
 	}
 	return nil
+}
+
+func consumerModule(requires, replaces []string, published bool) string {
+	mod := "module example.com/society-smoke-consumer\n\ngo 1.27\n\nrequire (\n" + strings.Join(requires, "\n") + "\n)\n"
+	if !published {
+		mod += "\nreplace (\n" + strings.Join(replaces, "\n") + "\n)\n"
+	}
+	return mod
 }

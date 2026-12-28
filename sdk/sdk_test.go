@@ -17,6 +17,7 @@ import (
 	"github.com/eslizn/society/core/engine"
 	"github.com/eslizn/society/core/seam/provider"
 	"github.com/eslizn/society/core/seam/storage"
+	"github.com/eslizn/society/core/security"
 	"github.com/eslizn/society/core/storage/memory"
 	"github.com/eslizn/society/sdk"
 )
@@ -196,7 +197,7 @@ func TestSDKLocalFluentAndCapabilityGating(t *testing.T) {
 	ctx := context.Background()
 
 	store := memory.New()
-	eng, err := engine.New(engine.Options{
+	eng, err := engine.New(engine.Options{SecretBox: security.NewPlaintextBox(),
 		Store:   store,
 		BaseURL: "https://local.test",
 	})

@@ -328,3 +328,38 @@ func TestDianpingEmptyAuthorIDAndDynamicPoller(t *testing.T) {
 		t.Fatalf("expected aggregated watched feed [f-88002002], got %+v err=%v", res, err)
 	}
 }
+
+type aggregateTransport struct {
+	Transport
+	allFail bool
+}
+
+func (t *aggregateTransport) SelfMemberID() string { return "" }
+func (t *aggregateTransport) HasSession() bool     { return true }
+func (t *aggregateTransport) ListUserFeeds(_ context.Context, id, _ string, _ int32, _ string) ([]domain.Publication, string, error) {
+	if t.allFail || id == "222" {
+		return nil, "", domain.ErrRateLimited
+	}
+	return []domain.Publication{{PublicationID: "test"}}, "", nil
+}
+func TestAggregatePartialAndAllFailed(t *testing.T) {
+	ctx := context.Background()
+	tr := &aggregateTransport{Transport: NewMemoryTransport(time.Now)}
+	drv, err := NewFactory(WithTransport(tr)).NewDriver(ctx, provider.AccountConfig{AccountID: "test", Config: map[string]any{"watch_users": []string{"111", "222"}}}, provider.HostServices{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := drv.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer drv.Stop(ctx)
+	port, _ := provider.As[provider.FeedPort](drv)
+	r, err := port.ListFeed(ctx, provider.ListFeedRequest{})
+	if err != nil || !r.Partial || len(r.Items) != 1 || len(r.Failures) != 1 || r.Failures[0].TargetID != "222" {
+		t.Fatal(r, err)
+	}
+	tr.allFail = true
+	if _, err = port.ListFeed(ctx, provider.ListFeedRequest{}); !errors.Is(err, domain.ErrRateLimited) {
+		t.Fatal(err)
+	}
+}
