@@ -289,6 +289,21 @@ func (e *Engine) UpdateRoomSettings(ctx context.Context, accountID string, req p
 	return room, nil
 }
 
+// GetRoomQRCode retrieves a group room's invite QR code URL and/or PNG image (read-only).
+func (e *Engine) GetRoomQRCode(ctx context.Context, accountID, roomID string) (domain.RoomQRCode, error) {
+	release, _, rt, err := e.beginOp(ctx, accountID, false)
+	if err != nil {
+		return domain.RoomQRCode{}, err
+	}
+	defer release()
+
+	port, err := requirePort[provider.ConversationPort](ctx, rt.driver, "ConversationPort", capability.RoomRead)
+	if err != nil {
+		return domain.RoomQRCode{}, err
+	}
+	return checked(port.GetRoomQRCode(ctx, roomID))
+}
+
 // UpdateContact updates rich contact metadata, labels, star/block, or feed privacy flags.
 func (e *Engine) UpdateContact(ctx context.Context, accountID string, req provider.UpdateContactRequest) (domain.Contact, error) {
 	if err := req.Extras.Validate(); err != nil {
@@ -325,6 +340,53 @@ func (e *Engine) ListContactLabels(ctx context.Context, accountID string) ([]dom
 		return nil, err
 	}
 	return checked(port.ListContactLabels(ctx))
+}
+
+// CreateContactLabel creates a new contact label/tag with write, cooldown, and idempotency guardrails.
+func (e *Engine) CreateContactLabel(ctx context.Context, accountID string, req provider.CreateContactLabelRequest) (domain.ContactLabel, error) {
+	if err := req.Extras.Validate(); err != nil {
+		return domain.ContactLabel{}, err
+	}
+	release, _, rt, err := e.beginKeyedWrite(ctx, accountID)
+	if err != nil {
+		return domain.ContactLabel{}, err
+	}
+	defer release()
+
+	port, err := requirePort[provider.ConversationPort](ctx, rt.driver, "ConversationPort", capability.DirectoryContactManage)
+	if err != nil {
+		return domain.ContactLabel{}, err
+	}
+	return runIdempotent(ctx, e, accountID, "CreateContactLabel", req.IdempotencyKey, req, func() (domain.ContactLabel, error) {
+		lbl, err := port.CreateContactLabel(ctx, req)
+		if err != nil {
+			return domain.ContactLabel{}, domain.NormalizeError(err)
+		}
+		e.recordWriteCooldown(ctx, accountID)
+		return lbl, nil
+	})
+}
+
+// DeleteContactLabel removes a contact label/tag by ID or name with write and cooldown guardrails.
+func (e *Engine) DeleteContactLabel(ctx context.Context, accountID string, req provider.DeleteContactLabelRequest) error {
+	if err := req.Extras.Validate(); err != nil {
+		return err
+	}
+	release, _, rt, err := e.beginOp(ctx, accountID, true)
+	if err != nil {
+		return err
+	}
+	defer release()
+
+	port, err := requirePort[provider.ConversationPort](ctx, rt.driver, "ConversationPort", capability.DirectoryContactManage)
+	if err != nil {
+		return err
+	}
+	if err := port.DeleteContactLabel(ctx, req); err != nil {
+		return domain.NormalizeError(err)
+	}
+	e.recordWriteCooldown(ctx, accountID)
+	return nil
 }
 
 // ListFriendRequests lists incoming and outgoing friend requests (read-only).

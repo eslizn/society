@@ -632,8 +632,23 @@ type ListFriendRequestsResult struct {
 	NextPageToken string                 `json:"next_page_token,omitempty"`
 }
 
+// CreateContactLabelRequest creates a new contact label or tag.
+type CreateContactLabelRequest struct {
+	IdempotencyKey string        `json:"idempotency_key,omitempty"`
+	Name           string        `json:"name"`
+	Extras         domain.Extras `json:"extras,omitempty"`
+}
+
+// DeleteContactLabelRequest deletes a contact label or tag by ID or name.
+type DeleteContactLabelRequest struct {
+	LabelID string        `json:"label_id,omitempty"`
+	Name    string        `json:"name,omitempty"`
+	Extras  domain.Extras `json:"extras,omitempty"`
+}
+
 // ConversationPort provides message search/translation/transcription, conversation
-// settings, group lifecycle/settings, rich contact management, labels, and friend requests.
+// settings, group lifecycle/settings/invite QR, rich contact management, label CRUD,
+// and friend requests.
 type ConversationPort interface {
 	SearchMessages(ctx context.Context, req SearchMessagesRequest) (ListMessagesResult, error)
 	TranslateMessage(ctx context.Context, req TranslateMessageRequest) (domain.MessageTranslation, error)
@@ -642,8 +657,11 @@ type ConversationPort interface {
 	CreateRoom(ctx context.Context, req CreateRoomRequest) (domain.Room, error)
 	LeaveRoom(ctx context.Context, req LeaveRoomRequest) error
 	UpdateRoomSettings(ctx context.Context, req UpdateRoomSettingsRequest) (domain.Room, error)
+	GetRoomQRCode(ctx context.Context, roomID string) (domain.RoomQRCode, error)
 	UpdateContact(ctx context.Context, req UpdateContactRequest) (domain.Contact, error)
 	ListContactLabels(ctx context.Context) ([]domain.ContactLabel, error)
+	CreateContactLabel(ctx context.Context, req CreateContactLabelRequest) (domain.ContactLabel, error)
+	DeleteContactLabel(ctx context.Context, req DeleteContactLabelRequest) error
 	ListFriendRequests(ctx context.Context, req ListFriendRequestsRequest) (ListFriendRequestsResult, error)
 }
 

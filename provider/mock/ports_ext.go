@@ -1,9 +1,13 @@
 package mock
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"image"
+	"image/png"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -461,6 +465,37 @@ func (d *Driver) UpdateRoomSettings(ctx context.Context, req provider.UpdateRoom
 	return room, nil
 }
 
+func minimalMockPNG() []byte {
+	var buf bytes.Buffer
+	img := image.NewRGBA(image.Rect(0, 0, 1, 1))
+	_ = png.Encode(&buf, img)
+	return buf.Bytes()
+}
+
+func (d *Driver) GetRoomQRCode(ctx context.Context, roomID string) (domain.RoomQRCode, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return domain.RoomQRCode{}, ctx.Err()
+	}
+	if strings.TrimSpace(roomID) == "" {
+		return domain.RoomQRCode{}, domain.WrapError(domain.ErrInvalidArgument, "room_id is required")
+	}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if err := d.requireOnlineLocked(); err != nil {
+		return domain.RoomQRCode{}, err
+	}
+	if _, ok := d.rooms[roomID]; !ok {
+		return domain.RoomQRCode{}, domain.WrapError(domain.ErrNotFound, fmt.Sprintf("room %q not found", roomID))
+	}
+	return domain.RoomQRCode{
+		RoomID:    roomID,
+		AccountID: d.cfg.AccountID,
+		Platform:  d.desc.Platform,
+		QRCodeURL: fmt.Sprintf("https://mock.society.local/rooms/%s/qr", roomID),
+		QRCodePNG: minimalMockPNG(),
+	}, nil
+}
+
 func (d *Driver) UpdateContact(ctx context.Context, req provider.UpdateContactRequest) (domain.Contact, error) {
 	if ctx != nil && ctx.Err() != nil {
 		return domain.Contact{}, ctx.Err()
@@ -530,6 +565,69 @@ func (d *Driver) ListContactLabels(ctx context.Context) ([]domain.ContactLabel, 
 		out[i] = l
 	}
 	return out, nil
+}
+
+func (d *Driver) CreateContactLabel(ctx context.Context, req provider.CreateContactLabelRequest) (domain.ContactLabel, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return domain.ContactLabel{}, ctx.Err()
+	}
+	if err := req.Extras.Validate(); err != nil {
+		return domain.ContactLabel{}, err
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		return domain.ContactLabel{}, domain.WrapError(domain.ErrInvalidArgument, "label name is required")
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if err := d.requireOnlineLocked(); err != nil {
+		return domain.ContactLabel{}, err
+	}
+	for _, existing := range d.contactLabels {
+		if existing.Name == name {
+			return domain.ContactLabel{}, domain.WrapError(domain.ErrAlreadyExists, fmt.Sprintf("contact label %q already exists", name))
+		}
+	}
+	d.seq++
+	lbl := domain.ContactLabel{
+		LabelID:   "lbl-" + strconv.FormatUint(d.seq, 10),
+		Name:      name,
+		SortOrder: int64(len(d.contactLabels) + 1),
+		Extras:    req.Extras.Clone(),
+	}
+	d.contactLabels = append(d.contactLabels, lbl)
+	return lbl, nil
+}
+
+func (d *Driver) DeleteContactLabel(ctx context.Context, req provider.DeleteContactLabelRequest) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err := req.Extras.Validate(); err != nil {
+		return err
+	}
+	id := strings.TrimSpace(req.LabelID)
+	name := strings.TrimSpace(req.Name)
+	if id == "" && name == "" {
+		return domain.WrapError(domain.ErrInvalidArgument, "label_id or name is required")
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if err := d.requireOnlineLocked(); err != nil {
+		return err
+	}
+	idx := -1
+	for i, l := range d.contactLabels {
+		if (id != "" && l.LabelID == id) || (id == "" && l.Name == name) {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return domain.WrapError(domain.ErrNotFound, "contact label not found")
+	}
+	d.contactLabels = slices.Delete(d.contactLabels, idx, idx+1)
+	return nil
 }
 
 func (d *Driver) ListFriendRequests(ctx context.Context, req provider.ListFriendRequestsRequest) (provider.ListFriendRequestsResult, error) {

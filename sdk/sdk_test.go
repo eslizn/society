@@ -426,3 +426,129 @@ func TestSDKLocalFluentAndCapabilityGating(t *testing.T) {
 	}
 	stopPub()
 }
+
+type convOnlyFactory struct{}
+
+func (convOnlyFactory) Descriptor() provider.ProviderDescriptor {
+	return provider.ProviderDescriptor{
+		Type:        "conv.only",
+		Platform:    "chat",
+		DisplayName: "Conv Only",
+		StaticCaps: capability.NewSet(
+			capability.RoomRead,
+			capability.RoomCreate,
+			capability.DirectoryContactManage,
+		),
+	}
+}
+
+func (f convOnlyFactory) NewDriver(_ context.Context, _ provider.AccountConfig, _ provider.HostServices) (provider.AccountDriver, error) {
+	return &convOnlyDriver{desc: f.Descriptor(), events: make(chan domain.EventEnvelope, 4)}, nil
+}
+
+type convOnlyDriver struct {
+	desc   provider.ProviderDescriptor
+	events chan domain.EventEnvelope
+}
+
+func (d *convOnlyDriver) Descriptor() provider.ProviderDescriptor { return d.desc }
+func (d *convOnlyDriver) Start(context.Context) error             { return nil }
+func (d *convOnlyDriver) Stop(context.Context) error              { return nil }
+func (d *convOnlyDriver) Health(context.Context) provider.HealthReport {
+	return provider.HealthReport{Status: domain.AccountStatusOnline}
+}
+func (d *convOnlyDriver) ResolveCapabilities(context.Context) capability.Report {
+	return capability.NewReport(d.desc.StaticCaps.Slice()...)
+}
+func (d *convOnlyDriver) Events() <-chan domain.EventEnvelope { return d.events }
+
+func (d *convOnlyDriver) SearchMessages(context.Context, provider.SearchMessagesRequest) (provider.ListMessagesResult, error) {
+	return provider.ListMessagesResult{}, nil
+}
+func (d *convOnlyDriver) TranslateMessage(context.Context, provider.TranslateMessageRequest) (domain.MessageTranslation, error) {
+	return domain.MessageTranslation{}, domain.ErrUnsupportedCapability
+}
+func (d *convOnlyDriver) TranscribeMessage(context.Context, provider.TranscribeMessageRequest) (domain.MessageTranscript, error) {
+	return domain.MessageTranscript{}, domain.ErrUnsupportedCapability
+}
+func (d *convOnlyDriver) SetTargetSettings(context.Context, provider.SetTargetSettingsRequest) (domain.Target, error) {
+	return domain.Target{}, domain.ErrUnsupportedCapability
+}
+func (d *convOnlyDriver) CreateRoom(_ context.Context, req provider.CreateRoomRequest) (domain.Room, error) {
+	return domain.Room{RoomID: "r-sdk-1", Topic: req.Topic}, nil
+}
+func (d *convOnlyDriver) LeaveRoom(context.Context, provider.LeaveRoomRequest) error {
+	return nil
+}
+func (d *convOnlyDriver) UpdateRoomSettings(context.Context, provider.UpdateRoomSettingsRequest) (domain.Room, error) {
+	return domain.Room{}, domain.ErrUnsupportedCapability
+}
+func (d *convOnlyDriver) GetRoomQRCode(_ context.Context, roomID string) (domain.RoomQRCode, error) {
+	return domain.RoomQRCode{RoomID: roomID, QRCodeURL: "https://weixin.qq.com/g/" + roomID}, nil
+}
+func (d *convOnlyDriver) UpdateContact(context.Context, provider.UpdateContactRequest) (domain.Contact, error) {
+	return domain.Contact{}, domain.ErrUnsupportedCapability
+}
+func (d *convOnlyDriver) ListContactLabels(context.Context) ([]domain.ContactLabel, error) {
+	return nil, nil
+}
+func (d *convOnlyDriver) CreateContactLabel(_ context.Context, req provider.CreateContactLabelRequest) (domain.ContactLabel, error) {
+	return domain.ContactLabel{LabelID: "1", Name: req.Name}, nil
+}
+func (d *convOnlyDriver) DeleteContactLabel(context.Context, provider.DeleteContactLabelRequest) error {
+	return nil
+}
+func (d *convOnlyDriver) ListFriendRequests(context.Context, provider.ListFriendRequestsRequest) (provider.ListFriendRequestsResult, error) {
+	return provider.ListFriendRequestsResult{}, nil
+}
+
+func TestSDKConversationRoomQRAndLabels(t *testing.T) {
+	ctx := context.Background()
+	eng, err := engine.New(engine.Options{
+		SecretBox: security.NewPlaintextBox(),
+		Store:     memory.New(),
+	})
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+	defer func() { _ = eng.Shutdown(ctx) }()
+
+	if _, err := eng.RegisterProvider(eng.RootScope(), convOnlyFactory{}); err != nil {
+		t.Fatalf("RegisterProvider: %v", err)
+	}
+
+	cli := sdk.NewLocal(eng)
+	if _, err := cli.Accounts().Create(ctx, engine.CreateAccountRequest{
+		AccountID:    "m-conv",
+		ProviderID:   "conv.only",
+		WriteEnabled: true,
+	}); err != nil {
+		t.Fatalf("Accounts.Create: %v", err)
+	}
+	acc, err := cli.Account(ctx, "m-conv")
+	if err != nil {
+		t.Fatalf("Account: %v", err)
+	}
+	if err := acc.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	conv, ok := acc.Conversation()
+	if !ok {
+		t.Fatal("expected Conversation() sub-client on conv.only")
+	}
+	room, err := conv.CreateRoom(ctx, provider.CreateRoomRequest{Topic: "SDK Test Room"})
+	if err != nil {
+		t.Fatalf("CreateRoom: %v", err)
+	}
+	qr, err := conv.GetRoomQRCode(ctx, room.RoomID)
+	if err != nil || qr.QRCodeURL != "https://weixin.qq.com/g/r-sdk-1" {
+		t.Fatalf("GetRoomQRCode: qr=%+v err=%v", qr, err)
+	}
+	lbl, err := conv.CreateContactLabel(ctx, provider.CreateContactLabelRequest{Name: "SDK Label"})
+	if err != nil || lbl.LabelID != "1" {
+		t.Fatalf("CreateContactLabel: lbl=%+v err=%v", lbl, err)
+	}
+	if err := conv.DeleteContactLabel(ctx, provider.DeleteContactLabelRequest{LabelID: lbl.LabelID}); err != nil {
+		t.Fatalf("DeleteContactLabel: %v", err)
+	}
+}

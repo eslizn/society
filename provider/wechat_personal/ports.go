@@ -32,10 +32,7 @@ func (d *Driver) StartAuth(ctx context.Context, req provider.StartAuthRequest) (
 	kind := domain.AuthStepKindQRCode
 	if strings.EqualFold(op.State, "succeeded") {
 		kind = domain.AuthStepKindCompleted
-		d.mu.Lock()
-		d.status = domain.AccountStatusOnline
-		d.statusMsg = "connected"
-		d.mu.Unlock()
+		d.markOnline(ctx)
 	}
 	return domain.AuthChallenge{
 		SessionID: op.ID,
@@ -66,65 +63,70 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 	switch strings.ToLower(op.State) {
 	case "succeeded":
 		ch.Kind = domain.AuthStepKindCompleted
-		d.mu.Lock()
-		d.status = domain.AccountStatusOnline
-		d.statusMsg = "connected"
-		d.mu.Unlock()
+		d.markOnline(ctx)
 	case "failed", "expired":
 		ch.Kind = domain.AuthStepKindFailed
 		ch.ErrorMessage = op.Message
 	default:
-		ch.Kind = domain.AuthStepKindConfirmDevice
-		ch.Prompt = "Waiting for confirmation on phone"
-		ch.QRCodeURL = op.QRURL
+		if strings.Contains(strings.ToLower(op.State), "qr") {
+			ch.Kind = domain.AuthStepKindQRCode
+			ch.Prompt = "Scan QR code with WeChat to log in"
+			ch.QRCodeURL = op.QRURL
+			ch.QRCodePNG, _ = d.transport.GetOperationQR(ctx, op.ID)
+			ch.ExpiresAt = d.now().UTC().Add(2 * time.Minute)
+		} else {
+			ch.Kind = domain.AuthStepKindConfirmDevice
+			ch.Prompt = "Waiting for confirmation on phone"
+			ch.QRCodeURL = op.QRURL
+		}
 	}
 	return ch, nil
 }
 
 func (d *Driver) WatchAuth(ctx context.Context, sessionID string) (<-chan domain.AuthChallenge, error) {
 	out := make(chan domain.AuthChallenge, 4)
+	interval := d.authPollInterval()
 	go func() {
 		defer close(out)
-		ticker := time.NewTicker(100 * time.Millisecond)
-		defer ticker.Stop()
 		lastState := ""
-		for {
+		lastQRURL := ""
+		emit := func() bool {
 			op, err := d.transport.GetOperation(ctx, sessionID)
 			if err != nil {
 				select {
 				case out <- domain.AuthChallenge{SessionID: sessionID, AccountID: d.cfg.AccountID, Kind: domain.AuthStepKindFailed, ErrorMessage: err.Error()}:
 				case <-ctx.Done():
 				}
-				return
+				return false
 			}
 			state := strings.ToLower(op.State)
 			if state == "succeeded" {
-				d.mu.Lock()
-				d.status = domain.AccountStatusOnline
-				d.statusMsg = "connected"
-				d.mu.Unlock()
+				d.markOnline(ctx)
 				select {
 				case out <- domain.AuthChallenge{SessionID: sessionID, AccountID: d.cfg.AccountID, Kind: domain.AuthStepKindCompleted}:
 				case <-ctx.Done():
 				}
-				return
+				return false
 			}
 			if state == "failed" || state == "expired" {
 				select {
 				case out <- domain.AuthChallenge{SessionID: sessionID, AccountID: d.cfg.AccountID, Kind: domain.AuthStepKindFailed, ErrorMessage: op.Message}:
 				case <-ctx.Done():
 				}
-				return
+				return false
 			}
-			if state != lastState {
+			if state != lastState || (strings.Contains(state, "qr") && op.QRURL != "" && op.QRURL != lastQRURL) {
 				lastState = state
+				lastQRURL = op.QRURL
 				kind := domain.AuthStepKindConfirmDevice
 				prompt := "Waiting for confirmation on phone"
 				var qrPNG []byte
+				var expiresAt time.Time
 				if strings.Contains(state, "qr") {
 					kind = domain.AuthStepKindQRCode
 					prompt = "Scan QR code with WeChat to log in"
 					qrPNG, _ = d.transport.GetOperationQR(ctx, sessionID)
+					expiresAt = d.now().UTC().Add(2 * time.Minute)
 				}
 				select {
 				case out <- domain.AuthChallenge{
@@ -134,15 +136,28 @@ func (d *Driver) WatchAuth(ctx context.Context, sessionID string) (<-chan domain
 					Prompt:    prompt,
 					QRCodeURL: op.QRURL,
 					QRCodePNG: qrPNG,
+					ExpiresAt: expiresAt,
 				}:
 				case <-ctx.Done():
-					return
+					return false
 				}
 			}
+			return true
+		}
+
+		if !emit() {
+			return
+		}
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				if !emit() {
+					return
+				}
 			}
 		}
 	}()
@@ -224,11 +239,20 @@ func (d *Driver) buildSendIntent(ctx context.Context, targetID, replyTo string, 
 			intent.Kind = "contact_card"
 			intent.ContactID = cid
 		}
-		if lat, ok := extras["wechat.latitude"].(float64); ok {
+		if lat, ok := extractFloat64Extra(extras["wechat.latitude"]); ok {
 			intent.Latitude = lat
 		}
-		if lng, ok := extras["wechat.longitude"].(float64); ok {
+		if lng, ok := extractFloat64Extra(extras["wechat.longitude"]); ok {
 			intent.Longitude = lng
+		}
+		if scale, ok := extractInt64Extra(extras["wechat.location_scale"]); ok && scale > 0 {
+			intent.LocationScale = int32(scale)
+		}
+		if playSec, ok := extractInt64Extra(extras["wechat.play_seconds"]); ok && playSec > 0 {
+			intent.PlaySeconds = uint32(playSec)
+		}
+		if durMS, ok := extractInt64Extra(extras["wechat.duration_ms"]); ok && durMS > 0 {
+			intent.DurationMS = uint32(durMS)
 		}
 		if locName, ok := extras["wechat.location_name"].(string); ok && locName != "" {
 			intent.Kind = "location"
@@ -237,6 +261,9 @@ func (d *Driver) buildSendIntent(ctx context.Context, targetID, replyTo string, 
 		if addr, ok := extras["wechat.address"].(string); ok && addr != "" {
 			intent.Address = addr
 		}
+	}
+	if intent.Kind == "share" && intent.Title == "" && intent.Text != "" {
+		intent.Title = intent.Text
 	}
 	if len(media) > 0 {
 		data, fn, mt, err := d.resolveMediaBytes(ctx, media[0])
@@ -749,21 +776,76 @@ func (d *Driver) UploadMedia(ctx context.Context, req provider.UploadMediaReques
 }
 
 func extractWeChatMediaID(ref domain.MediaRef) string {
-	if id, ok := ref.Extras["wechat.media_id"].(string); ok && strings.TrimSpace(id) != "" {
-		return strings.TrimSpace(id)
+	var id string
+	if raw, ok := ref.Extras["wechat.media_id"].(string); ok && strings.TrimSpace(raw) != "" {
+		id = strings.TrimSpace(raw)
 	}
 	u := strings.TrimSpace(ref.RemoteURL)
-	if after, ok := strings.CutPrefix(u, "https://agent-wechat.local/v1/media/"); ok {
-		return after
-	}
-	if _, after, ok := strings.Cut(u, "/media/"); ok {
-		id, _, _ := strings.Cut(after, "/content")
-		id, _, _ = strings.Cut(id, "?")
-		if id != "" {
-			return id
+	if id == "" {
+		if after, ok := strings.CutPrefix(u, "wechat://avatar/"); ok && after != "" {
+			id = "native_avatar_" + after
+		} else if after, ok := strings.CutPrefix(u, "https://agent-wechat.local/v1/media/"); ok {
+			id = after
+		} else if _, after, ok := strings.Cut(u, "/media/"); ok {
+			seg, _, _ := strings.Cut(after, "/content")
+			seg, _, _ = strings.Cut(seg, "?")
+			if seg != "" {
+				id = seg
+			}
+		} else {
+			id = u
 		}
 	}
-	return u
+	if strings.HasPrefix(id, "native_msg_") && !strings.Contains(id, "?") {
+		if q, ok := ref.Extras["wechat.image_quality"].(string); ok && strings.TrimSpace(q) != "" {
+			id += "?quality=" + strings.ToLower(strings.TrimSpace(q))
+		}
+	}
+	return id
+}
+
+func extractFloat64Extra(v any) (float64, bool) {
+	switch n := v.(type) {
+	case float64:
+		return n, true
+	case float32:
+		return float64(n), true
+	case int:
+		return float64(n), true
+	case int32:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	case uint:
+		return float64(n), true
+	case uint32:
+		return float64(n), true
+	case uint64:
+		return float64(n), true
+	default:
+		return 0, false
+	}
+}
+
+func extractInt64Extra(v any) (int64, bool) {
+	switch n := v.(type) {
+	case int:
+		return int64(n), true
+	case int32:
+		return int64(n), true
+	case int64:
+		return n, true
+	case uint:
+		return int64(n), true
+	case uint32:
+		return int64(n), true
+	case uint64:
+		return int64(n), true
+	case float64:
+		return int64(n), true
+	default:
+		return 0, false
+	}
 }
 
 func (d *Driver) DownloadMedia(ctx context.Context, ref domain.MediaRef) (io.ReadCloser, domain.BlobMeta, error) {

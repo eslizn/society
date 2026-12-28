@@ -382,6 +382,9 @@ func smokeConsumer(ctx context.Context, published bool) error {
 	for _, m := range mods {
 		norm := normalizeModPath(m)
 		if !published && (norm == "./tools/dev" || norm == "./testing/societytest") {
+			if norm == "./testing/societytest" {
+				replaces = append(replaces, fmt.Sprintf("\t%s => %s", rootModulePrefix+"/testing/societytest", filepath.ToSlash(filepath.Join(root, "testing", "societytest"))))
+			}
 			continue
 		}
 		modName := rootModulePrefix
@@ -506,6 +509,10 @@ func main() {
 			return fmt.Errorf("verify release modules: %w", err)
 		}
 		fmt.Printf("smoke-published: %d modules, no local replacements\n", len(requires))
+	} else {
+		if err := runCmd(ctx, tmpDir, env, "go", "mod", "tidy"); err != nil {
+			return fmt.Errorf("external consumer go mod tidy failed: %w", err)
+		}
 	}
 	if err := runCmd(ctx, tmpDir, env, "go", "build", "./..."); err != nil {
 		return fmt.Errorf("external consumer go build failed: %w", err)

@@ -9,7 +9,7 @@
 | Scenario | Capabilities & Actions | Supported Platforms |
 |---|---|---|
 | **Instant Messaging & Direct Messages** | Send, reply, recall, edit, and forward messages; fetch message history; mark conversations as read | WeChat (Personal / Official Account), Telegram (User / Bot), Douyin Personal, X Official |
-| **Conversation Intelligence & Controls** | Search chat history, translate messages, transcribe voice notes, mute or pin conversations, create and leave groups, manage friend requests and labels | WeChat Personal |
+| **Conversation Intelligence & Controls** | Search chat history, translate messages, transcribe voice notes, mute or pin conversations, create and leave groups, fetch room QR codes, manage friend requests and create/delete contact labels | WeChat Personal |
 | **Contacts & Community Moderation** | Browse conversations and contacts, search users, set aliases, sync directories; inspect/add/remove members, update group titles and announcements, restrict members, pin messages | WeChat (Personal / Official Account), Telegram, Douyin, Xiaohongshu, Xueqiu, Dianping, X |
 | **Multi-Platform Content Publishing** | Publish text posts, single images, multi-image galleries, short/long videos, and rich HTML articles; save drafts, schedule posts, check status, and delete publications | WeChat (Moments / Official Account), Telegram, Douyin (Personal / Open Platform), Xiaohongshu, Xueqiu, TikTok, X Official |
 | **Comments & Reactions** | List comments or shop reviews; post and reply to comments, delete comments, pin featured comments; like or react | WeChat (Moments / Official Account), Telegram, Douyin (Personal / Open Platform), Xiaohongshu, Xueqiu, Dianping, X Official |
@@ -23,7 +23,7 @@
 
 | Platform | Channel ID | Access Channel | Account Kind | Login / Credentials | Primary Use Cases |
 |---|---|---|---|---|---|
-| **WeChat** | `wechat.personal` | Private protocol | Personal | QR code login | Direct/group chat, Moments, search/translate/transcribe, favorites, transfers & red packets |
+| **WeChat** | `wechat.personal` | Private protocol | Personal | QR code login (**no daemon required by default**; optional daemon mode) | Native direct/group chat, media & voice notes, room QR codes, friend requests & label management; optional daemon adds Moments, translate/transcribe, favorites & payments |
 | **WeChat** | `wechat.oa` | Official API | Official / Service Account | App credentials | Customer service replies, rich-text articles & drafts, comment curation, analytics, callbacks |
 | **Telegram** | `telegram.mtproto` | Official API | Personal | Verification code login | Full message history, directory sync, group moderation, channel publishing, comments, metrics |
 | **Telegram** | `telegram.bot` | Official API | Bot | Bot token | Group automation, messaging & editing, channel publishing, real-time callbacks |

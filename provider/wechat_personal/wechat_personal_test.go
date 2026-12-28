@@ -46,28 +46,71 @@ func TestWeChatPersonalTCK(t *testing.T) {
 	})
 }
 
-func TestFactoryRequiresDaemonURL(t *testing.T) {
+func TestFactoryTransportModeSelection(t *testing.T) {
+	ctx := context.Background()
 	f := wechatpersonal.NewFactory()
-	_, err := f.NewDriver(context.Background(), provider.AccountConfig{
-		AccountID:    "wx-prod-1",
+
+	// Default with no daemon_url and no memory flag selects pure-Go native transport.
+	nativeDrv, err := f.NewDriver(ctx, provider.AccountConfig{
+		AccountID:    "wx-native-default",
 		ProviderType: wechatpersonal.ProviderType,
 		Platform:     wechatpersonal.Platform,
 	}, provider.HostServices{})
-	if !errors.Is(err, domain.ErrInvalidArgument) {
-		t.Fatalf("expected ErrInvalidArgument without daemon_url, got %v", err)
+	if err != nil {
+		t.Fatalf("expected default native mode to succeed, got %v", err)
+	}
+	if nativeDrv == nil {
+		t.Fatal("expected non-nil native driver")
 	}
 
-	drv, err := f.NewDriver(context.Background(), provider.AccountConfig{
+	// Explicit transport_mode=daemon without daemon_url must fail with ErrInvalidArgument.
+	if _, err := f.NewDriver(ctx, provider.AccountConfig{
+		AccountID:    "wx-daemon-missing",
+		ProviderType: wechatpersonal.ProviderType,
+		Platform:     wechatpersonal.Platform,
+		Config:       map[string]any{"transport_mode": "daemon"},
+	}, provider.HostServices{}); !errors.Is(err, domain.ErrInvalidArgument) {
+		t.Fatalf("expected ErrInvalidArgument for daemon mode without daemon_url, got %v", err)
+	}
+
+	// daemon_url without transport_mode selects HTTPTransport.
+	if drv, err := f.NewDriver(ctx, provider.AccountConfig{
+		AccountID:    "wx-daemon-url",
+		ProviderType: wechatpersonal.ProviderType,
+		Platform:     wechatpersonal.Platform,
+		Config:       map[string]any{"daemon_url": "http://127.0.0.1:9999"},
+	}, provider.HostServices{}); err != nil || drv == nil {
+		t.Fatalf("expected daemon_url mode to succeed, got drv=%v err=%v", drv, err)
+	}
+
+	// use_in_memory_transport=true selects InMemoryTransport.
+	if drv, err := f.NewDriver(ctx, provider.AccountConfig{
 		AccountID:    "wx-sim-1",
 		ProviderType: wechatpersonal.ProviderType,
 		Platform:     wechatpersonal.Platform,
 		Config:       map[string]any{"use_in_memory_transport": true},
-	}, provider.HostServices{})
-	if err != nil {
-		t.Fatalf("expected explicit use_in_memory_transport=true to succeed, got %v", err)
+	}, provider.HostServices{}); err != nil || drv == nil {
+		t.Fatalf("expected explicit use_in_memory_transport=true to succeed, got drv=%v err=%v", drv, err)
 	}
-	if drv == nil {
-		t.Fatal("expected non-nil driver")
+
+	// transport_mode=memory selects InMemoryTransport.
+	if drv, err := f.NewDriver(ctx, provider.AccountConfig{
+		AccountID:    "wx-sim-2",
+		ProviderType: wechatpersonal.ProviderType,
+		Platform:     wechatpersonal.Platform,
+		Config:       map[string]any{"transport_mode": "memory"},
+	}, provider.HostServices{}); err != nil || drv == nil {
+		t.Fatalf("expected transport_mode=memory to succeed, got drv=%v err=%v", drv, err)
+	}
+
+	// Invalid transport_mode fails with ErrInvalidArgument.
+	if _, err := f.NewDriver(ctx, provider.AccountConfig{
+		AccountID:    "wx-invalid-mode",
+		ProviderType: wechatpersonal.ProviderType,
+		Platform:     wechatpersonal.Platform,
+		Config:       map[string]any{"transport_mode": "bogus"},
+	}, provider.HostServices{}); !errors.Is(err, domain.ErrInvalidArgument) {
+		t.Fatalf("expected ErrInvalidArgument for invalid transport_mode, got %v", err)
 	}
 }
 

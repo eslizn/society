@@ -715,6 +715,43 @@ func (t *InMemoryTransport) ListContactLabels(context.Context) (NativeContactLab
 	return NativeContactLabelList{Items: slices.Clone(t.labels)}, nil
 }
 
+func (t *InMemoryTransport) CreateContactLabel(_ context.Context, name string) (NativeContactLabel, error) {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return NativeContactLabel{}, memErr(http.StatusBadRequest, "invalid_argument", "label name is required")
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var maxID int64
+	for _, lbl := range t.labels {
+		if lbl.Name == trimmed {
+			return NativeContactLabel{}, memErr(http.StatusConflict, "duplicate_entry", "contact label already exists")
+		}
+		if lbl.ID > maxID {
+			maxID = lbl.ID
+		}
+	}
+	lbl := NativeContactLabel{
+		ID:        maxID + 1,
+		Name:      trimmed,
+		SortOrder: int64(len(t.labels) + 1),
+	}
+	t.labels = append(t.labels, lbl)
+	return lbl, nil
+}
+
+func (t *InMemoryTransport) DeleteContactLabel(_ context.Context, labelID int64) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for i, lbl := range t.labels {
+		if lbl.ID == labelID {
+			t.labels = slices.Delete(t.labels, i, i+1)
+			return nil
+		}
+	}
+	return memErr(http.StatusNotFound, "not_found", "contact label not found")
+}
+
 func (t *InMemoryTransport) ListContactRequests(_ context.Context, direction string, actionableOnly bool, _ string, limit int32, _ string) (NativePage[NativeContactRequest], error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -935,13 +972,16 @@ func (t *InMemoryTransport) PinGroupMessage(_ context.Context, groupID, messageI
 	return false, nil
 }
 
-func (t *InMemoryTransport) GetGroupQRCode(_ context.Context, groupID string) ([]byte, error) {
+func (t *InMemoryTransport) GetGroupQRCode(_ context.Context, groupID string) (GroupQRCodeResult, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if _, ok := t.groups[groupID]; !ok {
-		return nil, memErr(http.StatusNotFound, "not_found", "group not found")
+		return GroupQRCodeResult{}, memErr(http.StatusNotFound, "not_found", "group not found")
 	}
-	return slices.Clone(minimalPNG), nil
+	return GroupQRCodeResult{
+		Image: slices.Clone(minimalPNG),
+		URL:   "https://weixin.qq.com/g/" + groupID,
+	}, nil
 }
 
 func (t *InMemoryTransport) ListMoments(_ context.Context, authorID, query string, pinnedOnly bool, limit int32, _ string) (NativePage[Moment], error) {

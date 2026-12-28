@@ -176,3 +176,144 @@ func TestExtendedPortsGuardrailsTypingAndPayments(t *testing.T) {
 		t.Fatalf("expected ErrIdempotencyConflict, got %v", err)
 	}
 }
+
+type convLabelTestDriver struct {
+	testDriver
+	createLabelCalls atomic.Int32
+	deleteLabelCalls atomic.Int32
+}
+
+func (d *convLabelTestDriver) SearchMessages(context.Context, provider.SearchMessagesRequest) (provider.ListMessagesResult, error) {
+	return provider.ListMessagesResult{}, nil
+}
+func (d *convLabelTestDriver) TranslateMessage(context.Context, provider.TranslateMessageRequest) (domain.MessageTranslation, error) {
+	return domain.MessageTranslation{}, domain.ErrUnsupportedCapability
+}
+func (d *convLabelTestDriver) TranscribeMessage(context.Context, provider.TranscribeMessageRequest) (domain.MessageTranscript, error) {
+	return domain.MessageTranscript{}, domain.ErrUnsupportedCapability
+}
+func (d *convLabelTestDriver) SetTargetSettings(context.Context, provider.SetTargetSettingsRequest) (domain.Target, error) {
+	return domain.Target{}, domain.ErrUnsupportedCapability
+}
+func (d *convLabelTestDriver) CreateRoom(context.Context, provider.CreateRoomRequest) (domain.Room, error) {
+	return domain.Room{}, domain.ErrUnsupportedCapability
+}
+func (d *convLabelTestDriver) LeaveRoom(context.Context, provider.LeaveRoomRequest) error {
+	return domain.ErrUnsupportedCapability
+}
+func (d *convLabelTestDriver) UpdateRoomSettings(context.Context, provider.UpdateRoomSettingsRequest) (domain.Room, error) {
+	return domain.Room{}, domain.ErrUnsupportedCapability
+}
+func (d *convLabelTestDriver) GetRoomQRCode(_ context.Context, roomID string) (domain.RoomQRCode, error) {
+	return domain.RoomQRCode{RoomID: roomID, AccountID: "acc-conv", Platform: "wechat", QRCodeURL: "https://weixin.qq.com/g/" + roomID}, nil
+}
+func (d *convLabelTestDriver) UpdateContact(context.Context, provider.UpdateContactRequest) (domain.Contact, error) {
+	return domain.Contact{}, domain.ErrUnsupportedCapability
+}
+func (d *convLabelTestDriver) ListContactLabels(context.Context) ([]domain.ContactLabel, error) {
+	return nil, nil
+}
+func (d *convLabelTestDriver) CreateContactLabel(_ context.Context, req provider.CreateContactLabelRequest) (domain.ContactLabel, error) {
+	d.createLabelCalls.Add(1)
+	return domain.ContactLabel{LabelID: "1", Name: req.Name}, nil
+}
+func (d *convLabelTestDriver) DeleteContactLabel(_ context.Context, _ provider.DeleteContactLabelRequest) error {
+	d.deleteLabelCalls.Add(1)
+	return nil
+}
+func (d *convLabelTestDriver) ListFriendRequests(context.Context, provider.ListFriendRequestsRequest) (provider.ListFriendRequestsResult, error) {
+	return provider.ListFriendRequestsResult{}, nil
+}
+
+type convLabelTestFactory struct {
+	desc   provider.ProviderDescriptor
+	driver *convLabelTestDriver
+}
+
+func (f *convLabelTestFactory) Descriptor() provider.ProviderDescriptor { return f.desc }
+func (f *convLabelTestFactory) NewDriver(context.Context, provider.AccountConfig, provider.HostServices) (provider.AccountDriver, error) {
+	return f.driver, nil
+}
+
+func TestConversationRoomQRAndLabelGuardrails(t *testing.T) {
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	eng, _, _ := newTestEngine(t, &now)
+	defer eng.Shutdown(context.Background())
+
+	caps := capability.NewSet(
+		capability.RuntimeNativeProtocol,
+		capability.RoomRead,
+		capability.DirectoryContactManage,
+	)
+	drv := &convLabelTestDriver{
+		testDriver: testDriver{
+			desc: provider.ProviderDescriptor{
+				Type:       "wechat.convtest",
+				Platform:   "wechat",
+				StaticCaps: caps,
+			},
+			events: make(chan domain.EventEnvelope, 4),
+		},
+	}
+	sc := scope.NewRoot("conv-test")
+	defer sc.Close()
+	if _, err := eng.RegisterProvider(sc, &convLabelTestFactory{desc: drv.desc, driver: drv}); err != nil {
+		t.Fatalf("RegisterProvider: %v", err)
+	}
+
+	ctx := context.Background()
+	if _, err := eng.CreateAccount(ctx, CreateAccountRequest{
+		AccountID:    "acc-conv",
+		ProviderID:   "wechat.convtest",
+		WriteEnabled: false,
+		Cooldown:     10 * time.Second,
+	}); err != nil {
+		t.Fatalf("CreateAccount: %v", err)
+	}
+	if _, err := eng.StartAccount(ctx, "acc-conv"); err != nil {
+		t.Fatalf("StartAccount: %v", err)
+	}
+
+	// GetRoomQRCode is read-only and works when WriteEnabled=false.
+	qr, err := eng.GetRoomQRCode(ctx, "acc-conv", "123@chatroom")
+	if err != nil || qr.QRCodeURL != "https://weixin.qq.com/g/123@chatroom" {
+		t.Fatalf("GetRoomQRCode while read-only failed: qr=%+v err=%v", qr, err)
+	}
+
+	// CreateContactLabel & DeleteContactLabel blocked while read-only.
+	if _, err := eng.CreateContactLabel(ctx, "acc-conv", provider.CreateContactLabelRequest{Name: "VIP"}); !errors.Is(err, domain.ErrWriteDisabled) {
+		t.Fatalf("expected ErrWriteDisabled for CreateContactLabel, got %v", err)
+	}
+	if err := eng.DeleteContactLabel(ctx, "acc-conv", provider.DeleteContactLabelRequest{LabelID: "1"}); !errors.Is(err, domain.ErrWriteDisabled) {
+		t.Fatalf("expected ErrWriteDisabled for DeleteContactLabel, got %v", err)
+	}
+
+	if _, err := eng.SetWriteEnabled(ctx, "acc-conv", true, "test"); err != nil {
+		t.Fatalf("SetWriteEnabled: %v", err)
+	}
+
+	// CreateContactLabel is idempotent and starts cooldown.
+	createReq := provider.CreateContactLabelRequest{IdempotencyKey: "lbl-key-1", Name: "VIP"}
+	lbl, err := eng.CreateContactLabel(ctx, "acc-conv", createReq)
+	if err != nil || lbl.LabelID != "1" || lbl.Name != "VIP" {
+		t.Fatalf("CreateContactLabel: lbl=%+v err=%v", lbl, err)
+	}
+	if err := eng.DeleteContactLabel(ctx, "acc-conv", provider.DeleteContactLabelRequest{LabelID: "1"}); !errors.Is(err, domain.ErrCooldownActive) {
+		t.Fatalf("expected ErrCooldownActive for DeleteContactLabel, got %v", err)
+	}
+
+	now = now.Add(11 * time.Second)
+	if _, err := eng.CreateContactLabel(ctx, "acc-conv", createReq); err != nil {
+		t.Fatalf("CreateContactLabel idempotent replay: %v", err)
+	}
+	if got := drv.createLabelCalls.Load(); got != 1 {
+		t.Fatalf("expected CreateContactLabel called once due to idempotency, got %d", got)
+	}
+
+	if err := eng.DeleteContactLabel(ctx, "acc-conv", provider.DeleteContactLabelRequest{LabelID: "1"}); err != nil {
+		t.Fatalf("DeleteContactLabel: %v", err)
+	}
+	if got := drv.deleteLabelCalls.Load(); got != 1 {
+		t.Fatalf("expected DeleteContactLabel called once, got %d", got)
+	}
+}

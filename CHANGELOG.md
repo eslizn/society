@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Pure-Go native Linux PC WeChat protocol in `provider/wechat_personal`** (no external daemon or CGO required by default)
+  - Adapted from `wechaty/go-wechaty-puppet-linux` (`Apache-2.0`; attributions in `provider/wechat_personal/NOTICE` and `THIRD_PARTY_NOTICES.md`).
+  - Supports 22 native capabilities (`auth.qr` with auto-refresh and QR URL decoding, encrypted session recovery, text with `@mentions`, images, videos, SILK voice and pluggable `VoiceTranscoder`, file/large-file uploads, link cards, contact cards, location pins, recall, zero-reupload app-message forwarding, contact/room inventory sync, friend request handling with private tickets, room management and QR codes, contact label CRUD and merging, CDN media downloads with image quality selection, and avatars).
+  - Preserves backward-compatible `agent-wechat` HTTP+SSE daemon mode (`transport_mode: "daemon"` or `daemon_url`, 50 static capabilities) and simulator mode (`transport_mode: "memory"` or `use_in_memory_transport: true`).
+  - Moved `provider/wechat_personal` to the isolated `go.mod` tier in `tools/dev/doctor.go`.
+- **`ConversationPort` extensions (10 -> 13 methods; SDK sub-client total 31 -> 34)**
+  - Added `domain.RoomQRCode`, `GetRoomQRCode` (read-only), `CreateContactLabel` (write-guarded, idempotent), and `DeleteContactLabel` (write-guarded) across `core/domain`, `core/seam/provider`, `core/engine`, `sdk`, `provider/mock`, `testing/societytest`, and `provider/wechat_personal`.
+
 ## [0.1.0] - 2026-12-28
 
 ### Added

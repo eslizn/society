@@ -391,9 +391,51 @@ func (d *Driver) UpdateRoomSettings(ctx context.Context, req provider.UpdateRoom
 		if room.Extras == nil {
 			room.Extras = domain.Extras{}
 		}
-		room.Extras["wechat.invite_qr_png_b64"] = base64.StdEncoding.EncodeToString(qr)
+		if len(qr.Image) > 0 {
+			room.Extras["wechat.invite_qr_png_b64"] = base64.StdEncoding.EncodeToString(qr.Image)
+		}
+		if qr.URL != "" {
+			room.Extras["wechat.invite_qr_url"] = qr.URL
+		}
 	}
 	return room, nil
+}
+
+func (d *Driver) GetRoomQRCode(ctx context.Context, roomID string) (domain.RoomQRCode, error) {
+	if err := d.requireOnline(); err != nil {
+		return domain.RoomQRCode{}, err
+	}
+	if strings.TrimSpace(roomID) == "" {
+		return domain.RoomQRCode{}, domain.WrapError(domain.ErrInvalidArgument, "room_id is required")
+	}
+	qr, err := d.transport.GetGroupQRCode(ctx, roomID)
+	if err != nil {
+		return domain.RoomQRCode{}, err
+	}
+	return domain.RoomQRCode{
+		RoomID:    roomID,
+		AccountID: d.cfg.AccountID,
+		Platform:  Platform,
+		QRCodeURL: qr.URL,
+		QRCodePNG: qr.Image,
+	}, nil
+}
+
+func extractStringSlice(v any) []string {
+	switch s := v.(type) {
+	case []string:
+		return s
+	case []any:
+		out := make([]string, 0, len(s))
+		for _, it := range s {
+			if str, ok := it.(string); ok && strings.TrimSpace(str) != "" {
+				out = append(out, strings.TrimSpace(str))
+			}
+		}
+		return out
+	default:
+		return nil
+	}
 }
 
 func (d *Driver) UpdateContact(ctx context.Context, req provider.UpdateContactRequest) (domain.Contact, error) {
@@ -403,7 +445,12 @@ func (d *Driver) UpdateContact(ctx context.Context, req provider.UpdateContactRe
 	expectedVer := req.ExpectedVersion
 	var cur *NativeContact
 	needPrivacyMerge := req.ChatsOnly != nil || req.HideMyFeed != nil || req.HideTheirFeed != nil
-	if expectedVer == "" || needPrivacyMerge {
+	labelNames := extractStringSlice(req.Extras["wechat.label_names"])
+	removeLabelRaw := extractStringSlice(req.Extras["wechat.remove_label_ids"])
+	autoCreateLabels, _ := req.Extras["wechat.auto_create_labels"].(bool)
+	hasLabelUpdate := req.LabelIDs != nil || len(labelNames) > 0 || len(removeLabelRaw) > 0
+
+	if expectedVer == "" || needPrivacyMerge || (hasLabelUpdate && !req.ReplaceLabels) {
 		if fetched, err := d.transport.GetContact(ctx, req.ContactID); err == nil {
 			cur = &fetched
 			if expectedVer == "" {
@@ -440,14 +487,71 @@ func (d *Driver) UpdateContact(ctx context.Context, req provider.UpdateContactRe
 		}
 		patch.Privacy = &priv
 	}
-	if req.LabelIDs != nil {
-		ids := make([]int64, 0, len(req.LabelIDs))
+	if hasLabelUpdate {
+		var ids []int64
+		seen := make(map[int64]bool)
+		addUnique := func(id int64) {
+			if !seen[id] {
+				seen[id] = true
+				ids = append(ids, id)
+			}
+		}
+		if !req.ReplaceLabels && cur != nil {
+			for _, id := range cur.LabelIDs {
+				addUnique(id)
+			}
+		}
 		for _, raw := range req.LabelIDs {
 			n, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
 			if err != nil {
 				return domain.Contact{}, domain.WrapError(domain.ErrInvalidArgument, "label_ids entries must be numeric WeChat label IDs")
 			}
-			ids = append(ids, n)
+			addUnique(n)
+		}
+		if len(labelNames) > 0 {
+			existing, err := d.transport.ListContactLabels(ctx)
+			if err != nil {
+				return domain.Contact{}, err
+			}
+			byName := make(map[string]int64, len(existing.Items))
+			for _, lbl := range existing.Items {
+				byName[lbl.Name] = lbl.ID
+			}
+			for _, name := range labelNames {
+				id, ok := byName[name]
+				if !ok {
+					if !autoCreateLabels {
+						return domain.Contact{}, domain.WrapError(domain.ErrNotFound, "contact label not found: "+name)
+					}
+					created, err := d.transport.CreateContactLabel(ctx, name)
+					if err != nil {
+						return domain.Contact{}, err
+					}
+					id = created.ID
+					byName[name] = id
+				}
+				addUnique(id)
+			}
+		}
+		if len(removeLabelRaw) > 0 {
+			rem := make(map[int64]bool, len(removeLabelRaw))
+			for _, raw := range removeLabelRaw {
+				n, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+				if err != nil {
+					return domain.Contact{}, domain.WrapError(domain.ErrInvalidArgument, "wechat.remove_label_ids entries must be numeric WeChat label IDs")
+				}
+				rem[n] = true
+			}
+			filtered := ids[:0]
+			for _, id := range ids {
+				if !rem[id] {
+					filtered = append(filtered, id)
+				}
+			}
+			ids = filtered
+		}
+		if ids == nil {
+			ids = []int64{}
 		}
 		patch.LabelIDs = ids
 	}
@@ -475,6 +579,59 @@ func (d *Driver) ListContactLabels(ctx context.Context) ([]domain.ContactLabel, 
 		}
 	}
 	return out, nil
+}
+
+func (d *Driver) CreateContactLabel(ctx context.Context, req provider.CreateContactLabelRequest) (domain.ContactLabel, error) {
+	if err := d.requireOnline(); err != nil {
+		return domain.ContactLabel{}, err
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		return domain.ContactLabel{}, domain.WrapError(domain.ErrInvalidArgument, "label name is required")
+	}
+	lbl, err := d.transport.CreateContactLabel(ctx, name)
+	if err != nil {
+		return domain.ContactLabel{}, err
+	}
+	return domain.ContactLabel{
+		LabelID:   formatInt64(lbl.ID),
+		Name:      lbl.Name,
+		SortOrder: lbl.SortOrder,
+	}, nil
+}
+
+func (d *Driver) DeleteContactLabel(ctx context.Context, req provider.DeleteContactLabelRequest) error {
+	if err := d.requireOnline(); err != nil {
+		return err
+	}
+	rawID := strings.TrimSpace(req.LabelID)
+	name := strings.TrimSpace(req.Name)
+	if rawID == "" && name == "" {
+		return domain.WrapError(domain.ErrInvalidArgument, "label_id or name is required")
+	}
+	var id int64
+	if rawID != "" {
+		parsed, err := strconv.ParseInt(rawID, 10, 64)
+		if err != nil || parsed <= 0 {
+			return domain.WrapError(domain.ErrInvalidArgument, "label_id must be a positive numeric WeChat label ID")
+		}
+		id = parsed
+	} else {
+		list, err := d.transport.ListContactLabels(ctx)
+		if err != nil {
+			return err
+		}
+		for _, lbl := range list.Items {
+			if lbl.Name == name {
+				id = lbl.ID
+				break
+			}
+		}
+		if id == 0 {
+			return domain.WrapError(domain.ErrNotFound, "contact label not found: "+name)
+		}
+	}
+	return d.transport.DeleteContactLabel(ctx, id)
 }
 
 func (d *Driver) ListFriendRequests(ctx context.Context, req provider.ListFriendRequestsRequest) (provider.ListFriendRequestsResult, error) {

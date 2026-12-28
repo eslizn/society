@@ -54,6 +54,8 @@ type Transport interface {
 	UpdateContact(ctx context.Context, contactID string, patch ContactPatchRequest) (NativeContact, error)
 	DeleteContact(ctx context.Context, contactID string) error
 	ListContactLabels(ctx context.Context) (NativeContactLabelList, error)
+	CreateContactLabel(ctx context.Context, name string) (NativeContactLabel, error)
+	DeleteContactLabel(ctx context.Context, labelID int64) error
 	ListContactRequests(ctx context.Context, direction string, actionableOnly bool, query string, limit int32, cursor string) (NativePage[NativeContactRequest], error)
 	CreateContactRequest(ctx context.Context, idempotencyKey string, req CreateContactRequestInput) (NativeContactRequest, error)
 	AcceptContactRequest(ctx context.Context, idempotencyKey, requestID string, req ContactRequestVersionInput) (NativeContact, error)
@@ -72,7 +74,7 @@ type Transport interface {
 	SetGroupAdmin(ctx context.Context, groupID, memberID string, admin bool) error
 	LeaveGroup(ctx context.Context, idempotencyKey, groupID string) error
 	PinGroupMessage(ctx context.Context, groupID, messageID string, pinned bool) (bool, error)
-	GetGroupQRCode(ctx context.Context, groupID string) ([]byte, error)
+	GetGroupQRCode(ctx context.Context, groupID string) (GroupQRCodeResult, error)
 
 	// Moments
 	ListMoments(ctx context.Context, authorID, query string, pinnedOnly bool, limit int32, cursor string) (NativePage[Moment], error)
@@ -116,4 +118,12 @@ type Transport interface {
 	RefuseTransfer(ctx context.Context, idempotencyKey, messageID string) (TransferActionResult, error)
 	GetRedPacket(ctx context.Context, messageID string) (RedPacketView, error)
 	OpenRedPacket(ctx context.Context, idempotencyKey, messageID string) (RedPacketOpenResult, error)
+}
+
+// lifecycleTransport is optionally implemented by transports (such as NativeTransport)
+// that own background connections, sync loops, or encrypted state that must start/close
+// with the owning AccountDriver.
+type lifecycleTransport interface {
+	Start(ctx context.Context) error
+	Close() error
 }

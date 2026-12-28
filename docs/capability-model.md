@@ -53,7 +53,7 @@ type AccountDriver interface {
 | 8 | `AnalyticsPort` | `analytics.account`, `analytics.content` | `GetAccountMetrics`, `GetContentMetrics` |
 | 9 | `WebhookInboundPort` | `webhook.inbound` | `WebhookSpec`, `HandleWebhook` (dynamically mounted by `core/engine` via `core/scope` under `/webhooks/{provider}/{account}`) |
 | 10 | `ProfilePort` | `profile.read`, `profile.write`, `profile.status`, `presence.typing` | `GetOwnProfile`, `UpdateOwnProfile`, `GetTextStatus`, `SetTextStatus`, `ClearTextStatus`, `SetTyping` (6 methods) |
-| 11 | `ConversationPort` | `messaging.search`, `messaging.translate`, `messaging.transcribe`, `directory.target_settings`, `directory.contact_manage`, `room.create`, `room.leave`, `room.settings` | `SearchMessages`, `TranslateMessage`, `TranscribeMessage`, `SetTargetSettings`, `CreateRoom`, `LeaveRoom`, `UpdateRoomSettings`, `UpdateContact`, `ListContactLabels`, `ListFriendRequests` (10 methods) |
+| 11 | `ConversationPort` | `messaging.search`, `messaging.translate`, `messaging.transcribe`, `directory.target_settings`, `directory.contact_manage`, `room.create`, `room.leave`, `room.settings` | `SearchMessages`, `TranslateMessage`, `TranscribeMessage`, `SetTargetSettings`, `CreateRoom`, `LeaveRoom`, `UpdateRoomSettings`, `GetRoomQRCode`, `UpdateContact`, `ListContactLabels`, `CreateContactLabel`, `DeleteContactLabel`, `ListFriendRequests` (13 methods) |
 | 12 | `FeedPort` | `feed.read`, `feed.pin`, `feed.article_read`, `subscription.read`, `subscription.write` | `ListFeed`, `GetFeedItem`, `PinFeedItem`, `ReadArticle`, `ListSubscriptions`, `HandleSubscription` (6 methods) |
 | 13 | `CollectionPort` | `collection.read`, `collection.write` | `ListCollections`, `GetCollection`, `SaveCollection`, `UpdateCollection`, `DeleteCollection`, `ListCollectionTags` (6 methods) |
 | 14 | `PaymentPort` | `payment.read`, `payment.act` | `ListPayments`, `GetPayment`, `HandlePayment` (3 methods; requires `Confirm: true`, guarded by write toggle, cooldown, and idempotency) |
@@ -87,14 +87,14 @@ Every write operation dispatched through `core/engine` (such as `SendMessage`, `
   - `TypingMode`: `TypingModeTyping` (`"typing"`), `TypingModeRecording` (`"recording"`)
   - `SubscriptionAction`: `SubscriptionActionFollow` (`"follow"`), `SubscriptionActionUnfollow` (`"unfollow"`), `SubscriptionActionStar` (`"star"`), `SubscriptionActionUnstar` (`"unstar"`), `SubscriptionActionMenuClick` (`"menu_click"`)
   - `PaymentAction`: `PaymentActionAcceptTransfer` (`"accept_transfer"`), `PaymentActionRefuseTransfer` (`"refuse_transfer"`), `PaymentActionOpenRedPacket` (`"open_red_packet"`)
-- **12 models**: `OwnProfile`, `TextStatus`, `ContactLabel`, `FriendRequest`, `MessageTranslation`, `MessageTranscript`, `ArticleContent`, `Subscription`, `CollectionItem`, `CollectionTag`, `PaymentItem`, `PaymentActionResult`
+- **13 models**: `OwnProfile`, `TextStatus`, `RoomQRCode`, `ContactLabel`, `FriendRequest`, `MessageTranslation`, `MessageTranscript`, `ArticleContent`, `Subscription`, `CollectionItem`, `CollectionTag`, `PaymentItem`, `PaymentActionResult`
 
-**Typed SDK sub-clients (`sdk/social.go`, 31 methods total)**:
+**Typed SDK sub-clients (`sdk/social.go`, 34 methods total)**:
 
 | `AccountHandle` Accessor | Returned Sub-Client | Port | Gating Capabilities | Methods |
 |---|---|---|---|---|
 | `Profile()` | `*ProfileClient` | `ProfilePort` | `profile.read`, `profile.write`, `profile.status`, `presence.typing` | 6 |
-| `Conversation()` | `*ConversationClient` | `ConversationPort` | `messaging.search`, `messaging.translate`, `messaging.transcribe`, `directory.target_settings`, `directory.contact_manage`, `room.create`, `room.leave`, `room.settings` | 10 |
+| `Conversation()` | `*ConversationClient` | `ConversationPort` | `messaging.search`, `messaging.translate`, `messaging.transcribe`, `directory.target_settings`, `directory.contact_manage`, `room.create`, `room.leave`, `room.settings` | 13 |
 | `Feed()` | `*FeedClient` | `FeedPort` | `feed.read`, `feed.pin`, `feed.article_read`, `subscription.read`, `subscription.write` | 6 |
 | `Collections()` | `*CollectionClient` | `CollectionPort` | `collection.read`, `collection.write` | 6 |
 | `Payments()` | `*PaymentClient` | `PaymentPort` | `payment.read`, `payment.act` | 3 |
@@ -157,7 +157,7 @@ Legend: `●` Full native support | `◐` Partial support or subject to platform
 | Platform & Provider Type | Channel / Account Kind | Module & Deps | Auth | Messaging | Directory | RoomMod | Publishing | Engagement | Media | Analytics | Webhook | Notable `Extras` & Runtime Constraints |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | **Mock** (`mock.memory`) | `mock` / `mock` | `provider/mock` (0 external deps) | `●` | `●` | `●` | `●` | `●` | `●` | `●` | `●` | `●` | Full 14-port TCK reference driver with fault/latency injection |
-| **WeChat Personal** (`wechat.personal`) | `private` / `personal` | `provider/wechat_personal` (0 external deps) | `●` (QR) | `◐` (no edit) | `●` | `◐` (no mute/ban) | `◐` (Moments) | `◐` (no pin) | `●` | `○` | `○` | `runtime.native_protocol`, bridges `agent-wechat` HTTP+SSE daemon (`Proxy: nil`, optional `use_in_memory_transport`); `wechat.pat_target`, `wechat.group_note`, `wechat.note_outcome`, `wechat.conflict_copy_id`, `wechat.red_packet_greeting`; `needs_review` never auto-retries |
+| **WeChat Personal** (`wechat.personal`) | `private` / `personal` | `provider/wechat_personal` (isolated `go.mod`) | `●` (QR) | `◐` (no edit) | `●` | `◐` (no mute/ban) | `◐` (Moments, daemon) | `◐` (no pin, daemon) | `●` | `○` | `○` | `runtime.native_protocol`; pure-Go native Linux PC protocol default (22 caps, no daemon or CGO required, encrypted state recovery, QR auto-refresh, SILK/`VoiceTranscoder`, link/contact/location cards, room QR, label CRUD) + optional `agent-wechat` HTTP+SSE daemon mode (50 caps, `Proxy: nil`) + `use_in_memory_transport`; `needs_review` never auto-retries |
 | **WeChat Official Account** (`wechat.oa`) | `official` / `official_account` | `provider/wechat_oa` (isolated `go.mod`) | `●` (AppID/Token) | `◐` (48h CS window) | `◐` (OpenID/tags) | `○` | `●` (articles/drafts) | `◐` (featured/reply) | `●` (temp/perm) | `●` | `●` (XML/AES) | `wechat_oa.author`, `wechat_oa.digest`; unverified subscription accounts disable select caps at runtime |
 | **Telegram Bot** (`telegram.bot`) | `official` / `bot` | `provider/telegram` (isolated `go.mod`) | `●` (Bot Token) | `●` | `◐` (known chats) | `●` | `●` (channels) | `◐` (reactions) | `●` (<=50MB) | `○` | `●` (Secret Header) | `telegram.parse_mode`, `telegram.reply_markup`; moderation requires admin privileges |
 | **Telegram User** (`telegram.mtproto`) | `official` / `personal` | `provider/telegram` (isolated `go.mod`) | `●` (Phone/2FA/QR) | `●` | `●` | `●` | `●` (channels) | `●` | `●` (large files) | `◐` | `○` | Full history and contacts sync; protected by dynamic FloodWait cooldown |
@@ -175,7 +175,7 @@ Legend: `●` Full native support | `◐` Partial support or subject to platform
 | Platform & Provider Type | Profile (#10) | Conversation (#11) | Feed (#12) | Collection (#13) | Payment (#14) | Notes |
 |---|---|---|---|---|---|---|
 | **Mock** (`mock.memory`) | `●` | `●` | `●` | `●` | `●` | Full-port reference implementation passing all `testing/societytest` suites |
-| **WeChat Personal** (`wechat.personal`) | `●` | `●` | `●` | `●` | `●` | Implements 12 optional ports (excluding `AnalyticsPort` and `WebhookInboundPort`), 50 static caps; `HandlePayment` requires `Confirm: true` |
+| **WeChat Personal** (`wechat.personal`) | `●` | `●` | `●` | `●` | `●` | Implements 12 optional ports (excluding `AnalyticsPort` and `WebhookInboundPort`): **22 active caps in pure-Go native mode** (default), **50 static caps in daemon mode** (`agent-wechat`); `HandlePayment` requires `Confirm: true` |
 | **Douyin Personal Web** (`douyin.personal_web`) | `◐` | `○` | `◐` | `●` | `○` | 10 optional ports, 28 static caps: `ProfileRead`, `FeedRead`/`Subscription*`, `CollectionRead`/`CollectionWrite` |
 | **Xiaohongshu Personal Web** (`xiaohongshu.personal_web`) | `◐` | `○` | `◐` | `●` | `○` | 9 optional ports, 26 static caps: `ProfileRead`, `FeedRead`/`Subscription*`, `CollectionRead`/`CollectionWrite` |
 | **Xueqiu Personal Web** (`xueqiu.personal_web`) | `◐` | `○` | `◐` | `●` | `○` | 8 optional ports, **22 static caps**; degrades to **10 read-only caps** when logged out (12 write/personal caps disabled with reasons); hot-upgrades via `SubmitAuth` and polls `watch_users`/`watch_symbols` |

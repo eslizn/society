@@ -71,12 +71,24 @@ func (c *ConversationClient) UpdateRoomSettings(ctx context.Context, req provide
 	return c.b.UpdateRoomSettings(ctx, c.accountID, req)
 }
 
+func (c *ConversationClient) GetRoomQRCode(ctx context.Context, roomID string) (domain.RoomQRCode, error) {
+	return c.b.GetRoomQRCode(ctx, c.accountID, roomID)
+}
+
 func (c *ConversationClient) UpdateContact(ctx context.Context, req provider.UpdateContactRequest) (domain.Contact, error) {
 	return c.b.UpdateContact(ctx, c.accountID, req)
 }
 
 func (c *ConversationClient) ListContactLabels(ctx context.Context) ([]domain.ContactLabel, error) {
 	return c.b.ListContactLabels(ctx, c.accountID)
+}
+
+func (c *ConversationClient) CreateContactLabel(ctx context.Context, req provider.CreateContactLabelRequest) (domain.ContactLabel, error) {
+	return c.b.CreateContactLabel(ctx, c.accountID, req)
+}
+
+func (c *ConversationClient) DeleteContactLabel(ctx context.Context, req provider.DeleteContactLabelRequest) error {
+	return c.b.DeleteContactLabel(ctx, c.accountID, req)
 }
 
 func (c *ConversationClient) ListFriendRequests(ctx context.Context, req provider.ListFriendRequestsRequest) (provider.ListFriendRequestsResult, error) {

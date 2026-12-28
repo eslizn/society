@@ -105,8 +105,11 @@ type Backend interface {
 	CreateRoom(ctx context.Context, accountID string, req provider.CreateRoomRequest) (domain.Room, error)
 	LeaveRoom(ctx context.Context, accountID string, req provider.LeaveRoomRequest) error
 	UpdateRoomSettings(ctx context.Context, accountID string, req provider.UpdateRoomSettingsRequest) (domain.Room, error)
+	GetRoomQRCode(ctx context.Context, accountID, roomID string) (domain.RoomQRCode, error)
 	UpdateContact(ctx context.Context, accountID string, req provider.UpdateContactRequest) (domain.Contact, error)
 	ListContactLabels(ctx context.Context, accountID string) ([]domain.ContactLabel, error)
+	CreateContactLabel(ctx context.Context, accountID string, req provider.CreateContactLabelRequest) (domain.ContactLabel, error)
+	DeleteContactLabel(ctx context.Context, accountID string, req provider.DeleteContactLabelRequest) error
 	ListFriendRequests(ctx context.Context, accountID string, req provider.ListFriendRequestsRequest) (provider.ListFriendRequestsResult, error)
 
 	// Feed, Articles & Subscriptions

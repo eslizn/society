@@ -231,6 +231,9 @@ type SendIntent struct {
 	Longitude          float64             `json:"longitude,omitempty"`
 	Name               string              `json:"name,omitempty"`
 	Address            string              `json:"address,omitempty"`
+	LocationScale      int32               `json:"locationScale,omitempty"`
+	PlaySeconds        uint32              `json:"playSeconds,omitempty"`
+	DurationMS         uint32              `json:"durationMs,omitempty"`
 	Extras             map[string]any      `json:"extras,omitempty"`
 }
 
@@ -400,20 +403,29 @@ type ContactRequestVersionInput struct {
 
 // NativeGroup represents a WeChat group room.
 type NativeGroup struct {
-	ID              string `json:"id"`
-	RoomID          string `json:"roomId,omitempty"`
-	DisplayName     string `json:"displayName,omitempty"`
-	Name            string `json:"name,omitempty"`
-	Topic           string `json:"topic,omitempty"`
-	Announcement    string `json:"announcement,omitempty"`
-	OwnerID         string `json:"ownerId,omitempty"`
-	AvatarURL       string `json:"avatarUrl,omitempty"`
-	MemberCount     int32  `json:"memberCount,omitempty"`
-	JoinApproval    bool   `json:"joinApproval,omitempty"`
-	MyDisplayName   string `json:"myDisplayName,omitempty"`
-	Remark          string `json:"remark,omitempty"`
-	SavedToContacts bool   `json:"savedToContacts,omitempty"`
-	CreatedAt       string `json:"createdAt,omitempty"`
+	ID                      string   `json:"id"`
+	RoomID                  string   `json:"roomId,omitempty"`
+	DisplayName             string   `json:"displayName,omitempty"`
+	Name                    string   `json:"name,omitempty"`
+	Topic                   string   `json:"topic,omitempty"`
+	Announcement            string   `json:"announcement,omitempty"`
+	OwnerID                 string   `json:"ownerId,omitempty"`
+	AvatarURL               string   `json:"avatarUrl,omitempty"`
+	MemberCount             int32    `json:"memberCount,omitempty"`
+	JoinApproval            bool     `json:"joinApproval,omitempty"`
+	MyDisplayName           string   `json:"myDisplayName,omitempty"`
+	Remark                  string   `json:"remark,omitempty"`
+	SavedToContacts         bool     `json:"savedToContacts,omitempty"`
+	AdminIDs                []string `json:"adminIds,omitempty"`
+	AnnouncementEditor      string   `json:"announcementEditor,omitempty"`
+	AnnouncementPublishedAt string   `json:"announcementPublishedAt,omitempty"`
+	CreatedAt               string   `json:"createdAt,omitempty"`
+}
+
+// GroupQRCodeResult holds raw PNG bytes and/or decoded invite URL for a group QR code.
+type GroupQRCodeResult struct {
+	Image []byte `json:"image,omitempty"`
+	URL   string `json:"url,omitempty"`
 }
 
 // NativeGroupMember represents a member inside a WeChat group.

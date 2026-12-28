@@ -289,11 +289,20 @@ func (n *conversationNode) LeaveRoom(ctx context.Context, req provider.LeaveRoom
 func (n *conversationNode) UpdateRoomSettings(ctx context.Context, req provider.UpdateRoomSettingsRequest) (domain.Room, error) {
 	return n.d.UpdateRoomSettings(ctx, req)
 }
+func (n *conversationNode) GetRoomQRCode(ctx context.Context, roomID string) (domain.RoomQRCode, error) {
+	return n.d.GetRoomQRCode(ctx, roomID)
+}
 func (n *conversationNode) UpdateContact(ctx context.Context, req provider.UpdateContactRequest) (domain.Contact, error) {
 	return n.d.UpdateContact(ctx, req)
 }
 func (n *conversationNode) ListContactLabels(ctx context.Context) ([]domain.ContactLabel, error) {
 	return n.d.ListContactLabels(ctx)
+}
+func (n *conversationNode) CreateContactLabel(ctx context.Context, req provider.CreateContactLabelRequest) (domain.ContactLabel, error) {
+	return n.d.CreateContactLabel(ctx, req)
+}
+func (n *conversationNode) DeleteContactLabel(ctx context.Context, req provider.DeleteContactLabelRequest) error {
+	return n.d.DeleteContactLabel(ctx, req)
 }
 func (n *conversationNode) ListFriendRequests(ctx context.Context, req provider.ListFriendRequestsRequest) (provider.ListFriendRequestsResult, error) {
 	return n.d.ListFriendRequests(ctx, req)

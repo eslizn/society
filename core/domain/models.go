@@ -80,6 +80,17 @@ type Room struct {
 	Extras       Extras    `json:"extras,omitempty"`
 }
 
+// RoomQRCode holds an invite QR code image and/or decoded URL for a group room.
+type RoomQRCode struct {
+	RoomID    string    `json:"room_id"`
+	AccountID string    `json:"account_id,omitempty"`
+	Platform  string    `json:"platform,omitempty"`
+	QRCodeURL string    `json:"qr_code_url,omitempty"`
+	QRCodePNG []byte    `json:"qr_code_png,omitempty"`
+	ExpiresAt time.Time `json:"expires_at,omitempty"`
+	Extras    Extras    `json:"extras,omitempty"`
+}
+
 // RoomMember represents a participant in a group room or channel.
 type RoomMember struct {
 	MemberID  string    `json:"member_id"`

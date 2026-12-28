@@ -578,6 +578,13 @@ func (l *localBackend) UpdateRoomSettings(ctx context.Context, accountID string,
 	return l.eng.UpdateRoomSettings(ctx, accountID, req)
 }
 
+func (l *localBackend) GetRoomQRCode(ctx context.Context, accountID, roomID string) (domain.RoomQRCode, error) {
+	if err := l.requireEngine(); err != nil {
+		return domain.RoomQRCode{}, err
+	}
+	return l.eng.GetRoomQRCode(ctx, accountID, roomID)
+}
+
 func (l *localBackend) UpdateContact(ctx context.Context, accountID string, req provider.UpdateContactRequest) (domain.Contact, error) {
 	if err := l.requireEngine(); err != nil {
 		return domain.Contact{}, err
@@ -590,6 +597,20 @@ func (l *localBackend) ListContactLabels(ctx context.Context, accountID string) 
 		return nil, err
 	}
 	return l.eng.ListContactLabels(ctx, accountID)
+}
+
+func (l *localBackend) CreateContactLabel(ctx context.Context, accountID string, req provider.CreateContactLabelRequest) (domain.ContactLabel, error) {
+	if err := l.requireEngine(); err != nil {
+		return domain.ContactLabel{}, err
+	}
+	return l.eng.CreateContactLabel(ctx, accountID, req)
+}
+
+func (l *localBackend) DeleteContactLabel(ctx context.Context, accountID string, req provider.DeleteContactLabelRequest) error {
+	if err := l.requireEngine(); err != nil {
+		return err
+	}
+	return l.eng.DeleteContactLabel(ctx, accountID, req)
 }
 
 func (l *localBackend) ListFriendRequests(ctx context.Context, accountID string, req provider.ListFriendRequestsRequest) (provider.ListFriendRequestsResult, error) {

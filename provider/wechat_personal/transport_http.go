@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/eslizn/society/core/domain"
+	"github.com/eslizn/society/provider/wechat_personal/internal/qrdecode"
 )
 
 // HTTPTransportConfig configures HTTPTransport for a single agent-wechat account.
@@ -880,6 +881,14 @@ func (t *HTTPTransport) ListContactLabels(ctx context.Context) (NativeContactLab
 	return out, err
 }
 
+func (t *HTTPTransport) CreateContactLabel(_ context.Context, _ string) (NativeContactLabel, error) {
+	return NativeContactLabel{}, domain.WrapError(domain.ErrUnsupportedCapability, "agent-wechat daemon transport does not support creating contact labels; use native transport mode")
+}
+
+func (t *HTTPTransport) DeleteContactLabel(_ context.Context, _ int64) error {
+	return domain.WrapError(domain.ErrUnsupportedCapability, "agent-wechat daemon transport does not support deleting contact labels; use native transport mode")
+}
+
 func (t *HTTPTransport) ListContactRequests(ctx context.Context, direction string, actionableOnly bool, query string, limit int32, cursor string) (NativePage[NativeContactRequest], error) {
 	var out NativePage[NativeContactRequest]
 	qs := buildQuery("direction", direction, "actionableOnly", boolStr(actionableOnly), "query", query, "limit", intStr(limit), "cursor", cursor)
@@ -1051,12 +1060,21 @@ func (t *HTTPTransport) PinGroupMessage(ctx context.Context, groupID, messageID 
 	return false, err
 }
 
-func (t *HTTPTransport) GetGroupQRCode(ctx context.Context, groupID string) ([]byte, error) {
+func (t *HTTPTransport) GetGroupQRCode(ctx context.Context, groupID string) (GroupQRCodeResult, error) {
 	if err := validatePathSegment("group_id", groupID); err != nil {
-		return nil, err
+		return GroupQRCodeResult{}, err
 	}
 	data, _, err := t.doBytes(ctx, http.MethodGet, t.accountPath("/groups/"+url.PathEscape(groupID)+"/qr-code"), "image/png")
-	return data, err
+	if err != nil {
+		return GroupQRCodeResult{}, err
+	}
+	res := GroupQRCodeResult{Image: data}
+	if len(data) > 0 {
+		if decoded, decErr := qrdecode.Decode(data); decErr == nil && decoded != "" {
+			res.URL = decoded
+		}
+	}
+	return res, nil
 }
 
 // --- Moments ---

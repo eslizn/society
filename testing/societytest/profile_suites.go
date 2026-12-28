@@ -2,6 +2,7 @@ package societytest
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -188,16 +189,50 @@ func RunConversationSuite(t *testing.T, opts TCKOptions) {
 				t.Fatalf("UpdateRoomSettings: %v", err)
 			}
 		}
+		if caps.Has(capability.RoomRead) {
+			qr, err := port.GetRoomQRCode(ctx, rm.RoomID)
+			if err != nil {
+				t.Fatalf("GetRoomQRCode: %v", err)
+			}
+			if qr.RoomID == "" || (qr.QRCodeURL == "" && len(qr.QRCodePNG) == 0) {
+				t.Fatalf("GetRoomQRCode returned invalid payload: %+v", qr)
+			}
+		}
 		if caps.Has(capability.RoomLeave) {
 			if err := port.LeaveRoom(ctx, provider.LeaveRoomRequest{RoomID: rm.RoomID}); err != nil {
 				t.Fatalf("LeaveRoom: %v", err)
 			}
+		}
+	} else if caps.Has(capability.RoomRead) {
+		qrRoomID := opts.RoomID
+		if qrRoomID == "" {
+			qrRoomID = "room-1"
+		}
+		qr, err := port.GetRoomQRCode(ctx, qrRoomID)
+		if err != nil {
+			t.Fatalf("GetRoomQRCode: %v", err)
+		}
+		if qr.RoomID == "" || (qr.QRCodeURL == "" && len(qr.QRCodePNG) == 0) {
+			t.Fatalf("GetRoomQRCode returned invalid payload: %+v", qr)
 		}
 	}
 	if caps.Has(capability.DirectoryContactManage) {
 		alias := "TCK Alias"
 		if _, err := port.UpdateContact(ctx, provider.UpdateContactRequest{ContactID: contactID, Alias: &alias}); err != nil {
 			t.Fatalf("UpdateContact: %v", err)
+		}
+		lbl, err := port.CreateContactLabel(ctx, provider.CreateContactLabelRequest{Name: "TCK Label"})
+		if err != nil {
+			if !errors.Is(err, domain.ErrUnsupportedCapability) {
+				t.Fatalf("CreateContactLabel: %v", err)
+			}
+		} else {
+			if lbl.LabelID == "" {
+				t.Fatalf("CreateContactLabel returned empty LabelID: %+v", lbl)
+			}
+			if err := port.DeleteContactLabel(ctx, provider.DeleteContactLabelRequest{LabelID: lbl.LabelID}); err != nil {
+				t.Fatalf("DeleteContactLabel: %v", err)
+			}
 		}
 	}
 	if caps.Has(capability.DirectoryContacts) {
