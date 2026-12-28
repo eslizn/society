@@ -1,5 +1,7 @@
 // Package society provides the top-level facade for Society v2, a pure,
-// zero-third-party-dependency Go SDK for unified IM and social media management.
+// zero-third-party-dependency Go SDK that abstracts cross-platform IM and
+// social platform capabilities across public/official APIs and private
+// protocols behind pluggable providers.
 package society
 
 import (

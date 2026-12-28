@@ -1,6 +1,7 @@
-// Package provider defines the minimal hexagonal contracts for platform
-// providers (ProviderFactory and AccountDriver) plus 9 segregated optional
-// capability ports.
+// Package provider defines the minimal hexagonal contracts for pluggable
+// platform providers across official APIs and private protocols
+// (ProviderFactory and AccountDriver), plus 14 segregated optional capability
+// ports.
 package provider
 
 import (

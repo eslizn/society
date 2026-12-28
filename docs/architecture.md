@@ -1,13 +1,13 @@
 # Society v2 纯 Go SDK 总体架构
 
-本文档描述 Society v2 的纯进程内 Go SDK 分层架构、14 模块依赖拓扑、核心子包职责、存储与 Webhook 扩展点、安全原语、事件回放以及 TCK 测试规范。
+本文档描述 Society v2 的纯进程内 Go SDK 分层架构、14 模块依赖拓扑、核心子包职责、存储与 Webhook 扩展点、安全原语、事件回放以及 TCK 测试规范。Society v2 聚焦于**跨平台 IM 与社交/内容平台协议（公有官方 API + 私有协议）的能力抽象**，通过**可插拔的 `Provider` 模块**实现统一接入。
 
 ---
 
 ## 1. 设计原则
 
-1. **纯进程内零依赖内核**：根目录门面（`github.com/eslizn/society`）、`core/`、`sdk/`、`testing/societytest/`、`tools/dev/` 与 `provider/{douyin_open,douyin_personal,mock,tiktok,wechat_personal,xiaohongshu_personal}/` 均保持 **0 外部依赖**，仅依赖 Go 标准库。
-2. **极简驱动与正交能力端口**：`AccountDriver` 仅保留最小生命周期与事件流，功能性操作拆分为 14 个可选隔离端口，通过静态 + 运行时双层能力解析表达异构平台差异。
+1. **能力抽象优先与可插拔 Provider**：`AccountDriver` 仅保留最小生命周期与事件流，将公有官方接口与私有协议的异构能力抽象为 14 个正交可选隔离端口、命名空间 `Extras` 与静态 + 运行时双层能力解析；各平台协议以独立 `Provider` 子模块按需插拔装配（官方与私有协议物理隔离）。
+2. **纯进程内零依赖内核**：根目录门面（`github.com/eslizn/society`）、`core/`、`sdk/`、`testing/societytest/`、`tools/dev/` 与 `provider/{douyin_open,douyin_personal,mock,tiktok,wechat_personal,xiaohongshu_personal}/` 均保持 **0 外部依赖**，仅依赖 Go 标准库。
 3. **默认安全护栏（Safe-by-Default）**：写开关（`WriteEnabled`）、发送冷却（`Cooldown`）、24h 幂等去重（`IdempotencyRecord`）、`SecretBox` 加密、HMAC 媒体签名与 `ReentrancyGuard` 均内建于 `core/engine`。
 4. **零环境变量与显式装配**：全部依赖、凭据、时钟与存储通过显式 Go `Option` 或结构体注入，不读取任何进程环境变量。
 5. **可逆生命周期**：通过 `core/scope` 保证 Provider、事件订阅、Waterfall 钩子与动态 Webhook 路由在账号停止或引擎关闭时按 LIFO 逆序清理。

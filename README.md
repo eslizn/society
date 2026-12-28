@@ -1,14 +1,14 @@
 # Society v2
 
-**Society v2** 是面向全平台即时通讯（IM）与社交媒体管理的**纯 Go 进程内 SDK**。核心与门面模块保持 **0 第三方依赖**，将 Telegram（`telegram.bot` / `telegram.mtproto`）、微信公众号/服务号（`wechat.oa`）、微信个人号（`wechat.personal`）、X（`x.api_v2`）、TikTok（`tiktok.api`）、抖音开放平台（`douyin.open_api`）、抖音个人 Web（`douyin.personal_web`）、小红书个人 Web（`xiaohongshu.personal_web`）与内存模拟驱动（`mock.memory`）统一到一套能力感知、安全可控、可嵌入的 Go API 之上。
+**Society v2** 是面向**即时通讯（IM）与社交/内容平台协议（公有官方 API + 私有协议）整合**的**纯 Go 进程内能力抽象 SDK**。项目核心聚焦于将异构平台的账号、会话、内容发布、互动、媒体、数据、订阅与收藏等能力抽象为统一的领域契约、14 个正交可选端口与双层能力模型，并通过**可插拔的 `Provider` 模块**按需接入实现（已内置 Telegram、微信公众号/服务号、微信个人号、X、TikTok、抖音开放平台、抖音个人 Web、小红书个人 Web 与内存模拟驱动，同时支持自定义 `ProviderFactory` 零侵入挂载）。
 
 ---
 
 ## 核心特性
 
+- **能力抽象优先（Capability-First Hexagonal Model）**：`AccountDriver` 仅保留最小生命周期与事件流，将异构平台能力正交拆分为 14 个可选隔离端口（认证、消息、通讯录、群管、内容发布、互动、媒体、数据分析、Webhook 入站、个人资料/状态/输入态、会话搜索/翻译/转写/设置、动态 Feed/文章阅读/订阅、收藏/笔记、转账/红包），内置 **65 项规范能力**（5 个运行时层级 + 60 项端口能力），并提供**静态能力 + 运行时状态**双层解析与命名空间 `Extras`。
+- **公有 + 私有协议可插拔 `Provider` 体系**：所有协议实现均以独立可插拔的 `ProviderFactory` 经 `society.WithProvider` 或 `client.RegisterProvider` 挂载，官方开放接口与私有协议按 `<platform>.<account>_<channel>` 物理拆分独立子模块（对齐 `wechat_oa` / `wechat_personal`），并通过 `ProviderDescriptor` 的强类型 `AccessChannel`（`official` / `private` / `mock`）与 `AccountKind`（`personal` / `creator` / `official_account` / `bot` / `enterprise` / `merchant` / `open_authorized` / `mock`）显式建模接入途径与账号类型。
 - **零第三方依赖内核与门面**：当前全部 **14 个工作区模块**（含 **9 个内置 Provider 子模块 / 10 个 Provider 实现**）均 **0 第三方依赖**（仅使用 Go 标准库）；同时 `provider/telegram`、`provider/wechat_oa`、`provider/x` 保持隔离为独立 `go.mod` 子模块，确保后续引入平台专属传输依赖时不会污染根门面或内核。
-- **官方/私有途径与账号类型显式建模**：`ProviderDescriptor` 内置强类型 `AccessChannel`（`official` / `private` / `mock`）与 `AccountKind`（`personal` / `creator` / `official_account` / `bot` / `enterprise` / `merchant` / `open_authorized` / `mock`），并按 `<platform>.<account>_<channel>` 拆分独立子模块（对齐 `wechat_oa` / `wechat_personal`）。
-- **六边形能力模型（Minimal Driver + 14 Optional Ports）**：`AccountDriver` 仅保留最小生命周期与事件流，按需实现 14 个可选隔离端口（认证、消息、通讯录、群管、内容发布、互动、媒体、数据分析、Webhook 入站、个人资料/状态/输入态、会话搜索/翻译/转写/设置、动态 Feed/文章阅读/订阅、收藏/笔记、转账/红包），内置 **65 项规范能力**（5 个运行时层级 + 60 项端口能力），并提供**静态能力 + 运行时状态**双层解析。
 - **纯 Go 平台协议签名与安全边界**：
   - `provider/douyin_open`（`douyin.open_api`）：纯净的抖音开放平台 `OAuth 2.0` 与 `X-Douyin-Signature` SHA-1 Webhook 验签适配器，不含任何私有协议/逆向代码。
   - `provider/douyin_personal`（`douyin.personal_web`）：内置纯 Go `SM3`、`a_bogus`、`X-Bogus` 与火山引擎 `ImageX`/`VOD` `AWS4-HMAC-SHA256` 签名。
