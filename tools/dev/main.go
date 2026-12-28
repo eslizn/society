@@ -58,6 +58,12 @@ func dispatch(ctx context.Context, args []string) error {
 		return cmdDoctor(rest)
 	case "demo":
 		return cmdDemo(ctx)
+	case "smoke-consumer":
+		return cmdSmokeConsumer(ctx)
+	case "release-prepare":
+		return cmdReleasePrepare(rest)
+	case "release-tags":
+		return cmdReleaseTags(ctx, rest)
 	case "check":
 		return cmdCheck(ctx)
 	case "clean":
@@ -74,23 +80,28 @@ Usage:
   make <target> [VAR=value ...]
 
 Targets:
-  env          Print OS/arch, Go version, GOPATH, and workspace modules
-  fmt          Format Go files with gofmt -s -w
-  fmt-check    Verify Go files are cleanly formatted
-  tidy         Run go mod tidy across workspace modules (or MOD=./core)
-  vet          Run go vet across workspace modules (or MOD=./core)
-  test         Run go test -count=1 across workspace modules (MOD, RUN, COVER, VERBOSE)
-  test-race    Run go test -race -count=1 across workspace modules (MOD, RUN, COVER, VERBOSE)
-  doctor       Audit module boundaries, zero-env AST rule, and no UI/admin imports
-  demo         Run examples/sdk-demo/main.go
-  check        Run full pipeline: fmt-check -> vet -> test-race -> doctor -> demo
-  clean        Remove coverage artifacts
-  help         Show this help message
+  env             Print OS/arch, Go version, GOPATH, and workspace modules
+  fmt             Format Go files with gofmt -s -w
+  fmt-check       Verify Go files are cleanly formatted
+  tidy            Run go mod tidy across workspace modules (or MOD=./core)
+  vet             Run go vet across workspace modules (or MOD=./core)
+  test            Run go test -count=1 across workspace modules (MOD, RUN, COVER, VERBOSE)
+  test-race       Run go test -race -count=1 across workspace modules (MOD, RUN, COVER, VERBOSE)
+  doctor          Audit module boundaries, zero-env AST rule, UI imports, and release metadata
+  demo            Run examples/sdk-demo/main.go
+  smoke-consumer  Build & run an external standalone consumer with GOWORK=off
+  release-prepare Align internal github.com/eslizn/society require versions (VERSION=v0.1.0)
+  release-tags    Preview or create/push dependency-ordered module tags (VERSION, APPLY, PUSH, REMOTE)
+  check           Run full pipeline: fmt-check -> vet -> test-race -> doctor -> demo -> smoke-consumer
+  clean           Remove coverage artifacts
+  help            Show this help message
 
 Examples:
   make test MOD=./core/engine RUN=Synctest
   make vet MOD=.
   make doctor ARGS="--json"
+  make release-prepare VERSION=v0.1.0
+  make release-tags VERSION=v0.1.0
 `)
 }
 

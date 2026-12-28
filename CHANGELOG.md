@@ -1,0 +1,42 @@
+# Changelog
+
+All notable changes to Society are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-28
+
+### Added
+
+- **Pure Go in-process capability SDK (17 workspace modules, zero third-party dependencies)**
+  - Root facade `github.com/eslizn/society` (`society.New`, `NewFromEngine`, `NewMemoryStore`, functional options).
+  - Zero-dependency kernel `github.com/eslizn/society/core` (`scope`, `event`, `i18n`, `capability`, `domain`, `security`, `engine`, `seam/{provider,storage,webhook}`, `storage/memory`).
+  - Typed, capability-gated client `github.com/eslizn/society/sdk` with 13 account sub-clients (including `AccountMediaClient` `UploadMedia`, `DownloadMedia`, and `ResolveMediaRef`) and live listeners (`OnMessage`, `OnPublication`).
+  - Automated conformance suite `github.com/eslizn/society/testing/societytest` (`CoreSuite` + auto-discovered `PortSuites` TCK).
+  - Zero-dependency cross-platform toolchain `github.com/eslizn/society/tools/dev` (`fmt`, `vet`, `test`, `doctor`, `demo`, `smoke-consumer`, `release-prepare`, `release-tags`).
+- **Capability model & 14 optional segregated ports**
+  - 65 canonical capabilities (5 runtime tiers + 60 business capabilities) with dual-layer static and runtime resolution.
+  - Namespaced `Extras` with `ExtraSchemas`, three-state `MediaRef` (`blob_sha256`, `remote_url`, `inline_bytes <= 2 MiB`), optional `Publication` author metadata, and isolated `event.inbound.publication` vs `event.publication` topics.
+  - Structured `AccessChannel` and `AccountKind` (including `AccountKindGuest`) metadata on every `ProviderDescriptor`.
+- **12 provider submodules (13 built-in providers)**
+  - `mock.memory` (`provider/mock`) — full 14-port in-memory reference provider.
+  - `wechat.personal` (`provider/wechat_personal`) — `agent-wechat` HTTP+SSE personal adapter.
+  - `wechat.oa` (`provider/wechat_oa`) — WeChat Official & Service Account official API adapter.
+  - `telegram.bot` & `telegram.mtproto` (`provider/telegram`) — Telegram Bot API and MTProto adapters.
+  - `douyin.open_api` (`provider/douyin_open`) — Douyin Open Platform official OAuth2/Webhook adapter.
+  - `douyin.personal_web` (`provider/douyin_personal`) — Douyin personal Web/creator adapter.
+  - `xiaohongshu.personal_web` (`provider/xiaohongshu_personal`) — Xiaohongshu personal Web/creator adapter with optional gateway fallback.
+  - `xueqiu.personal_web` (`provider/xueqiu_personal`) — Xueqiu user and stock ticker adapter (22 logged-in caps; 10 anonymous read-only caps).
+  - `dianping.personal_web` (`provider/dianping_personal`) — Dianping C-side feed, review, and metrics adapter with PUA obfuscation flag and optional gateway fallback.
+  - `x.api_v2` (`provider/x`) — X (Twitter) API v2 official adapter.
+  - `x.guest_web` (`provider/x_guest`) — Zero-account, zero-cookie X Guest GraphQL user post subscription adapter with chronological `UserTweets` filtering and cursor pagination.
+  - `tiktok.api` (`provider/tiktok`) — TikTok Content Posting API v2 adapter.
+- **Built-in safety & reliability guardrails**
+  - Account-level `WriteEnabled`, send `Cooldown`, 24-hour idempotency deduplication, `SecretBox` (AES-256-GCM + HKDF) secret encryption with `***` masking, `MediaSigner` HMAC-SHA256 signed URLs, `ReentrancyGuard`, LIFO `Scope` cleanup, and graceful shutdown drain.
+  - Explicit `core/domain` sentinel error boundaries and zero `os.Getenv`/`os.LookupEnv` reads in non-test code.
+- **Documentation & release readiness**
+  - Full-English documentation across `README.md`, `docs/architecture.md`, `docs/capability-model.md`, and `AGENTS.md`.
+  - MIT `LICENSE`, `SECURITY.md`, `CONTRIBUTING.md`, runnable GoDoc `Example*` tests, and `GOWORK=off` external consumer smoke verification in CI.

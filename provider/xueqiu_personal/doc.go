@@ -1,5 +1,5 @@
 // Package xueqiupersonal provides a pure-Go, zero-third-party-dependency
-// Society v2 adapter for Xueqiu (雪球) community & user accounts via the
+// Society v2 adapter for Xueqiu community & user accounts via the
 // private Web/App protocol (xueqiu.personal_web):
 //
 //   - AccessChannel: private

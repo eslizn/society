@@ -6,7 +6,7 @@
 GO  ?= go
 DEV := $(GO) run ./tools/dev
 
-.PHONY: help env fmt fmt-check tidy vet test test-race doctor demo check clean
+.PHONY: help env fmt fmt-check tidy vet test test-race doctor demo smoke-consumer release-prepare release-tags check clean
 
 help:
 	$(DEV) help
@@ -37,6 +37,15 @@ doctor:
 
 demo:
 	$(DEV) demo
+
+smoke-consumer:
+	$(DEV) smoke-consumer
+
+release-prepare:
+	$(DEV) release-prepare --version $(VERSION)
+
+release-tags:
+	$(DEV) release-tags --version $(VERSION)$(if $(filter 1 true,$(APPLY)), --apply)$(if $(filter 1 true,$(PUSH)), --push)$(if $(REMOTE), --remote $(REMOTE))
 
 check:
 	$(DEV) check

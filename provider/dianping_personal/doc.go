@@ -1,5 +1,5 @@
 // Package dianpingpersonal provides a pure-Go, zero-third-party-dependency
-// Society v2 adapter for Dianping (大众点评) C-side personal Web/H5 accounts
+// Society v2 adapter for Dianping C-side personal Web/H5 accounts
 // (dianping.personal_web):
 //
 //   - AccessChannel: private

@@ -76,6 +76,7 @@ func runDoctor(root string) doctorReport {
 		checkModuleDependencies(root),
 		checkZeroEnvAST(root),
 		checkNoUIOrAdminImports(root),
+		checkReleaseMetadata(root),
 	}
 	ok := true
 	for _, c := range checks {
@@ -482,5 +483,49 @@ func checkNoUIOrAdminImports(root string) doctorCheck {
 		Status:  doctorPass,
 		Message: fmt.Sprintf("AST-scanned %d .go files: zero UI/admin/plugin/gen imports", scanned),
 		Details: map[string]any{"files_scanned": scanned},
+	}
+}
+
+func checkReleaseMetadata(root string) doctorCheck {
+	var issues []string
+	licensePath := filepath.Join(root, "LICENSE")
+	info, err := os.Stat(licensePath)
+	if err != nil {
+		issues = append(issues, fmt.Sprintf("missing root LICENSE file: %v", err))
+	} else if info.Size() == 0 {
+		issues = append(issues, "root LICENSE file is empty")
+	}
+
+	modDirs, err := collectGoMods(root)
+	if err != nil {
+		issues = append(issues, fmt.Sprintf("failed to scan go.mod files: %v", err))
+	} else {
+		for _, modDir := range modDirs {
+			entries, scanErr := scanInternalRequireVersions(filepath.Join(root, modDir, "go.mod"))
+			if scanErr != nil {
+				issues = append(issues, fmt.Sprintf("%s: failed to scan requires: %v", modDir, scanErr))
+				continue
+			}
+			for _, entry := range entries {
+				if strings.HasSuffix(entry, "@v0.0.0") {
+					issues = append(issues, fmt.Sprintf("%s: placeholder internal require %s", modDir, entry))
+				}
+			}
+		}
+	}
+
+	if len(issues) > 0 {
+		return doctorCheck{
+			Name:    "release_metadata",
+			Status:  doctorFail,
+			Message: fmt.Sprintf("found %d release metadata issue(s)", len(issues)),
+			Details: map[string]any{"issues": issues},
+		}
+	}
+	return doctorCheck{
+		Name:    "release_metadata",
+		Status:  doctorPass,
+		Message: fmt.Sprintf("LICENSE present and zero v0.0.0 internal requires across %d go.mod files", len(modDirs)),
+		Details: map[string]any{"modules_scanned": len(modDirs)},
 	}
 }

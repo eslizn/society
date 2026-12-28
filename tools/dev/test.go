@@ -86,6 +86,7 @@ func cmdCheck(ctx context.Context) error {
 		{"test --race", func() error { return cmdTest(ctx, []string{"--race"}) }},
 		{"doctor", func() error { return cmdDoctor([]string{"--json"}) }},
 		{"demo", func() error { return cmdDemo(ctx) }},
+		{"smoke-consumer", func() error { return cmdSmokeConsumer(ctx) }},
 	}
 	for _, s := range steps {
 		fmt.Printf("\n>>> check step: %s\n", s.name)

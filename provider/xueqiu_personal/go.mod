@@ -5,8 +5,8 @@ go 1.27
 toolchain go1.27.5
 
 require (
-	github.com/eslizn/society/core v0.0.0
-	github.com/eslizn/society/testing/societytest v0.0.0
+	github.com/eslizn/society/core v0.1.0
+	github.com/eslizn/society/testing/societytest v0.1.0
 )
 
 replace (

@@ -194,7 +194,7 @@ func (f *Factory) Descriptor() provider.ProviderDescriptor {
 		AccessChannel: provider.AccessChannelOfficial,
 		AccountKind:   provider.AccountKindOfficialAccount,
 		DisplayName:   "WeChat Official Account",
-		Description:   "Pure-Go WeChat Official Account (公众号/服务号) API adapter supporting customer service messaging, drafts, publishing, comments, media, datacube analytics, and XML webhooks",
+		Description:   "Pure-Go WeChat Official Account (Official & Service Account) API adapter supporting customer service messaging, drafts, publishing, comments, media, datacube analytics, and XML webhooks",
 		Version:       "1.0.0",
 		StaticCaps:    staticCaps(),
 		ConfigSchema:  slices.Clone(configSchema),

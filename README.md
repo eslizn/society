@@ -1,51 +1,51 @@
 # Society
 
-**Society** 是面向即时通讯（IM）与主流社交/内容平台的统一能力 Go SDK。它将**官方开放接口**、**个人端协议**与**免登录公开渠道**整合为一套标准的能力模型，让你用同一套方式管理账号、收发消息、发布图文视频、互动评论、订阅用户/标的动态、管理收藏夹与查看数据，并按需插拔不同平台渠道。
+**Society** is a unified capability Go SDK for instant messaging (IM) and social/content platforms. It brings **official open APIs**, **personal client protocols**, and **zero-account guest channels** behind one consistent capability model, so you can manage accounts, send and receive messages, publish posts and media, moderate comments, subscribe to user or ticker feeds, manage collections, and inspect analytics through pluggable platform providers.
 
 ---
 
-## 能做什么（业务场景全景）
+## What You Can Do
 
-| 业务场景 | 可以完成的操作 | 已支持平台 |
+| Scenario | Capabilities & Actions | Supported Platforms |
 |---|---|---|
-| **即时通讯与私信** | 发送、回复、撤回、编辑、转发消息；拉取历史记录；标记已读 | 微信（个人号 / 公众号）、Telegram（个人号 / 机器人）、抖音个人号、X 官方 |
-| **会话增强与智能处理** | 搜索聊天记录、消息翻译、语音转文字、会话免打扰/置顶、创建与退出群聊、好友申请与标签管理 | 微信个人号 |
-| **联系人与社群管理** | 浏览会话与联系人、搜索用户、设置备注、同步通讯录；查看/增删群成员、改群名与群公告、禁言/踢人、置顶消息 | 微信（个人号 / 公众号）、Telegram、抖音、小红书、雪球、大众点评、X |
-| **多平台内容发布** | 发布文字、单图、多图图集、短视频/视频、富文本长文；保存草稿、定时发布、查状态与删除 | 微信（朋友圈 / 公众号）、Telegram、抖音（个人号 / 开放平台）、小红书、雪球、TikTok、X 官方 |
-| **评论区与点赞互动** | 拉取作品/帖子/门店评价列表；回复评论、删除评论、置顶精选评论；点赞或表情回应 | 微信（朋友圈 / 公众号）、Telegram、抖音（个人号 / 开放平台）、小红书、雪球、大众点评、X 官方 |
-| **用户与标的动态订阅** | 浏览用户主页与社区动态流、阅读长文；关注/取关目标；持续监听指定用户或股票代码的新发言推送 | 微信个人号、抖音个人号、小红书、雪球（用户与股票）、大众点评、X 访客订阅（免登录） |
-| **收藏夹与个人主页** | 浏览、新增、修改与删除收藏/笔记；查看与编辑个人资料、设置个人文字状态及正在输入提示 | 微信个人号、抖音个人号、小红书、雪球、大众点评 |
-| **数据分析与收付款** | 获取账号级粉丝/互动汇总与单篇作品/推文/门店数据；查看与确认收款转账、拆红包 | 公众号、Telegram 个人号、抖音、小红书、大众点评、TikTok、X、微信个人号（收付款） |
+| **Instant Messaging & Direct Messages** | Send, reply, recall, edit, and forward messages; fetch message history; mark conversations as read | WeChat (Personal / Official Account), Telegram (User / Bot), Douyin Personal, X Official |
+| **Conversation Intelligence & Controls** | Search chat history, translate messages, transcribe voice notes, mute or pin conversations, create and leave groups, manage friend requests and labels | WeChat Personal |
+| **Contacts & Community Moderation** | Browse conversations and contacts, search users, set aliases, sync directories; inspect/add/remove members, update group titles and announcements, restrict members, pin messages | WeChat (Personal / Official Account), Telegram, Douyin, Xiaohongshu, Xueqiu, Dianping, X |
+| **Multi-Platform Content Publishing** | Publish text posts, single images, multi-image galleries, short/long videos, and rich HTML articles; save drafts, schedule posts, check status, and delete publications | WeChat (Moments / Official Account), Telegram, Douyin (Personal / Open Platform), Xiaohongshu, Xueqiu, TikTok, X Official |
+| **Comments & Reactions** | List comments or shop reviews; post and reply to comments, delete comments, pin featured comments; like or react | WeChat (Moments / Official Account), Telegram, Douyin (Personal / Open Platform), Xiaohongshu, Xueqiu, Dianping, X Official |
+| **User & Ticker Feed Subscriptions** | Browse user timelines and community feeds, read full-length articles; follow/unfollow targets; continuously receive new posts from specific users or stock tickers | WeChat Personal, Douyin Personal, Xiaohongshu, Xueqiu (users & tickers), Dianping, X Guest (no login) |
+| **Collections & Personal Presence** | List, create, update, and delete saved items or notes; view and edit your profile, set text status, and emit typing indicators | WeChat Personal, Douyin Personal, Xiaohongshu, Xueqiu, Dianping |
+| **Analytics & Payments** | Fetch account-level follower/engagement metrics and per-post or per-shop metrics; inspect and accept transfers or open red packets | WeChat Official Account, Telegram User, Douyin, Xiaohongshu, Dianping, TikTok, X, WeChat Personal (payments) |
 
 ---
 
-## 支持的平台与接入渠道
+## Supported Platforms & Channels
 
-| 平台 | 渠道标识 | 接入途径 | 账号形态 | 登录 / 凭据方式 | 适用场景与特点 |
+| Platform | Channel ID | Access Channel | Account Kind | Login / Credentials | Primary Use Cases |
 |---|---|---|---|---|---|
-| **微信** | `wechat.personal` | 私有协议 | 个人号 | 扫码登录 | 个人私聊/群聊、朋友圈、会话搜索/翻译/转写、收藏夹、转账红包 |
-| **微信** | `wechat.oa` | 官方开放 | 公众号 / 服务号 | 应用凭据 | 客服消息回复、富文本群发/草稿、精选评论管理、数据统计与事件回调 |
-| **Telegram** | `telegram.mtproto` | 官方开放 | 个人号 | 验证码登录 | 完整消息历史、通讯录同步、群管、频道发布、评论互动与统计 |
-| **Telegram** | `telegram.bot` | 官方开放 | 机器人 | Bot Token | 群管自动化、消息收发与编辑、频道内容发布、实时回调 |
-| **抖音** | `douyin.personal_web` | 私有协议 | 个人号 | 扫码登录 | 个人私信、图文/视频定时发布、评论互动、动态与收藏、账号/作品数据 |
-| **抖音** | `douyin.open_api` | 官方开放 | 开放授权账号 | OAuth 授权 | 图文/视频发布与删除、评论回复与置顶、账号/作品数据与事件回调 |
-| **小红书** | `xiaohongshu.personal_web` | 私有协议 | 个人号 | 扫码 / 验证码登录 | 图文/视频笔记与草稿定时发布、评论点赞、动态关注、收藏与数据分析 |
-| **雪球** | `xueqiu.personal_web` | 私有协议 | 个人号 | 验证码 / Cookie 登录（**支持免登录只读**） | 订阅用户与股票动态（如 `SH600519`）、读长文；登录后解锁发帖、评论、点赞、收藏 |
-| **大众点评** | `dianping.personal_web` | 私有协议 | 个人号 | 验证码 / Cookie 登录 | 用户打卡/攻略动态订阅、门店评价与指标查询、只读收藏列表 |
-| **X (Twitter)** | `x.api_v2` | 官方开放 | 开放授权账号 | OAuth 授权 | 推文与图文视频发布、私信收发、评论互动、官方数据统计 |
-| **X (Twitter)** | `x.guest_web` | 私有协议 | 访客（免登录） | **无需账号 / 无需 Cookie** | 查询指定公开用户资料与单帖数据、按时间序订阅新推文（默认过滤转推） |
-| **TikTok** | `tiktok.api` | 官方开放 | 创作者账号 | OAuth 授权 | 视频发布与草稿箱、媒体上传下载、账号/视频数据与事件回调 |
-| **本地模拟** | `mock.memory` | 模拟渠道 | 模拟账号 | 无需凭据 | 本地联调、演示与验证全部 60 项业务能力 |
+| **WeChat** | `wechat.personal` | Private protocol | Personal | QR code login | Direct/group chat, Moments, search/translate/transcribe, favorites, transfers & red packets |
+| **WeChat** | `wechat.oa` | Official API | Official / Service Account | App credentials | Customer service replies, rich-text articles & drafts, comment curation, analytics, callbacks |
+| **Telegram** | `telegram.mtproto` | Official API | Personal | Verification code login | Full message history, directory sync, group moderation, channel publishing, comments, metrics |
+| **Telegram** | `telegram.bot` | Official API | Bot | Bot token | Group automation, messaging & editing, channel publishing, real-time callbacks |
+| **Douyin** | `douyin.personal_web` | Private protocol | Personal | QR code login | Direct messages, scheduled image/video publishing, comments, feeds, collections, analytics |
+| **Douyin** | `douyin.open_api` | Official API | Open-authorized | OAuth | Image/video publishing & deletion, comment replies & pinning, analytics, callbacks |
+| **Xiaohongshu** | `xiaohongshu.personal_web` | Private protocol | Personal | QR / code login | Image/video notes, drafts & scheduling, comments & likes, feeds, collections, analytics |
+| **Xueqiu** | `xueqiu.personal_web` | Private protocol | Personal | Code / Cookie login (**anonymous read-only supported**) | Follow users & stock tickers (e.g. `SH600519`), read articles; log in to post, comment, like, and bookmark |
+| **Dianping** | `dianping.personal_web` | Private protocol | Personal | Code / Cookie login | Subscribe to user check-ins & guides, read shop reviews & metrics, read-only collections |
+| **X (Twitter)** | `x.api_v2` | Official API | Open-authorized | OAuth | Posts, media, direct messages, engagement, official analytics |
+| **X (Twitter)** | `x.guest_web` | Private protocol | Guest (no login) | **No account / no cookie required** | Look up public profiles and post metrics, subscribe chronologically to new posts (retweets filtered by default) |
+| **TikTok** | `tiktok.api` | Official API | Creator | OAuth | Video publishing & drafts, media upload/download, account & video analytics, callbacks |
+| **Local Mock** | `mock.memory` | Mock | Mock | None | Local development, demos, and testing across all 60 business capabilities |
 
-> 双渠道并存的平台（微信、抖音、Telegram、X）彼此完全独立，可按合规要求与业务需要自由选择或同时启用。
+> Dual-channel platforms (WeChat, Douyin, Telegram, and X) are completely independent—choose either channel or run both side by side based on your compliance and product requirements.
 
 ---
 
-## 能力域总览矩阵（13 个渠道 × 14 大能力域）
+## Capability Domain Matrix (13 Channels × 14 Domains)
 
-图例：`●` 完整支持 | `◐` 部分支持（或受免登录/平台规则限制） | `○` 不支持
+Legend: `●` Full support | `◐` Partial support (or subject to guest/platform limits) | `○` Not supported
 
-| 渠道标识 | 登录<br>认证 | 消息<br>收发 | 通讯录<br>与好友 | 群组<br>管理 | 内容<br>发布 | 评论<br>与点赞 | 媒体<br>文件 | 数据<br>分析 | 事件<br>回调 | 主页<br>与状态 | 会话<br>增强 | 动态<br>与订阅 | 收藏<br>与笔记 | 转账<br>与红包 |
+| Channel ID | Auth | Messaging | Directory | Room Admin | Publishing | Engagement | Media | Analytics | Webhooks | Profile & Status | Conv. Ext. | Feed & Subs | Collections | Payments |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `wechat.personal` | ◐ | ◐ | ◐ | ◐ | ◐ | ◐ | ● | ○ | ○ | ● | ● | ● | ● | ● |
 | `wechat.oa` | ○ | ◐ | ◐ | ○ | ◐ | ◐ | ● | ● | ● | ○ | ○ | ○ | ○ | ○ |
@@ -63,78 +63,89 @@
 
 ---
 
-## 全量能力正交对照表（60 项业务能力 × 13 个渠道）
+## Full Capability Matrix (60 Capabilities × 13 Channels)
 
-图例：`✓` 支持 | `✓*` 免登录即可使用（`xueqiu.personal_web` 匿名只读模式） | `—` 不支持
+Legend: `✓` Supported | `✓*` Available without login (`xueqiu.personal_web` anonymous read-only mode) | `—` Not supported
 
-| 能力域 | 具体能力 | 能力标识 | wechat.<br>personal | wechat.<br>oa | telegram.<br>mtproto | telegram.<br>bot | douyin.<br>personal_web | douyin.<br>open_api | xiaohongshu.<br>personal_web | xueqiu.<br>personal_web | dianping.<br>personal_web | x.<br>api_v2 | x.<br>guest_web | tiktok.<br>api | mock.<br>memory |
+| Domain | Capability | Capability Key | wechat.<br>personal | wechat.<br>oa | telegram.<br>mtproto | telegram.<br>bot | douyin.<br>personal_web | douyin.<br>open_api | xiaohongshu.<br>personal_web | xueqiu.<br>personal_web | dianping.<br>personal_web | x.<br>api_v2 | x.<br>guest_web | tiktok.<br>api | mock.<br>memory |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| 登录认证 | 扫码登录 | `auth.qr` | ✓ | — | — | — | ✓ | — | ✓ | — | — | — | — | — | ✓ |
-| 登录认证 | 验证码 / Cookie 登录 | `auth.code` | — | — | ✓ | — | — | — | ✓ | ✓* | ✓ | — | — | — | ✓ |
-| 登录认证 | OAuth 授权登录 | `auth.oauth` | — | — | — | — | — | ✓ | — | — | — | ✓ | — | ✓ | ✓ |
-| 消息收发 | 发送消息 | `messaging.send` | ✓ | ✓ | ✓ | ✓ | ✓ | — | — | — | — | ✓ | — | — | ✓ |
-| 消息收发 | 回复消息 | `messaging.reply` | ✓ | ✓ | ✓ | ✓ | ✓ | — | — | — | — | ✓ | — | — | ✓ |
-| 消息收发 | 撤回消息 | `messaging.recall` | ✓ | — | ✓ | ✓ | — | — | — | — | — | — | — | — | ✓ |
-| 消息收发 | 编辑消息 | `messaging.edit` | — | — | ✓ | ✓ | — | — | — | — | — | — | — | — | ✓ |
-| 消息收发 | 转发消息 | `messaging.forward` | ✓ | — | ✓ | ✓ | — | — | — | — | — | — | — | — | ✓ |
-| 消息收发 | 拉取历史消息 | `messaging.history` | ✓ | — | ✓ | — | ✓ | — | — | — | — | ✓ | — | — | ✓ |
-| 消息收发 | 标记已读 | `messaging.mark_read` | ✓ | — | ✓ | — | ✓ | — | — | — | — | — | — | — | ✓ |
-| 通讯录与好友 | 会话 / 目标列表 | `directory.targets` | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓* | ✓ | ✓ | — | — | ✓ |
-| 通讯录与好友 | 查询与搜索联系人 | `directory.contacts` | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓* | ✓ | ✓ | ✓ | — | ✓ |
-| 通讯录与好友 | 修改联系人备注 | `directory.alias` | ✓ | ✓ | — | — | — | — | — | — | — | — | — | — | ✓ |
-| 通讯录与好友 | 同步通讯录 | `directory.sync` | ✓ | ✓ | ✓ | — | ✓ | — | ✓ | ✓* | ✓ | — | — | — | ✓ |
-| 通讯录与好友 | 处理好友申请 | `room.friendship` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
-| 群组管理 | 读取群信息与成员 | `room.read` | ✓ | — | ✓ | ✓ | — | — | — | — | — | — | — | — | ✓ |
-| 群组管理 | 增删群成员 | `room.members` | ✓ | — | ✓ | — | — | — | — | — | — | — | — | — | ✓ |
-| 群组管理 | 修改群名称 | `room.topic` | ✓ | — | ✓ | ✓ | — | — | — | — | — | — | — | — | ✓ |
-| 群组管理 | 发布群公告 | `room.announce` | ✓ | — | ✓ | ✓ | — | — | — | — | — | — | — | — | ✓ |
-| 群组管理 | 成员禁言与限制 | `room.moderate` | — | — | ✓ | ✓ | — | — | — | — | — | — | — | — | ✓ |
-| 群组管理 | 置顶群消息 | `room.pin` | ✓ | — | ✓ | ✓ | — | — | — | — | — | — | — | — | ✓ |
-| 内容发布 | 发布文字动态 | `publish.text` | ✓ | — | ✓ | ✓ | — | — | — | ✓ | — | ✓ | — | — | ✓ |
-| 内容发布 | 发布单图内容 | `publish.image` | ✓ | — | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ | — | — | ✓ |
-| 内容发布 | 发布多图图集 | `publish.gallery` | ✓ | — | — | — | ✓ | ✓ | ✓ | ✓ | — | ✓ | — | — | ✓ |
-| 内容发布 | 发布视频内容 | `publish.video` | ✓ | — | ✓ | ✓ | ✓ | ✓ | ✓ | — | — | ✓ | — | ✓ | ✓ |
-| 内容发布 | 发布富文本长文 | `publish.article_html` | — | ✓ | — | — | — | — | — | — | — | — | — | — | ✓ |
-| 内容发布 | 保存草稿 | `publish.draft` | — | ✓ | — | — | — | — | ✓ | — | — | — | — | ✓ | ✓ |
-| 内容发布 | 定时发布 | `publish.schedule` | — | — | — | — | ✓ | — | ✓ | — | — | — | — | — | ✓ |
-| 内容发布 | 删除已发布内容 | `publish.delete` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ | — | — | ✓ |
-| 评论与点赞 | 读取评论 / 评价 | `engage.comments_read` | ✓ | ✓ | ✓ | — | ✓ | ✓ | ✓ | ✓* | ✓ | ✓ | — | — | ✓ |
-| 评论与点赞 | 发表与回复评论 | `engage.comments_reply` | ✓ | ✓ | ✓ | — | ✓ | ✓ | ✓ | ✓ | — | ✓ | — | — | ✓ |
-| 评论与点赞 | 删除评论 | `engage.comments_delete` | ✓ | ✓ | ✓ | — | ✓ | — | ✓ | ✓ | — | ✓ | — | — | ✓ |
-| 评论与点赞 | 置顶精选评论 | `engage.comments_pin` | — | ✓ | — | — | — | ✓ | — | — | — | — | — | — | ✓ |
-| 评论与点赞 | 点赞 / 表情回应 | `engage.reaction` | ✓ | — | ✓ | ✓ | ✓ | — | ✓ | ✓ | — | ✓ | — | — | ✓ |
-| 媒体文件 | 上传媒体 | `media.upload` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ | — | ✓ | ✓ |
-| 媒体文件 | 下载与解析媒体 | `media.download` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓* | ✓ | ✓ | ✓ | ✓ | ✓ |
-| 数据分析 | 账号级统计指标 | `analytics.account` | — | ✓ | ✓ | — | ✓ | ✓ | ✓ | — | ✓ | ✓ | — | ✓ | ✓ |
-| 数据分析 | 单篇内容 / 门店指标 | `analytics.content` | — | ✓ | ✓ | — | ✓ | ✓ | ✓ | — | ✓ | ✓ | ✓ | ✓ | ✓ |
-| 事件回调 | 入站事件回调 | `webhook.inbound` | — | ✓ | — | ✓ | — | ✓ | — | — | — | — | — | ✓ | ✓ |
-| 主页与状态 | 读取个人资料 | `profile.read` | ✓ | — | — | — | ✓ | — | ✓ | ✓ | ✓ | — | — | — | ✓ |
-| 主页与状态 | 编辑个人资料 | `profile.write` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
-| 主页与状态 | 个人文字状态 | `profile.status` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
-| 主页与状态 | 正在输入提示 | `presence.typing` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
-| 会话增强 | 搜索聊天记录 | `messaging.search` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
-| 会话增强 | 消息翻译 | `messaging.translate` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
-| 会话增强 | 语音转文字 | `messaging.transcribe` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
-| 会话增强 | 会话免打扰 / 置顶设置 | `directory.target_settings` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
-| 会话增强 | 联系人资料与标签管理 | `directory.contact_manage` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
-| 会话增强 | 创建群聊 | `room.create` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
-| 会话增强 | 退出群聊 | `room.leave` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
-| 会话增强 | 群高级设置 | `room.settings` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
-| 动态与订阅 | 浏览动态流 | `feed.read` | ✓ | — | — | — | ✓ | — | ✓ | ✓* | ✓ | — | ✓ | — | ✓ |
-| 动态与订阅 | 置顶动态 | `feed.pin` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
-| 动态与订阅 | 阅读长文正文 | `feed.article_read` | ✓ | — | — | — | — | — | — | ✓* | — | — | — | — | ✓ |
-| 动态与订阅 | 查看订阅 / 关注列表 | `subscription.read` | ✓ | — | — | — | ✓ | — | ✓ | ✓* | ✓ | — | ✓ | — | ✓ |
-| 动态与订阅 | 关注 / 取关与动态监听 | `subscription.write` | ✓ | — | — | — | ✓ | — | ✓ | ✓ | ✓ | — | ✓ | — | ✓ |
-| 收藏与笔记 | 查看收藏与标签 | `collection.read` | ✓ | — | — | — | ✓ | — | ✓ | ✓ | ✓ | — | — | — | ✓ |
-| 收藏与笔记 | 新增 / 修改 / 删除收藏 | `collection.write` | ✓ | — | — | — | ✓ | — | ✓ | ✓ | — | — | — | — | ✓ |
-| 转账与红包 | 查看转账与红包记录 | `payment.read` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
-| 转账与红包 | 确认收款 / 拆红包 | `payment.act` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| Auth | QR code login | `auth.qr` | ✓ | — | — | — | ✓ | — | ✓ | — | — | — | — | — | ✓ |
+| Auth | Code / cookie login | `auth.code` | — | — | ✓ | — | — | — | ✓ | ✓* | ✓ | — | — | — | ✓ |
+| Auth | OAuth login | `auth.oauth` | — | — | — | — | — | ✓ | — | — | — | ✓ | — | ✓ | ✓ |
+| Messaging | Send message | `messaging.send` | ✓ | ✓ | ✓ | ✓ | ✓ | — | — | — | — | ✓ | — | — | ✓ |
+| Messaging | Reply to message | `messaging.reply` | ✓ | ✓ | ✓ | ✓ | ✓ | — | — | — | — | ✓ | — | — | ✓ |
+| Messaging | Recall message | `messaging.recall` | ✓ | — | ✓ | ✓ | — | — | — | — | — | — | — | — | ✓ |
+| Messaging | Edit message | `messaging.edit` | — | — | ✓ | ✓ | — | — | — | — | — | — | — | — | ✓ |
+| Messaging | Forward message | `messaging.forward` | ✓ | — | ✓ | ✓ | — | — | — | — | — | — | — | — | ✓ |
+| Messaging | Message history | `messaging.history` | ✓ | — | ✓ | — | ✓ | — | — | — | — | ✓ | — | — | ✓ |
+| Messaging | Mark as read | `messaging.mark_read` | ✓ | — | ✓ | — | ✓ | — | — | — | — | — | — | — | ✓ |
+| Directory | List conversations / targets | `directory.targets` | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓* | ✓ | ✓ | — | — | ✓ |
+| Directory | Get & search contacts | `directory.contacts` | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓* | ✓ | ✓ | ✓ | — | ✓ |
+| Directory | Set contact alias | `directory.alias` | ✓ | ✓ | — | — | — | — | — | — | — | — | — | — | ✓ |
+| Directory | Sync directory | `directory.sync` | ✓ | ✓ | ✓ | — | ✓ | — | ✓ | ✓* | ✓ | — | — | — | ✓ |
+| Directory | Handle friend requests | `room.friendship` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| Room Admin | Read room & members | `room.read` | ✓ | — | ✓ | ✓ | — | — | — | — | — | — | — | — | ✓ |
+| Room Admin | Add & remove members | `room.members` | ✓ | — | ✓ | — | — | — | — | — | — | — | — | — | ✓ |
+| Room Admin | Set room topic | `room.topic` | ✓ | — | ✓ | ✓ | — | — | — | — | — | — | — | — | ✓ |
+| Room Admin | Set room announcement | `room.announce` | ✓ | — | ✓ | ✓ | — | — | — | — | — | — | — | — | ✓ |
+| Room Admin | Restrict / mute member | `room.moderate` | — | — | ✓ | ✓ | — | — | — | — | — | — | — | — | ✓ |
+| Room Admin | Pin message | `room.pin` | ✓ | — | ✓ | ✓ | — | — | — | — | — | — | — | — | ✓ |
+| Publishing | Publish text | `publish.text` | ✓ | — | ✓ | ✓ | — | — | — | ✓ | — | ✓ | — | — | ✓ |
+| Publishing | Publish image | `publish.image` | ✓ | — | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ | — | — | ✓ |
+| Publishing | Publish image gallery | `publish.gallery` | ✓ | — | — | — | ✓ | ✓ | ✓ | ✓ | — | ✓ | — | — | ✓ |
+| Publishing | Publish video | `publish.video` | ✓ | — | ✓ | ✓ | ✓ | ✓ | ✓ | — | — | ✓ | — | ✓ | ✓ |
+| Publishing | Publish HTML article | `publish.article_html` | — | ✓ | — | — | — | — | — | — | — | — | — | — | ✓ |
+| Publishing | Save draft | `publish.draft` | — | ✓ | — | — | — | — | ✓ | — | — | — | — | ✓ | ✓ |
+| Publishing | Schedule publication | `publish.schedule` | — | — | — | — | ✓ | — | ✓ | — | — | — | — | — | ✓ |
+| Publishing | Delete publication | `publish.delete` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ | — | — | ✓ |
+| Engagement | Read comments / reviews | `engage.comments_read` | ✓ | ✓ | ✓ | — | ✓ | ✓ | ✓ | ✓* | ✓ | ✓ | — | — | ✓ |
+| Engagement | Post & reply to comment | `engage.comments_reply` | ✓ | ✓ | ✓ | — | ✓ | ✓ | ✓ | ✓ | — | ✓ | — | — | ✓ |
+| Engagement | Delete comment | `engage.comments_delete` | ✓ | ✓ | ✓ | — | ✓ | — | ✓ | ✓ | — | ✓ | — | — | ✓ |
+| Engagement | Pin featured comment | `engage.comments_pin` | — | ✓ | — | — | — | ✓ | — | — | — | — | — | — | ✓ |
+| Engagement | Like / react | `engage.reaction` | ✓ | — | ✓ | ✓ | ✓ | — | ✓ | ✓ | — | ✓ | — | — | ✓ |
+| Media | Upload media | `media.upload` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ | — | ✓ | ✓ |
+| Media | Download & resolve media | `media.download` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓* | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Analytics | Account metrics | `analytics.account` | — | ✓ | ✓ | — | ✓ | ✓ | ✓ | — | ✓ | ✓ | — | ✓ | ✓ |
+| Analytics | Content / shop metrics | `analytics.content` | — | ✓ | ✓ | — | ✓ | ✓ | ✓ | — | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Webhooks | Inbound callbacks | `webhook.inbound` | — | ✓ | — | ✓ | — | ✓ | — | — | — | — | — | ✓ | ✓ |
+| Profile & Status | Read own profile | `profile.read` | ✓ | — | — | — | ✓ | — | ✓ | ✓ | ✓ | — | — | — | ✓ |
+| Profile & Status | Update own profile | `profile.write` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| Profile & Status | Text status | `profile.status` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| Profile & Status | Typing indicator | `presence.typing` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| Conv. Ext. | Search messages | `messaging.search` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| Conv. Ext. | Translate message | `messaging.translate` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| Conv. Ext. | Transcribe voice message | `messaging.transcribe` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| Conv. Ext. | Mute / pin conversation | `directory.target_settings` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| Conv. Ext. | Manage contact details & labels | `directory.contact_manage` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| Conv. Ext. | Create room | `room.create` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| Conv. Ext. | Leave room | `room.leave` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| Conv. Ext. | Advanced room settings | `room.settings` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| Feed & Subs | Browse feed / timeline | `feed.read` | ✓ | — | — | — | ✓ | — | ✓ | ✓* | ✓ | — | ✓ | — | ✓ |
+| Feed & Subs | Pin feed item | `feed.pin` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| Feed & Subs | Read full article | `feed.article_read` | ✓ | — | — | — | — | — | — | ✓* | — | — | — | — | ✓ |
+| Feed & Subs | List subscriptions | `subscription.read` | ✓ | — | — | — | ✓ | — | ✓ | ✓* | ✓ | — | ✓ | — | ✓ |
+| Feed & Subs | Follow / unfollow & watch | `subscription.write` | ✓ | — | — | — | ✓ | — | ✓ | ✓ | ✓ | — | ✓ | — | ✓ |
+| Collections | Read collections & tags | `collection.read` | ✓ | — | — | — | ✓ | — | ✓ | ✓ | ✓ | — | — | — | ✓ |
+| Collections | Create / update / delete items | `collection.write` | ✓ | — | — | — | ✓ | — | ✓ | ✓ | — | — | — | — | ✓ |
+| Payments | Read transfers & red packets | `payment.read` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| Payments | Accept transfer / open red packet | `payment.act` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
 
 ---
 
-## 快速开始
+## Installation
 
-### 场景 1：创建账号、发送消息并发布内容
+```bash
+go get github.com/eslizn/society@v0.1.0
+go get github.com/eslizn/society/provider/x_guest@v0.1.0
+```
+
+> Replace `x_guest` with any provider module you need. While consuming from a private repository or mirror, set `GOPRIVATE=github.com/eslizn/society*`.
+
+---
+
+## Quick Start
+
+### Scenario 1: Create an Account, Send a Message, and Publish Content
 
 ```go
 client, err := society.New(society.WithProvider(mock.NewFactory()))
@@ -152,17 +163,17 @@ acc, _ := client.Account(ctx, "demo")
 _ = acc.Start(ctx)
 
 if msg, ok := acc.Messaging(); ok {
-	_, _ = msg.SendText(ctx, "room-1", "你好，来自 Society")
+	_, _ = msg.SendText(ctx, "room-1", "Hello from Society")
 }
 if pub, ok := acc.Publishing(); ok {
 	_, _ = pub.PublishContent(ctx, provider.PublishContentRequest{
 		Kind: domain.ContentKindPost,
-		Body: "统一接口跨平台发布一条新动态",
+		Body: "Publish once across platforms through a unified API",
 	})
 }
 ```
 
-### 场景 2：零账号订阅指定 X 用户的新推文
+### Scenario 2: Subscribe to New Posts from an X User Without an Account
 
 ```go
 client, err := society.New(society.WithProvider(xguest.NewFactory()))
@@ -190,17 +201,27 @@ _ = acc.Start(ctx)
 
 ---
 
-## 安全保护（开箱即用）
+## Built-in Safety
 
-- **读写可控**：每个账号默认可设为只读模式，避免误发消息或误发布内容；开启写入后可配置发送冷却间隔与防重发保护。
-- **凭据保护**：账号登录凭据与密钥统一加密保存，对外查询自动隐藏敏感信息。
-- **风控与异常透明**：遇到平台未登录、限流、验证拦截或内容被删除时，返回统一的业务错误与处理提示，不隐藏问题也不做违规绕过。
+- **Controlled writes**: Accounts can start in read-only mode to prevent accidental messages or posts. When writes are enabled, per-account cooldowns and duplicate-send protection are enforced automatically.
+- **Protected credentials**: Session cookies, tokens, and secrets are encrypted at rest and masked whenever accounts are inspected.
+- **Transparent errors**: Unauthenticated sessions, rate limits, verification challenges, and deleted items are surfaced as clear domain errors with actionable guidance—never silently swallowed or bypassed.
 
 ---
 
-## 延伸阅读
+## Legal & Compliance Disclaimer
 
-- 可直接运行的端到端示例：[examples/sdk-demo/main.go](examples/sdk-demo/main.go)
-- 能力模型与平台约束详表：[docs/capability-model.md](docs/capability-model.md)
-- 系统架构与模块边界说明：[docs/architecture.md](docs/architecture.md)
-- 工程规范与贡献指南：[AGENTS.md](AGENTS.md)
+Private-protocol and guest adapters (`wechat.personal`, `douyin.personal_web`, `xiaohongshu.personal_web`, `xueqiu.personal_web`, `dianping.personal_web`, and `x.guest_web`) are provided for authorized personal accounts, integration testing, and compliant research only. You are solely responsible for complying with each platform's Terms of Service, applicable laws, and privacy regulations, and for any account restrictions arising from their use. Society does not bypass CAPTCHAs, WAFs, or platform access controls.
+
+---
+
+## Further Reading
+
+- End-to-end runnable demo: [examples/sdk-demo/main.go](examples/sdk-demo/main.go)
+- Capability model and platform constraints: [docs/capability-model.md](docs/capability-model.md)
+- System architecture and module boundaries: [docs/architecture.md](docs/architecture.md)
+- Engineering specification and contributor rules: [AGENTS.md](AGENTS.md)
+- Contributing & release workflow: [CONTRIBUTING.md](CONTRIBUTING.md)
+- Changelog: [CHANGELOG.md](CHANGELOG.md)
+- Security policy: [SECURITY.md](SECURITY.md)
+- License (MIT): [LICENSE](LICENSE)

@@ -3,6 +3,7 @@ package main
 import (
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -56,5 +57,69 @@ func TestRunDoctorRealWorkspace(t *testing.T) {
 	rep := runDoctor(root)
 	if !rep.OK {
 		t.Fatalf("expected runDoctor OK=true on workspace, got: %+v", rep)
+	}
+}
+
+func TestValidateReleaseVersion(t *testing.T) {
+	for _, ok := range []string{"v0.1.0", "v1.0.0", "v0.1.0-rc.1", "v1.2.3+build.1"} {
+		if err := validateReleaseVersion(ok); err != nil {
+			t.Errorf("validateReleaseVersion(%q) unexpected error: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{"", "0.1.0", "v0.0.0", "v2.0.0", "v0.1", "v1.0.0-"} {
+		if err := validateReleaseVersion(bad); err == nil {
+			t.Errorf("validateReleaseVersion(%q) expected error, got nil", bad)
+		}
+	}
+}
+
+func TestOrderedReleaseTags(t *testing.T) {
+	mods, err := parseGoWork(filepath.Join("..", "..", "go.work"))
+	if err != nil {
+		t.Fatalf("parseGoWork: %v", err)
+	}
+	tags := orderedReleaseTags(mods, "v0.1.0")
+	if len(tags) != 17 {
+		t.Fatalf("got %d tags, want 17: %v", len(tags), tags)
+	}
+	if tags[0] != "core/v0.1.0" {
+		t.Fatalf("first tag = %q, want core/v0.1.0", tags[0])
+	}
+	if tags[len(tags)-1] != "v0.1.0" {
+		t.Fatalf("last tag = %q, want v0.1.0", tags[len(tags)-1])
+	}
+}
+
+func TestRewriteInternalRequires(t *testing.T) {
+	in := `module github.com/eslizn/society/provider/mock
+
+go 1.27
+
+require github.com/eslizn/society/core v0.0.0 // core dep
+
+require (
+	github.com/eslizn/society/testing/societytest v0.0.0
+	example.com/external v1.2.3
+)
+
+replace (
+	github.com/eslizn/society/core => ../../core
+)
+`
+	got, n := rewriteInternalRequires(in, "v0.1.0")
+	if n != 2 {
+		t.Fatalf("changed = %d, want 2\n%s", n, got)
+	}
+	if !strings.Contains(got, "github.com/eslizn/society/core v0.1.0 // core dep") {
+		t.Fatalf("single-line require not rewritten:\n%s", got)
+	}
+	if !strings.Contains(got, "github.com/eslizn/society/testing/societytest v0.1.0") {
+		t.Fatalf("block require not rewritten:\n%s", got)
+	}
+	if !strings.Contains(got, "example.com/external v1.2.3") {
+		t.Fatalf("external require should remain untouched:\n%s", got)
+	}
+	if !strings.Contains(got, "github.com/eslizn/society/core => ../../core") {
+		t.Fatalf("replace block should remain untouched:\n%s", got)
 	}
 }
