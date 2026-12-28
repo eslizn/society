@@ -15,6 +15,7 @@ use (
 	./provider/wechat_personal
 	./provider/x
 	./provider/x_guest
+	./provider/x_personal
 	./provider/xiaohongshu_personal
 	./provider/xueqiu_personal
 	./sdk

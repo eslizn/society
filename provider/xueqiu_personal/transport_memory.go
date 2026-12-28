@@ -451,6 +451,97 @@ func (m *MemoryTransport) UnfollowUser(_ context.Context, userID string) error {
 	return nil
 }
 
+func (m *MemoryTransport) UpdateOwnProfile(_ context.Context, req provider.UpdateOwnProfileRequest) (domain.OwnProfile, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	u := m.users[m.selfID]
+	if req.DisplayName != nil {
+		u.Name = *req.DisplayName
+	}
+	if req.Bio != nil {
+		u.Bio = *req.Bio
+	}
+	m.users[m.selfID] = u
+	return domain.OwnProfile{
+		UserID:      u.ContactID,
+		Platform:    Platform,
+		Handle:      u.Handle,
+		DisplayName: u.Name,
+		AvatarURL:   u.AvatarURL,
+		Bio:         u.Bio,
+		SyncedAt:    m.now().UTC(),
+		Extras:      u.Extras,
+	}, nil
+}
+
+func (m *MemoryTransport) ListHomeTimeline(ctx context.Context, pageSize int32, pageToken string) ([]domain.Publication, string, error) {
+	return m.ListHotFeed(ctx, pageSize, pageToken)
+}
+
+func (m *MemoryTransport) PinPost(_ context.Context, postID string, pinned bool) (domain.Publication, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p, ok := m.posts[strings.TrimSpace(postID)]
+	if !ok {
+		return domain.Publication{}, domain.WrapError(domain.ErrNotFound, fmt.Sprintf("xueqiu post %q not found", postID))
+	}
+	if p.Extras == nil {
+		p.Extras = domain.Extras{}
+	}
+	p.Extras["xueqiu.pinned"] = pinned
+	m.posts[p.PublicationID] = p
+	return p, nil
+}
+
+func (m *MemoryTransport) GetAccountMetrics(_ context.Context) (domain.MetricSnapshot, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	u := m.users[m.selfID]
+	followers := float64(0)
+	following := float64(0)
+	if v, ok := u.Extras["xueqiu.followers_count"].(int64); ok {
+		followers = float64(v)
+	}
+	if v, ok := u.Extras["xueqiu.friends_count"].(int64); ok {
+		following = float64(v)
+	}
+	return domain.MetricSnapshot{
+		SubjectID:  m.selfID,
+		Platform:   Platform,
+		CapturedAt: m.now().UTC(),
+		Counters: map[string]float64{
+			"followers": followers,
+			"following": following,
+			"posts":     float64(len(m.posts)),
+		},
+	}, nil
+}
+
+func (m *MemoryTransport) GetContentMetrics(_ context.Context, postID string) (domain.MetricSnapshot, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	p, ok := m.posts[strings.TrimSpace(postID)]
+	if !ok {
+		return domain.MetricSnapshot{}, domain.WrapError(domain.ErrNotFound, fmt.Sprintf("xueqiu post %q not found", postID))
+	}
+	counters := map[string]float64{"likes": 0, "replies": 0, "retweets": 0}
+	for src, dst := range map[string]string{
+		"xueqiu.like_count":    "likes",
+		"xueqiu.reply_count":   "replies",
+		"xueqiu.retweet_count": "retweets",
+	} {
+		if v, ok := p.Extras[src].(int64); ok {
+			counters[dst] = float64(v)
+		}
+	}
+	return domain.MetricSnapshot{
+		SubjectID:  p.PublicationID,
+		Platform:   Platform,
+		CapturedAt: m.now().UTC(),
+		Counters:   counters,
+	}, nil
+}
+
 func (m *MemoryTransport) PublishPost(_ context.Context, req provider.PublishContentRequest) (domain.Publication, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

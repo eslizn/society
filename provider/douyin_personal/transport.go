@@ -12,11 +12,13 @@ type WebTransport interface {
 	// Auth & Session
 	GetQRCode(ctx context.Context) (WebQRChallenge, error)
 	CheckQRCode(ctx context.Context, token string) (WebQRStatus, error)
+	SetCredentials(ctx context.Context, creds WebCredentials) error
 	CheckSession(ctx context.Context) (bool, error)
 	Logout(ctx context.Context) error
 
 	// Profile & Analytics
 	GetSelfProfile(ctx context.Context) (WebUserProfile, error)
+	UpdateSelfProfile(ctx context.Context, displayName, bio, avatarURL string) (WebUserProfile, error)
 	GetUserProfile(ctx context.Context, secUID string) (WebUserProfile, error)
 
 	// Directory
@@ -33,12 +35,14 @@ type WebTransport interface {
 	// Feed & Subscriptions
 	ListFeed(ctx context.Context, authorID, query, sortType, publishTime string, pageSize int32, pageToken string) ([]WebAweme, string, error)
 	GetAwemeDetail(ctx context.Context, awemeID string) (WebAweme, error)
+	PinAweme(ctx context.Context, awemeID string, pinned bool) (WebAweme, error)
 	SetFollow(ctx context.Context, targetSecUID string, follow bool) (WebUserProfile, error)
 
 	// Engagement
 	ListComments(ctx context.Context, awemeID, parentCommentID string, pageSize int32, pageToken string) ([]WebComment, string, error)
 	PublishComment(ctx context.Context, awemeID, parentCommentID, text string) (WebComment, error)
 	DeleteComment(ctx context.Context, awemeID, commentID string) error
+	PinComment(ctx context.Context, awemeID, commentID string, pinned bool) (WebComment, error)
 	SetAwemeDigg(ctx context.Context, awemeID string, like bool) (bool, error)
 	SetCommentDigg(ctx context.Context, awemeID, commentID string, like bool) (bool, error)
 
@@ -46,6 +50,7 @@ type WebTransport interface {
 	UploadMedia(ctx context.Context, filename, mimeType string, data []byte, purpose string) (WebMediaObject, error)
 	DownloadMedia(ctx context.Context, uriOrURL string) (WebMediaObject, error)
 	CreateAweme(ctx context.Context, kind, title, desc string, mediaURIs []string, tags []string, visibility int, scheduledAt time.Time) (WebAweme, error)
+	SaveDraft(ctx context.Context, kind, title, desc string, mediaURIs []string, tags []string, visibility int) (WebAweme, error)
 	DeleteAweme(ctx context.Context, awemeID string) error
 
 	// Collections

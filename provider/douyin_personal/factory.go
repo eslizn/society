@@ -25,6 +25,8 @@ var webConfigSchema = json.RawMessage(`{
     "bd_ticket_guard_client_data": {"type": "string", "title": "bd-ticket-guard-client-data", "secret": true, "description": "Optional bd-ticket-guard-client-data header for high-risk write endpoints"},
     "bd_ticket_guard_ree_public_key": {"type": "string", "title": "bd-ticket-guard-ree-public-key", "description": "Optional bd-ticket-guard REE public key header"},
     "session_dtrait": {"type": "string", "title": "x-tt-session-dtrait", "secret": true, "description": "Optional x-tt-session-dtrait header for write endpoints"},
+    "watch_users": {"type": "array", "items": {"type": "string"}, "title": "Watched Users", "description": "Creator sec_uid values polled for new aweme publications"},
+    "poll_interval_seconds": {"type": "integer", "title": "Poll Interval (seconds)", "default": 0, "minimum": 0},
     "api_base_url": {"type": "string", "title": "Web API Base URL", "default": "https://www.douyin.com"},
     "creator_base_url": {"type": "string", "title": "Creator API Base URL", "default": "https://creator.douyin.com"},
     "passport_base_url": {"type": "string", "title": "Passport Base URL", "default": "https://sso.douyin.com"},
@@ -82,13 +84,14 @@ var webExtraSchemas = []provider.ExtraSchema{
 	},
 }
 
-// StaticCaps returns the 28 canonical capabilities statically declared by douyin.personal_web
+// StaticCaps returns the 33 canonical capabilities statically declared by douyin.personal_web
 // across runtime.private_web and 10 optional ports.
 func StaticCaps() capability.Set {
 	return capability.NewSet(
 		capability.RuntimePrivateWeb,
 		// AuthPort (#1)
 		capability.AuthQR,
+		capability.AuthCode,
 		// MessagingPort (#2)
 		capability.MessagingSend,
 		capability.MessagingReply,
@@ -102,12 +105,14 @@ func StaticCaps() capability.Set {
 		capability.PublishImage,
 		capability.PublishGallery,
 		capability.PublishVideo,
+		capability.PublishDraft,
 		capability.PublishSchedule,
 		capability.PublishDelete,
 		// EngagementPort (#6)
 		capability.EngageCommentsRead,
 		capability.EngageCommentsReply,
 		capability.EngageCommentsDelete,
+		capability.EngageCommentsPin,
 		capability.EngageReaction,
 		// MediaPort (#7)
 		capability.MediaUpload,
@@ -117,8 +122,10 @@ func StaticCaps() capability.Set {
 		capability.AnalyticsContent,
 		// ProfilePort (#10)
 		capability.ProfileRead,
+		capability.ProfileWrite,
 		// FeedPort (#12)
 		capability.FeedRead,
+		capability.FeedPin,
 		capability.SubscriptionRead,
 		capability.SubscriptionWrite,
 		// CollectionPort (#13)

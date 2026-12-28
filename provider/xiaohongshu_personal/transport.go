@@ -14,11 +14,13 @@ type Transport interface {
 	CheckQRCode(ctx context.Context, qrID, code string) (QRStatus, error)
 	SendSMSCode(ctx context.Context, phone string) error
 	LoginSMSCode(ctx context.Context, phone, code string) (UserProfile, error)
+	SetCredentials(ctx context.Context, creds Credentials) error
 	CheckSession(ctx context.Context) (bool, error)
 	Logout(ctx context.Context) error
 
 	// Profile & Analytics
 	GetSelfInfo(ctx context.Context) (UserProfile, error)
+	UpdateSelfProfile(ctx context.Context, displayName, bio, avatarURL string) (UserProfile, error)
 	GetAccountStats(ctx context.Context) (AccountStats, error)
 
 	// Directory
@@ -31,6 +33,7 @@ type Transport interface {
 	ListUserPosted(ctx context.Context, userID string, pageSize int32, pageToken string) ([]Note, string, error)
 	SearchNotes(ctx context.Context, query, sort, noteType string, useGateway bool, pageSize int32, pageToken string) ([]Note, string, error)
 	GetNoteDetail(ctx context.Context, noteID, xsecToken, xsecSource string) (Note, error)
+	PinNote(ctx context.Context, noteID string, pinned bool) (Note, error)
 	SetFollow(ctx context.Context, userID string, follow bool) (UserProfile, error)
 
 	// Publishing & Media
@@ -43,6 +46,7 @@ type Transport interface {
 	ListComments(ctx context.Context, noteID, parentCommentID, xsecToken string, pageSize int32, pageToken string) ([]Comment, string, error)
 	PostComment(ctx context.Context, noteID, parentCommentID, content string) (Comment, error)
 	DeleteComment(ctx context.Context, noteID, commentID string) error
+	PinComment(ctx context.Context, noteID, commentID string, pinned bool) (Comment, error)
 	SetNoteLike(ctx context.Context, noteID string, like bool) (bool, error)
 	SetCommentLike(ctx context.Context, noteID, commentID string, like bool) (bool, error)
 

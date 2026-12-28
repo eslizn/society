@@ -185,3 +185,71 @@ func configBool(cfg map[string]any, key string, def bool) bool {
 	}
 	return def
 }
+
+func configInt(cfg map[string]any, key string, def int) int {
+	if len(cfg) == 0 {
+		return def
+	}
+	v, ok := cfg[key]
+	if !ok || v == nil {
+		return def
+	}
+	switch n := v.(type) {
+	case int:
+		return n
+	case int32:
+		return int(n)
+	case int64:
+		return int(n)
+	case float64:
+		return int(n)
+	case string:
+		if parsed, err := strconv.Atoi(strings.TrimSpace(n)); err == nil {
+			return parsed
+		}
+	}
+	return def
+}
+
+func configStringSlice(cfg map[string]any, key string) []string {
+	if len(cfg) == 0 {
+		return nil
+	}
+	v, ok := cfg[key]
+	if !ok || v == nil {
+		return nil
+	}
+	var out []string
+	switch items := v.(type) {
+	case []string:
+		for _, s := range items {
+			if t := strings.TrimSpace(s); t != "" {
+				out = append(out, t)
+			}
+		}
+	case []any:
+		for _, item := range items {
+			if s, ok := item.(string); ok {
+				if t := strings.TrimSpace(s); t != "" {
+					out = append(out, t)
+				}
+			}
+		}
+	case string:
+		for _, s := range strings.Split(items, ",") {
+			if t := strings.TrimSpace(s); t != "" {
+				out = append(out, t)
+			}
+		}
+	}
+	return out
+}
+
+func parseUint64ID(s string) (uint64, bool) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, false
+	}
+	v, err := strconv.ParseUint(s, 10, 64)
+	return v, err == nil
+}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/eslizn/society/core/domain"
@@ -15,7 +16,20 @@ import (
 // 1. AuthPort
 // -----------------------------------------------------------------------------
 
-func (d *Driver) StartAuth(ctx context.Context, _ provider.StartAuthRequest) (domain.AuthChallenge, error) {
+func (d *Driver) StartAuth(ctx context.Context, req provider.StartAuthRequest) (domain.AuthChallenge, error) {
+	if req.Method == "cookie" || req.Method == "code" {
+		ch := domain.AuthChallenge{
+			SessionID: "dy-cookie-" + strconv.FormatInt(d.now().UnixNano(), 10),
+			AccountID: d.cfg.AccountID,
+			Kind:      domain.AuthStepKindCookie,
+			Prompt:    "Submit a logged-in Douyin Cookie header (or fields[cookie]/fields[ms_token])",
+			ExpiresAt: d.now().Add(10 * time.Minute),
+		}
+		d.mu.Lock()
+		d.activeAuth = ch
+		d.mu.Unlock()
+		return ch, nil
+	}
 	qr, err := d.transport.GetQRCode(ctx)
 	if err != nil {
 		return domain.AuthChallenge{}, err
@@ -38,6 +52,61 @@ func (d *Driver) StartAuth(ctx context.Context, _ provider.StartAuthRequest) (do
 }
 
 func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (domain.AuthChallenge, error) {
+	hasCookieFields := sub.Fields != nil && (strings.TrimSpace(sub.Fields["cookie"]) != "" || strings.TrimSpace(sub.Fields["ms_token"]) != "")
+	if sub.Kind == domain.AuthStepKindCookie || strings.TrimSpace(sub.Secret) != "" || strings.TrimSpace(sub.Code) != "" || hasCookieFields {
+		cookie := strings.TrimSpace(sub.Secret)
+		if cookie == "" {
+			cookie = strings.TrimSpace(sub.Code)
+		}
+		if cookie == "" && sub.Fields != nil {
+			cookie = strings.TrimSpace(sub.Fields["cookie"])
+		}
+		creds := WebCredentials{Cookie: cookie}
+		if sub.Fields != nil {
+			creds.MSToken = strings.TrimSpace(sub.Fields["ms_token"])
+			creds.TTWID = strings.TrimSpace(sub.Fields["ttwid"])
+			creds.WebID = strings.TrimSpace(sub.Fields["web_id"])
+			creds.SecUID = strings.TrimSpace(sub.Fields["sec_uid"])
+			creds.BDTicketGuardClientData = strings.TrimSpace(sub.Fields["bd_ticket_guard_client_data"])
+			creds.BDTicketGuardREEPublicKey = strings.TrimSpace(sub.Fields["bd_ticket_guard_ree_public_key"])
+			creds.SessionDTrait = strings.TrimSpace(sub.Fields["session_dtrait"])
+		}
+		if creds.Cookie == "" && creds.MSToken == "" && creds.TTWID == "" {
+			return domain.AuthChallenge{}, domain.WrapError(domain.ErrInvalidArgument, "cookie or ms_token is required")
+		}
+		if err := d.transport.SetCredentials(ctx, creds); err != nil {
+			return domain.AuthChallenge{}, err
+		}
+		ch := domain.AuthChallenge{
+			SessionID: sub.SessionID,
+			AccountID: d.cfg.AccountID,
+			Kind:      domain.AuthStepKindCompleted,
+			Prompt:    "Douyin session credentials accepted",
+		}
+		d.mu.Lock()
+		if creds.Cookie != "" {
+			d.webCfg.Cookie = creds.Cookie
+		}
+		if creds.MSToken != "" {
+			d.webCfg.MSToken = creds.MSToken
+		}
+		if creds.TTWID != "" {
+			d.webCfg.TTWID = creds.TTWID
+		}
+		if creds.WebID != "" {
+			d.webCfg.WebID = creds.WebID
+		}
+		if creds.SecUID != "" {
+			d.webCfg.SecUID = creds.SecUID
+		}
+		d.authed = true
+		d.lastErr = ""
+		d.activeAuth = ch
+		d.ensurePollerLocked()
+		d.mu.Unlock()
+		return ch, nil
+	}
+
 	token := sub.SessionID
 	if token == "" {
 		token = sub.ChallengeID
@@ -67,6 +136,7 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 		if st.SecUID != "" {
 			d.webCfg.SecUID = st.SecUID
 		}
+		d.ensurePollerLocked()
 		d.mu.Unlock()
 	case "expired":
 		kind = domain.AuthStepKindFailed
@@ -109,9 +179,12 @@ func (d *Driver) Logout(ctx context.Context) error {
 	if err := d.transport.Logout(ctx); err != nil {
 		return err
 	}
+	d.stopPoller()
 	d.mu.Lock()
 	d.authed = false
 	d.webCfg.Cookie = ""
+	d.webCfg.MSToken = ""
+	d.webCfg.TTWID = ""
 	d.activeQR = ""
 	d.mu.Unlock()
 	return nil
@@ -310,8 +383,33 @@ func (d *Driver) PublishContent(ctx context.Context, req provider.PublishContent
 	return d.publishInternal(ctx, req.Kind, req.Title, req.Body, req.Media, req.Tags, req.Visibility, time.Time{}, req.DraftID)
 }
 
-func (d *Driver) SaveDraft(_ context.Context, _ provider.SaveDraftRequest) (domain.ContentDraft, error) {
-	return domain.ContentDraft{}, domain.WrapError(domain.ErrUnsupportedCapability, "douyin.personal_web does not support SaveDraft")
+func (d *Driver) SaveDraft(ctx context.Context, req provider.SaveDraftRequest) (domain.ContentDraft, error) {
+	if err := d.requireOnline(); err != nil {
+		return domain.ContentDraft{}, err
+	}
+	mediaURIs, err := d.prepareMediaURIs(ctx, req.Kind, req.Media)
+	if err != nil {
+		return domain.ContentDraft{}, err
+	}
+	vis := visibilityToInt(req.Visibility)
+	awKind := awemeKindFor(req.Kind, len(mediaURIs))
+	aw, err := d.transport.SaveDraft(ctx, awKind, req.Title, req.Body, mediaURIs, req.Tags, vis)
+	if err != nil {
+		return domain.ContentDraft{}, err
+	}
+	return domain.ContentDraft{
+		DraftID:    defaultStr(aw.AwemeID, "draft-"+strconv.FormatInt(d.now().UnixNano(), 10)),
+		AccountID:  d.cfg.AccountID,
+		Platform:   Platform,
+		Kind:       req.Kind,
+		Title:      req.Title,
+		Body:       req.Body,
+		Media:      req.Media,
+		Tags:       req.Tags,
+		Visibility: req.Visibility,
+		CreatedAt:  aw.CreatedAt,
+		UpdatedAt:  aw.CreatedAt,
+	}, nil
 }
 
 func (d *Driver) SchedulePublish(ctx context.Context, req provider.SchedulePublishRequest) (domain.Publication, error) {
@@ -341,17 +439,17 @@ func (d *Driver) resolveMediaBytes(ctx context.Context, ref domain.MediaRef) ([]
 	return data, filename, mimeType, nil
 }
 
-func (d *Driver) publishInternal(ctx context.Context, kind domain.ContentKind, title, body string, media []domain.MediaRef, tags []string, visibility string, scheduledAt time.Time, draftID string) (domain.Publication, error) {
+func (d *Driver) prepareMediaURIs(ctx context.Context, kind domain.ContentKind, media []domain.MediaRef) ([]string, error) {
 	mediaURIs := make([]string, 0, len(media))
 	for _, ref := range media {
 		if len(ref.InlineBytes) > 0 || (ref.BlobSHA256 != "" && d.host.ResolveBlob != nil) {
 			data, filename, mimeType, err := d.resolveMediaBytes(ctx, ref)
 			if err != nil {
-				return domain.Publication{}, err
+				return nil, err
 			}
 			obj, err := d.transport.UploadMedia(ctx, filename, mimeType, data, string(kind))
 			if err != nil {
-				return domain.Publication{}, err
+				return nil, err
 			}
 			mediaURIs = append(mediaURIs, obj.URI)
 		} else if ref.RemoteURL != "" {
@@ -360,19 +458,37 @@ func (d *Driver) publishInternal(ctx context.Context, kind domain.ContentKind, t
 			mediaURIs = append(mediaURIs, ref.BlobSHA256)
 		}
 	}
-	vis := 0
+	return mediaURIs, nil
+}
+
+func visibilityToInt(visibility string) int {
 	switch visibility {
 	case "private":
-		vis = 1
+		return 1
 	case "friends":
-		vis = 2
+		return 2
+	default:
+		return 0
 	}
-	awKind := "gallery"
+}
+
+func awemeKindFor(kind domain.ContentKind, mediaCount int) string {
 	if kind == domain.ContentKindVideo {
-		awKind = "video"
-	} else if len(mediaURIs) == 1 && kind == domain.ContentKindPost {
-		awKind = "image"
+		return "video"
 	}
+	if mediaCount == 1 && kind == domain.ContentKindPost {
+		return "image"
+	}
+	return "gallery"
+}
+
+func (d *Driver) publishInternal(ctx context.Context, kind domain.ContentKind, title, body string, media []domain.MediaRef, tags []string, visibility string, scheduledAt time.Time, draftID string) (domain.Publication, error) {
+	mediaURIs, err := d.prepareMediaURIs(ctx, kind, media)
+	if err != nil {
+		return domain.Publication{}, err
+	}
+	vis := visibilityToInt(visibility)
+	awKind := awemeKindFor(kind, len(mediaURIs))
 	aw, err := d.transport.CreateAweme(ctx, awKind, title, body, mediaURIs, tags, vis, scheduledAt)
 	if err != nil {
 		return domain.Publication{}, err
@@ -408,6 +524,8 @@ func (d *Driver) DeletePublication(ctx context.Context, req provider.DeletePubli
 func (d *Driver) toDomainPublication(aw WebAweme) domain.Publication {
 	status := domain.PublishStatusPublished
 	switch aw.Status {
+	case "draft":
+		status = domain.PublishStatusDraft
 	case "scheduled":
 		status = domain.PublishStatusScheduled
 	case "deleted":
@@ -425,6 +543,10 @@ func (d *Driver) toDomainPublication(aw WebAweme) domain.Publication {
 	if aw.CoverURL != "" {
 		cover = &domain.MediaRef{RemoteURL: aw.CoverURL}
 	}
+	var extras domain.Extras
+	if aw.Pinned {
+		extras = domain.Extras{"douyin.pinned": true}
+	}
 	return domain.Publication{
 		PublicationID: aw.AwemeID,
 		AccountID:     d.cfg.AccountID,
@@ -433,6 +555,8 @@ func (d *Driver) toDomainPublication(aw WebAweme) domain.Publication {
 		Status:        status,
 		RemoteID:      aw.AwemeID,
 		RemoteURL:     aw.ShareURL,
+		AuthorID:      defaultStr(aw.AuthorSecUID, aw.AuthorID),
+		AuthorName:    aw.AuthorName,
 		Title:         aw.Title,
 		Body:          aw.Desc,
 		Media:         media,
@@ -442,6 +566,7 @@ func (d *Driver) toDomainPublication(aw WebAweme) domain.Publication {
 		PublishedAt:   aw.CreatedAt,
 		CreatedAt:     aw.CreatedAt,
 		UpdatedAt:     aw.CreatedAt,
+		Extras:        extras,
 	}
 }
 
@@ -482,8 +607,15 @@ func (d *Driver) DeleteComment(ctx context.Context, req provider.DeleteCommentRe
 	return d.transport.DeleteComment(ctx, req.ContentID, req.CommentID)
 }
 
-func (d *Driver) PinComment(_ context.Context, _ provider.PinCommentRequest) (domain.Comment, error) {
-	return domain.Comment{}, domain.WrapError(domain.ErrUnsupportedCapability, "douyin.personal_web does not support PinComment")
+func (d *Driver) PinComment(ctx context.Context, req provider.PinCommentRequest) (domain.Comment, error) {
+	if err := d.requireOnline(); err != nil {
+		return domain.Comment{}, err
+	}
+	c, err := d.transport.PinComment(ctx, req.ContentID, req.CommentID, req.Pinned)
+	if err != nil {
+		return domain.Comment{}, err
+	}
+	return d.toDomainComment(c), nil
 }
 
 func (d *Driver) SetReaction(ctx context.Context, req provider.SetReactionRequest) (bool, error) {
@@ -509,6 +641,7 @@ func (d *Driver) toDomainComment(c WebComment) domain.Comment {
 		Text:            c.Text,
 		LikeCount:       c.DiggCount,
 		ReplyCount:      c.ReplyCount,
+		Pinned:          c.Pinned,
 		CreatedAt:       c.CreatedAt,
 	}
 }
@@ -646,7 +779,7 @@ func (d *Driver) GetContentMetrics(ctx context.Context, req provider.GetContentM
 }
 
 // -----------------------------------------------------------------------------
-// 10. ProfilePort (ProfileRead only)
+// 10. ProfilePort
 // -----------------------------------------------------------------------------
 
 func (d *Driver) GetOwnProfile(ctx context.Context, _ provider.GetOwnProfileRequest) (domain.OwnProfile, error) {
@@ -673,8 +806,34 @@ func (d *Driver) GetOwnProfile(ctx context.Context, _ provider.GetOwnProfileRequ
 	}, nil
 }
 
-func (d *Driver) UpdateOwnProfile(_ context.Context, _ provider.UpdateOwnProfileRequest) (domain.OwnProfile, error) {
-	return domain.OwnProfile{}, domain.WrapError(domain.ErrUnsupportedCapability, "douyin.personal_web does not support UpdateOwnProfile")
+func (d *Driver) UpdateOwnProfile(ctx context.Context, req provider.UpdateOwnProfileRequest) (domain.OwnProfile, error) {
+	if err := d.requireOnline(); err != nil {
+		return domain.OwnProfile{}, err
+	}
+	var displayName, bio, avatarURL string
+	if req.DisplayName != nil {
+		displayName = *req.DisplayName
+	}
+	if req.Bio != nil {
+		bio = *req.Bio
+	}
+	if req.Avatar != nil {
+		avatarURL = req.Avatar.RemoteURL
+	}
+	prof, err := d.transport.UpdateSelfProfile(ctx, displayName, bio, avatarURL)
+	if err != nil {
+		return domain.OwnProfile{}, err
+	}
+	return domain.OwnProfile{
+		AccountID:   d.cfg.AccountID,
+		UserID:      prof.UID,
+		Handle:      prof.ShortID,
+		DisplayName: prof.Nickname,
+		Bio:         prof.Signature,
+		AvatarURL:   prof.AvatarURL,
+		SyncedAt:    d.now(),
+		Extras:      domain.Extras{"douyin.sec_uid": prof.SecUID},
+	}, nil
 }
 
 func (d *Driver) GetTextStatus(_ context.Context) (domain.TextStatus, error) {
@@ -694,7 +853,7 @@ func (d *Driver) SetTyping(_ context.Context, _ provider.SetTypingRequest) (prov
 }
 
 // -----------------------------------------------------------------------------
-// 12. FeedPort (FeedRead, SubscriptionRead, SubscriptionWrite)
+// 12. FeedPort (FeedRead, FeedPin, SubscriptionRead, SubscriptionWrite)
 // -----------------------------------------------------------------------------
 
 func (d *Driver) ListFeed(ctx context.Context, req provider.ListFeedRequest) (provider.ListFeedResult, error) {
@@ -725,8 +884,15 @@ func (d *Driver) GetFeedItem(ctx context.Context, req provider.GetFeedItemReques
 	return d.toDomainPublication(aw), nil
 }
 
-func (d *Driver) PinFeedItem(_ context.Context, _ provider.PinFeedItemRequest) (domain.Publication, error) {
-	return domain.Publication{}, domain.WrapError(domain.ErrUnsupportedCapability, "douyin.personal_web does not support PinFeedItem")
+func (d *Driver) PinFeedItem(ctx context.Context, req provider.PinFeedItemRequest) (domain.Publication, error) {
+	if err := d.requireOnline(); err != nil {
+		return domain.Publication{}, err
+	}
+	aw, err := d.transport.PinAweme(ctx, req.ItemID, req.Pinned)
+	if err != nil {
+		return domain.Publication{}, err
+	}
+	return d.toDomainPublication(aw), nil
 }
 
 func (d *Driver) ReadArticle(_ context.Context, _ provider.ReadArticleRequest) (domain.ArticleContent, error) {
@@ -765,6 +931,10 @@ func (d *Driver) HandleSubscription(ctx context.Context, req provider.HandleSubs
 		if err != nil {
 			return provider.HandleSubscriptionResult{}, err
 		}
+		d.mu.Lock()
+		d.watchMap[target] = struct{}{}
+		d.ensurePollerLocked()
+		d.mu.Unlock()
 		sub := d.toDomainSubscription(u)
 		return provider.HandleSubscriptionResult{Handled: true, Subscription: &sub}, nil
 	case domain.SubscriptionActionUnfollow:
@@ -772,6 +942,9 @@ func (d *Driver) HandleSubscription(ctx context.Context, req provider.HandleSubs
 		if err != nil {
 			return provider.HandleSubscriptionResult{}, err
 		}
+		d.mu.Lock()
+		delete(d.watchMap, target)
+		d.mu.Unlock()
 		sub := d.toDomainSubscription(u)
 		return provider.HandleSubscriptionResult{Handled: true, Subscription: &sub}, nil
 	default:

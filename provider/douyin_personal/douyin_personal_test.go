@@ -35,8 +35,8 @@ func TestDescriptorMetadata(t *testing.T) {
 	if !desc.StaticCaps.Has(capability.RuntimePrivateWeb) {
 		t.Fatalf("expected StaticCaps to include %q", capability.RuntimePrivateWeb)
 	}
-	if got := StaticCaps().Len(); got != 28 {
-		t.Fatalf("StaticCaps().Len() = %d, want 28", got)
+	if got := StaticCaps().Len(); got != 33 {
+		t.Fatalf("StaticCaps().Len() = %d, want 33", got)
 	}
 }
 
@@ -307,5 +307,188 @@ func TestDouyinPersonalLifecycleAndNoGoroutineLeak(t *testing.T) {
 	after := runtime.NumGoroutine()
 	if after > before+1 {
 		t.Fatalf("goroutine leak detected: before=%d after=%d", before, after)
+	}
+}
+
+func TestDouyinCookieHotAuthAndPoller(t *testing.T) {
+	now := time.Date(2026, 12, 28, 4, 0, 0, 0, time.UTC)
+	mem := NewMemoryWebTransport(func() time.Time { return now })
+	ctx := context.Background()
+	_ = mem.Logout(ctx)
+
+	drv, err := NewFactory(WithTransport(mem)).NewDriver(ctx, provider.AccountConfig{
+		AccountID:    "dy-hot-auth",
+		ProviderType: ProviderType,
+		Platform:     Platform,
+		WriteEnabled: true,
+		Config: map[string]any{
+			"watch_users":           []string{"MS4wLjABAAAA_creator_alice"},
+			"poll_interval_seconds": 1,
+		},
+	}, provider.HostServices{Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := drv.(*Driver)
+	if err := d.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = d.Stop(ctx) }()
+
+	rep := d.ResolveCapabilities(ctx)
+	if rep.ActiveCaps.Len() != 3 || !rep.ActiveCaps.Has(capability.AuthQR) || !rep.ActiveCaps.Has(capability.AuthCode) {
+		t.Fatalf("expected 3 active auth caps when unauthed, got %d (%v)", rep.ActiveCaps.Len(), rep.ActiveCaps.Strings())
+	}
+
+	ch, err := d.StartAuth(ctx, provider.StartAuthRequest{Method: "cookie"})
+	if err != nil || ch.Kind != domain.AuthStepKindCookie {
+		t.Fatalf("StartAuth(cookie) = %+v, %v", ch, err)
+	}
+	done, err := d.SubmitAuth(ctx, domain.AuthSubmission{
+		SessionID: ch.SessionID,
+		Kind:      domain.AuthStepKindCookie,
+		Secret:    "sessionid=hot-dy-cookie",
+		Fields:    map[string]string{"ms_token": "ms-123", "sec_uid": "MS4wLjABAAAA_self_douyin"},
+	})
+	if err != nil || done.Kind != domain.AuthStepKindCompleted {
+		t.Fatalf("SubmitAuth = %+v, %v", done, err)
+	}
+	if got := d.ResolveCapabilities(ctx).ActiveCaps.Len(); got != 33 {
+		t.Fatalf("expected 33 active caps after cookie login, got %d", got)
+	}
+
+	time.Sleep(50 * time.Millisecond)
+	select {
+	case ev := <-d.Events():
+		t.Fatalf("unexpected baseline event: %+v", ev)
+	default:
+	}
+
+	id := mem.SeedAweme(WebAweme{
+		AwemeID:      "7400000000000009999",
+		AuthorID:     "dy-user-1",
+		AuthorSecUID: "MS4wLjABAAAA_creator_alice",
+		AuthorName:   "Alice Creator",
+		Desc:         "new douyin drop",
+		CreatedAt:    now.Add(time.Minute),
+	})
+	d.poller.pollOnce(ctx)
+	select {
+	case ev := <-d.Events():
+		if ev.Topic != domain.EventTopicInboundPublication || ev.Publication == nil || ev.Publication.PublicationID != id {
+			t.Fatalf("unexpected polled event: %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for Douyin polled publication")
+	}
+
+	if err := d.Logout(ctx); err != nil {
+		t.Fatal(err)
+	}
+	d.mu.RLock()
+	stopped := d.pollCancel == nil
+	d.mu.RUnlock()
+	if !stopped {
+		t.Fatal("expected Logout to stop poller")
+	}
+	if got := d.ResolveCapabilities(ctx).ActiveCaps.Len(); got != 3 {
+		t.Fatalf("expected 3 active caps after Logout, got %d", got)
+	}
+}
+
+func TestDouyinNewEndpointsWire(t *testing.T) {
+	var mu sync.Mutex
+	seenPaths := make(map[string]bool)
+	var seenDraftFlag bool
+	var seenCookie string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seenPaths[r.URL.Path] = true
+		seenCookie = r.Header.Get("Cookie")
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/web/api/media/aweme/create_v2/":
+			buf := new(strings.Builder)
+			tmp := make([]byte, 4096)
+			n, _ := r.Body.Read(tmp)
+			buf.Write(tmp[:n])
+			if strings.Contains(buf.String(), `"draft":1`) {
+				mu.Lock()
+				seenDraftFlag = true
+				mu.Unlock()
+			}
+			_, _ = w.Write([]byte(`{"status_code":0,"aweme_id":"draft-1"}`))
+		case "/aweme/v1/web/aweme/top/":
+			_ = r.ParseForm()
+			if r.FormValue("aweme_id") != "aw1" || r.FormValue("op") != "1" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_, _ = w.Write([]byte(`{"status_code":0}`))
+		case "/aweme/v1/web/comment/top/":
+			_ = r.ParseForm()
+			if r.FormValue("aweme_id") != "aw1" || r.FormValue("cid") != "c1" || r.FormValue("op") != "1" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_, _ = w.Write([]byte(`{"status_code":0}`))
+		case "/aweme/v1/web/commit/user/":
+			_ = r.ParseForm()
+			if r.FormValue("nickname") != "NewNick" || r.FormValue("signature") != "NewBio" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_, _ = w.Write([]byte(`{"status_code":0,"user":{"uid":"u1","sec_uid":"s1","nickname":"NewNick","signature":"NewBio"}}`))
+		default:
+			_, _ = w.Write([]byte(`{"status_code":0}`))
+		}
+	}))
+	defer srv.Close()
+
+	cfg := WebConfig{
+		UserAgent:       abogusDefaultChromeUA,
+		APIBaseURL:      srv.URL,
+		CreatorBaseURL:  srv.URL,
+		PassportBaseURL: srv.URL,
+		IMBaseURL:       srv.URL,
+		ImageXBaseURL:   srv.URL,
+		VODBaseURL:      srv.URL,
+	}
+	tr := NewHTTPWebTransport(cfg, srv.Client(), &defaultWebSigner{
+		ab: NewABogusSigner(WithABogusFixed(true)),
+		xb: NewXBogusSigner("Chrome", true, true),
+	}, time.Now)
+	ctx := context.Background()
+
+	if err := tr.SetCredentials(ctx, WebCredentials{Cookie: "sessionid=wire", MSToken: "ms-wire", SecUID: "s1"}); err != nil {
+		t.Fatal(err)
+	}
+	draft, err := tr.SaveDraft(ctx, "video", "T", "D", []string{"vid1"}, []string{"go"}, 0)
+	if err != nil || draft.AwemeID != "draft-1" || draft.Status != "draft" {
+		t.Fatalf("SaveDraft = %+v, %v", draft, err)
+	}
+	if aw, err := tr.PinAweme(ctx, "aw1", true); err != nil || !aw.Pinned {
+		t.Fatalf("PinAweme = %+v, %v", aw, err)
+	}
+	if cmt, err := tr.PinComment(ctx, "aw1", "c1", true); err != nil || !cmt.Pinned {
+		t.Fatalf("PinComment = %+v, %v", cmt, err)
+	}
+	prof, err := tr.UpdateSelfProfile(ctx, "NewNick", "NewBio", "")
+	if err != nil || prof.Nickname != "NewNick" {
+		t.Fatalf("UpdateSelfProfile = %+v, %v", prof, err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if !seenDraftFlag || seenCookie != "sessionid=wire" {
+		t.Fatalf("expected draft=1 and hot-injected cookie, draft=%v cookie=%q", seenDraftFlag, seenCookie)
+	}
+	for _, p := range []string{"/web/api/media/aweme/create_v2/", "/aweme/v1/web/aweme/top/", "/aweme/v1/web/comment/top/", "/aweme/v1/web/commit/user/"} {
+		if !seenPaths[p] {
+			t.Errorf("expected path %s to be called", p)
+		}
 	}
 }

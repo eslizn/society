@@ -2,6 +2,18 @@ package douyinpersonal
 
 import "time"
 
+// WebCredentials holds hot-injectable cookie and anti-forgery ticket fields for douyin.personal_web.
+type WebCredentials struct {
+	Cookie                    string
+	MSToken                   string
+	TTWID                     string
+	WebID                     string
+	SecUID                    string
+	BDTicketGuardClientData   string
+	BDTicketGuardREEPublicKey string
+	SessionDTrait             string
+}
+
 // WebConfig captures explicit connection and credential settings for douyin.personal_web.
 type WebConfig struct {
 	Cookie                    string
@@ -13,6 +25,8 @@ type WebConfig struct {
 	BDTicketGuardClientData   string
 	BDTicketGuardREEPublicKey string
 	SessionDTrait             string
+	WatchUsers                []string
+	PollInterval              time.Duration
 	APIBaseURL                string
 	CreatorBaseURL            string
 	PassportBaseURL           string
@@ -32,6 +46,10 @@ const (
 )
 
 func parseWebConfig(raw map[string]any) WebConfig {
+	pollSec := configInt(raw, "poll_interval_seconds", 0)
+	if pollSec < 0 {
+		pollSec = 0
+	}
 	cfg := WebConfig{
 		Cookie:                    configString(raw, "cookie"),
 		MSToken:                   configString(raw, "ms_token"),
@@ -42,6 +60,8 @@ func parseWebConfig(raw map[string]any) WebConfig {
 		BDTicketGuardClientData:   configString(raw, "bd_ticket_guard_client_data"),
 		BDTicketGuardREEPublicKey: configString(raw, "bd_ticket_guard_ree_public_key"),
 		SessionDTrait:             configString(raw, "session_dtrait"),
+		WatchUsers:                configStringSlice(raw, "watch_users"),
+		PollInterval:              time.Duration(pollSec) * time.Second,
 		APIBaseURL:                configString(raw, "api_base_url"),
 		CreatorBaseURL:            configString(raw, "creator_base_url"),
 		PassportBaseURL:           configString(raw, "passport_base_url"),
@@ -156,9 +176,10 @@ type WebAweme struct {
 	PlayCount    int64
 	CreatedAt    time.Time
 	ScheduledAt  time.Time
-	Status       string // "published" | "scheduled" | "deleted"
+	Status       string // "published" | "draft" | "scheduled" | "deleted"
 	Liked        bool
 	Collected    bool
+	Pinned       bool
 }
 
 // WebComment represents a top-level or nested Douyin comment.
@@ -173,6 +194,7 @@ type WebComment struct {
 	DiggCount       int64
 	ReplyCount      int64
 	CreatedAt       time.Time
+	Pinned          bool
 }
 
 // WebCollectionFolder represents a Douyin favorites folder.

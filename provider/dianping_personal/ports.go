@@ -47,7 +47,7 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 	}
 	d.mu.Lock()
 	d.dpCfg.Cookie = cookie
-	d.authed = d.transport.HasSession() || hasSessionCookie(cookie) || d.dpCfg.DataGatewayURL != ""
+	d.cookieAuthed = d.transport.HasSession() || hasSessionCookie(cookie)
 	d.lastErr = ""
 	d.lastCheck = d.now()
 	ch := domain.AuthChallenge{
@@ -92,7 +92,7 @@ func (d *Driver) Logout(ctx context.Context) error {
 	}
 	d.mu.Lock()
 	d.dpCfg.Cookie = ""
-	d.authed = d.dpCfg.DataGatewayURL != ""
+	d.cookieAuthed = false
 	d.lastCheck = d.now()
 	d.mu.Unlock()
 	return nil
@@ -184,7 +184,7 @@ func (d *Driver) HandleFriendship(_ context.Context, _ provider.HandleFriendship
 }
 
 // -----------------------------------------------------------------------------
-// 6. EngagementPort (read-only shop reviews)
+// 6. EngagementPort
 // -----------------------------------------------------------------------------
 
 func (d *Driver) ListComments(ctx context.Context, req provider.ListCommentsRequest) (provider.ListCommentsResult, error) {
@@ -201,20 +201,41 @@ func (d *Driver) ListComments(ctx context.Context, req provider.ListCommentsRequ
 	return provider.ListCommentsResult{Comments: comments, NextPageToken: next}, nil
 }
 
-func (d *Driver) ReplyComment(_ context.Context, _ provider.ReplyCommentRequest) (domain.Comment, error) {
-	return domain.Comment{}, domain.WrapError(domain.ErrUnsupportedCapability, "dianping.personal_web is read-only for shop reviews")
+func (d *Driver) ReplyComment(ctx context.Context, req provider.ReplyCommentRequest) (domain.Comment, error) {
+	if err := d.requireCookieSession(); err != nil {
+		return domain.Comment{}, err
+	}
+	cmt, err := d.transport.ReplyReview(ctx, req.ContentID, req.ParentCommentID, req.Text)
+	if err != nil {
+		return domain.Comment{}, err
+	}
+	cmt.AccountID = d.cfg.AccountID
+	return cmt, nil
 }
 
-func (d *Driver) DeleteComment(_ context.Context, _ provider.DeleteCommentRequest) error {
-	return domain.WrapError(domain.ErrUnsupportedCapability, "dianping.personal_web is read-only for shop reviews")
+func (d *Driver) DeleteComment(ctx context.Context, req provider.DeleteCommentRequest) error {
+	if err := d.requireCookieSession(); err != nil {
+		return err
+	}
+	return d.transport.DeleteReviewComment(ctx, req.ContentID, req.CommentID)
 }
 
 func (d *Driver) PinComment(_ context.Context, _ provider.PinCommentRequest) (domain.Comment, error) {
 	return domain.Comment{}, domain.WrapError(domain.ErrUnsupportedCapability, "dianping.personal_web does not support PinComment")
 }
 
-func (d *Driver) SetReaction(_ context.Context, _ provider.SetReactionRequest) (bool, error) {
-	return false, domain.WrapError(domain.ErrUnsupportedCapability, "dianping.personal_web does not support SetReaction")
+func (d *Driver) SetReaction(ctx context.Context, req provider.SetReactionRequest) (bool, error) {
+	if err := d.requireCookieSession(); err != nil {
+		return false, err
+	}
+	if req.Reaction != "" && !strings.EqualFold(req.Reaction, "like") {
+		return false, domain.WrapError(domain.ErrUnsupportedCapability, "dianping.personal_web only supports like/flower reaction")
+	}
+	contentID, commentID := req.TargetID, req.SubjectID
+	if strings.EqualFold(req.SubjectKind, "content") || strings.EqualFold(req.SubjectKind, "message") {
+		contentID, commentID = req.SubjectID, ""
+	}
+	return d.transport.SetReaction(ctx, contentID, commentID, req.Reaction, req.Active)
 }
 
 // -----------------------------------------------------------------------------
@@ -283,7 +304,7 @@ func (d *Driver) GetContentMetrics(ctx context.Context, req provider.GetContentM
 }
 
 // -----------------------------------------------------------------------------
-// 10. ProfilePort (read-only)
+// 10. ProfilePort
 // -----------------------------------------------------------------------------
 
 func (d *Driver) GetOwnProfile(ctx context.Context, _ provider.GetOwnProfileRequest) (domain.OwnProfile, error) {
@@ -298,8 +319,26 @@ func (d *Driver) GetOwnProfile(ctx context.Context, _ provider.GetOwnProfileRequ
 	return prof, nil
 }
 
-func (d *Driver) UpdateOwnProfile(_ context.Context, _ provider.UpdateOwnProfileRequest) (domain.OwnProfile, error) {
-	return domain.OwnProfile{}, domain.WrapError(domain.ErrUnsupportedCapability, "dianping.personal_web does not support UpdateOwnProfile")
+func (d *Driver) UpdateOwnProfile(ctx context.Context, req provider.UpdateOwnProfileRequest) (domain.OwnProfile, error) {
+	if err := d.requireCookieSession(); err != nil {
+		return domain.OwnProfile{}, err
+	}
+	var displayName, bio, avatarURL string
+	if req.DisplayName != nil {
+		displayName = *req.DisplayName
+	}
+	if req.Bio != nil {
+		bio = *req.Bio
+	}
+	if req.Avatar != nil {
+		avatarURL = req.Avatar.RemoteURL
+	}
+	prof, err := d.transport.UpdateOwnProfile(ctx, displayName, bio, avatarURL)
+	if err != nil {
+		return domain.OwnProfile{}, err
+	}
+	prof.AccountID = d.cfg.AccountID
+	return prof, nil
 }
 
 func (d *Driver) GetTextStatus(_ context.Context) (domain.TextStatus, error) {
@@ -328,11 +367,17 @@ func (d *Driver) ListFeed(ctx context.Context, req provider.ListFeedRequest) (pr
 	}
 	size := maxInt32(req.PageSize, 20)
 	if strings.TrimSpace(req.AuthorID) == "" && d.transport.SelfMemberID() == "" {
-		var handles []string
-		for _, wt := range d.watchTargets() {
+		targets := d.watchTargets()
+		handles := make([]string, 0, len(targets))
+		kindByRef := make(map[string]string, len(targets))
+		for _, wt := range targets {
 			handles = append(handles, wt.ref)
+			kindByRef[wt.ref] = wt.kind
 		}
 		return provider.AggregateFeed(ctx, d.cfg.AccountID, handles, size, func(ctx context.Context, target string) ([]domain.Publication, error) {
+			if kindByRef[target] == "shop" {
+				return d.fetchWatched(ctx, watchTarget{kind: "shop", ref: target})
+			}
 			items, _, err := d.transport.ListUserFeeds(ctx, target, req.FeedKind, size, "")
 			return items, err
 		})
@@ -363,8 +408,11 @@ func (d *Driver) PinFeedItem(_ context.Context, _ provider.PinFeedItemRequest) (
 	return domain.Publication{}, domain.WrapError(domain.ErrUnsupportedCapability, "dianping.personal_web does not support PinFeedItem")
 }
 
-func (d *Driver) ReadArticle(_ context.Context, _ provider.ReadArticleRequest) (domain.ArticleContent, error) {
-	return domain.ArticleContent{}, domain.WrapError(domain.ErrUnsupportedCapability, "dianping.personal_web does not support ReadArticle")
+func (d *Driver) ReadArticle(ctx context.Context, req provider.ReadArticleRequest) (domain.ArticleContent, error) {
+	if err := d.requireOnline(); err != nil {
+		return domain.ArticleContent{}, err
+	}
+	return d.transport.ReadArticle(ctx, req.SourceID)
 }
 
 func (d *Driver) ListSubscriptions(_ context.Context, req provider.ListSubscriptionsRequest) (provider.ListSubscriptionsResult, error) {
@@ -390,7 +438,7 @@ func (d *Driver) ListSubscriptions(_ context.Context, req provider.ListSubscript
 	return provider.ListSubscriptionsResult{Subscriptions: out}, nil
 }
 
-func (d *Driver) HandleSubscription(_ context.Context, req provider.HandleSubscriptionRequest) (provider.HandleSubscriptionResult, error) {
+func (d *Driver) HandleSubscription(ctx context.Context, req provider.HandleSubscriptionRequest) (provider.HandleSubscriptionResult, error) {
 	if err := d.requireOnline(); err != nil {
 		return provider.HandleSubscriptionResult{}, err
 	}
@@ -398,6 +446,9 @@ func (d *Driver) HandleSubscription(_ context.Context, req provider.HandleSubscr
 	if strings.TrimSpace(id) == "" {
 		return provider.HandleSubscriptionResult{}, domain.WrapError(domain.ErrInvalidArgument, "subscription_id or target_ref is required")
 	}
+	d.mu.RLock()
+	cookieAuthed := d.cookieAuthed
+	d.mu.RUnlock()
 	switch req.Action {
 	case domain.SubscriptionActionFollow:
 		kind := "user"
@@ -406,6 +457,11 @@ func (d *Driver) HandleSubscription(_ context.Context, req provider.HandleSubscr
 			id = strings.TrimPrefix(id, "shop:")
 		}
 		id = strings.TrimPrefix(id, "user:")
+		if cookieAuthed {
+			if err := d.transport.FollowMember(ctx, id, kind, true); err != nil {
+				return provider.HandleSubscriptionResult{}, err
+			}
+		}
 		sub := domain.Subscription{
 			SubscriptionID: id,
 			AccountID:      d.cfg.AccountID,
@@ -425,6 +481,15 @@ func (d *Driver) HandleSubscription(_ context.Context, req provider.HandleSubscr
 		return provider.HandleSubscriptionResult{Handled: true, Subscription: &sub}, nil
 	case domain.SubscriptionActionUnfollow:
 		clean := strings.TrimPrefix(strings.TrimPrefix(id, "user:"), "shop:")
+		kind := "user"
+		if strings.HasPrefix(strings.ToUpper(clean), "G") || strings.HasPrefix(id, "shop:") {
+			kind = "shop"
+		}
+		if cookieAuthed {
+			if err := d.transport.FollowMember(ctx, clean, kind, false); err != nil {
+				return provider.HandleSubscriptionResult{}, err
+			}
+		}
 		d.mu.Lock()
 		delete(d.watchMap, clean)
 		d.mu.Unlock()
@@ -435,7 +500,7 @@ func (d *Driver) HandleSubscription(_ context.Context, req provider.HandleSubscr
 }
 
 // -----------------------------------------------------------------------------
-// 13. CollectionPort (read-only)
+// 13. CollectionPort
 // -----------------------------------------------------------------------------
 
 func (d *Driver) ListCollections(ctx context.Context, req provider.ListCollectionsRequest) (provider.ListCollectionsResult, error) {
@@ -464,21 +529,51 @@ func (d *Driver) GetCollection(ctx context.Context, itemID string) (domain.Colle
 	return it, nil
 }
 
-func (d *Driver) SaveCollection(_ context.Context, _ provider.SaveCollectionRequest) (domain.CollectionItem, error) {
-	return domain.CollectionItem{}, domain.WrapError(domain.ErrUnsupportedCapability, "dianping.personal_web is read-only for collections")
+func (d *Driver) SaveCollection(ctx context.Context, req provider.SaveCollectionRequest) (domain.CollectionItem, error) {
+	if err := d.requireCookieSession(); err != nil {
+		return domain.CollectionItem{}, err
+	}
+	it, err := d.transport.SaveCollection(ctx, domain.CollectionItem{
+		ItemID:    req.SourceMessageID,
+		AccountID: d.cfg.AccountID,
+		Platform:  Platform,
+		Kind:      defaultStr(req.Kind, "shop"),
+		Title:     req.Title,
+		Text:      req.Text,
+		SourceID:  req.SourceMessageID,
+		Tags:      req.Tags,
+		Media:     req.Media,
+		Extras:    req.Extras,
+	})
+	if err != nil {
+		return domain.CollectionItem{}, err
+	}
+	it.AccountID = d.cfg.AccountID
+	return it, nil
 }
 
-func (d *Driver) UpdateCollection(_ context.Context, _ provider.UpdateCollectionRequest) (domain.CollectionItem, error) {
-	return domain.CollectionItem{}, domain.WrapError(domain.ErrUnsupportedCapability, "dianping.personal_web is read-only for collections")
+func (d *Driver) UpdateCollection(ctx context.Context, req provider.UpdateCollectionRequest) (domain.CollectionItem, error) {
+	if err := d.requireCookieSession(); err != nil {
+		return domain.CollectionItem{}, err
+	}
+	it, err := d.transport.UpdateCollection(ctx, req.ItemID, req.Text, req.AddTags, req.RemoveTags)
+	if err != nil {
+		return domain.CollectionItem{}, err
+	}
+	it.AccountID = d.cfg.AccountID
+	return it, nil
 }
 
-func (d *Driver) DeleteCollection(_ context.Context, _ string) error {
-	return domain.WrapError(domain.ErrUnsupportedCapability, "dianping.personal_web is read-only for collections")
+func (d *Driver) DeleteCollection(ctx context.Context, itemID string) error {
+	if err := d.requireCookieSession(); err != nil {
+		return err
+	}
+	return d.transport.DeleteCollection(ctx, itemID)
 }
 
-func (d *Driver) ListCollectionTags(_ context.Context) ([]domain.CollectionTag, error) {
+func (d *Driver) ListCollectionTags(ctx context.Context) ([]domain.CollectionTag, error) {
 	if err := d.requireOnline(); err != nil {
 		return nil, err
 	}
-	return []domain.CollectionTag{}, nil
+	return d.transport.ListCollectionTags(ctx)
 }

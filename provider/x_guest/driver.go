@@ -12,7 +12,7 @@ import (
 	"github.com/eslizn/society/core/seam/provider"
 )
 
-// Driver implements AccountDriver and 4 optional ports for x.guest_web.
+// Driver implements AccountDriver and 5 optional ports for x.guest_web.
 // It deliberately does NOT implement AuthPort and starts Online with zero credentials.
 type Driver struct {
 	desc      provider.ProviderDescriptor
@@ -33,11 +33,12 @@ type Driver struct {
 }
 
 var (
-	_ provider.AccountDriver = (*Driver)(nil)
-	_ provider.DirectoryPort = (*Driver)(nil)
-	_ provider.MediaPort     = (*Driver)(nil)
-	_ provider.AnalyticsPort = (*Driver)(nil)
-	_ provider.FeedPort      = (*Driver)(nil)
+	_ provider.AccountDriver  = (*Driver)(nil)
+	_ provider.DirectoryPort  = (*Driver)(nil)
+	_ provider.EngagementPort = (*Driver)(nil)
+	_ provider.MediaPort      = (*Driver)(nil)
+	_ provider.AnalyticsPort  = (*Driver)(nil)
+	_ provider.FeedPort       = (*Driver)(nil)
 )
 
 func newDriver(desc provider.ProviderDescriptor, cfg provider.AccountConfig, xCfg Config, host provider.HostServices, tr Transport) *Driver {

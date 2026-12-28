@@ -29,6 +29,10 @@ type Driver struct {
 	activeQR   string
 	activeAuth domain.AuthChallenge
 	memMode    bool
+	watchMap   map[string]struct{}
+	pollCancel context.CancelFunc
+	pollDone   chan struct{}
+	poller     *poller
 }
 
 var (
@@ -50,7 +54,11 @@ func newDriver(desc provider.ProviderDescriptor, cfg provider.AccountConfig, web
 		host.Now = time.Now
 	}
 	_, isMem := tr.(*MemoryWebTransport)
-	return &Driver{
+	watchMap := make(map[string]struct{}, len(webCfg.WatchUsers))
+	for _, u := range webCfg.WatchUsers {
+		watchMap[u] = struct{}{}
+	}
+	d := &Driver{
 		desc:      desc,
 		cfg:       cfg,
 		webCfg:    webCfg,
@@ -59,7 +67,10 @@ func newDriver(desc provider.ProviderDescriptor, cfg provider.AccountConfig, web
 		events:    make(chan domain.EventEnvelope, 64),
 		authed:    webCfg.Cookie != "" || isMem,
 		memMode:   isMem,
+		watchMap:  watchMap,
 	}
+	d.poller = newPoller(webCfg.PollInterval, d.watchTargets, d.fetchWatched, d.emitInboundPublication)
+	return d
 }
 
 func (d *Driver) now() time.Time {
@@ -88,11 +99,12 @@ func (d *Driver) Start(ctx context.Context) error {
 
 	if mem {
 		ok, err := d.transport.CheckSession(ctx)
+		d.mu.Lock()
 		if err == nil {
-			d.mu.Lock()
 			d.authed = ok
-			d.mu.Unlock()
 		}
+		d.ensurePollerLocked()
+		d.mu.Unlock()
 		return nil
 	}
 	if hasCookie {
@@ -105,9 +117,35 @@ func (d *Driver) Start(ctx context.Context) error {
 			d.authed = false
 			d.lastErr = err.Error()
 		}
+		d.ensurePollerLocked()
 		d.mu.Unlock()
 	}
 	return nil
+}
+
+func (d *Driver) ensurePollerLocked() {
+	if d.started && !d.stopped && d.authed && d.webCfg.PollInterval > 0 && len(d.watchMap) > 0 && d.pollCancel == nil {
+		pCtx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		d.pollCancel = cancel
+		d.pollDone = done
+		go d.poller.run(pCtx, done)
+	}
+}
+
+func (d *Driver) stopPoller() {
+	d.mu.Lock()
+	cancel := d.pollCancel
+	done := d.pollDone
+	d.pollCancel = nil
+	d.pollDone = nil
+	d.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		<-done
+	}
 }
 
 func (d *Driver) Stop(_ context.Context) error {
@@ -115,7 +153,17 @@ func (d *Driver) Stop(_ context.Context) error {
 	d.started = false
 	d.stopped = true
 	d.lastCheck = d.now()
+	cancel := d.pollCancel
+	done := d.pollDone
+	d.pollCancel = nil
+	d.pollDone = nil
 	d.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		<-done
+	}
 	return nil
 }
 
@@ -154,7 +202,7 @@ func (d *Driver) ResolveCapabilities(_ context.Context) capability.Report {
 	if !authed {
 		reason := i18n.Text{Key: "douyin.personal_web.cap.auth_required", Literal: "Douyin QR login or Cookie is required"}
 		for _, c := range rep.StaticCaps.Slice() {
-			if c != capability.RuntimePrivateWeb && c != capability.AuthQR {
+			if c != capability.RuntimePrivateWeb && c != capability.AuthQR && c != capability.AuthCode {
 				rep.Disable(c, reason)
 			}
 		}
@@ -175,4 +223,50 @@ func (d *Driver) requireOnline() error {
 			domain.WithRemediation("call StartAuth/SubmitAuth or supply a valid Douyin cookie"))
 	}
 	return nil
+}
+
+func (d *Driver) watchTargets() []string {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	out := make([]string, 0, len(d.watchMap))
+	for u := range d.watchMap {
+		out = append(out, u)
+	}
+	return out
+}
+
+func (d *Driver) fetchWatched(ctx context.Context, secUID string) ([]domain.Publication, error) {
+	items, _, err := d.transport.ListFeed(ctx, secUID, "", "", "", 20, "")
+	if err != nil {
+		return nil, err
+	}
+	out := make([]domain.Publication, 0, len(items))
+	for _, aw := range items {
+		out = append(out, d.toDomainPublication(aw))
+	}
+	return out, nil
+}
+
+func (d *Driver) emitInboundPublication(pub domain.Publication) {
+	pub.AccountID = d.cfg.AccountID
+	if pub.Platform == "" {
+		pub.Platform = Platform
+	}
+	pubCopy := pub
+	env := domain.EventEnvelope{
+		EventID:     "douyin-pub-" + pub.PublicationID,
+		Topic:       domain.EventTopicInboundPublication,
+		AccountID:   d.cfg.AccountID,
+		Platform:    Platform,
+		TargetID:    pub.AuthorID,
+		Timestamp:   d.now(),
+		Publication: &pubCopy,
+	}
+	select {
+	case d.events <- env:
+	default:
+		if d.host.Logger != nil {
+			d.host.Logger.Warn("douyin.personal_web dropped inbound publication event due to full buffer", "publication_id", pub.PublicationID)
+		}
+	}
 }

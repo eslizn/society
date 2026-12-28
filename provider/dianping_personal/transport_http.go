@@ -169,6 +169,53 @@ func (t *HTTPTransport) doGatewayJSON(ctx context.Context, gatewayPath string, o
 	return nil
 }
 
+func (t *HTTPTransport) doDirectFormJSON(ctx context.Context, fullURL string, form url.Values, out any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fullURL, strings.NewReader(form.Encode()))
+	if err != nil {
+		return wrapTransportError("build dianping form request", err)
+	}
+	t.mu.RLock()
+	cookie := t.cookie
+	t.mu.RUnlock()
+	req.Header.Set("User-Agent", t.userAgent)
+	req.Header.Set("Accept", "application/json, text/plain, */*")
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+	req.Header.Set("Referer", t.mobileBaseURL+"/")
+	if cookie != "" {
+		req.Header.Set("Cookie", cookie)
+	}
+
+	resp, err := t.client.Do(req)
+	if err != nil {
+		return wrapTransportError("execute dianping form request", err)
+	}
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	_ = resp.Body.Close()
+	if readErr != nil {
+		return wrapTransportError("read dianping form response", readErr)
+	}
+
+	finalURL := fullURL
+	if resp.Request != nil && resp.Request.URL != nil {
+		finalURL = resp.Request.URL.String()
+	}
+	if err := classifyRedirectOrBody(finalURL, resp.StatusCode, resp.Header.Get("Content-Type"), body, resp.Header, t.now().UTC()); err != nil {
+		return err
+	}
+	if out == nil {
+		return nil
+	}
+	if err := json.Unmarshal(body, out); err != nil {
+		return domain.WrapError(domain.ErrUpstreamTemporary, "failed to decode Dianping JSON response",
+			domain.WithRetryable(true, 0))
+	}
+	return nil
+}
+
+func (t *HTTPTransport) postFormJSON(ctx context.Context, fullURL string, form url.Values, out any) error {
+	return t.doDirectFormJSON(ctx, fullURL, form, out)
+}
+
 func (t *HTTPTransport) GetMember(ctx context.Context, memberID string) (domain.Contact, error) {
 	id := strings.TrimSpace(memberID)
 	if id == "" {
@@ -213,8 +260,54 @@ func (t *HTTPTransport) GetMember(ctx context.Context, memberID string) (domain.
 	}, nil
 }
 
-func (t *HTTPTransport) SearchMembers(_ context.Context, _ string, _ int32) ([]domain.Contact, error) {
-	return []domain.Contact{}, nil
+func (t *HTTPTransport) SearchMembers(ctx context.Context, query string, pageSize int32) ([]domain.Contact, error) {
+	q := url.Values{
+		"keyword":  {strings.TrimSpace(query)},
+		"pageSize": {strconv.Itoa(int(maxInt32(pageSize, 20)))},
+	}
+	var resp struct {
+		Code int `json:"code"`
+		Data *struct {
+			List []struct {
+				MemberID     json.RawMessage `json:"memberId"`
+				NickName     string          `json:"nickName"`
+				UserFace     string          `json:"userFace"`
+				UserDesc     string          `json:"userDesc"`
+				VIPLevel     int64           `json:"vipLevel"`
+				ReviewCount  int64           `json:"reviewCount"`
+				CheckinCount int64           `json:"checkinCount"`
+				Followers    int64           `json:"fansCount"`
+			} `json:"list"`
+		} `json:"data"`
+	}
+	if err := t.getJSON(ctx, t.mobileBaseURL+"/search/ajax/member?"+q.Encode(), "/dianping/search_members?"+q.Encode(), &resp); err != nil {
+		return nil, err
+	}
+	if resp.Data == nil {
+		return []domain.Contact{}, nil
+	}
+	out := make([]domain.Contact, 0, len(resp.Data.List))
+	for _, m := range resp.Data.List {
+		id := strings.Trim(strings.TrimSpace(string(m.MemberID)), `"`)
+		if id == "" {
+			continue
+		}
+		out = append(out, domain.Contact{
+			ContactID: id,
+			Platform:  Platform,
+			Name:      m.NickName,
+			Handle:    id,
+			AvatarURL: m.UserFace,
+			Bio:       stripHTML(m.UserDesc),
+			Extras: domain.Extras{
+				"dianping.vip_level":     m.VIPLevel,
+				"dianping.review_count":  m.ReviewCount,
+				"dianping.checkin_count": m.CheckinCount,
+				"dianping.followers":     m.Followers,
+			},
+		})
+	}
+	return out, nil
 }
 
 func (t *HTTPTransport) GetOwnProfile(ctx context.Context) (domain.OwnProfile, error) {
@@ -235,6 +328,48 @@ func (t *HTTPTransport) GetOwnProfile(ctx context.Context) (domain.OwnProfile, e
 		Bio:         c.Bio,
 		SyncedAt:    t.now().UTC(),
 		Extras:      c.Extras,
+	}, nil
+}
+
+func (t *HTTPTransport) UpdateOwnProfile(ctx context.Context, displayName, bio, avatarURL string) (domain.OwnProfile, error) {
+	form := url.Values{}
+	if displayName != "" {
+		form.Set("nickName", displayName)
+	}
+	if bio != "" {
+		form.Set("userDesc", bio)
+	}
+	if avatarURL != "" {
+		form.Set("userFace", avatarURL)
+	}
+	var resp struct {
+		Code int `json:"code"`
+		Data *struct {
+			MemberID string `json:"memberId"`
+			NickName string `json:"nickName"`
+			UserDesc string `json:"userDesc"`
+			UserFace string `json:"userFace"`
+		} `json:"data"`
+	}
+	if err := t.postFormJSON(ctx, t.mobileBaseURL+"/member/ajax/updateProfile", form, &resp); err != nil {
+		return domain.OwnProfile{}, err
+	}
+	uid := t.SelfMemberID()
+	name, desc, face := displayName, bio, avatarURL
+	if resp.Data != nil {
+		uid = defaultStr(resp.Data.MemberID, uid)
+		name = defaultStr(resp.Data.NickName, name)
+		desc = defaultStr(resp.Data.UserDesc, desc)
+		face = defaultStr(resp.Data.UserFace, face)
+	}
+	return domain.OwnProfile{
+		UserID:      uid,
+		Platform:    Platform,
+		Handle:      uid,
+		DisplayName: name,
+		AvatarURL:   face,
+		Bio:         desc,
+		SyncedAt:    t.now().UTC(),
 	}, nil
 }
 
@@ -407,6 +542,117 @@ func (t *HTTPTransport) GetFeedItem(ctx context.Context, itemID string) (domain.
 	return resp.Data.toPublication(t.webBaseURL, ""), nil
 }
 
+func (t *HTTPTransport) ReadArticle(ctx context.Context, itemID string) (domain.ArticleContent, error) {
+	pub, err := t.GetFeedItem(ctx, itemID)
+	if err != nil {
+		return domain.ArticleContent{}, err
+	}
+	title := defaultStr(pub.Title, "Dianping Feed "+pub.PublicationID)
+	md := "# " + title + "\n\n" + pub.Body
+	return domain.ArticleContent{
+		Title:       title,
+		Author:      pub.AuthorName,
+		SourceName:  "大众点评",
+		URL:         pub.RemoteURL,
+		Markdown:    md,
+		PublishedAt: pub.PublishedAt,
+		Media:       pub.Media,
+		Extras:      pub.Extras,
+	}, nil
+}
+
+func (t *HTTPTransport) FollowMember(ctx context.Context, targetID, kind string, follow bool) error {
+	id := strings.TrimSpace(targetID)
+	if id == "" {
+		return domain.WrapError(domain.ErrInvalidArgument, "target_id is required")
+	}
+	path := "/member/ajax/unfollow"
+	if follow {
+		path = "/member/ajax/follow"
+	}
+	form := url.Values{
+		"targetId": {id},
+		"kind":     {defaultStr(kind, "user")},
+	}
+	return t.postFormJSON(ctx, t.mobileBaseURL+path, form, nil)
+}
+
+func (t *HTTPTransport) ReplyReview(ctx context.Context, contentID, parentCommentID, text string) (domain.Comment, error) {
+	cid := strings.TrimSpace(contentID)
+	if cid == "" || strings.TrimSpace(text) == "" {
+		return domain.Comment{}, domain.WrapError(domain.ErrInvalidArgument, "content_id and text are required")
+	}
+	form := url.Values{
+		"contentId": {cid},
+		"content":   {text},
+	}
+	if strings.TrimSpace(parentCommentID) != "" {
+		form.Set("replyCommentId", strings.TrimSpace(parentCommentID))
+	}
+	var resp struct {
+		Code int `json:"code"`
+		Data *struct {
+			CommentID json.RawMessage `json:"commentId"`
+			AddTime   int64           `json:"addTime"`
+		} `json:"data"`
+	}
+	if err := t.postFormJSON(ctx, t.mobileBaseURL+"/review/ajax/addComment", form, &resp); err != nil {
+		return domain.Comment{}, err
+	}
+	commentID := fmt.Sprintf("dp-cmt-%d", t.now().UTC().UnixNano())
+	ts := t.now().UTC()
+	if resp.Data != nil {
+		if rawID := strings.Trim(strings.TrimSpace(string(resp.Data.CommentID)), `"`); rawID != "" {
+			commentID = rawID
+		}
+		if resp.Data.AddTime > 1e12 {
+			ts = time.UnixMilli(resp.Data.AddTime).UTC()
+		} else if resp.Data.AddTime > 0 {
+			ts = time.Unix(resp.Data.AddTime, 0).UTC()
+		}
+	}
+	return domain.Comment{
+		CommentID:       commentID,
+		Platform:        Platform,
+		ContentID:       cid,
+		ParentCommentID: strings.TrimSpace(parentCommentID),
+		AuthorID:        t.SelfMemberID(),
+		Text:            text,
+		CreatedAt:       ts,
+		Extras:          domain.Extras{"dianping.text_obfuscated": containsPUA(text)},
+	}, nil
+}
+
+func (t *HTTPTransport) DeleteReviewComment(ctx context.Context, contentID, commentID string) error {
+	cid := strings.TrimSpace(commentID)
+	if cid == "" {
+		return domain.WrapError(domain.ErrInvalidArgument, "comment_id is required")
+	}
+	form := url.Values{
+		"contentId": {strings.TrimSpace(contentID)},
+		"commentId": {cid},
+	}
+	return t.postFormJSON(ctx, t.mobileBaseURL+"/review/ajax/deleteComment", form, nil)
+}
+
+func (t *HTTPTransport) SetReaction(ctx context.Context, contentID, commentID, _ string, active bool) (bool, error) {
+	action := "0"
+	if active {
+		action = "1"
+	}
+	form := url.Values{
+		"contentId": {strings.TrimSpace(contentID)},
+		"action":    {action},
+	}
+	if strings.TrimSpace(commentID) != "" {
+		form.Set("commentId", strings.TrimSpace(commentID))
+	}
+	if err := t.postFormJSON(ctx, t.mobileBaseURL+"/review/ajax/flower", form, nil); err != nil {
+		return false, err
+	}
+	return active, nil
+}
+
 func (t *HTTPTransport) ListShopReviews(ctx context.Context, shopID string, pageSize int32, pageToken string) ([]domain.Comment, string, error) {
 	id := strings.TrimSpace(shopID)
 	if id == "" {
@@ -541,6 +787,131 @@ func (t *HTTPTransport) GetCollection(ctx context.Context, itemID string) (domai
 		}
 	}
 	return domain.CollectionItem{}, domain.WrapError(domain.ErrNotFound, fmt.Sprintf("dianping collection %q not found", itemID))
+}
+
+func (t *HTTPTransport) SaveCollection(ctx context.Context, item domain.CollectionItem) (domain.CollectionItem, error) {
+	shopID := strings.TrimSpace(defaultStr(item.SourceID, item.ItemID))
+	if shopID == "" {
+		return domain.CollectionItem{}, domain.WrapError(domain.ErrInvalidArgument, "shop_id (source_message_id) is required to save a Dianping collection")
+	}
+	form := url.Values{"shopId": {shopID}}
+	if item.Title != "" {
+		form.Set("title", item.Title)
+	}
+	if item.Text != "" {
+		form.Set("note", item.Text)
+	}
+	if len(item.Tags) > 0 {
+		form.Set("tags", strings.Join(item.Tags, ","))
+	}
+	var resp struct {
+		Code int `json:"code"`
+		Data *struct {
+			ShopID   json.RawMessage `json:"shopId"`
+			ShopName string          `json:"shopName"`
+			Address  string          `json:"address"`
+		} `json:"data"`
+	}
+	if err := t.postFormJSON(ctx, t.mobileBaseURL+"/member/ajax/addFavorShop", form, &resp); err != nil {
+		return domain.CollectionItem{}, err
+	}
+	id := shopID
+	title := item.Title
+	text := item.Text
+	if resp.Data != nil {
+		id = defaultStr(strings.Trim(strings.TrimSpace(string(resp.Data.ShopID)), `"`), id)
+		title = defaultStr(resp.Data.ShopName, title)
+		text = defaultStr(resp.Data.Address, text)
+	}
+	now := t.now().UTC()
+	return domain.CollectionItem{
+		ItemID:     id,
+		Platform:   Platform,
+		Kind:       defaultStr(item.Kind, "shop"),
+		Title:      title,
+		Text:       text,
+		SourceID:   id,
+		SourceName: "大众点评",
+		Tags:       item.Tags,
+		URL:        fmt.Sprintf("%s/shop/%s", t.webBaseURL, id),
+		CreatedAt:  now,
+		UpdatedAt:  now,
+	}, nil
+}
+
+func (t *HTTPTransport) UpdateCollection(ctx context.Context, itemID string, text *string, addTags, removeTags []string) (domain.CollectionItem, error) {
+	id := strings.TrimSpace(itemID)
+	if id == "" {
+		return domain.CollectionItem{}, domain.WrapError(domain.ErrInvalidArgument, "item_id is required")
+	}
+	form := url.Values{"shopId": {id}}
+	if text != nil {
+		form.Set("note", *text)
+	}
+	if len(addTags) > 0 {
+		form.Set("addTags", strings.Join(addTags, ","))
+	}
+	if len(removeTags) > 0 {
+		form.Set("removeTags", strings.Join(removeTags, ","))
+	}
+	if err := t.postFormJSON(ctx, t.mobileBaseURL+"/member/ajax/updateFavorShop", form, nil); err != nil {
+		return domain.CollectionItem{}, err
+	}
+	it := domain.CollectionItem{
+		ItemID:     id,
+		Platform:   Platform,
+		Kind:       "shop",
+		SourceID:   id,
+		SourceName: "大众点评",
+		Tags:       addTags,
+		URL:        fmt.Sprintf("%s/shop/%s", t.webBaseURL, id),
+		UpdatedAt:  t.now().UTC(),
+	}
+	if text != nil {
+		it.Text = *text
+	}
+	return it, nil
+}
+
+func (t *HTTPTransport) DeleteCollection(ctx context.Context, itemID string) error {
+	id := strings.TrimSpace(itemID)
+	if id == "" {
+		return domain.WrapError(domain.ErrInvalidArgument, "item_id is required")
+	}
+	form := url.Values{"shopId": {id}}
+	return t.postFormJSON(ctx, t.mobileBaseURL+"/member/ajax/delFavorShop", form, nil)
+}
+
+func (t *HTTPTransport) ListCollectionTags(ctx context.Context) ([]domain.CollectionTag, error) {
+	var resp struct {
+		Code int `json:"code"`
+		Data *struct {
+			List []struct {
+				TagID string `json:"tagId"`
+				Name  string `json:"name"`
+				Count int64  `json:"count"`
+			} `json:"list"`
+		} `json:"data"`
+	}
+	if err := t.getJSON(ctx, t.mobileBaseURL+"/member/ajax/favorTags", "/dianping/collection_tags", &resp); err != nil {
+		return nil, err
+	}
+	if resp.Data == nil {
+		return []domain.CollectionTag{}, nil
+	}
+	out := make([]domain.CollectionTag, 0, len(resp.Data.List))
+	for _, tag := range resp.Data.List {
+		name := defaultStr(tag.Name, tag.TagID)
+		if name == "" {
+			continue
+		}
+		out = append(out, domain.CollectionTag{
+			TagID: defaultStr(tag.TagID, name),
+			Name:  name,
+			Count: tag.Count,
+		})
+	}
+	return out, nil
 }
 
 func (t *HTTPTransport) GetAccountMetrics(ctx context.Context) (domain.MetricSnapshot, error) {

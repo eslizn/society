@@ -25,14 +25,14 @@ func TestDescriptorMetadata(t *testing.T) {
 	if desc.AccessChannel != provider.AccessChannelPrivate || desc.AccountKind != provider.AccountKindPersonal {
 		t.Fatalf("unexpected channel/kind: %s / %s", desc.AccessChannel, desc.AccountKind)
 	}
-	if desc.StaticCaps.Len() != 22 {
-		t.Fatalf("StaticCaps len = %d, want 22 (%v)", desc.StaticCaps.Len(), desc.StaticCaps.Strings())
+	if desc.StaticCaps.Len() != 27 {
+		t.Fatalf("StaticCaps len = %d, want 27 (%v)", desc.StaticCaps.Len(), desc.StaticCaps.Strings())
 	}
 	if !desc.StaticCaps.Has(capability.RuntimePrivateWeb) {
 		t.Fatalf("expected runtime.private_web")
 	}
-	if anon := anonymousActiveCaps(); anon.Len() != 10 {
-		t.Fatalf("anonymousActiveCaps len = %d, want 10", anon.Len())
+	if anon := anonymousActiveCaps(); anon.Len() != 12 {
+		t.Fatalf("anonymousActiveCaps len = %d, want 12 (%v)", anon.Len(), anon.Strings())
 	}
 	secrets := provider.SecretFieldNames(desc.ConfigSchema)
 	if !secrets["cookie"] {
@@ -90,14 +90,14 @@ func TestXueqiuAnonymousFallbackAndHotUpgrade(t *testing.T) {
 		t.Fatalf("anonymous Health = %+v, want online", h)
 	}
 	rep := drv.ResolveCapabilities(ctx)
-	if rep.ActiveCaps.Len() != 10 {
-		t.Fatalf("anonymous ActiveCaps = %d (%v), want 10", rep.ActiveCaps.Len(), rep.ActiveCaps.Strings())
+	if rep.ActiveCaps.Len() != 12 {
+		t.Fatalf("anonymous ActiveCaps = %d (%v), want 12", rep.ActiveCaps.Len(), rep.ActiveCaps.Strings())
 	}
-	if len(rep.DisabledReasons) != 12 {
-		t.Fatalf("anonymous DisabledReasons = %d, want 12", len(rep.DisabledReasons))
+	if len(rep.DisabledReasons) != 15 {
+		t.Fatalf("anonymous DisabledReasons = %d, want 15", len(rep.DisabledReasons))
 	}
 
-	// Read succeeds in anonymous mode.
+	// Read, content metrics, and local watch work in anonymous mode.
 	feedPort, _ := provider.As[provider.FeedPort](drv)
 	if res, err := feedPort.ListFeed(ctx, provider.ListFeedRequest{AuthorID: "1955602780"}); err != nil || len(res.Items) == 0 {
 		t.Fatalf("anonymous ListFeed = %+v, err=%v", res, err)
@@ -105,14 +105,35 @@ func TestXueqiuAnonymousFallbackAndHotUpgrade(t *testing.T) {
 	if subs, err := feedPort.ListSubscriptions(ctx, provider.ListSubscriptionsRequest{}); err != nil || len(subs.Subscriptions) != 2 {
 		t.Fatalf("anonymous ListSubscriptions = %+v, err=%v", subs, err)
 	}
+	if hr, err := feedPort.HandleSubscription(ctx, provider.HandleSubscriptionRequest{
+		TargetRef: "user:100099",
+		Action:    domain.SubscriptionActionFollow,
+	}); err != nil || !hr.Handled {
+		t.Fatalf("anonymous local HandleSubscription err=%v", err)
+	}
+	anPort, _ := provider.As[provider.AnalyticsPort](drv)
+	if snap, err := anPort.GetContentMetrics(ctx, provider.GetContentMetricsRequest{ContentID: "2900000001"}); err != nil || snap.SubjectID != "2900000001" {
+		t.Fatalf("anonymous GetContentMetrics = %+v, err=%v", snap, err)
+	}
 
-	// Write fails with ErrAuthRequired in anonymous mode.
+	// Authenticated operations fail with ErrAuthRequired in anonymous mode.
 	pubPort, _ := provider.As[provider.PublishingPort](drv)
 	if _, err := pubPort.PublishContent(ctx, provider.PublishContentRequest{Kind: domain.ContentKindPost, Body: "hi"}); !errors.Is(err, domain.ErrAuthRequired) {
 		t.Fatalf("anonymous PublishContent err = %v, want ErrAuthRequired", err)
 	}
+	if _, err := anPort.GetAccountMetrics(ctx, provider.GetAccountMetricsRequest{}); !errors.Is(err, domain.ErrAuthRequired) {
+		t.Fatalf("anonymous GetAccountMetrics err = %v, want ErrAuthRequired", err)
+	}
+	if _, err := feedPort.PinFeedItem(ctx, provider.PinFeedItemRequest{ItemID: "2900000001", Pinned: true}); !errors.Is(err, domain.ErrAuthRequired) {
+		t.Fatalf("anonymous PinFeedItem err = %v, want ErrAuthRequired", err)
+	}
+	profPort, _ := provider.As[provider.ProfilePort](drv)
+	bio := "hi"
+	if _, err := profPort.UpdateOwnProfile(ctx, provider.UpdateOwnProfileRequest{Bio: &bio}); !errors.Is(err, domain.ErrAuthRequired) {
+		t.Fatalf("anonymous UpdateOwnProfile err = %v, want ErrAuthRequired", err)
+	}
 
-	// Hot upgrade via SubmitAuth enables all 22 caps.
+	// Hot upgrade via SubmitAuth enables all 27 caps.
 	authPort, _ := provider.As[provider.AuthPort](drv)
 	ch, err := authPort.StartAuth(ctx, provider.StartAuthRequest{Method: "code"})
 	if err != nil {
@@ -125,22 +146,22 @@ func TestXueqiuAnonymousFallbackAndHotUpgrade(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("SubmitAuth: %v", err)
 	}
-	if got := drv.ResolveCapabilities(ctx).ActiveCaps.Len(); got != 22 {
-		t.Fatalf("upgraded ActiveCaps = %d, want 22", got)
+	if got := drv.ResolveCapabilities(ctx).ActiveCaps.Len(); got != 27 {
+		t.Fatalf("upgraded ActiveCaps = %d, want 27", got)
 	}
 	if _, err := pubPort.PublishContent(ctx, provider.PublishContentRequest{Kind: domain.ContentKindPost, Body: "upgraded"}); err != nil {
 		t.Fatalf("PublishContent after upgrade: %v", err)
 	}
 
-	// Logout degrades back to anonymous 10 read-only caps when allow_anonymous_fallback=true.
+	// Logout degrades back to anonymous 12 read-only/local-watch caps when allow_anonymous_fallback=true.
 	if err := authPort.Logout(ctx); err != nil {
 		t.Fatalf("Logout: %v", err)
 	}
 	if h := drv.Health(ctx); h.Status != domain.AccountStatusOnline {
 		t.Fatalf("post-logout Health = %+v, want online fallback", h)
 	}
-	if got := drv.ResolveCapabilities(ctx).ActiveCaps.Len(); got != 10 {
-		t.Fatalf("post-logout ActiveCaps = %d, want 10", got)
+	if got := drv.ResolveCapabilities(ctx).ActiveCaps.Len(); got != 12 {
+		t.Fatalf("post-logout ActiveCaps = %d, want 12", got)
 	}
 
 	// With allow_anonymous_fallback=false, Logout enters AuthRequired (2 caps).
@@ -321,5 +342,85 @@ func TestXueqiuSubscriptionPollerAndNoLeak(t *testing.T) {
 
 	if err := d.Stop(ctx); err != nil {
 		t.Fatalf("Stop: %v", err)
+	}
+}
+
+func TestXueqiuNewEndpointsWire(t *testing.T) {
+	var hitHome, hitPin, hitProfile, hitArticle atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v4/statuses/home_timeline.json":
+			hitHome.Store(true)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"home_timeline": []map[string]any{{"id": 501, "user_id": 100001, "text": "home item", "created_at": 1735300000000}},
+			})
+		case "/statuses/top.json":
+			hitPin.Store(true)
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
+		case "/account/update_profile.json":
+			hitProfile.Store(true)
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
+		case "/statuses/update.json":
+			_ = r.ParseForm()
+			if r.FormValue("type") == "1" {
+				hitArticle.Store(true)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": 502, "user_id": 100001, "title": r.FormValue("title"), "text": r.FormValue("status")})
+		case "/statuses/show.json":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": 501, "user_id": 100001, "text": "body", "like_count": 9, "reply_count": 3, "retweet_count": 2, "fav_count": 4, "view_count": 88,
+			})
+		case "/statuses/original/show.json":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"user": map[string]any{"id": 100001, "screen_name": "self", "followers_count": 120, "friends_count": 15},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	drv, err := NewFactory(WithHTTPClient(srv.Client())).NewDriver(ctx, provider.AccountConfig{
+		AccountID:    "xq-new-wire",
+		ProviderType: ProviderType,
+		Platform:     Platform,
+		Config: map[string]any{
+			"cookie":       "xq_a_token=a; xq_id_token=id; xq_is_login=1; u=100001",
+			"api_base_url": srv.URL,
+			"web_base_url": srv.URL,
+		},
+	}, provider.HostServices{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = drv.Start(ctx)
+	defer drv.Stop(ctx)
+
+	feed, _ := provider.As[provider.FeedPort](drv)
+	if res, err := feed.ListFeed(ctx, provider.ListFeedRequest{FeedKind: "following"}); err != nil || len(res.Items) != 1 {
+		t.Fatalf("ListFeed(following) = %+v, err=%v", res, err)
+	}
+	if _, err := feed.PinFeedItem(ctx, provider.PinFeedItemRequest{ItemID: "501", Pinned: true}); err != nil {
+		t.Fatalf("PinFeedItem: %v", err)
+	}
+	prof, _ := provider.As[provider.ProfilePort](drv)
+	bio := "investor"
+	if _, err := prof.UpdateOwnProfile(ctx, provider.UpdateOwnProfileRequest{Bio: &bio}); err != nil {
+		t.Fatalf("UpdateOwnProfile: %v", err)
+	}
+	pub, _ := provider.As[provider.PublishingPort](drv)
+	if _, err := pub.PublishContent(ctx, provider.PublishContentRequest{Kind: domain.ContentKindArticle, Title: "T", Body: "<p>HTML</p>"}); err != nil {
+		t.Fatalf("PublishContent(article): %v", err)
+	}
+	an, _ := provider.As[provider.AnalyticsPort](drv)
+	if snap, err := an.GetAccountMetrics(ctx, provider.GetAccountMetricsRequest{}); err != nil || snap.Counters["followers"] != 120 {
+		t.Fatalf("GetAccountMetrics = %+v, err=%v", snap, err)
+	}
+	if snap, err := an.GetContentMetrics(ctx, provider.GetContentMetricsRequest{ContentID: "501"}); err != nil || snap.Counters["favorites"] != 4 || snap.Counters["views"] != 88 {
+		t.Fatalf("GetContentMetrics = %+v, err=%v", snap, err)
+	}
+	if !hitHome.Load() || !hitPin.Load() || !hitProfile.Load() || !hitArticle.Load() {
+		t.Fatalf("expected all new endpoints hit: home=%v pin=%v profile=%v article=%v", hitHome.Load(), hitPin.Load(), hitProfile.Load(), hitArticle.Load())
 	}
 }

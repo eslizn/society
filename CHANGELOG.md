@@ -16,6 +16,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Moved `provider/wechat_personal` to the isolated `go.mod` tier in `tools/dev/doctor.go`.
 - **`ConversationPort` extensions (10 -> 13 methods; SDK sub-client total 31 -> 34)**
   - Added `domain.RoomQRCode`, `GetRoomQRCode` (read-only), `CreateContactLabel` (write-guarded, idempotent), and `DeleteContactLabel` (write-guarded) across `core/domain`, `core/seam/provider`, `core/engine`, `sdk`, `provider/mock`, `testing/societytest`, and `provider/wechat_personal`.
+- **New `provider/x_personal` (`x.personal_web`) module (18 workspace modules, 14 built-in providers)**
+  - Zero-external-dependency X Web GraphQL, DM, bookmark, chunked media upload, profile, analytics, and publishing adapter supporting user tickets (`cookie` or `auth_token` + `ct0`, optional `twid`), `query_ids` overrides, opt-in `query_id_manifest_url`, pluggable `TransactionIDGenerator`, and `watch_users` polling.
+  - Exposes 32 static capabilities across 10 optional ports and gracefully degrades to 11 guest read-only capabilities when unauthenticated, hot-upgrading via `AuthPort.SubmitAuth`.
+- **Expanded private-protocol Web providers**
+  - `x.guest_web`: expanded from 7 -> 10 static caps across 5 ports (no `AuthPort`), adding `DirectoryTargets`, `EngageCommentsRead`, `FeedArticleRead`, `query_ids` overrides, and `GetUserByRestID`.
+  - `xueqiu.personal_web`: expanded from 22 -> 27 static caps (10 -> 12 anonymous read-only caps), adding `PublishArticleHTML`, `AnalyticsAccount`, `AnalyticsContent`, `ProfileWrite`, `FeedPin`, and `ListHomeTimeline`.
+  - `dianping.personal_web`: expanded from 14 -> 20 static caps with 15-cap `gateway_read_only` fallback, fixing `SearchMembers` and adding review reply/delete/flower, `UpdateOwnProfile`, `ReadArticle`, remote follow, collection CRUD, and `watch_shops` polling.
+  - `douyin.personal_web`: expanded from 28 -> 33 static caps, adding `AuthCode` cookie/ticket hot-auth, `PublishDraft`, `EngageCommentsPin`, `FeedPin`, `ProfileWrite`, and `watch_users` polling.
+  - `xiaohongshu.personal_web`: expanded from 26 -> 29 static caps with 10-cap `gateway_read_only` fallback, adding cookie hot-auth, `EngageCommentsPin`, `FeedPin`, `ProfileWrite`, and `watch_users` polling.
 
 ## [0.1.0] - 2026-12-28
 

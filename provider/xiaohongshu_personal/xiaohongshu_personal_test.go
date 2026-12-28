@@ -190,8 +190,8 @@ func TestDescriptorMetadata(t *testing.T) {
 	if !desc.StaticCaps.Has(capability.RuntimePrivateWeb) {
 		t.Fatalf("expected StaticCaps to include %q", capability.RuntimePrivateWeb)
 	}
-	if got := StaticCaps().Len(); got != 26 {
-		t.Fatalf("StaticCaps().Len() = %d, want 26", got)
+	if got := StaticCaps().Len(); got != 29 {
+		t.Fatalf("StaticCaps().Len() = %d, want 29", got)
 	}
 }
 
@@ -369,6 +369,162 @@ func TestXiaohongshuLifecycleAndNoGoroutineLeak(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	if after := runtime.NumGoroutine(); after > before+1 {
 		t.Fatalf("goroutine leak detected: before=%d after=%d", before, after)
+	}
+}
+
+func TestXiaohongshuGatewayReadOnlyCookieUpgradeAndPoller(t *testing.T) {
+	now := time.Date(2026, 12, 28, 4, 0, 0, 0, time.UTC)
+	mem := NewMemoryTransport(func() time.Time { return now })
+	ctx := context.Background()
+	_ = mem.Logout(ctx)
+
+	drv, err := NewFactory(WithTransport(mem)).NewDriver(ctx, provider.AccountConfig{
+		AccountID:    "xhs-gw-ro",
+		ProviderType: ProviderType,
+		Platform:     Platform,
+		WriteEnabled: true,
+		Config: map[string]any{
+			"data_gateway_url":      "https://rnote.example.invalid/api/v2",
+			"watch_users":           []string{"xhs-user-1"},
+			"poll_interval_seconds": 1,
+		},
+	}, provider.HostServices{Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := drv.(*Driver)
+	if err := d.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = d.Stop(ctx) }()
+
+	h := d.Health(ctx)
+	if h.Status != domain.AccountStatusOnline || h.Details["session_mode"] != "gateway_read_only" {
+		t.Fatalf("unexpected gateway health: %+v", h)
+	}
+	rep := d.ResolveCapabilities(ctx)
+	if rep.ActiveCaps.Len() != 10 {
+		t.Fatalf("gateway_read_only ActiveCaps = %d, want 10 (%v)", rep.ActiveCaps.Len(), rep.ActiveCaps.Strings())
+	}
+	if _, err := d.PinComment(ctx, provider.PinCommentRequest{ContentID: "n1", CommentID: "c1", Pinned: true}); !errors.Is(err, domain.ErrAuthRequired) {
+		t.Fatalf("expected ErrAuthRequired in gateway read-only mode, got %v", err)
+	}
+	if subs, err := d.ListSubscriptions(ctx, provider.ListSubscriptionsRequest{}); err != nil || len(subs.Subscriptions) != 1 {
+		t.Fatalf("expected local watch target in gateway mode, got %+v, %v", subs, err)
+	}
+
+	ch, err := d.StartAuth(ctx, provider.StartAuthRequest{Method: "cookie"})
+	if err != nil || ch.Kind != domain.AuthStepKindCookie {
+		t.Fatalf("StartAuth(cookie) = %+v, %v", ch, err)
+	}
+	done, err := d.SubmitAuth(ctx, domain.AuthSubmission{
+		SessionID: ch.SessionID,
+		Kind:      domain.AuthStepKindCookie,
+		Secret:    "web_session=ws-hot; a1=a1-hot",
+		Fields:    map[string]string{"b1": "b1-hot"},
+	})
+	if err != nil || done.Kind != domain.AuthStepKindCompleted {
+		t.Fatalf("SubmitAuth = %+v, %v", done, err)
+	}
+	if h := d.Health(ctx); h.Details["session_mode"] != "authenticated" {
+		t.Fatalf("expected authenticated mode after SubmitAuth, got %+v", h)
+	}
+	if got := d.ResolveCapabilities(ctx).ActiveCaps.Len(); got != 29 {
+		t.Fatalf("authenticated ActiveCaps = %d, want 29", got)
+	}
+
+	time.Sleep(50 * time.Millisecond)
+	select {
+	case ev := <-d.Events():
+		t.Fatalf("unexpected baseline event: %+v", ev)
+	default:
+	}
+	id := mem.SeedNote(Note{
+		NoteID:     "670000000000000000009999",
+		AuthorID:   "xhs-user-1",
+		AuthorName: "Alice RedNote",
+		Title:      "Fresh Note",
+		Desc:       "New XHS post",
+		CreatedAt:  now.Add(time.Minute),
+	})
+	d.poller.pollOnce(ctx)
+	select {
+	case ev := <-d.Events():
+		if ev.Topic != domain.EventTopicInboundPublication || ev.Publication == nil || ev.Publication.PublicationID != id {
+			t.Fatalf("unexpected polled event: %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for Xiaohongshu polled note")
+	}
+
+	if err := d.Logout(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if h := d.Health(ctx); h.Details["session_mode"] != "gateway_read_only" {
+		t.Fatalf("expected gateway_read_only after Logout, got %+v", h)
+	}
+	if got := d.ResolveCapabilities(ctx).ActiveCaps.Len(); got != 10 {
+		t.Fatalf("post-logout ActiveCaps = %d, want 10", got)
+	}
+}
+
+func TestXiaohongshuNewEndpointsWire(t *testing.T) {
+	var mu sync.Mutex
+	seenPaths := make(map[string]bool)
+	var seenCookie string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seenPaths[r.URL.Path] = true
+		seenCookie = r.Header.Get("Cookie")
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/sns/web/v1/user/update":
+			_, _ = w.Write([]byte(`{"success":true,"code":0,"data":{"user_id":"u-self","nickname":"UpdatedName","desc":"UpdatedBio"}}`))
+		case "/api/sns/web/v1/note/top":
+			_, _ = w.Write([]byte(`{"success":true,"code":0,"data":{}}`))
+		case "/api/sns/web/v1/comment/top":
+			_, _ = w.Write([]byte(`{"success":true,"code":0,"data":{}}`))
+		default:
+			_, _ = w.Write([]byte(`{"success":true,"code":0,"data":{}}`))
+		}
+	}))
+	defer srv.Close()
+
+	tr := NewHTTPTransport(Config{
+		SignFormat:     "auto",
+		UserAgent:      DefaultCryptoConfig().DefaultUserAgent,
+		APIBaseURL:     srv.URL,
+		CreatorBaseURL: srv.URL,
+		UploadBaseURL:  srv.URL,
+	}, srv.Client(), nil, time.Now)
+	ctx := context.Background()
+
+	if err := tr.SetCredentials(ctx, Credentials{Cookie: "web_session=wire-ws", B1: "wire-b1"}); err != nil {
+		t.Fatal(err)
+	}
+	prof, err := tr.UpdateSelfProfile(ctx, "UpdatedName", "UpdatedBio", "")
+	if err != nil || prof.Nickname != "UpdatedName" {
+		t.Fatalf("UpdateSelfProfile = %+v, %v", prof, err)
+	}
+	if n, err := tr.PinNote(ctx, "n1", true); err != nil || !n.Pinned {
+		t.Fatalf("PinNote = %+v, %v", n, err)
+	}
+	if c, err := tr.PinComment(ctx, "n1", "c1", true); err != nil || !c.Pinned {
+		t.Fatalf("PinComment = %+v, %v", c, err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if !strings.Contains(seenCookie, "web_session=wire-ws") || !strings.Contains(seenCookie, "b1=wire-b1") {
+		t.Fatalf("expected hot-injected cookie and b1, got %q", seenCookie)
+	}
+	for _, p := range []string{"/api/sns/web/v1/user/update", "/api/sns/web/v1/note/top", "/api/sns/web/v1/comment/top"} {
+		if !seenPaths[p] {
+			t.Errorf("expected path %s to be called", p)
+		}
 	}
 }
 

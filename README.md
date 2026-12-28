@@ -8,14 +8,14 @@
 
 | Scenario | Capabilities & Actions | Supported Platforms |
 |---|---|---|
-| **Instant Messaging & Direct Messages** | Send, reply, recall, edit, and forward messages; fetch message history; mark conversations as read | WeChat (Personal / Official Account), Telegram (User / Bot), Douyin Personal, X Official |
+| **Instant Messaging & Direct Messages** | Send, reply, recall, edit, and forward messages; fetch message history; mark conversations as read | WeChat (Personal / Official Account), Telegram (User / Bot), Douyin Personal, X (Personal / Official) |
 | **Conversation Intelligence & Controls** | Search chat history, translate messages, transcribe voice notes, mute or pin conversations, create and leave groups, fetch room QR codes, manage friend requests and create/delete contact labels | WeChat Personal |
 | **Contacts & Community Moderation** | Browse conversations and contacts, search users, set aliases, sync directories; inspect/add/remove members, update group titles and announcements, restrict members, pin messages | WeChat (Personal / Official Account), Telegram, Douyin, Xiaohongshu, Xueqiu, Dianping, X |
-| **Multi-Platform Content Publishing** | Publish text posts, single images, multi-image galleries, short/long videos, and rich HTML articles; save drafts, schedule posts, check status, and delete publications | WeChat (Moments / Official Account), Telegram, Douyin (Personal / Open Platform), Xiaohongshu, Xueqiu, TikTok, X Official |
-| **Comments & Reactions** | List comments or shop reviews; post and reply to comments, delete comments, pin featured comments; like or react | WeChat (Moments / Official Account), Telegram, Douyin (Personal / Open Platform), Xiaohongshu, Xueqiu, Dianping, X Official |
-| **User & Ticker Feed Subscriptions** | Browse user timelines and community feeds, read full-length articles; follow/unfollow targets; continuously receive new posts from specific users or stock tickers | WeChat Personal, Douyin Personal, Xiaohongshu, Xueqiu (users & tickers), Dianping, X Guest (no login) |
-| **Collections & Personal Presence** | List, create, update, and delete saved items or notes; view and edit your profile, set text status, and emit typing indicators | WeChat Personal, Douyin Personal, Xiaohongshu, Xueqiu, Dianping |
-| **Analytics & Payments** | Fetch account-level follower/engagement metrics and per-post or per-shop metrics; inspect and accept transfers or open red packets | WeChat Official Account, Telegram User, Douyin, Xiaohongshu, Dianping, TikTok, X, WeChat Personal (payments) |
+| **Multi-Platform Content Publishing** | Publish text posts, single images, multi-image galleries, short/long videos, and rich HTML articles; save drafts, schedule posts, check status, and delete publications | WeChat (Moments / Official Account), Telegram, Douyin (Personal / Open Platform), Xiaohongshu, Xueqiu, TikTok, X (Personal / Official) |
+| **Comments & Reactions** | List comments or shop reviews; post and reply to comments, delete comments, pin featured comments; like or react | WeChat (Moments / Official Account), Telegram, Douyin (Personal / Open Platform), Xiaohongshu, Xueqiu, Dianping, X (Personal / Guest / Official) |
+| **User & Ticker Feed Subscriptions** | Browse user timelines and community feeds, read full-length articles, pin feed items; follow/unfollow targets; continuously receive new posts from specific users, shops, or stock tickers | WeChat Personal, Douyin Personal, Xiaohongshu, Xueqiu (users & tickers), Dianping (users & shops), X (Personal / Guest) |
+| **Collections & Personal Presence** | List, create, update, and delete saved items or notes; view and edit your profile, set text status, and emit typing indicators | WeChat Personal, Douyin Personal, Xiaohongshu, Xueqiu, Dianping, X Personal |
+| **Analytics & Payments** | Fetch account-level follower/engagement metrics and per-post or per-shop metrics; inspect and accept transfers or open red packets | WeChat Official Account, Telegram User, Douyin, Xiaohongshu, Xueqiu, Dianping, TikTok, X, WeChat Personal (payments) |
 
 ---
 
@@ -27,23 +27,24 @@
 | **WeChat** | `wechat.oa` | Official API | Official / Service Account | App credentials | Customer service replies, rich-text articles & drafts, comment curation, analytics, callbacks |
 | **Telegram** | `telegram.mtproto` | Official API | Personal | Verification code login | Full message history, directory sync, group moderation, channel publishing, comments, metrics |
 | **Telegram** | `telegram.bot` | Official API | Bot | Bot token | Group automation, messaging & editing, channel publishing, real-time callbacks |
-| **Douyin** | `douyin.personal_web` | Private protocol | Personal | QR code login | Direct messages, scheduled image/video publishing, comments, feeds, collections, analytics |
+| **Douyin** | `douyin.personal_web` | Private protocol | Personal | QR code or Cookie / ticket login | Direct messages, drafts & scheduled image/video publishing, comments & pinning, feeds & watch polling, profile edits, collections, analytics |
 | **Douyin** | `douyin.open_api` | Official API | Open-authorized | OAuth | Image/video publishing & deletion, comment replies & pinning, analytics, callbacks |
-| **Xiaohongshu** | `xiaohongshu.personal_web` | Private protocol | Personal | QR / code login | Image/video notes, drafts & scheduling, comments & likes, feeds, collections, analytics |
-| **Xueqiu** | `xueqiu.personal_web` | Private protocol | Personal | Code / Cookie login (**anonymous read-only supported**) | Follow users & stock tickers (e.g. `SH600519`), read articles; log in to post, comment, like, and bookmark |
-| **Dianping** | `dianping.personal_web` | Private protocol | Personal | Code / Cookie login | Subscribe to user check-ins & guides, read shop reviews & metrics, read-only collections |
+| **Xiaohongshu** | `xiaohongshu.personal_web` | Private protocol | Personal | QR, SMS code, or Cookie login (**gateway read-only mode supported**) | Image/video notes, drafts & scheduling, comments & pinning, feeds & watch polling, profile edits, collections, analytics |
+| **Xueqiu** | `xueqiu.personal_web` | Private protocol | Personal | Code / Cookie login (**anonymous read-only supported**) | Follow users & stock tickers (e.g. `SH600519`), read & publish articles, pin posts, profile edits, metrics; anonymous read-only browsing supported |
+| **Dianping** | `dianping.personal_web` | Private protocol | Personal | Code / Cookie login (**gateway read-only mode supported**) | Subscribe to user feeds & shop reviews, read guides, reply/delete/like reviews, profile edits, read/write collections, metrics |
 | **X (Twitter)** | `x.api_v2` | Official API | Open-authorized | OAuth | Posts, media, direct messages, engagement, official analytics |
-| **X (Twitter)** | `x.guest_web` | Private protocol | Guest (no login) | **No account / no cookie required** | Look up public profiles and post metrics, subscribe chronologically to new posts (retweets filtered by default) |
+| **X (Twitter)** | `x.personal_web` | Private protocol | Personal | Cookie / session ticket (**guest read-only fallback supported**) | Direct messages, tweets/threads/media/scheduled publishing, replies & reactions, bookmarks & folders, profile edits, feed pinning, watch polling, metrics |
+| **X (Twitter)** | `x.guest_web` | Private protocol | Guest (no login) | **No account / no cookie required** | Look up public profiles, replies, articles, and post metrics; subscribe chronologically to new posts (retweets filtered by default) |
 | **TikTok** | `tiktok.api` | Official API | Creator | OAuth | Video publishing & drafts, media upload/download, account & video analytics, callbacks |
 | **Local Mock** | `mock.memory` | Mock | Mock | None | Local development, demos, and testing across all 60 business capabilities |
 
-> Dual-channel platforms (WeChat, Douyin, Telegram, and X) are completely independent—choose either channel or run both side by side based on your compliance and product requirements.
+> Dual- and multi-channel platforms (WeChat, Douyin, Telegram, and X) are completely independent—choose any channel or run them side by side based on your compliance and product requirements.
 
 ---
 
-## Capability Domain Matrix (13 Channels × 14 Domains)
+## Capability Domain Matrix (14 Channels × 14 Domains)
 
-Legend: `●` Full support | `◐` Partial support (or subject to guest/platform limits) | `○` Not supported
+Legend: `●` Full support | `◐` Partial support (or subject to guest/gateway/platform limits) | `○` Not supported
 
 | Channel ID | Auth | Messaging | Directory | Room Admin | Publishing | Engagement | Media | Analytics | Webhooks | Profile & Status | Conv. Ext. | Feed & Subs | Collections | Payments |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
@@ -51,84 +52,85 @@ Legend: `●` Full support | `◐` Partial support (or subject to guest/platform
 | `wechat.oa` | ○ | ◐ | ◐ | ○ | ◐ | ◐ | ● | ● | ● | ○ | ○ | ○ | ○ | ○ |
 | `telegram.mtproto` | ◐ | ● | ◐ | ◐ | ◐ | ◐ | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ |
 | `telegram.bot` | ○ | ◐ | ◐ | ◐ | ◐ | ◐ | ● | ○ | ● | ○ | ○ | ○ | ○ | ○ |
-| `douyin.personal_web` | ◐ | ◐ | ◐ | ○ | ◐ | ◐ | ● | ● | ○ | ◐ | ○ | ◐ | ● | ○ |
+| `douyin.personal_web` | ◐ | ◐ | ◐ | ○ | ◐ | ● | ● | ● | ○ | ◐ | ○ | ◐ | ● | ○ |
 | `douyin.open_api` | ◐ | ○ | ○ | ○ | ◐ | ◐ | ● | ● | ● | ○ | ○ | ○ | ○ | ○ |
-| `xiaohongshu.personal_web` | ◐ | ○ | ◐ | ○ | ◐ | ◐ | ● | ● | ○ | ◐ | ○ | ◐ | ● | ○ |
-| `xueqiu.personal_web` | ◐ | ○ | ◐ | ○ | ◐ | ◐ | ● | ○ | ○ | ◐ | ○ | ◐ | ● | ○ |
-| `dianping.personal_web` | ◐ | ○ | ◐ | ○ | ○ | ◐ | ◐ | ● | ○ | ◐ | ○ | ◐ | ◐ | ○ |
+| `xiaohongshu.personal_web` | ◐ | ○ | ◐ | ○ | ◐ | ● | ● | ● | ○ | ◐ | ○ | ◐ | ● | ○ |
+| `xueqiu.personal_web` | ◐ | ○ | ◐ | ○ | ◐ | ◐ | ● | ● | ○ | ◐ | ○ | ● | ● | ○ |
+| `dianping.personal_web` | ◐ | ○ | ◐ | ○ | ○ | ◐ | ◐ | ● | ○ | ◐ | ○ | ◐ | ● | ○ |
 | `x.api_v2` | ◐ | ◐ | ◐ | ○ | ◐ | ◐ | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ |
-| `x.guest_web` | ○ | ○ | ◐ | ○ | ○ | ○ | ◐ | ◐ | ○ | ○ | ○ | ◐ | ○ | ○ |
+| `x.personal_web` | ◐ | ◐ | ◐ | ○ | ◐ | ◐ | ● | ● | ○ | ◐ | ○ | ● | ● | ○ |
+| `x.guest_web` | ○ | ○ | ◐ | ○ | ○ | ◐ | ◐ | ◐ | ○ | ○ | ○ | ◐ | ○ | ○ |
 | `tiktok.api` | ◐ | ○ | ○ | ○ | ◐ | ○ | ● | ● | ● | ○ | ○ | ○ | ○ | ○ |
 | `mock.memory` | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 
 ---
 
-## Full Capability Matrix (60 Capabilities × 13 Channels)
+## Full Capability Matrix (60 Capabilities × 14 Channels)
 
-Legend: `✓` Supported | `✓*` Available without login (`xueqiu.personal_web` anonymous read-only mode) | `—` Not supported
+Legend: `✓` Supported | `✓*` Available without full login (guest mode on `x.personal_web`, anonymous mode on `xueqiu.personal_web`, or gateway read-only mode on `xiaohongshu.personal_web` / `dianping.personal_web`) | `—` Not supported
 
-| Domain | Capability | Capability Key | wechat.<br>personal | wechat.<br>oa | telegram.<br>mtproto | telegram.<br>bot | douyin.<br>personal_web | douyin.<br>open_api | xiaohongshu.<br>personal_web | xueqiu.<br>personal_web | dianping.<br>personal_web | x.<br>api_v2 | x.<br>guest_web | tiktok.<br>api | mock.<br>memory |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| Auth | QR code login | `auth.qr` | ✓ | — | — | — | ✓ | — | ✓ | — | — | — | — | — | ✓ |
-| Auth | Code / cookie login | `auth.code` | — | — | ✓ | — | — | — | ✓ | ✓* | ✓ | — | — | — | ✓ |
-| Auth | OAuth login | `auth.oauth` | — | — | — | — | — | ✓ | — | — | — | ✓ | — | ✓ | ✓ |
-| Messaging | Send message | `messaging.send` | ✓ | ✓ | ✓ | ✓ | ✓ | — | — | — | — | ✓ | — | — | ✓ |
-| Messaging | Reply to message | `messaging.reply` | ✓ | ✓ | ✓ | ✓ | ✓ | — | — | — | — | ✓ | — | — | ✓ |
-| Messaging | Recall message | `messaging.recall` | ✓ | — | ✓ | ✓ | — | — | — | — | — | — | — | — | ✓ |
-| Messaging | Edit message | `messaging.edit` | — | — | ✓ | ✓ | — | — | — | — | — | — | — | — | ✓ |
-| Messaging | Forward message | `messaging.forward` | ✓ | — | ✓ | ✓ | — | — | — | — | — | — | — | — | ✓ |
-| Messaging | Message history | `messaging.history` | ✓ | — | ✓ | — | ✓ | — | — | — | — | ✓ | — | — | ✓ |
-| Messaging | Mark as read | `messaging.mark_read` | ✓ | — | ✓ | — | ✓ | — | — | — | — | — | — | — | ✓ |
-| Directory | List conversations / targets | `directory.targets` | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓* | ✓ | ✓ | — | — | ✓ |
-| Directory | Get & search contacts | `directory.contacts` | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓* | ✓ | ✓ | ✓ | — | ✓ |
-| Directory | Set contact alias | `directory.alias` | ✓ | ✓ | — | — | — | — | — | — | — | — | — | — | ✓ |
-| Directory | Sync directory | `directory.sync` | ✓ | ✓ | ✓ | — | ✓ | — | ✓ | ✓* | ✓ | — | — | — | ✓ |
-| Directory | Handle friend requests | `room.friendship` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
-| Room Admin | Read room & members | `room.read` | ✓ | — | ✓ | ✓ | — | — | — | — | — | — | — | — | ✓ |
-| Room Admin | Add & remove members | `room.members` | ✓ | — | ✓ | — | — | — | — | — | — | — | — | — | ✓ |
-| Room Admin | Set room topic | `room.topic` | ✓ | — | ✓ | ✓ | — | — | — | — | — | — | — | — | ✓ |
-| Room Admin | Set room announcement | `room.announce` | ✓ | — | ✓ | ✓ | — | — | — | — | — | — | — | — | ✓ |
-| Room Admin | Restrict / mute member | `room.moderate` | — | — | ✓ | ✓ | — | — | — | — | — | — | — | — | ✓ |
-| Room Admin | Pin message | `room.pin` | ✓ | — | ✓ | ✓ | — | — | — | — | — | — | — | — | ✓ |
-| Publishing | Publish text | `publish.text` | ✓ | — | ✓ | ✓ | — | — | — | ✓ | — | ✓ | — | — | ✓ |
-| Publishing | Publish image | `publish.image` | ✓ | — | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ | — | — | ✓ |
-| Publishing | Publish image gallery | `publish.gallery` | ✓ | — | — | — | ✓ | ✓ | ✓ | ✓ | — | ✓ | — | — | ✓ |
-| Publishing | Publish video | `publish.video` | ✓ | — | ✓ | ✓ | ✓ | ✓ | ✓ | — | — | ✓ | — | ✓ | ✓ |
-| Publishing | Publish HTML article | `publish.article_html` | — | ✓ | — | — | — | — | — | — | — | — | — | — | ✓ |
-| Publishing | Save draft | `publish.draft` | — | ✓ | — | — | — | — | ✓ | — | — | — | — | ✓ | ✓ |
-| Publishing | Schedule publication | `publish.schedule` | — | — | — | — | ✓ | — | ✓ | — | — | — | — | — | ✓ |
-| Publishing | Delete publication | `publish.delete` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ | — | — | ✓ |
-| Engagement | Read comments / reviews | `engage.comments_read` | ✓ | ✓ | ✓ | — | ✓ | ✓ | ✓ | ✓* | ✓ | ✓ | — | — | ✓ |
-| Engagement | Post & reply to comment | `engage.comments_reply` | ✓ | ✓ | ✓ | — | ✓ | ✓ | ✓ | ✓ | — | ✓ | — | — | ✓ |
-| Engagement | Delete comment | `engage.comments_delete` | ✓ | ✓ | ✓ | — | ✓ | — | ✓ | ✓ | — | ✓ | — | — | ✓ |
-| Engagement | Pin featured comment | `engage.comments_pin` | — | ✓ | — | — | — | ✓ | — | — | — | — | — | — | ✓ |
-| Engagement | Like / react | `engage.reaction` | ✓ | — | ✓ | ✓ | ✓ | — | ✓ | ✓ | — | ✓ | — | — | ✓ |
-| Media | Upload media | `media.upload` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ | — | ✓ | ✓ |
-| Media | Download & resolve media | `media.download` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓* | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Analytics | Account metrics | `analytics.account` | — | ✓ | ✓ | — | ✓ | ✓ | ✓ | — | ✓ | ✓ | — | ✓ | ✓ |
-| Analytics | Content / shop metrics | `analytics.content` | — | ✓ | ✓ | — | ✓ | ✓ | ✓ | — | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Webhooks | Inbound callbacks | `webhook.inbound` | — | ✓ | — | ✓ | — | ✓ | — | — | — | — | — | ✓ | ✓ |
-| Profile & Status | Read own profile | `profile.read` | ✓ | — | — | — | ✓ | — | ✓ | ✓ | ✓ | — | — | — | ✓ |
-| Profile & Status | Update own profile | `profile.write` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
-| Profile & Status | Text status | `profile.status` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
-| Profile & Status | Typing indicator | `presence.typing` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
-| Conv. Ext. | Search messages | `messaging.search` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
-| Conv. Ext. | Translate message | `messaging.translate` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
-| Conv. Ext. | Transcribe voice message | `messaging.transcribe` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
-| Conv. Ext. | Mute / pin conversation | `directory.target_settings` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
-| Conv. Ext. | Manage contact details & labels | `directory.contact_manage` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
-| Conv. Ext. | Create room | `room.create` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
-| Conv. Ext. | Leave room | `room.leave` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
-| Conv. Ext. | Advanced room settings | `room.settings` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
-| Feed & Subs | Browse feed / timeline | `feed.read` | ✓ | — | — | — | ✓ | — | ✓ | ✓* | ✓ | — | ✓ | — | ✓ |
-| Feed & Subs | Pin feed item | `feed.pin` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
-| Feed & Subs | Read full article | `feed.article_read` | ✓ | — | — | — | — | — | — | ✓* | — | — | — | — | ✓ |
-| Feed & Subs | List subscriptions | `subscription.read` | ✓ | — | — | — | ✓ | — | ✓ | ✓* | ✓ | — | ✓ | — | ✓ |
-| Feed & Subs | Follow / unfollow & watch | `subscription.write` | ✓ | — | — | — | ✓ | — | ✓ | ✓ | ✓ | — | ✓ | — | ✓ |
-| Collections | Read collections & tags | `collection.read` | ✓ | — | — | — | ✓ | — | ✓ | ✓ | ✓ | — | — | — | ✓ |
-| Collections | Create / update / delete items | `collection.write` | ✓ | — | — | — | ✓ | — | ✓ | ✓ | — | — | — | — | ✓ |
-| Payments | Read transfers & red packets | `payment.read` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
-| Payments | Accept transfer / open red packet | `payment.act` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| Domain | Capability | Capability Key | wechat.<br>personal | wechat.<br>oa | telegram.<br>mtproto | telegram.<br>bot | douyin.<br>personal_web | douyin.<br>open_api | xiaohongshu.<br>personal_web | xueqiu.<br>personal_web | dianping.<br>personal_web | x.<br>api_v2 | x.<br>personal_web | x.<br>guest_web | tiktok.<br>api | mock.<br>memory |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| Auth | QR code login | `auth.qr` | ✓ | — | — | — | ✓ | — | ✓* | — | — | — | — | — | — | ✓ |
+| Auth | Code / cookie login | `auth.code` | — | — | ✓ | — | ✓ | — | ✓* | ✓* | ✓* | — | ✓* | — | — | ✓ |
+| Auth | OAuth login | `auth.oauth` | — | — | — | — | — | ✓ | — | — | — | ✓ | — | — | ✓ | ✓ |
+| Messaging | Send message | `messaging.send` | ✓ | ✓ | ✓ | ✓ | ✓ | — | — | — | — | ✓ | ✓ | — | — | ✓ |
+| Messaging | Reply to message | `messaging.reply` | ✓ | ✓ | ✓ | ✓ | ✓ | — | — | — | — | ✓ | ✓ | — | — | ✓ |
+| Messaging | Recall message | `messaging.recall` | ✓ | — | ✓ | ✓ | — | — | — | — | — | — | — | — | — | ✓ |
+| Messaging | Edit message | `messaging.edit` | — | — | ✓ | ✓ | — | — | — | — | — | — | — | — | — | ✓ |
+| Messaging | Forward message | `messaging.forward` | ✓ | — | ✓ | ✓ | — | — | — | — | — | — | — | — | — | ✓ |
+| Messaging | Message history | `messaging.history` | ✓ | — | ✓ | — | ✓ | — | — | — | — | ✓ | ✓ | — | — | ✓ |
+| Messaging | Mark as read | `messaging.mark_read` | ✓ | — | ✓ | — | ✓ | — | — | — | — | — | ✓ | — | — | ✓ |
+| Directory | List conversations / targets | `directory.targets` | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓* | ✓* | ✓ | ✓* | ✓ | — | ✓ |
+| Directory | Get & search contacts | `directory.contacts` | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓* | ✓* | ✓* | ✓ | ✓* | ✓ | — | ✓ |
+| Directory | Set contact alias | `directory.alias` | ✓ | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| Directory | Sync directory | `directory.sync` | ✓ | ✓ | ✓ | — | ✓ | — | ✓ | ✓* | ✓* | — | ✓ | — | — | ✓ |
+| Directory | Handle friend requests | `room.friendship` | ✓ | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| Room Admin | Read room & members | `room.read` | ✓ | — | ✓ | ✓ | — | — | — | — | — | — | — | — | — | ✓ |
+| Room Admin | Add & remove members | `room.members` | ✓ | — | ✓ | — | — | — | — | — | — | — | — | — | — | ✓ |
+| Room Admin | Set room topic | `room.topic` | ✓ | — | ✓ | ✓ | — | — | — | — | — | — | — | — | — | ✓ |
+| Room Admin | Set room announcement | `room.announce` | ✓ | — | ✓ | ✓ | — | — | — | — | — | — | — | — | — | ✓ |
+| Room Admin | Restrict / mute member | `room.moderate` | — | — | ✓ | ✓ | — | — | — | — | — | — | — | — | — | ✓ |
+| Room Admin | Pin message | `room.pin` | ✓ | — | ✓ | ✓ | — | — | — | — | — | — | — | — | — | ✓ |
+| Publishing | Publish text | `publish.text` | ✓ | — | ✓ | ✓ | — | — | — | ✓ | — | ✓ | ✓ | — | — | ✓ |
+| Publishing | Publish image | `publish.image` | ✓ | — | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓ | — | — | ✓ |
+| Publishing | Publish image gallery | `publish.gallery` | ✓ | — | — | — | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓ | — | — | ✓ |
+| Publishing | Publish video | `publish.video` | ✓ | — | ✓ | ✓ | ✓ | ✓ | ✓ | — | — | ✓ | ✓ | — | ✓ | ✓ |
+| Publishing | Publish HTML article | `publish.article_html` | — | ✓ | — | — | — | — | — | ✓ | — | — | — | — | — | ✓ |
+| Publishing | Save draft | `publish.draft` | — | ✓ | — | — | ✓ | — | ✓ | — | — | — | — | — | ✓ | ✓ |
+| Publishing | Schedule publication | `publish.schedule` | — | — | — | — | ✓ | — | ✓ | — | — | — | ✓ | — | — | ✓ |
+| Publishing | Delete publication | `publish.delete` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓ | — | — | ✓ |
+| Engagement | Read comments / reviews | `engage.comments_read` | ✓ | ✓ | ✓ | — | ✓ | ✓ | ✓* | ✓* | ✓* | ✓ | ✓* | ✓ | — | ✓ |
+| Engagement | Post & reply to comment | `engage.comments_reply` | ✓ | ✓ | ✓ | — | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | — | ✓ |
+| Engagement | Delete comment | `engage.comments_delete` | ✓ | ✓ | ✓ | — | ✓ | — | ✓ | ✓ | ✓ | ✓ | ✓ | — | — | ✓ |
+| Engagement | Pin featured comment | `engage.comments_pin` | — | ✓ | — | — | ✓ | ✓ | ✓ | — | — | — | — | — | — | ✓ |
+| Engagement | Like / react | `engage.reaction` | ✓ | — | ✓ | ✓ | ✓ | — | ✓ | ✓ | ✓ | ✓ | ✓ | — | — | ✓ |
+| Media | Upload media | `media.upload` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓ | — | ✓ | ✓ |
+| Media | Download & resolve media | `media.download` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓* | ✓* | ✓* | ✓ | ✓* | ✓ | ✓ | ✓ |
+| Analytics | Account metrics | `analytics.account` | — | ✓ | ✓ | — | ✓ | ✓ | ✓ | ✓ | ✓* | ✓ | ✓ | — | ✓ | ✓ |
+| Analytics | Content / shop metrics | `analytics.content` | — | ✓ | ✓ | — | ✓ | ✓ | ✓* | ✓* | ✓* | ✓ | ✓* | ✓ | ✓ | ✓ |
+| Webhooks | Inbound callbacks | `webhook.inbound` | — | ✓ | — | ✓ | — | ✓ | — | — | — | — | — | — | ✓ | ✓ |
+| Profile & Status | Read own profile | `profile.read` | ✓ | — | — | — | ✓ | — | ✓ | ✓ | ✓* | — | ✓ | — | — | ✓ |
+| Profile & Status | Update own profile | `profile.write` | ✓ | — | — | — | ✓ | — | ✓ | ✓ | ✓ | — | ✓ | — | — | ✓ |
+| Profile & Status | Text status | `profile.status` | ✓ | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| Profile & Status | Typing indicator | `presence.typing` | ✓ | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| Conv. Ext. | Search messages | `messaging.search` | ✓ | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| Conv. Ext. | Translate message | `messaging.translate` | ✓ | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| Conv. Ext. | Transcribe voice message | `messaging.transcribe` | ✓ | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| Conv. Ext. | Mute / pin conversation | `directory.target_settings` | ✓ | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| Conv. Ext. | Manage contact details & labels | `directory.contact_manage` | ✓ | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| Conv. Ext. | Create room | `room.create` | ✓ | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| Conv. Ext. | Leave room | `room.leave` | ✓ | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| Conv. Ext. | Advanced room settings | `room.settings` | ✓ | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| Feed & Subs | Browse feed / timeline | `feed.read` | ✓ | — | — | — | ✓ | — | ✓* | ✓* | ✓* | — | ✓* | ✓ | — | ✓ |
+| Feed & Subs | Pin feed item | `feed.pin` | ✓ | — | — | — | ✓ | — | ✓ | ✓ | — | — | ✓ | — | — | ✓ |
+| Feed & Subs | Read full article | `feed.article_read` | ✓ | — | — | — | — | — | — | ✓* | ✓* | — | ✓* | ✓ | — | ✓ |
+| Feed & Subs | List subscriptions | `subscription.read` | ✓ | — | — | — | ✓ | — | ✓* | ✓* | ✓* | — | ✓* | ✓ | — | ✓ |
+| Feed & Subs | Follow / unfollow & watch | `subscription.write` | ✓ | — | — | — | ✓ | — | ✓* | ✓* | ✓* | — | ✓* | ✓ | — | ✓ |
+| Collections | Read collections & tags | `collection.read` | ✓ | — | — | — | ✓ | — | ✓ | ✓ | ✓* | — | ✓ | — | — | ✓ |
+| Collections | Create / update / delete items | `collection.write` | ✓ | — | — | — | ✓ | — | ✓ | ✓ | ✓ | — | ✓ | — | — | ✓ |
+| Payments | Read transfers & red packets | `payment.read` | ✓ | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| Payments | Accept transfer / open red packet | `payment.act` | ✓ | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
 
 ---
 
@@ -203,7 +205,7 @@ _ = acc.Start(ctx)
 
 ## Aggregated feeds
 
-X Guest and Dianping watch-list queries return successful items with `Partial: true` and sanitized `Failures` if some targets fail. Check both the returned error and `result.Partial`. A successful empty feed is distinct from all targets failing, which returns a domain error. Cancellation stops further queries.
+X Personal, X Guest, and Dianping watch-list queries return successful items with `Partial: true` and sanitized `Failures` if some targets fail. Check both the returned error and `result.Partial`. A successful empty feed is distinct from all targets failing, which returns a domain error. Cancellation stops further queries.
 
 ## Event delivery
 
@@ -225,7 +227,7 @@ Custom stores must implement `MutateAccount`, `TryLockWrite` and `CompareAndSwap
 
 ## Legal & Compliance Disclaimer
 
-Private-protocol and guest adapters (`wechat.personal`, `douyin.personal_web`, `xiaohongshu.personal_web`, `xueqiu.personal_web`, `dianping.personal_web`, and `x.guest_web`) are provided for authorized personal accounts, integration testing, and compliant research only. You are solely responsible for complying with each platform's Terms of Service, applicable laws, and privacy regulations, and for any account restrictions arising from their use. Society does not bypass CAPTCHAs, WAFs, or platform access controls.
+Private-protocol and guest adapters (`wechat.personal`, `douyin.personal_web`, `xiaohongshu.personal_web`, `xueqiu.personal_web`, `dianping.personal_web`, `x.personal_web`, and `x.guest_web`) are provided for authorized personal accounts, integration testing, and compliant research only. You are solely responsible for complying with each platform's Terms of Service, applicable laws, and privacy regulations, and for any account restrictions arising from their use. Society does not bypass CAPTCHAs, WAFs, or platform access controls.
 
 ---
 

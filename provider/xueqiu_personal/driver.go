@@ -12,7 +12,7 @@ import (
 	"github.com/eslizn/society/core/seam/provider"
 )
 
-// Driver implements AccountDriver and 8 optional ports for xueqiu.personal_web.
+// Driver implements AccountDriver and 9 optional ports for xueqiu.personal_web.
 type Driver struct {
 	desc      provider.ProviderDescriptor
 	cfg       provider.AccountConfig
@@ -40,6 +40,7 @@ var (
 	_ provider.PublishingPort = (*Driver)(nil)
 	_ provider.EngagementPort = (*Driver)(nil)
 	_ provider.MediaPort      = (*Driver)(nil)
+	_ provider.AnalyticsPort  = (*Driver)(nil)
 	_ provider.ProfilePort    = (*Driver)(nil)
 	_ provider.FeedPort       = (*Driver)(nil)
 	_ provider.CollectionPort = (*Driver)(nil)

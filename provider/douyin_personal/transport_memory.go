@@ -176,6 +176,42 @@ func (m *MemoryWebTransport) CheckQRCode(_ context.Context, token string) (WebQR
 	}, nil
 }
 
+// SeedAweme inserts an aweme item into the in-memory backend for deterministic poller tests.
+func (m *MemoryWebTransport) SeedAweme(aw WebAweme) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if aw.AwemeID == "" {
+		aw.AwemeID = m.nextID("7400000000000002")
+	}
+	if aw.Kind == "" {
+		aw.Kind = "video"
+	}
+	if aw.Status == "" {
+		aw.Status = "published"
+	}
+	if aw.CreatedAt.IsZero() {
+		aw.CreatedAt = m.now().UTC()
+	}
+	if aw.ShareURL == "" {
+		aw.ShareURL = "https://www.douyin.com/video/" + aw.AwemeID
+	}
+	m.awemes[aw.AwemeID] = aw
+	m.awemeOrder = append([]string{aw.AwemeID}, m.awemeOrder...)
+	return aw.AwemeID
+}
+
+func (m *MemoryWebTransport) SetCredentials(_ context.Context, creds WebCredentials) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if strings.TrimSpace(creds.Cookie) != "" || strings.TrimSpace(creds.MSToken) != "" || strings.TrimSpace(creds.TTWID) != "" {
+		m.loggedIn = true
+	}
+	if strings.TrimSpace(creds.SecUID) != "" {
+		m.self.SecUID = strings.TrimSpace(creds.SecUID)
+	}
+	return nil
+}
+
 func (m *MemoryWebTransport) CheckSession(_ context.Context) (bool, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -192,6 +228,21 @@ func (m *MemoryWebTransport) Logout(_ context.Context) error {
 func (m *MemoryWebTransport) GetSelfProfile(_ context.Context) (WebUserProfile, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	return m.self, nil
+}
+
+func (m *MemoryWebTransport) UpdateSelfProfile(_ context.Context, displayName, bio, avatarURL string) (WebUserProfile, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if displayName != "" {
+		m.self.Nickname = displayName
+	}
+	if bio != "" {
+		m.self.Signature = bio
+	}
+	if avatarURL != "" {
+		m.self.AvatarURL = avatarURL
+	}
 	return m.self, nil
 }
 
@@ -350,6 +401,18 @@ func (m *MemoryWebTransport) GetAwemeDetail(_ context.Context, awemeID string) (
 	return aw, nil
 }
 
+func (m *MemoryWebTransport) PinAweme(_ context.Context, awemeID string, pinned bool) (WebAweme, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	aw, ok := m.awemes[awemeID]
+	if !ok || aw.Status == "deleted" {
+		return WebAweme{}, domain.WrapError(domain.ErrNotFound, "douyin aweme not found")
+	}
+	aw.Pinned = pinned
+	m.awemes[awemeID] = aw
+	return aw, nil
+}
+
 func (m *MemoryWebTransport) SetFollow(_ context.Context, targetSecUID string, follow bool) (WebUserProfile, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -425,6 +488,20 @@ func (m *MemoryWebTransport) DeleteComment(_ context.Context, awemeID, commentID
 		}
 	}
 	return domain.WrapError(domain.ErrNotFound, "douyin comment not found")
+}
+
+func (m *MemoryWebTransport) PinComment(_ context.Context, awemeID, commentID string, pinned bool) (WebComment, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	list := m.comments[awemeID]
+	for i, c := range list {
+		if c.CommentID == commentID {
+			c.Pinned = pinned
+			list[i] = c
+			return c, nil
+		}
+	}
+	return WebComment{}, domain.WrapError(domain.ErrNotFound, "douyin comment not found")
 }
 
 func (m *MemoryWebTransport) SetAwemeDigg(_ context.Context, awemeID string, like bool) (bool, error) {
@@ -519,6 +596,29 @@ func (m *MemoryWebTransport) CreateAweme(_ context.Context, kind, title, desc st
 	}
 	m.awemes[id] = aw
 	m.awemeOrder = append([]string{id}, m.awemeOrder...)
+	return aw, nil
+}
+
+func (m *MemoryWebTransport) SaveDraft(_ context.Context, kind, title, desc string, mediaURIs, tags []string, _ int) (WebAweme, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := m.now().UTC()
+	id := m.nextID("7400000000000draft")
+	aw := WebAweme{
+		AwemeID:      id,
+		AuthorID:     m.self.UID,
+		AuthorSecUID: m.self.SecUID,
+		AuthorName:   m.self.Nickname,
+		Kind:         kind,
+		Title:        title,
+		Desc:         desc,
+		ShareURL:     "https://www.douyin.com/video/" + id,
+		MediaURLs:    append([]string(nil), mediaURIs...),
+		Tags:         append([]string(nil), tags...),
+		CreatedAt:    now,
+		Status:       "draft",
+	}
+	m.awemes[id] = aw
 	return aw, nil
 }
 

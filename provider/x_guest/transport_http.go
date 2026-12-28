@@ -27,6 +27,7 @@ var (
 
 type queryIDs struct {
 	UserByScreenName      string
+	UserByRestID          string
 	UserTweets            string
 	UserOriginalsTimeline string
 	TweetDetail           string
@@ -60,6 +61,28 @@ func NewHTTPTransport(cfg Config, client *http.Client, now func() time.Time) *HT
 	if now == nil {
 		now = time.Now
 	}
+	qids := queryIDs{
+		UserByScreenName:      defaultQueryUserByScreenName,
+		UserByRestID:          defaultQueryUserByRestID,
+		UserTweets:            defaultQueryUserTweets,
+		UserOriginalsTimeline: defaultQueryUserOriginalsTimeline,
+		TweetDetail:           defaultQueryTweetDetail,
+	}
+	if v := cfg.QueryIDs["UserByScreenName"]; v != "" {
+		qids.UserByScreenName = v
+	}
+	if v := cfg.QueryIDs["UserByRestId"]; v != "" {
+		qids.UserByRestID = v
+	}
+	if v := cfg.QueryIDs["UserTweets"]; v != "" {
+		qids.UserTweets = v
+	}
+	if v := cfg.QueryIDs["UserOriginalsTimeline"]; v != "" {
+		qids.UserOriginalsTimeline = v
+	}
+	if v := cfg.QueryIDs["TweetDetail"]; v != "" {
+		qids.TweetDetail = v
+	}
 	return &HTTPTransport{
 		client:             client,
 		now:                now,
@@ -68,14 +91,9 @@ func NewHTTPTransport(cfg Config, client *http.Client, now func() time.Time) *HT
 		bearerToken:        defaultStr(cfg.BearerToken, defaultBearerToken),
 		userAgent:          defaultStr(cfg.UserAgent, defaultUserAgent),
 		queryIDManifestURL: strings.TrimSpace(cfg.QueryIDManifestURL),
-		qids: queryIDs{
-			UserByScreenName:      defaultQueryUserByScreenName,
-			UserTweets:            defaultQueryUserTweets,
-			UserOriginalsTimeline: defaultQueryUserOriginalsTimeline,
-			TweetDetail:           defaultQueryTweetDetail,
-		},
-		userCache:  make(map[string]domain.Contact),
-		handleToID: make(map[string]string),
+		qids:               qids,
+		userCache:          make(map[string]domain.Contact),
+		handleToID:         make(map[string]string),
 	}
 }
 
@@ -160,6 +178,9 @@ func (t *HTTPTransport) maybeRefreshManifest(ctx context.Context) {
 	t.mu.Lock()
 	if v := ops["UserByScreenName"].QueryID; v != "" {
 		t.qids.UserByScreenName = v
+	}
+	if v := ops["UserByRestId"].QueryID; v != "" {
+		t.qids.UserByRestID = v
 	}
 	if v := ops["UserTweets"].QueryID; v != "" {
 		t.qids.UserTweets = v
@@ -497,10 +518,44 @@ func filterRetweets(items []domain.Publication) []domain.Publication {
 	return out
 }
 
-func (t *HTTPTransport) GetTweetDetail(ctx context.Context, tweetID string) (domain.Publication, error) {
+func (t *HTTPTransport) GetUserByRestID(ctx context.Context, restID string) (domain.Contact, error) {
+	id := strings.TrimSpace(restID)
+	if id == "" {
+		return domain.Contact{}, domain.WrapError(domain.ErrInvalidArgument, "rest_id is required")
+	}
+	vars, _ := json.Marshal(map[string]any{"userId": id})
+	qids := t.queryIDsSnapshot()
+	body, err := t.doGraphQL(ctx, qids.UserByRestID, "UserByRestId", string(vars), userFeaturesJSON, userFieldToggles)
+	if err != nil {
+		return domain.Contact{}, err
+	}
+	var resp struct {
+		Data struct {
+			User struct {
+				Result *gqlUser `json:"result"`
+			} `json:"user"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return domain.Contact{}, domain.WrapError(domain.ErrUpstreamTemporary, "failed to decode UserByRestId", domain.WithRetryable(true, 0))
+	}
+	u := resp.Data.User.Result
+	if u == nil || u.RestID == "" {
+		return domain.Contact{}, domain.WrapError(domain.ErrNotFound, fmt.Sprintf("x user %q not found", id))
+	}
+	c := u.toContact(t.now().UTC())
+	t.mu.Lock()
+	t.userCache[strings.ToLower(c.Handle)] = c
+	t.userCache[c.ContactID] = c
+	t.handleToID[strings.ToLower(c.Handle)] = c.ContactID
+	t.mu.Unlock()
+	return c, nil
+}
+
+func (t *HTTPTransport) fetchTweetDetailRaw(ctx context.Context, tweetID string) ([]byte, error) {
 	id := strings.TrimSpace(tweetID)
 	if id == "" {
-		return domain.Publication{}, domain.WrapError(domain.ErrInvalidArgument, "tweet_id is required")
+		return nil, domain.WrapError(domain.ErrInvalidArgument, "tweet_id is required")
 	}
 	vars, _ := json.Marshal(map[string]any{
 		"focalTweetId":                           id,
@@ -512,7 +567,12 @@ func (t *HTTPTransport) GetTweetDetail(ctx context.Context, tweetID string) (dom
 		"withVoice":                              true,
 	})
 	qids := t.queryIDsSnapshot()
-	body, err := t.doGraphQL(ctx, qids.TweetDetail, "TweetDetail", string(vars), feedFeaturesJSON, feedFieldToggles)
+	return t.doGraphQL(ctx, qids.TweetDetail, "TweetDetail", string(vars), feedFeaturesJSON, feedFieldToggles)
+}
+
+func (t *HTTPTransport) GetTweetDetail(ctx context.Context, tweetID string) (domain.Publication, error) {
+	id := strings.TrimSpace(tweetID)
+	body, err := t.fetchTweetDetailRaw(ctx, id)
 	if err != nil {
 		return domain.Publication{}, err
 	}
@@ -526,6 +586,111 @@ func (t *HTTPTransport) GetTweetDetail(ctx context.Context, tweetID string) (dom
 		return items[0], nil
 	}
 	return domain.Publication{}, domain.WrapError(domain.ErrNotFound, fmt.Sprintf("x tweet %q not found", id))
+}
+
+func (t *HTTPTransport) ListReplies(ctx context.Context, tweetID string, pageSize int32, _ string) ([]domain.Comment, string, error) {
+	id := strings.TrimSpace(tweetID)
+	body, err := t.fetchTweetDetailRaw(ctx, id)
+	if err != nil {
+		return nil, "", err
+	}
+	items := t.parseTimelineResponse(body)
+	var out []domain.Comment
+	for _, p := range items {
+		if p.PublicationID == id {
+			continue
+		}
+		var likes, replies int64
+		if v, ok := p.Extras["x.favorite_count"].(int64); ok {
+			likes = v
+		}
+		if v, ok := p.Extras["x.reply_count"].(int64); ok {
+			replies = v
+		}
+		out = append(out, domain.Comment{
+			CommentID:       p.PublicationID,
+			Platform:        Platform,
+			ContentID:       id,
+			AuthorID:        p.AuthorID,
+			AuthorName:      p.AuthorName,
+			AuthorAvatarURL: p.AuthorAvatarURL,
+			Text:            p.Body,
+			LikeCount:       likes,
+			ReplyCount:      replies,
+			CreatedAt:       p.PublishedAt,
+		})
+	}
+	if pageSize > 0 && int(pageSize) < len(out) {
+		out = out[:pageSize]
+	}
+	return out, extractBottomCursor(body), nil
+}
+
+func (t *HTTPTransport) ReadArticle(ctx context.Context, tweetID string) (domain.ArticleContent, error) {
+	id := strings.TrimSpace(tweetID)
+	body, err := t.fetchTweetDetailRaw(ctx, id)
+	if err != nil {
+		return domain.ArticleContent{}, err
+	}
+	if title, md := extractArticleFromRaw(body); md != "" {
+		return domain.ArticleContent{
+			Title:    title,
+			Markdown: md,
+			URL:      fmt.Sprintf("%s/i/status/%s", t.webBaseURL, id),
+		}, nil
+	}
+	items := t.parseTimelineResponse(body)
+	for _, it := range items {
+		if it.PublicationID == id {
+			return domain.ArticleContent{
+				Title:    defaultStr(it.Title, "@"+it.AuthorHandle),
+				Author:   it.AuthorName,
+				URL:      it.RemoteURL,
+				Markdown: it.Body,
+			}, nil
+		}
+	}
+	return domain.ArticleContent{}, domain.WrapError(domain.ErrNotFound, fmt.Sprintf("x tweet or article %q not found", id))
+}
+
+func extractArticleFromRaw(raw []byte) (title, markdown string) {
+	var root any
+	if json.Unmarshal(raw, &root) != nil {
+		return "", ""
+	}
+	var walk func(v any)
+	walk = func(v any) {
+		if markdown != "" {
+			return
+		}
+		switch node := v.(type) {
+		case map[string]any:
+			if art, ok := node["article"].(map[string]any); ok {
+				if ar, ok := art["article_results"].(map[string]any); ok {
+					if r, ok := ar["result"].(map[string]any); ok {
+						title = stringField(r, "title")
+						if pt := stringField(r, "plain_text"); pt != "" {
+							markdown = pt
+							return
+						}
+						if prev := stringField(r, "preview_text"); prev != "" {
+							markdown = prev
+							return
+						}
+					}
+				}
+			}
+			for _, child := range node {
+				walk(child)
+			}
+		case []any:
+			for _, item := range node {
+				walk(item)
+			}
+		}
+	}
+	walk(root)
+	return title, markdown
 }
 
 func (t *HTTPTransport) GetTweetMetrics(ctx context.Context, tweetID string) (domain.MetricSnapshot, error) {

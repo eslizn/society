@@ -378,6 +378,34 @@ func (d *Driver) ResolveMediaRef(ctx context.Context, ref domain.MediaRef) (doma
 }
 
 // -----------------------------------------------------------------------------
+// 8. AnalyticsPort
+// -----------------------------------------------------------------------------
+
+func (d *Driver) GetAccountMetrics(ctx context.Context, _ provider.GetAccountMetricsRequest) (domain.MetricSnapshot, error) {
+	if err := d.requireLogin(); err != nil {
+		return domain.MetricSnapshot{}, err
+	}
+	snap, err := d.transport.GetAccountMetrics(ctx)
+	if err != nil {
+		return domain.MetricSnapshot{}, err
+	}
+	snap.AccountID = d.cfg.AccountID
+	return snap, nil
+}
+
+func (d *Driver) GetContentMetrics(ctx context.Context, req provider.GetContentMetricsRequest) (domain.MetricSnapshot, error) {
+	if err := d.requireReadable(); err != nil {
+		return domain.MetricSnapshot{}, err
+	}
+	snap, err := d.transport.GetContentMetrics(ctx, req.ContentID)
+	if err != nil {
+		return domain.MetricSnapshot{}, err
+	}
+	snap.AccountID = d.cfg.AccountID
+	return snap, nil
+}
+
+// -----------------------------------------------------------------------------
 // 10. ProfilePort
 // -----------------------------------------------------------------------------
 
@@ -393,8 +421,16 @@ func (d *Driver) GetOwnProfile(ctx context.Context, _ provider.GetOwnProfileRequ
 	return prof, nil
 }
 
-func (d *Driver) UpdateOwnProfile(_ context.Context, _ provider.UpdateOwnProfileRequest) (domain.OwnProfile, error) {
-	return domain.OwnProfile{}, domain.WrapError(domain.ErrUnsupportedCapability, "xueqiu.personal_web does not support UpdateOwnProfile")
+func (d *Driver) UpdateOwnProfile(ctx context.Context, req provider.UpdateOwnProfileRequest) (domain.OwnProfile, error) {
+	if err := d.requireLogin(); err != nil {
+		return domain.OwnProfile{}, err
+	}
+	prof, err := d.transport.UpdateOwnProfile(ctx, req)
+	if err != nil {
+		return domain.OwnProfile{}, err
+	}
+	prof.AccountID = d.cfg.AccountID
+	return prof, nil
 }
 
 func (d *Driver) GetTextStatus(_ context.Context) (domain.TextStatus, error) {
@@ -423,6 +459,7 @@ func (d *Driver) ListFeed(ctx context.Context, req provider.ListFeedRequest) (pr
 	}
 	size := maxInt32(req.PageSize, 20)
 	symbol := extraString(req.Extras, "xueqiu.symbol")
+	feedKind := strings.ToLower(strings.TrimSpace(req.FeedKind))
 
 	var (
 		items []domain.Publication
@@ -434,6 +471,11 @@ func (d *Driver) ListFeed(ctx context.Context, req provider.ListFeedRequest) (pr
 		items, next, err = d.transport.SearchPosts(ctx, req.Query, symbol, size, req.PageToken)
 	case symbol != "":
 		items, next, err = d.transport.ListStockTimeline(ctx, symbol, size, req.PageToken)
+	case feedKind == "following" || feedKind == "home":
+		if err := d.requireLogin(); err != nil {
+			return provider.ListFeedResult{}, err
+		}
+		items, next, err = d.transport.ListHomeTimeline(ctx, size, req.PageToken)
 	case strings.TrimSpace(req.AuthorID) != "":
 		items, next, err = d.transport.ListUserTimeline(ctx, req.AuthorID, req.FeedKind, size, req.PageToken)
 	default:
@@ -460,8 +502,16 @@ func (d *Driver) GetFeedItem(ctx context.Context, req provider.GetFeedItemReques
 	return pub, nil
 }
 
-func (d *Driver) PinFeedItem(_ context.Context, _ provider.PinFeedItemRequest) (domain.Publication, error) {
-	return domain.Publication{}, domain.WrapError(domain.ErrUnsupportedCapability, "xueqiu.personal_web does not support PinFeedItem")
+func (d *Driver) PinFeedItem(ctx context.Context, req provider.PinFeedItemRequest) (domain.Publication, error) {
+	if err := d.requireLogin(); err != nil {
+		return domain.Publication{}, err
+	}
+	pub, err := d.transport.PinPost(ctx, req.ItemID, req.Pinned)
+	if err != nil {
+		return domain.Publication{}, err
+	}
+	pub.AccountID = d.cfg.AccountID
+	return pub, nil
 }
 
 func (d *Driver) ReadArticle(ctx context.Context, req provider.ReadArticleRequest) (domain.ArticleContent, error) {
@@ -562,7 +612,7 @@ func removeFold(list []string, val string) []string {
 }
 
 func (d *Driver) HandleSubscription(ctx context.Context, req provider.HandleSubscriptionRequest) (provider.HandleSubscriptionResult, error) {
-	if err := d.requireLogin(); err != nil {
+	if err := d.requireReadable(); err != nil {
 		return provider.HandleSubscriptionResult{}, err
 	}
 	targetID := defaultStr(req.SubscriptionID, req.TargetRef)
@@ -571,6 +621,7 @@ func (d *Driver) HandleSubscription(ctx context.Context, req provider.HandleSubs
 	}
 	d.mu.RLock()
 	watchedSyms := append([]string(nil), d.xqCfg.WatchSymbols...)
+	authed := d.authed
 	d.mu.RUnlock()
 	kind, clean := parseSubscriptionTarget(targetID, watchedSyms)
 	if clean == "" {
@@ -578,17 +629,21 @@ func (d *Driver) HandleSubscription(ctx context.Context, req provider.HandleSubs
 	}
 	switch req.Action {
 	case domain.SubscriptionActionFollow:
-		if kind == "symbol" {
+		if kind == "symbol" || !authed {
 			sub := domain.Subscription{
 				SubscriptionID: clean,
 				AccountID:      d.cfg.AccountID,
 				Platform:       Platform,
 				Name:           clean,
 				Handle:         clean,
-				Kind:           "symbol",
+				Kind:           kind,
 			}
 			d.mu.Lock()
-			d.xqCfg.WatchSymbols = appendUniqueFold(d.xqCfg.WatchSymbols, clean)
+			if kind == "symbol" {
+				d.xqCfg.WatchSymbols = appendUniqueFold(d.xqCfg.WatchSymbols, clean)
+			} else {
+				d.xqCfg.WatchUsers = appendUniqueFold(d.xqCfg.WatchUsers, clean)
+			}
 			d.ensurePollerLocked()
 			d.mu.Unlock()
 			return provider.HandleSubscriptionResult{Handled: true, Subscription: &sub}, nil
@@ -604,9 +659,13 @@ func (d *Driver) HandleSubscription(ctx context.Context, req provider.HandleSubs
 		d.mu.Unlock()
 		return provider.HandleSubscriptionResult{Handled: true, Subscription: &sub}, nil
 	case domain.SubscriptionActionUnfollow:
-		if kind == "symbol" {
+		if kind == "symbol" || !authed {
 			d.mu.Lock()
-			d.xqCfg.WatchSymbols = removeFold(d.xqCfg.WatchSymbols, clean)
+			if kind == "symbol" {
+				d.xqCfg.WatchSymbols = removeFold(d.xqCfg.WatchSymbols, clean)
+			} else {
+				d.xqCfg.WatchUsers = removeFold(d.xqCfg.WatchUsers, clean)
+			}
 			d.mu.Unlock()
 			return provider.HandleSubscriptionResult{Handled: true}, nil
 		}

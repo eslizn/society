@@ -19,6 +19,7 @@ const (
 
 	// Live-verified GraphQL queryIds as of 2026-12-28.
 	defaultQueryUserByScreenName      = "AMIBMjtxEEATh4z8V9GtRg"
+	defaultQueryUserByRestID          = "mxaYWwt52eAb6OAzYHMVzg"
 	defaultQueryUserTweets            = "mN2hRhHZqFTDnh7vOo1O7A"
 	defaultQueryUserOriginalsTimeline = "keNl-IeO-93-eEGwf92lug"
 	defaultQueryTweetDetail           = "559hs_YZNV4IgA3Z6zIIuw"
@@ -33,6 +34,7 @@ type Config struct {
 	WebBaseURL           string
 	BearerToken          string
 	UserAgent            string
+	QueryIDs             map[string]string
 	QueryIDManifestURL   string // Strictly opt-in; empty makes zero third-party CDN calls.
 	UseInMemoryTransport bool
 }
@@ -60,6 +62,7 @@ func parseConfig(raw map[string]any) Config {
 		WebBaseURL:           strings.TrimRight(defaultStr(configString(raw, "web_base_url"), defaultWebBaseURL), "/"),
 		BearerToken:          defaultStr(configString(raw, "bearer_token"), defaultBearerToken),
 		UserAgent:            defaultStr(configString(raw, "user_agent"), defaultUserAgent),
+		QueryIDs:             configStringMap(raw, "query_ids"),
 		QueryIDManifestURL:   configString(raw, "query_id_manifest_url"),
 		UseInMemoryTransport: configBool(raw, "use_in_memory_transport", false),
 	}

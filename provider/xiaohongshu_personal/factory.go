@@ -22,6 +22,8 @@ var configSchema = json.RawMessage(`{
     "b1": {"type": "string", "title": "b1 Fingerprint", "description": "Optional browser-captured b1 fingerprint for x-s-common"},
     "sign_format": {"type": "string", "title": "Signature Format", "enum": ["auto", "xys", "xyw"], "default": "auto"},
     "user_agent": {"type": "string", "title": "User-Agent"},
+    "watch_users": {"type": "array", "items": {"type": "string"}, "title": "Watched Users", "description": "Author user_id values polled for new notes"},
+    "poll_interval_seconds": {"type": "integer", "title": "Poll Interval (seconds)", "default": 0, "minimum": 0},
     "api_base_url": {"type": "string", "title": "Edith API Base URL", "default": "https://edith.xiaohongshu.com"},
     "creator_base_url": {"type": "string", "title": "Creator API Base URL", "default": "https://creator.xiaohongshu.com"},
     "upload_base_url": {"type": "string", "title": "Upload Base URL", "default": "https://ros-upload.xiaohongshu.com"},
@@ -42,7 +44,7 @@ var extraSchemas = []provider.ExtraSchema{
 	{Key: "xiaohongshu.feed_category", Scope: "event", Type: "string", Default: "homefeed_recommend", Title: i18n.Text{Key: "xhs.extra.feed_category.title", Literal: "Home Feed Category"}},
 }
 
-// StaticCaps returns the 26 canonical capabilities declared by xiaohongshu.personal_web
+// StaticCaps returns the 29 canonical capabilities declared by xiaohongshu.personal_web
 // across runtime.private_web and 9 optional ports.
 func StaticCaps() capability.Set {
 	return capability.NewSet(
@@ -65,6 +67,7 @@ func StaticCaps() capability.Set {
 		capability.EngageCommentsRead,
 		capability.EngageCommentsReply,
 		capability.EngageCommentsDelete,
+		capability.EngageCommentsPin,
 		capability.EngageReaction,
 		// MediaPort (#7)
 		capability.MediaUpload,
@@ -74,13 +77,30 @@ func StaticCaps() capability.Set {
 		capability.AnalyticsContent,
 		// ProfilePort (#10)
 		capability.ProfileRead,
+		capability.ProfileWrite,
 		// FeedPort (#12)
 		capability.FeedRead,
+		capability.FeedPin,
 		capability.SubscriptionRead,
 		capability.SubscriptionWrite,
 		// CollectionPort (#13)
 		capability.CollectionRead,
 		capability.CollectionWrite,
+	)
+}
+
+func gatewayReadOnlyCaps() capability.Set {
+	return capability.NewSet(
+		capability.RuntimePrivateWeb,
+		capability.AuthQR,
+		capability.AuthCode,
+		capability.DirectoryContacts,
+		capability.EngageCommentsRead,
+		capability.MediaDownload,
+		capability.AnalyticsContent,
+		capability.FeedRead,
+		capability.SubscriptionRead,
+		capability.SubscriptionWrite,
 	)
 }
 

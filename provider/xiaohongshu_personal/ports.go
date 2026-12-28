@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/eslizn/society/core/domain"
@@ -16,6 +17,19 @@ import (
 // -----------------------------------------------------------------------------
 
 func (d *Driver) StartAuth(ctx context.Context, req provider.StartAuthRequest) (domain.AuthChallenge, error) {
+	if req.Method == "cookie" {
+		ch := domain.AuthChallenge{
+			SessionID: "xhs-cookie-" + strconv.FormatInt(d.now().UnixNano(), 10),
+			AccountID: d.cfg.AccountID,
+			Kind:      domain.AuthStepKindCookie,
+			Prompt:    "Submit a logged-in Xiaohongshu Cookie header (or fields[cookie]/fields[web_session])",
+			ExpiresAt: d.now().Add(10 * time.Minute),
+		}
+		d.mu.Lock()
+		d.activeAuth = ch
+		d.mu.Unlock()
+		return ch, nil
+	}
 	if req.Method == "code" || req.Method == "sms" {
 		phone := ""
 		if req.Params != nil {
@@ -78,6 +92,52 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 		d.selfID = prof.UserID
 		ch := domain.AuthChallenge{SessionID: sub.SessionID, AccountID: d.cfg.AccountID, Kind: domain.AuthStepKindCompleted}
 		d.activeAuth = ch
+		d.ensurePollerLocked()
+		d.mu.Unlock()
+		return ch, nil
+	}
+
+	hasCookieFields := sub.Fields != nil && (strings.TrimSpace(sub.Fields["cookie"]) != "" || strings.TrimSpace(sub.Fields["web_session"]) != "")
+	if sub.Kind == domain.AuthStepKindCookie || strings.TrimSpace(sub.Secret) != "" || hasCookieFields {
+		cookie := strings.TrimSpace(sub.Secret)
+		if cookie == "" && sub.Fields != nil {
+			cookie = strings.TrimSpace(sub.Fields["cookie"])
+		}
+		creds := Credentials{Cookie: cookie}
+		if sub.Fields != nil {
+			creds.WebSession = strings.TrimSpace(sub.Fields["web_session"])
+			creds.A1 = strings.TrimSpace(sub.Fields["a1"])
+			creds.B1 = strings.TrimSpace(sub.Fields["b1"])
+		}
+		if creds.Cookie == "" && creds.WebSession == "" {
+			return domain.AuthChallenge{}, domain.WrapError(domain.ErrInvalidArgument, "cookie or web_session is required")
+		}
+		if err := d.transport.SetCredentials(ctx, creds); err != nil {
+			return domain.AuthChallenge{}, err
+		}
+		ch := domain.AuthChallenge{
+			SessionID: sub.SessionID,
+			AccountID: d.cfg.AccountID,
+			Kind:      domain.AuthStepKindCompleted,
+			Prompt:    "Xiaohongshu session credentials accepted",
+		}
+		d.mu.Lock()
+		if creds.Cookie != "" {
+			d.xhsCfg.Cookie = creds.Cookie
+		}
+		if creds.WebSession != "" {
+			d.xhsCfg.WebSession = creds.WebSession
+		}
+		if creds.A1 != "" {
+			d.xhsCfg.A1 = creds.A1
+		}
+		if creds.B1 != "" {
+			d.xhsCfg.B1 = creds.B1
+		}
+		d.authed = true
+		d.lastErr = ""
+		d.activeAuth = ch
+		d.ensurePollerLocked()
 		d.mu.Unlock()
 		return ch, nil
 	}
@@ -109,6 +169,7 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 		if st.Cookie != "" {
 			d.xhsCfg.Cookie = st.Cookie
 		}
+		d.ensurePollerLocked()
 		d.mu.Unlock()
 	case 3:
 		kind = domain.AuthStepKindFailed
@@ -148,7 +209,12 @@ func (d *Driver) Logout(ctx context.Context) error {
 	d.mu.Lock()
 	d.authed = false
 	d.xhsCfg.WebSession = ""
+	d.xhsCfg.Cookie = ""
+	stopPoll := !d.gatewayReady
 	d.mu.Unlock()
+	if stopPoll {
+		d.stopPoller()
+	}
 	return nil
 }
 
@@ -179,7 +245,7 @@ func (d *Driver) ListTargets(ctx context.Context, req provider.ListTargetsReques
 }
 
 func (d *Driver) GetContact(ctx context.Context, contactID string) (domain.Contact, error) {
-	if err := d.requireOnline(); err != nil {
+	if err := d.requireReadable(); err != nil {
 		return domain.Contact{}, err
 	}
 	u, err := d.transport.GetUserInfo(ctx, contactID)
@@ -190,7 +256,7 @@ func (d *Driver) GetContact(ctx context.Context, contactID string) (domain.Conta
 }
 
 func (d *Driver) SearchContacts(ctx context.Context, req provider.SearchContactsRequest) (provider.SearchContactsResult, error) {
-	if err := d.requireOnline(); err != nil {
+	if err := d.requireReadable(); err != nil {
 		return provider.SearchContactsResult{}, err
 	}
 	users, next, err := d.transport.SearchUsers(ctx, req.Query, req.PageSize, req.PageToken)
@@ -377,13 +443,16 @@ func (d *Driver) toDomainPublication(n Note) domain.Publication {
 		cover = &domain.MediaRef{RemoteURL: n.CoverURL}
 	}
 	var extras domain.Extras
-	if n.XSecToken != "" || n.XSecSource != "" {
+	if n.XSecToken != "" || n.XSecSource != "" || n.Pinned {
 		extras = domain.Extras{}
 		if n.XSecToken != "" {
 			extras["xiaohongshu.xsec_token"] = n.XSecToken
 		}
 		if n.XSecSource != "" {
 			extras["xiaohongshu.xsec_source"] = n.XSecSource
+		}
+		if n.Pinned {
+			extras["xiaohongshu.pinned"] = true
 		}
 	}
 	return domain.Publication{
@@ -394,6 +463,8 @@ func (d *Driver) toDomainPublication(n Note) domain.Publication {
 		Status:        status,
 		RemoteID:      n.NoteID,
 		RemoteURL:     n.ShareURL,
+		AuthorID:      n.AuthorID,
+		AuthorName:    n.AuthorName,
 		Title:         n.Title,
 		Body:          n.Desc,
 		Media:         media,
@@ -412,7 +483,7 @@ func (d *Driver) toDomainPublication(n Note) domain.Publication {
 // -----------------------------------------------------------------------------
 
 func (d *Driver) ListComments(ctx context.Context, req provider.ListCommentsRequest) (provider.ListCommentsResult, error) {
-	if err := d.requireOnline(); err != nil {
+	if err := d.requireReadable(); err != nil {
 		return provider.ListCommentsResult{}, err
 	}
 	list, next, err := d.transport.ListComments(ctx, req.ContentID, req.ParentCommentID, "", req.PageSize, req.PageToken)
@@ -444,8 +515,15 @@ func (d *Driver) DeleteComment(ctx context.Context, req provider.DeleteCommentRe
 	return d.transport.DeleteComment(ctx, req.ContentID, req.CommentID)
 }
 
-func (d *Driver) PinComment(_ context.Context, _ provider.PinCommentRequest) (domain.Comment, error) {
-	return domain.Comment{}, domain.WrapError(domain.ErrUnsupportedCapability, "xiaohongshu.personal_web does not support PinComment")
+func (d *Driver) PinComment(ctx context.Context, req provider.PinCommentRequest) (domain.Comment, error) {
+	if err := d.requireOnline(); err != nil {
+		return domain.Comment{}, err
+	}
+	c, err := d.transport.PinComment(ctx, req.ContentID, req.CommentID, req.Pinned)
+	if err != nil {
+		return domain.Comment{}, err
+	}
+	return d.toDomainComment(c), nil
 }
 
 func (d *Driver) SetReaction(ctx context.Context, req provider.SetReactionRequest) (bool, error) {
@@ -471,6 +549,7 @@ func (d *Driver) toDomainComment(c Comment) domain.Comment {
 		Text:            c.Content,
 		LikeCount:       c.LikeCount,
 		ReplyCount:      c.SubCount,
+		Pinned:          c.Pinned,
 		CreatedAt:       c.CreatedAt,
 	}
 }
@@ -509,7 +588,7 @@ func (d *Driver) UploadMedia(ctx context.Context, req provider.UploadMediaReques
 }
 
 func (d *Driver) DownloadMedia(ctx context.Context, ref domain.MediaRef) (io.ReadCloser, domain.BlobMeta, error) {
-	if err := d.requireOnline(); err != nil {
+	if err := d.requireReadable(); err != nil {
 		return nil, domain.BlobMeta{}, err
 	}
 	if len(ref.InlineBytes) > 0 {
@@ -558,7 +637,7 @@ func (d *Driver) DownloadMedia(ctx context.Context, ref domain.MediaRef) (io.Rea
 }
 
 func (d *Driver) ResolveMediaRef(_ context.Context, ref domain.MediaRef) (domain.MediaRef, error) {
-	if err := d.requireOnline(); err != nil {
+	if err := d.requireReadable(); err != nil {
 		return domain.MediaRef{}, err
 	}
 	if err := ref.Validate(); err != nil {
@@ -596,7 +675,7 @@ func (d *Driver) GetAccountMetrics(ctx context.Context, _ provider.GetAccountMet
 }
 
 func (d *Driver) GetContentMetrics(ctx context.Context, req provider.GetContentMetricsRequest) (domain.MetricSnapshot, error) {
-	if err := d.requireOnline(); err != nil {
+	if err := d.requireReadable(); err != nil {
 		return domain.MetricSnapshot{}, err
 	}
 	n, err := d.transport.GetNoteDetail(ctx, req.ContentID, "", "pc_feed")
@@ -618,7 +697,7 @@ func (d *Driver) GetContentMetrics(ctx context.Context, req provider.GetContentM
 }
 
 // -----------------------------------------------------------------------------
-// 10. ProfilePort (ProfileRead only)
+// 10. ProfilePort
 // -----------------------------------------------------------------------------
 
 func (d *Driver) GetOwnProfile(ctx context.Context, _ provider.GetOwnProfileRequest) (domain.OwnProfile, error) {
@@ -639,8 +718,33 @@ func (d *Driver) GetOwnProfile(ctx context.Context, _ provider.GetOwnProfileRequ
 	}, nil
 }
 
-func (d *Driver) UpdateOwnProfile(_ context.Context, _ provider.UpdateOwnProfileRequest) (domain.OwnProfile, error) {
-	return domain.OwnProfile{}, domain.WrapError(domain.ErrUnsupportedCapability, "xiaohongshu.personal_web does not support UpdateOwnProfile")
+func (d *Driver) UpdateOwnProfile(ctx context.Context, req provider.UpdateOwnProfileRequest) (domain.OwnProfile, error) {
+	if err := d.requireOnline(); err != nil {
+		return domain.OwnProfile{}, err
+	}
+	var displayName, bio, avatarURL string
+	if req.DisplayName != nil {
+		displayName = *req.DisplayName
+	}
+	if req.Bio != nil {
+		bio = *req.Bio
+	}
+	if req.Avatar != nil {
+		avatarURL = req.Avatar.RemoteURL
+	}
+	prof, err := d.transport.UpdateSelfProfile(ctx, displayName, bio, avatarURL)
+	if err != nil {
+		return domain.OwnProfile{}, err
+	}
+	return domain.OwnProfile{
+		AccountID:   d.cfg.AccountID,
+		UserID:      prof.UserID,
+		Handle:      prof.RedID,
+		DisplayName: prof.Nickname,
+		Bio:         prof.Desc,
+		AvatarURL:   prof.AvatarURL,
+		SyncedAt:    d.now(),
+	}, nil
 }
 
 func (d *Driver) GetTextStatus(_ context.Context) (domain.TextStatus, error) {
@@ -660,11 +764,11 @@ func (d *Driver) SetTyping(_ context.Context, _ provider.SetTypingRequest) (prov
 }
 
 // -----------------------------------------------------------------------------
-// 12. FeedPort (FeedRead, SubscriptionRead, SubscriptionWrite)
+// 12. FeedPort (FeedRead, FeedPin, SubscriptionRead, SubscriptionWrite)
 // -----------------------------------------------------------------------------
 
 func (d *Driver) ListFeed(ctx context.Context, req provider.ListFeedRequest) (provider.ListFeedResult, error) {
-	if err := d.requireOnline(); err != nil {
+	if err := d.requireReadable(); err != nil {
 		return provider.ListFeedResult{}, err
 	}
 	var (
@@ -695,7 +799,7 @@ func (d *Driver) ListFeed(ctx context.Context, req provider.ListFeedRequest) (pr
 }
 
 func (d *Driver) GetFeedItem(ctx context.Context, req provider.GetFeedItemRequest) (domain.Publication, error) {
-	if err := d.requireOnline(); err != nil {
+	if err := d.requireReadable(); err != nil {
 		return domain.Publication{}, err
 	}
 	xsecToken := extraString(req.Extras, "xiaohongshu.xsec_token")
@@ -707,8 +811,15 @@ func (d *Driver) GetFeedItem(ctx context.Context, req provider.GetFeedItemReques
 	return d.toDomainPublication(n), nil
 }
 
-func (d *Driver) PinFeedItem(_ context.Context, _ provider.PinFeedItemRequest) (domain.Publication, error) {
-	return domain.Publication{}, domain.WrapError(domain.ErrUnsupportedCapability, "xiaohongshu.personal_web does not support PinFeedItem")
+func (d *Driver) PinFeedItem(ctx context.Context, req provider.PinFeedItemRequest) (domain.Publication, error) {
+	if err := d.requireOnline(); err != nil {
+		return domain.Publication{}, err
+	}
+	n, err := d.transport.PinNote(ctx, req.ItemID, req.Pinned)
+	if err != nil {
+		return domain.Publication{}, err
+	}
+	return d.toDomainPublication(n), nil
 }
 
 func (d *Driver) ReadArticle(_ context.Context, _ provider.ReadArticleRequest) (domain.ArticleContent, error) {
@@ -716,42 +827,98 @@ func (d *Driver) ReadArticle(_ context.Context, _ provider.ReadArticleRequest) (
 }
 
 func (d *Driver) ListSubscriptions(ctx context.Context, req provider.ListSubscriptionsRequest) (provider.ListSubscriptionsResult, error) {
-	if err := d.requireOnline(); err != nil {
+	if err := d.requireReadable(); err != nil {
 		return provider.ListSubscriptionsResult{}, err
+	}
+	seen := make(map[string]struct{})
+	var out []domain.Subscription
+	needle := strings.ToLower(strings.TrimSpace(req.Query))
+	for _, uid := range d.watchTargets() {
+		if needle != "" && !strings.Contains(strings.ToLower(uid), needle) {
+			continue
+		}
+		seen[uid] = struct{}{}
+		out = append(out, domain.Subscription{
+			SubscriptionID: uid,
+			AccountID:      d.cfg.AccountID,
+			Platform:       Platform,
+			Name:           uid,
+			Handle:         uid,
+			Kind:           "creator",
+		})
+	}
+	d.mu.RLock()
+	authed := d.authed
+	d.mu.RUnlock()
+	if !authed {
+		return provider.ListSubscriptionsResult{Subscriptions: out}, nil
 	}
 	users, next, err := d.transport.ListConnections(ctx, req.PageSize, req.PageToken)
 	if err != nil {
 		return provider.ListSubscriptionsResult{}, err
 	}
-	out := make([]domain.Subscription, 0, len(users))
 	for _, u := range users {
+		if _, ok := seen[u.UserID]; ok {
+			continue
+		}
+		seen[u.UserID] = struct{}{}
 		out = append(out, d.toDomainSubscription(u))
 	}
 	return provider.ListSubscriptionsResult{Subscriptions: out, NextPageToken: next}, nil
 }
 
 func (d *Driver) HandleSubscription(ctx context.Context, req provider.HandleSubscriptionRequest) (provider.HandleSubscriptionResult, error) {
-	if err := d.requireOnline(); err != nil {
+	if err := d.requireReadable(); err != nil {
 		return provider.HandleSubscriptionResult{}, err
 	}
 	target := defaultStr(req.SubscriptionID, req.TargetRef)
 	if target == "" {
 		return provider.HandleSubscriptionResult{}, domain.WrapError(domain.ErrInvalidArgument, "subscription_id or target_ref is required")
 	}
+	d.mu.RLock()
+	authed := d.authed
+	d.mu.RUnlock()
 	switch req.Action {
 	case domain.SubscriptionActionFollow:
-		u, err := d.transport.SetFollow(ctx, target, true)
-		if err != nil {
-			return provider.HandleSubscriptionResult{}, err
+		sub := domain.Subscription{
+			SubscriptionID: target,
+			AccountID:      d.cfg.AccountID,
+			Platform:       Platform,
+			Name:           target,
+			Handle:         target,
+			Kind:           "creator",
 		}
-		sub := d.toDomainSubscription(u)
+		if authed {
+			u, err := d.transport.SetFollow(ctx, target, true)
+			if err != nil {
+				return provider.HandleSubscriptionResult{}, err
+			}
+			sub = d.toDomainSubscription(u)
+		}
+		d.mu.Lock()
+		d.watchMap[target] = struct{}{}
+		d.ensurePollerLocked()
+		d.mu.Unlock()
 		return provider.HandleSubscriptionResult{Handled: true, Subscription: &sub}, nil
 	case domain.SubscriptionActionUnfollow:
-		u, err := d.transport.SetFollow(ctx, target, false)
-		if err != nil {
-			return provider.HandleSubscriptionResult{}, err
+		sub := domain.Subscription{
+			SubscriptionID: target,
+			AccountID:      d.cfg.AccountID,
+			Platform:       Platform,
+			Name:           target,
+			Handle:         target,
+			Kind:           "creator",
 		}
-		sub := d.toDomainSubscription(u)
+		if authed {
+			u, err := d.transport.SetFollow(ctx, target, false)
+			if err != nil {
+				return provider.HandleSubscriptionResult{}, err
+			}
+			sub = d.toDomainSubscription(u)
+		}
+		d.mu.Lock()
+		delete(d.watchMap, target)
+		d.mu.Unlock()
 		return provider.HandleSubscriptionResult{Handled: true, Subscription: &sub}, nil
 	default:
 		return provider.HandleSubscriptionResult{}, domain.WrapError(domain.ErrUnsupportedCapability, "xiaohongshu.personal_web only supports follow/unfollow subscription actions")

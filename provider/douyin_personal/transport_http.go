@@ -25,8 +25,15 @@ type HTTPWebTransport struct {
 	signer RequestSigner
 	now    func() time.Time
 
-	mu     sync.RWMutex
-	cookie string
+	mu                        sync.RWMutex
+	cookie                    string
+	msToken                   string
+	ttwid                     string
+	webID                     string
+	secUID                    string
+	bdTicketGuardClientData   string
+	bdTicketGuardREEPublicKey string
+	sessionDTrait             string
 }
 
 // NewHTTPWebTransport creates a live HTTP transport for douyin.personal_web.
@@ -41,12 +48,55 @@ func NewHTTPWebTransport(cfg WebConfig, client *http.Client, signer RequestSigne
 		now = time.Now
 	}
 	return &HTTPWebTransport{
-		cfg:    cfg,
-		client: client,
-		signer: signer,
-		now:    now,
-		cookie: cfg.Cookie,
+		cfg:                       cfg,
+		client:                    client,
+		signer:                    signer,
+		now:                       now,
+		cookie:                    cfg.Cookie,
+		msToken:                   cfg.MSToken,
+		ttwid:                     cfg.TTWID,
+		webID:                     cfg.WebID,
+		secUID:                    cfg.SecUID,
+		bdTicketGuardClientData:   cfg.BDTicketGuardClientData,
+		bdTicketGuardREEPublicKey: cfg.BDTicketGuardREEPublicKey,
+		sessionDTrait:             cfg.SessionDTrait,
 	}
+}
+
+func (h *HTTPWebTransport) SetCredentials(_ context.Context, creds WebCredentials) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if strings.TrimSpace(creds.Cookie) != "" {
+		h.cookie = strings.TrimSpace(creds.Cookie)
+	}
+	if strings.TrimSpace(creds.MSToken) != "" {
+		h.msToken = strings.TrimSpace(creds.MSToken)
+	}
+	if strings.TrimSpace(creds.TTWID) != "" {
+		h.ttwid = strings.TrimSpace(creds.TTWID)
+	}
+	if strings.TrimSpace(creds.WebID) != "" {
+		h.webID = strings.TrimSpace(creds.WebID)
+	}
+	if strings.TrimSpace(creds.SecUID) != "" {
+		h.secUID = strings.TrimSpace(creds.SecUID)
+	}
+	if strings.TrimSpace(creds.BDTicketGuardClientData) != "" {
+		h.bdTicketGuardClientData = strings.TrimSpace(creds.BDTicketGuardClientData)
+	}
+	if strings.TrimSpace(creds.BDTicketGuardREEPublicKey) != "" {
+		h.bdTicketGuardREEPublicKey = strings.TrimSpace(creds.BDTicketGuardREEPublicKey)
+	}
+	if strings.TrimSpace(creds.SessionDTrait) != "" {
+		h.sessionDTrait = strings.TrimSpace(creds.SessionDTrait)
+	}
+	return nil
+}
+
+func (h *HTTPWebTransport) selfSecUID() string {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.secUID
 }
 
 func (h *HTTPWebTransport) cookieHeader() string {
@@ -56,11 +106,11 @@ func (h *HTTPWebTransport) cookieHeader() string {
 		return h.cookie
 	}
 	var parts []string
-	if h.cfg.TTWID != "" {
-		parts = append(parts, "ttwid="+h.cfg.TTWID)
+	if h.ttwid != "" {
+		parts = append(parts, "ttwid="+h.ttwid)
 	}
-	if h.cfg.MSToken != "" {
-		parts = append(parts, "msToken="+h.cfg.MSToken)
+	if h.msToken != "" {
+		parts = append(parts, "msToken="+h.msToken)
 	}
 	return strings.Join(parts, "; ")
 }
@@ -102,6 +152,11 @@ func parseCookieMap(raw string) map[string]string {
 }
 
 func (h *HTTPWebTransport) applyCommonParams(q url.Values, isCreator bool) {
+	h.mu.RLock()
+	webID := h.webID
+	msToken := h.msToken
+	h.mu.RUnlock()
+
 	q.Set("device_platform", "webapp")
 	if isCreator {
 		q.Set("aid", "2906")
@@ -113,37 +168,44 @@ func (h *HTTPWebTransport) applyCommonParams(q url.Values, isCreator bool) {
 	q.Set("browser_language", "zh-CN")
 	q.Set("browser_platform", "Win32")
 	q.Set("browser_name", "Chrome")
-	if h.cfg.WebID != "" {
-		q.Set("webid", h.cfg.WebID)
+	if webID != "" {
+		q.Set("webid", webID)
 	}
-	if h.cfg.MSToken != "" {
-		q.Set("msToken", h.cfg.MSToken)
+	if msToken != "" {
+		q.Set("msToken", msToken)
 	}
 }
 
 func (h *HTTPWebTransport) applyBrowserHeaders(req *http.Request, referer string, isWrite bool) {
+	h.mu.RLock()
+	reeKey := h.bdTicketGuardREEPublicKey
+	clientData := h.bdTicketGuardClientData
+	dtrait := h.sessionDTrait
+	h.mu.RUnlock()
+
+	ck := h.cookieHeader()
 	req.Header.Set("User-Agent", h.cfg.UserAgent)
 	req.Header.Set("Accept", "application/json, text/plain, */*")
 	req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9")
 	if referer != "" {
 		req.Header.Set("Referer", referer)
 	}
-	if ck := h.cookieHeader(); ck != "" {
+	if ck != "" {
 		req.Header.Set("Cookie", ck)
 	}
-	if uifid := parseCookieMap(h.cookieHeader())["UIFID"]; uifid != "" {
+	if uifid := parseCookieMap(ck)["UIFID"]; uifid != "" {
 		req.Header.Set("uifid", uifid)
 	}
-	if h.cfg.BDTicketGuardREEPublicKey != "" {
-		req.Header.Set("bd-ticket-guard-ree-public-key", h.cfg.BDTicketGuardREEPublicKey)
+	if reeKey != "" {
+		req.Header.Set("bd-ticket-guard-ree-public-key", reeKey)
 		req.Header.Set("bd-ticket-guard-version", "2")
 	}
 	if isWrite {
-		if h.cfg.BDTicketGuardClientData != "" {
-			req.Header.Set("bd-ticket-guard-client-data", h.cfg.BDTicketGuardClientData)
+		if clientData != "" {
+			req.Header.Set("bd-ticket-guard-client-data", clientData)
 		}
-		if h.cfg.SessionDTrait != "" {
-			req.Header.Set("x-tt-session-dtrait", h.cfg.SessionDTrait)
+		if dtrait != "" {
+			req.Header.Set("x-tt-session-dtrait", dtrait)
 		}
 	}
 }
@@ -325,6 +387,8 @@ func (h *HTTPWebTransport) CheckSession(ctx context.Context) (bool, error) {
 func (h *HTTPWebTransport) Logout(_ context.Context) error {
 	h.mu.Lock()
 	h.cookie = ""
+	h.msToken = ""
+	h.ttwid = ""
 	h.mu.Unlock()
 	return nil
 }
@@ -361,6 +425,39 @@ func (h *HTTPWebTransport) GetSelfProfile(ctx context.Context) (WebUserProfile, 
 		TotalFavorited: resp.User.TotalFavorited,
 		AwemeCount:     resp.User.AwemeCount,
 	}, nil
+}
+
+func (h *HTTPWebTransport) UpdateSelfProfile(ctx context.Context, displayName, bio, avatarURL string) (WebUserProfile, error) {
+	form := url.Values{}
+	if displayName != "" {
+		form.Set("nickname", displayName)
+	}
+	if bio != "" {
+		form.Set("signature", bio)
+	}
+	if avatarURL != "" {
+		form.Set("avatar_uri", avatarURL)
+	}
+	var resp struct {
+		User rawDYUser `json:"user"`
+	}
+	if err := h.doSigned(ctx, http.MethodPost, h.cfg.APIBaseURL, "/aweme/v1/web/commit/user/", url.Values{}, []byte(form.Encode()), "application/x-www-form-urlencoded", h.cfg.APIBaseURL+"/", false, true, &resp); err != nil {
+		return WebUserProfile{}, err
+	}
+	prof := resp.User.toProfile()
+	if prof.SecUID == "" {
+		prof.SecUID = h.selfSecUID()
+	}
+	if prof.Nickname == "" {
+		prof.Nickname = displayName
+	}
+	if prof.Signature == "" {
+		prof.Signature = bio
+	}
+	if prof.AvatarURL == "" {
+		prof.AvatarURL = avatarURL
+	}
+	return prof, nil
 }
 
 func (h *HTTPWebTransport) GetUserProfile(ctx context.Context, secUID string) (WebUserProfile, error) {
@@ -444,7 +541,7 @@ func (h *HTTPWebTransport) SearchUsers(ctx context.Context, query string, pageSi
 
 func (h *HTTPWebTransport) ListFollowing(ctx context.Context, secUID string, pageSize int32, pageToken string) ([]WebUserProfile, string, error) {
 	q := url.Values{
-		"sec_user_id": {defaultStr(secUID, h.cfg.SecUID)},
+		"sec_user_id": {defaultStr(secUID, h.selfSecUID())},
 		"count":       {strconv.Itoa(int(maxInt32(pageSize, 20)))},
 		"max_time":    {defaultStr(pageToken, "0")},
 	}
@@ -453,7 +550,7 @@ func (h *HTTPWebTransport) ListFollowing(ctx context.Context, secUID string, pag
 
 func (h *HTTPWebTransport) ListFollowers(ctx context.Context, secUID string, pageSize int32, pageToken string) ([]WebUserProfile, string, error) {
 	q := url.Values{
-		"sec_user_id": {defaultStr(secUID, h.cfg.SecUID)},
+		"sec_user_id": {defaultStr(secUID, h.selfSecUID())},
 		"count":       {strconv.Itoa(int(maxInt32(pageSize, 20)))},
 		"max_time":    {defaultStr(pageToken, "0")},
 	}
@@ -650,6 +747,18 @@ func (h *HTTPWebTransport) GetAwemeDetail(ctx context.Context, awemeID string) (
 	return resp.AwemeDetail.toAweme(h.cfg.APIBaseURL), nil
 }
 
+func (h *HTTPWebTransport) PinAweme(ctx context.Context, awemeID string, pinned bool) (WebAweme, error) {
+	op := "0"
+	if pinned {
+		op = "1"
+	}
+	form := url.Values{"aweme_id": {awemeID}, "op": {op}}
+	if err := h.doSigned(ctx, http.MethodPost, h.cfg.APIBaseURL, "/aweme/v1/web/aweme/top/", url.Values{}, []byte(form.Encode()), "application/x-www-form-urlencoded", h.cfg.APIBaseURL+"/", false, true, nil); err != nil {
+		return WebAweme{}, err
+	}
+	return WebAweme{AwemeID: awemeID, Pinned: pinned}, nil
+}
+
 func (h *HTTPWebTransport) SetFollow(ctx context.Context, targetSecUID string, follow bool) (WebUserProfile, error) {
 	typ := "0"
 	if follow {
@@ -754,6 +863,18 @@ func (h *HTTPWebTransport) PublishComment(ctx context.Context, awemeID, parentCo
 func (h *HTTPWebTransport) DeleteComment(ctx context.Context, awemeID, commentID string) error {
 	form := url.Values{"cid": {commentID}, "aweme_id": {awemeID}}
 	return h.doSigned(ctx, http.MethodPost, h.cfg.APIBaseURL, "/aweme/v1/web/comment/delete/", url.Values{}, []byte(form.Encode()), "application/x-www-form-urlencoded", h.cfg.APIBaseURL+"/", false, true, nil)
+}
+
+func (h *HTTPWebTransport) PinComment(ctx context.Context, awemeID, commentID string, pinned bool) (WebComment, error) {
+	op := "0"
+	if pinned {
+		op = "1"
+	}
+	form := url.Values{"aweme_id": {awemeID}, "cid": {commentID}, "op": {op}}
+	if err := h.doSigned(ctx, http.MethodPost, h.cfg.APIBaseURL, "/aweme/v1/web/comment/top/", url.Values{}, []byte(form.Encode()), "application/x-www-form-urlencoded", h.cfg.APIBaseURL+"/", false, true, nil); err != nil {
+		return WebComment{}, err
+	}
+	return WebComment{CommentID: commentID, AwemeID: awemeID, Pinned: pinned}, nil
 }
 
 func (h *HTTPWebTransport) SetAwemeDigg(ctx context.Context, awemeID string, like bool) (bool, error) {
@@ -994,13 +1115,16 @@ func (h *HTTPWebTransport) DownloadMedia(ctx context.Context, uriOrURL string) (
 	}, nil
 }
 
-func (h *HTTPWebTransport) CreateAweme(ctx context.Context, kind, title, desc string, mediaURIs, tags []string, visibility int, scheduledAt time.Time) (WebAweme, error) {
+func (h *HTTPWebTransport) createAwemeInternal(ctx context.Context, kind, title, desc string, mediaURIs, tags []string, visibility int, scheduledAt time.Time, isDraft bool) (WebAweme, error) {
 	item := map[string]any{
 		"text":            desc,
 		"visibility_type": visibility,
 	}
 	if title != "" {
 		item["item_title"] = title
+	}
+	if isDraft {
+		item["draft"] = 1
 	}
 	if kind == "video" && len(mediaURIs) > 0 {
 		item["video_id"] = mediaURIs[0]
@@ -1027,7 +1151,9 @@ func (h *HTTPWebTransport) CreateAweme(ctx context.Context, kind, title, desc st
 	}
 	id := defaultStr(resp.AwemeID, resp.ItemID)
 	status := "published"
-	if !scheduledAt.IsZero() {
+	if isDraft {
+		status = "draft"
+	} else if !scheduledAt.IsZero() {
 		status = "scheduled"
 	}
 	return WebAweme{
@@ -1042,6 +1168,14 @@ func (h *HTTPWebTransport) CreateAweme(ctx context.Context, kind, title, desc st
 		ScheduledAt: scheduledAt,
 		Status:      status,
 	}, nil
+}
+
+func (h *HTTPWebTransport) CreateAweme(ctx context.Context, kind, title, desc string, mediaURIs, tags []string, visibility int, scheduledAt time.Time) (WebAweme, error) {
+	return h.createAwemeInternal(ctx, kind, title, desc, mediaURIs, tags, visibility, scheduledAt, false)
+}
+
+func (h *HTTPWebTransport) SaveDraft(ctx context.Context, kind, title, desc string, mediaURIs, tags []string, visibility int) (WebAweme, error) {
+	return h.createAwemeInternal(ctx, kind, title, desc, mediaURIs, tags, visibility, time.Time{}, true)
 }
 
 func (h *HTTPWebTransport) DeleteAweme(ctx context.Context, awemeID string) error {
@@ -1073,7 +1207,7 @@ func (h *HTTPWebTransport) ListCollectionFolders(ctx context.Context) ([]WebColl
 
 func (h *HTTPWebTransport) ListFavorites(ctx context.Context, _ string, pageSize int32, pageToken string) ([]WebAweme, string, error) {
 	q := url.Values{
-		"sec_user_id": {h.cfg.SecUID},
+		"sec_user_id": {h.selfSecUID()},
 		"max_cursor":  {defaultStr(pageToken, "0")},
 		"count":       {strconv.Itoa(int(maxInt32(pageSize, 18)))},
 	}

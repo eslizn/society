@@ -31,8 +31,8 @@ func TestDescriptorMetadata(t *testing.T) {
 	if desc.AccessChannel != provider.AccessChannelPrivate || desc.AccountKind != provider.AccountKindGuest {
 		t.Fatalf("unexpected channel/kind: %s / %s", desc.AccessChannel, desc.AccountKind)
 	}
-	if desc.StaticCaps.Len() != 7 {
-		t.Fatalf("StaticCaps len = %d, want 7 (%v)", desc.StaticCaps.Len(), desc.StaticCaps.Strings())
+	if desc.StaticCaps.Len() != 10 {
+		t.Fatalf("StaticCaps len = %d, want 10 (%v)", desc.StaticCaps.Len(), desc.StaticCaps.Strings())
 	}
 	if !desc.StaticCaps.Has(capability.RuntimePrivateWeb) {
 		t.Fatalf("expected runtime.private_web")
@@ -433,5 +433,107 @@ func TestAggregatePartialAndAllFailed(t *testing.T) {
 	tr.allFail = true
 	if _, err = port.ListFeed(ctx, provider.ListFeedRequest{}); !errors.Is(err, domain.ErrRateLimited) {
 		t.Fatal(err)
+	}
+}
+
+func TestXGuestNewReadPortsAndQueryIDOverride(t *testing.T) {
+	ctx := context.Background()
+	mem := NewMemoryTransport(time.Now)
+	drv, err := NewFactory(WithTransport(mem)).NewDriver(ctx, provider.AccountConfig{
+		AccountID:    "xg-read",
+		ProviderType: ProviderType,
+		Platform:     Platform,
+		Config:       map[string]any{"watch_users": []string{"NASA"}},
+	}, provider.HostServices{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := drv.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer drv.Stop(ctx)
+
+	dir, _ := provider.As[provider.DirectoryPort](drv)
+	tgts, err := dir.ListTargets(ctx, provider.ListTargetsRequest{})
+	if err != nil || len(tgts.Targets) != 1 || tgts.Targets[0].TargetID != "NASA" {
+		t.Fatalf("ListTargets = %+v, err=%v", tgts, err)
+	}
+	c, err := dir.GetContact(ctx, "11348282")
+	if err != nil || c.Handle != "NASA" {
+		t.Fatalf("GetContact(rest_id) = %+v, err=%v", c, err)
+	}
+
+	eng, _ := provider.As[provider.EngagementPort](drv)
+	cmts, err := eng.ListComments(ctx, provider.ListCommentsRequest{ContentID: "2137264126087016835"})
+	if err != nil || len(cmts.Comments) == 0 {
+		t.Fatalf("ListComments = %+v, err=%v", cmts, err)
+	}
+	if _, err := eng.ReplyComment(ctx, provider.ReplyCommentRequest{ContentID: "2137264126087016835", Text: "no"}); !errors.Is(err, domain.ErrUnsupportedCapability) {
+		t.Fatalf("ReplyComment err=%v, want ErrUnsupportedCapability", err)
+	}
+
+	feed, _ := provider.As[provider.FeedPort](drv)
+	art, err := feed.ReadArticle(ctx, provider.ReadArticleRequest{SourceID: "2137141555320287367"})
+	if err != nil || art.Markdown == "" {
+		t.Fatalf("ReadArticle = %+v, err=%v", art, err)
+	}
+
+	var hitCustomRest, hitCustomDetail atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/1.1/guest/activate.json":
+			_ = json.NewEncoder(w).Encode(map[string]any{"guest_token": "gt-1"})
+		case strings.Contains(r.URL.Path, "/custom-rest/UserByRestId"):
+			hitCustomRest.Store(true)
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"user": map[string]any{"result": map[string]any{
+				"rest_id": "11348282", "core": map[string]any{"name": "NASA", "screen_name": "NASA"},
+			}}}})
+		case strings.Contains(r.URL.Path, "/custom-detail/TweetDetail"):
+			hitCustomDetail.Store(true)
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"instructions": []any{map[string]any{"entries": []any{
+				map[string]any{"content": map[string]any{"itemContent": map[string]any{"tweet_results": map[string]any{"result": map[string]any{
+					"rest_id": "7001", "legacy": map[string]any{"full_text": "focal"},
+					"article": map[string]any{"article_results": map[string]any{"result": map[string]any{"title": "X Art", "plain_text": "Article body"}}},
+				}}}}},
+				map[string]any{"content": map[string]any{"itemContent": map[string]any{"tweet_results": map[string]any{"result": map[string]any{
+					"rest_id": "7002", "legacy": map[string]any{"full_text": "reply body"},
+				}}}}},
+			}}}}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	httpDrv, _ := NewFactory(WithHTTPClient(srv.Client())).NewDriver(ctx, provider.AccountConfig{
+		AccountID:    "xg-http-new",
+		ProviderType: ProviderType,
+		Platform:     Platform,
+		Config: map[string]any{
+			"api_base_url": srv.URL,
+			"web_base_url": srv.URL,
+			"query_ids": map[string]any{
+				"UserByRestId": "custom-rest",
+				"TweetDetail":  "custom-detail",
+			},
+		},
+	}, provider.HostServices{})
+	_ = httpDrv.Start(ctx)
+	defer httpDrv.Stop(ctx)
+
+	hDir, _ := provider.As[provider.DirectoryPort](httpDrv)
+	if _, err := hDir.GetContact(ctx, "11348282"); err != nil {
+		t.Fatalf("HTTP GetContact(rest_id): %v", err)
+	}
+	hEng, _ := provider.As[provider.EngagementPort](httpDrv)
+	if cmts, err := hEng.ListComments(ctx, provider.ListCommentsRequest{ContentID: "7001"}); err != nil || len(cmts.Comments) != 1 || cmts.Comments[0].CommentID != "7002" {
+		t.Fatalf("HTTP ListComments = %+v, err=%v", cmts, err)
+	}
+	hFeed, _ := provider.As[provider.FeedPort](httpDrv)
+	if art, err := hFeed.ReadArticle(ctx, provider.ReadArticleRequest{SourceID: "7001"}); err != nil || art.Title != "X Art" {
+		t.Fatalf("HTTP ReadArticle = %+v, err=%v", art, err)
+	}
+	if !hitCustomRest.Load() || !hitCustomDetail.Load() {
+		t.Fatalf("expected custom query_ids to be used: rest=%v detail=%v", hitCustomRest.Load(), hitCustomDetail.Load())
 	}
 }

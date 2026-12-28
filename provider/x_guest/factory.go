@@ -23,6 +23,7 @@ var configSchema = json.RawMessage(`{
     "web_base_url": {"type": "string", "title": "Web Base URL", "default": "https://x.com"},
     "bearer_token": {"type": "string", "title": "Public Web Bearer Token", "secret": true, "description": "Optional override for X's public web bearer token"},
     "user_agent": {"type": "string", "title": "User-Agent"},
+    "query_ids": {"type": "object", "additionalProperties": {"type": "string"}, "title": "GraphQL Query ID Overrides", "description": "Optional per-operation GraphQL queryId map overrides"},
     "query_id_manifest_url": {"type": "string", "title": "Query ID Manifest URL", "description": "Strictly opt-in URL for dynamic GraphQL queryId overrides; empty makes zero third-party calls"},
     "use_in_memory_transport": {"type": "boolean", "title": "Use In-Memory Transport", "default": false}
   }
@@ -39,19 +40,23 @@ var extraSchemas = []provider.ExtraSchema{
 	{Key: "x.verified", Scope: "event", Type: "boolean", Title: i18n.Text{Key: "x_guest.extra.verified.title", Literal: "Verified"}},
 }
 
-// StaticCaps returns the 7 canonical capabilities declared by x.guest_web
-// across runtime.private_web and 4 optional ports (no AuthPort).
+// StaticCaps returns the 10 canonical capabilities declared by x.guest_web
+// across runtime.private_web and 5 optional ports (no AuthPort).
 func StaticCaps() capability.Set {
 	return capability.NewSet(
 		capability.RuntimePrivateWeb,
 		// DirectoryPort (#3)
+		capability.DirectoryTargets,
 		capability.DirectoryContacts,
+		// EngagementPort (#6, read-only)
+		capability.EngageCommentsRead,
 		// MediaPort (#7)
 		capability.MediaDownload,
 		// AnalyticsPort (#8)
 		capability.AnalyticsContent,
 		// FeedPort (#12)
 		capability.FeedRead,
+		capability.FeedArticleRead,
 		capability.SubscriptionRead,
 		capability.SubscriptionWrite,
 	)
@@ -103,7 +108,7 @@ func (f *Factory) Descriptor() provider.ProviderDescriptor {
 		AccessChannel: provider.AccessChannelPrivate,
 		AccountKind:   provider.AccountKindGuest,
 		DisplayName:   "X Guest Web (Zero-Account Feed Subscription)",
-		Description:   "Zero-account, zero-cookie X (Twitter) public user feed & incremental subscription poller via guest GraphQL endpoints",
+		Description:   "Zero-account, zero-cookie X (Twitter) public user feed, replies, article reader, metrics & incremental subscription poller via guest GraphQL endpoints (10 caps across 5 ports)",
 		Version:       "1.0.0",
 		StaticCaps:    StaticCaps(),
 		ConfigSchema:  slices.Clone(configSchema),

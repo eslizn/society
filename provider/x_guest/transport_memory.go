@@ -214,6 +214,17 @@ func (m *MemoryTransport) ListUserTweets(_ context.Context, userRef string, feed
 	return out, "", nil
 }
 
+func (m *MemoryTransport) GetUserByRestID(_ context.Context, restID string) (domain.Contact, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, u := range m.users {
+		if u.ContactID == strings.TrimSpace(restID) {
+			return u, nil
+		}
+	}
+	return domain.Contact{}, domain.WrapError(domain.ErrNotFound, fmt.Sprintf("x user %q not found", restID))
+}
+
 func (m *MemoryTransport) GetTweetDetail(_ context.Context, tweetID string) (domain.Publication, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -222,6 +233,45 @@ func (m *MemoryTransport) GetTweetDetail(_ context.Context, tweetID string) (dom
 		return domain.Publication{}, domain.WrapError(domain.ErrNotFound, fmt.Sprintf("x tweet %q not found", tweetID))
 	}
 	return tw, nil
+}
+
+func (m *MemoryTransport) ListReplies(_ context.Context, tweetID string, pageSize int32, _ string) ([]domain.Comment, string, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if _, ok := m.tweets[strings.TrimSpace(tweetID)]; !ok {
+		return []domain.Comment{}, "", nil
+	}
+	out := []domain.Comment{
+		{
+			CommentID:  tweetID + "-r1",
+			Platform:   Platform,
+			ContentID:  tweetID,
+			AuthorID:   "113419064",
+			AuthorName: "Go",
+			Text:       "Guest-readable reply!",
+			LikeCount:  5,
+			CreatedAt:  m.now().UTC(),
+		},
+	}
+	if pageSize > 0 && int(pageSize) < len(out) {
+		out = out[:pageSize]
+	}
+	return out, "", nil
+}
+
+func (m *MemoryTransport) ReadArticle(_ context.Context, tweetID string) (domain.ArticleContent, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	tw, ok := m.tweets[strings.TrimSpace(tweetID)]
+	if !ok {
+		return domain.ArticleContent{}, domain.WrapError(domain.ErrNotFound, fmt.Sprintf("x tweet %q not found", tweetID))
+	}
+	return domain.ArticleContent{
+		Title:    defaultStr(tw.Title, "@"+tw.AuthorHandle),
+		Author:   tw.AuthorName,
+		URL:      tw.RemoteURL,
+		Markdown: tw.Body,
+	}, nil
 }
 
 func (m *MemoryTransport) GetTweetMetrics(_ context.Context, tweetID string) (domain.MetricSnapshot, error) {

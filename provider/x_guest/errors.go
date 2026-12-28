@@ -209,6 +209,35 @@ func configStringSlice(cfg map[string]any, key string) []string {
 	return out
 }
 
+func configStringMap(cfg map[string]any, key string) map[string]string {
+	if len(cfg) == 0 {
+		return nil
+	}
+	v, ok := cfg[key]
+	if !ok || v == nil {
+		return nil
+	}
+	out := make(map[string]string)
+	switch m := v.(type) {
+	case map[string]string:
+		for k, val := range m {
+			if strings.TrimSpace(k) != "" && strings.TrimSpace(val) != "" {
+				out[strings.TrimSpace(k)] = strings.TrimSpace(val)
+			}
+		}
+	case map[string]any:
+		for k, val := range m {
+			if s, ok := val.(string); ok && strings.TrimSpace(k) != "" && strings.TrimSpace(s) != "" {
+				out[strings.TrimSpace(k)] = strings.TrimSpace(s)
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 func defaultStr(s, fallback string) string {
 	if strings.TrimSpace(s) != "" {
 		return s

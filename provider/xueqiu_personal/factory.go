@@ -18,7 +18,7 @@ var configSchema = json.RawMessage(`{
   "properties": {
     "cookie": {"type": "string", "title": "Cookie", "secret": true, "description": "Full Xueqiu Web Cookie header (xq_a_token, xq_id_token, u for full read/write; optional when allow_anonymous_fallback is true)"},
     "user_id": {"type": "string", "title": "User ID", "description": "Optional numeric Xueqiu user ID (auto-extracted from cookie u when omitted)"},
-    "allow_anonymous_fallback": {"type": "boolean", "title": "Allow Anonymous Fallback", "default": true, "description": "Degrade cleanly to 10 read-only capabilities when unauthenticated"},
+    "allow_anonymous_fallback": {"type": "boolean", "title": "Allow Anonymous Fallback", "default": true, "description": "Degrade cleanly to 12 read-only and local-watch capabilities when unauthenticated"},
     "watch_users": {"type": "array", "items": {"type": "string"}, "title": "Watched Users", "description": "User IDs polled for new posts/articles"},
     "watch_symbols": {"type": "array", "items": {"type": "string"}, "title": "Watched Symbols", "description": "Stock symbols (e.g. SH600519, HK00700) polled for new posts"},
     "poll_interval_seconds": {"type": "integer", "title": "Poll Interval (seconds)", "default": 0, "minimum": 0, "description": "Set > 0 to poll watch_users/watch_symbols and emit event.inbound.publication"},
@@ -41,8 +41,8 @@ var extraSchemas = []provider.ExtraSchema{
 	{Key: "xueqiu.verified", Scope: "event", Type: "boolean", Title: i18n.Text{Key: "xueqiu.extra.verified.title", Literal: "Verified User"}},
 }
 
-// StaticCaps returns the 22 canonical capabilities declared by xueqiu.personal_web
-// across runtime.private_web and 8 optional ports.
+// StaticCaps returns the 27 canonical capabilities declared by xueqiu.personal_web
+// across runtime.private_web and 9 optional ports.
 func StaticCaps() capability.Set {
 	return capability.NewSet(
 		capability.RuntimePrivateWeb,
@@ -56,6 +56,7 @@ func StaticCaps() capability.Set {
 		capability.PublishText,
 		capability.PublishImage,
 		capability.PublishGallery,
+		capability.PublishArticleHTML,
 		capability.PublishDelete,
 		// EngagementPort (#6)
 		capability.EngageCommentsRead,
@@ -65,10 +66,15 @@ func StaticCaps() capability.Set {
 		// MediaPort (#7)
 		capability.MediaUpload,
 		capability.MediaDownload,
+		// AnalyticsPort (#8)
+		capability.AnalyticsAccount,
+		capability.AnalyticsContent,
 		// ProfilePort (#10)
 		capability.ProfileRead,
+		capability.ProfileWrite,
 		// FeedPort (#12)
 		capability.FeedRead,
+		capability.FeedPin,
 		capability.FeedArticleRead,
 		capability.SubscriptionRead,
 		capability.SubscriptionWrite,
@@ -87,9 +93,11 @@ func anonymousActiveCaps() capability.Set {
 		capability.DirectorySync,
 		capability.EngageCommentsRead,
 		capability.MediaDownload,
+		capability.AnalyticsContent,
 		capability.FeedRead,
 		capability.FeedArticleRead,
 		capability.SubscriptionRead,
+		capability.SubscriptionWrite,
 	)
 }
 
@@ -139,7 +147,7 @@ func (f *Factory) Descriptor() provider.ProviderDescriptor {
 		AccessChannel: provider.AccessChannelPrivate,
 		AccountKind:   provider.AccountKindPersonal,
 		DisplayName:   "Xueqiu Personal Web (Private Protocol)",
-		Description:   "Pure-Go Xueqiu community & user adapter with full read/write when logged in and automatic 10-capability read-only anonymous fallback",
+		Description:   "Pure-Go Xueqiu community & user adapter with 27 capabilities across 9 ports when logged in and automatic 12-capability read-only/local-watch anonymous fallback",
 		Version:       "1.0.0",
 		StaticCaps:    StaticCaps(),
 		ConfigSchema:  slices.Clone(configSchema),

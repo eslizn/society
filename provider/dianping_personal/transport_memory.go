@@ -274,6 +274,33 @@ func (m *MemoryTransport) GetOwnProfile(_ context.Context) (domain.OwnProfile, e
 	}, nil
 }
 
+func (m *MemoryTransport) UpdateOwnProfile(_ context.Context, displayName, bio, avatarURL string) (domain.OwnProfile, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c := m.members[m.selfID]
+	if displayName != "" {
+		c.Name = displayName
+	}
+	if bio != "" {
+		c.Bio = bio
+	}
+	if avatarURL != "" {
+		c.AvatarURL = avatarURL
+	}
+	c.UpdatedAt = m.now().UTC()
+	m.members[m.selfID] = c
+	return domain.OwnProfile{
+		UserID:      c.ContactID,
+		Platform:    Platform,
+		Handle:      c.Handle,
+		DisplayName: c.Name,
+		AvatarURL:   c.AvatarURL,
+		Bio:         c.Bio,
+		SyncedAt:    c.UpdatedAt,
+		Extras:      c.Extras,
+	}, nil
+}
+
 func (m *MemoryTransport) ListUserFeeds(_ context.Context, memberID string, feedKind string, pageSize int32, _ string) ([]domain.Publication, string, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -310,6 +337,29 @@ func (m *MemoryTransport) GetFeedItem(_ context.Context, itemID string) (domain.
 	return p, nil
 }
 
+func (m *MemoryTransport) ReadArticle(ctx context.Context, itemID string) (domain.ArticleContent, error) {
+	pub, err := m.GetFeedItem(ctx, itemID)
+	if err != nil {
+		return domain.ArticleContent{}, err
+	}
+	title := defaultStr(pub.Title, "Dianping Feed "+pub.PublicationID)
+	md := "# " + title + "\n\n" + pub.Body
+	return domain.ArticleContent{
+		Title:       title,
+		Author:      pub.AuthorName,
+		SourceName:  "大众点评",
+		URL:         pub.RemoteURL,
+		Markdown:    md,
+		PublishedAt: pub.PublishedAt,
+		Media:       slices.Clone(pub.Media),
+		Extras:      pub.Extras,
+	}, nil
+}
+
+func (m *MemoryTransport) FollowMember(_ context.Context, _, _ string, _ bool) error {
+	return nil
+}
+
 func (m *MemoryTransport) ListShopReviews(_ context.Context, shopID string, pageSize int32, _ string) ([]domain.Comment, string, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -318,6 +368,84 @@ func (m *MemoryTransport) ListShopReviews(_ context.Context, shopID string, page
 		list = list[:pageSize]
 	}
 	return list, "", nil
+}
+
+func (m *MemoryTransport) ReplyReview(_ context.Context, contentID, parentCommentID, text string) (domain.Comment, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.nextSeq++
+	id := "rev-" + strconv.FormatUint(m.nextSeq, 10)
+	self := m.members[m.selfID]
+	cmt := domain.Comment{
+		CommentID:       id,
+		Platform:        Platform,
+		ContentID:       strings.TrimSpace(contentID),
+		ParentCommentID: strings.TrimSpace(parentCommentID),
+		AuthorID:        self.ContactID,
+		AuthorName:      self.Name,
+		AuthorAvatarURL: self.AvatarURL,
+		Text:            text,
+		CreatedAt:       m.now().UTC(),
+		Extras:          domain.Extras{"dianping.text_obfuscated": containsPUA(text)},
+	}
+	key := strings.TrimSpace(contentID)
+	m.reviews[key] = append(m.reviews[key], cmt)
+	return cmt, nil
+}
+
+func (m *MemoryTransport) DeleteReviewComment(_ context.Context, contentID, commentID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key := strings.TrimSpace(contentID)
+	cid := strings.TrimSpace(commentID)
+	list := m.reviews[key]
+	for i, c := range list {
+		if c.CommentID == cid {
+			m.reviews[key] = append(list[:i], list[i+1:]...)
+			return nil
+		}
+	}
+	return domain.WrapError(domain.ErrNotFound, fmt.Sprintf("dianping comment %q not found", cid))
+}
+
+func (m *MemoryTransport) SetReaction(_ context.Context, contentID, commentID, _ string, active bool) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cid := strings.TrimSpace(commentID)
+	if cid == "" {
+		return active, nil
+	}
+	key := strings.TrimSpace(contentID)
+	if key != "" {
+		list := m.reviews[key]
+		for i, c := range list {
+			if c.CommentID == cid {
+				if active {
+					c.LikeCount++
+				} else if c.LikeCount > 0 {
+					c.LikeCount--
+				}
+				list[i] = c
+				return active, nil
+			}
+		}
+		return active, nil
+	}
+	for k, list := range m.reviews {
+		for i, c := range list {
+			if c.CommentID == cid {
+				if active {
+					c.LikeCount++
+				} else if c.LikeCount > 0 {
+					c.LikeCount--
+				}
+				list[i] = c
+				m.reviews[k] = list
+				return active, nil
+			}
+		}
+	}
+	return active, nil
 }
 
 func (m *MemoryTransport) ListCollections(_ context.Context, pageSize int32, _ string) ([]domain.CollectionItem, string, error) {
@@ -344,6 +472,100 @@ func (m *MemoryTransport) GetCollection(_ context.Context, itemID string) (domai
 		return domain.CollectionItem{}, domain.WrapError(domain.ErrNotFound, fmt.Sprintf("dianping collection %q not found", itemID))
 	}
 	return it, nil
+}
+
+func (m *MemoryTransport) SaveCollection(_ context.Context, item domain.CollectionItem) (domain.CollectionItem, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := m.now().UTC()
+	id := strings.TrimSpace(item.ItemID)
+	if id == "" {
+		id = strings.TrimSpace(item.SourceID)
+	}
+	if id == "" {
+		m.nextSeq++
+		id = "coll-" + strconv.FormatUint(m.nextSeq, 10)
+	}
+	item.ItemID = id
+	item.Platform = Platform
+	if item.Kind == "" {
+		item.Kind = "shop"
+	}
+	if item.SourceID == "" {
+		item.SourceID = id
+	}
+	if item.SourceName == "" {
+		item.SourceName = "大众点评"
+	}
+	if item.URL == "" {
+		item.URL = fmt.Sprintf("%s/shop/%s", defaultWebBaseURL, id)
+	}
+	item.CreatedAt = now
+	item.UpdatedAt = now
+	item.Tags = slices.Clone(item.Tags)
+	m.colls[id] = item
+	return item, nil
+}
+
+func (m *MemoryTransport) UpdateCollection(_ context.Context, itemID string, text *string, addTags, removeTags []string) (domain.CollectionItem, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	id := strings.TrimSpace(itemID)
+	it, ok := m.colls[id]
+	if !ok {
+		return domain.CollectionItem{}, domain.WrapError(domain.ErrNotFound, fmt.Sprintf("dianping collection %q not found", id))
+	}
+	if text != nil {
+		it.Text = *text
+	}
+	for _, t := range addTags {
+		t = strings.TrimSpace(t)
+		if t != "" && !slices.Contains(it.Tags, t) {
+			it.Tags = append(it.Tags, t)
+		}
+	}
+	if len(removeTags) > 0 {
+		filtered := it.Tags[:0]
+		for _, existing := range it.Tags {
+			if !slices.Contains(removeTags, existing) {
+				filtered = append(filtered, existing)
+			}
+		}
+		it.Tags = filtered
+	}
+	it.UpdatedAt = m.now().UTC()
+	m.colls[id] = it
+	return it, nil
+}
+
+func (m *MemoryTransport) DeleteCollection(_ context.Context, itemID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	id := strings.TrimSpace(itemID)
+	if _, ok := m.colls[id]; !ok {
+		return domain.WrapError(domain.ErrNotFound, fmt.Sprintf("dianping collection %q not found", id))
+	}
+	delete(m.colls, id)
+	return nil
+}
+
+func (m *MemoryTransport) ListCollectionTags(_ context.Context) ([]domain.CollectionTag, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	counts := make(map[string]int64)
+	for _, it := range m.colls {
+		for _, tag := range it.Tags {
+			counts[tag]++
+		}
+	}
+	out := make([]domain.CollectionTag, 0, len(counts))
+	for name, cnt := range counts {
+		out = append(out, domain.CollectionTag{TagID: name, Name: name, Count: cnt})
+	}
+	slices.SortFunc(out, func(a, b domain.CollectionTag) int {
+		return strings.Compare(a.Name, b.Name)
+	})
+	return out, nil
 }
 
 func (m *MemoryTransport) GetAccountMetrics(_ context.Context) (domain.MetricSnapshot, error) {

@@ -2,6 +2,14 @@ package xiaohongshupersonal
 
 import "time"
 
+// Credentials holds hot-injectable cookie and fingerprint fields for xiaohongshu.personal_web.
+type Credentials struct {
+	Cookie     string
+	WebSession string
+	A1         string
+	B1         string
+}
+
 // Config captures explicit settings for xiaohongshu.personal_web (zero env reads).
 type Config struct {
 	Cookie               string
@@ -10,6 +18,8 @@ type Config struct {
 	B1                   string
 	SignFormat           string // "auto" | "xys" | "xyw"
 	UserAgent            string
+	WatchUsers           []string
+	PollInterval         time.Duration
 	APIBaseURL           string
 	CreatorBaseURL       string
 	UploadBaseURL        string
@@ -25,6 +35,10 @@ const (
 )
 
 func parseConfig(raw map[string]any) Config {
+	pollSec := configInt(raw, "poll_interval_seconds", 0)
+	if pollSec < 0 {
+		pollSec = 0
+	}
 	cfg := Config{
 		Cookie:               configString(raw, "cookie"),
 		A1:                   configString(raw, "a1"),
@@ -32,6 +46,8 @@ func parseConfig(raw map[string]any) Config {
 		B1:                   configString(raw, "b1"),
 		SignFormat:           configString(raw, "sign_format"),
 		UserAgent:            configString(raw, "user_agent"),
+		WatchUsers:           configStringSlice(raw, "watch_users"),
+		PollInterval:         time.Duration(pollSec) * time.Second,
 		APIBaseURL:           configString(raw, "api_base_url"),
 		CreatorBaseURL:       configString(raw, "creator_base_url"),
 		UploadBaseURL:        configString(raw, "upload_base_url"),
@@ -111,6 +127,7 @@ type Note struct {
 	Status       string // "published" | "draft" | "scheduled" | "deleted"
 	Liked        bool
 	Collected    bool
+	Pinned       bool
 }
 
 // Comment represents a top-level or sub comment on a note.
@@ -125,6 +142,7 @@ type Comment struct {
 	LikeCount       int64
 	SubCount        int64
 	CreatedAt       time.Time
+	Pinned          bool
 }
 
 // MediaObject represents an uploaded or downloaded media asset.

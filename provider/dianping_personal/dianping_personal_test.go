@@ -25,8 +25,8 @@ func TestDescriptorMetadata(t *testing.T) {
 	if desc.AccessChannel != provider.AccessChannelPrivate || desc.AccountKind != provider.AccountKindPersonal {
 		t.Fatalf("unexpected channel/kind: %s / %s", desc.AccessChannel, desc.AccountKind)
 	}
-	if desc.StaticCaps.Len() != 14 {
-		t.Fatalf("StaticCaps len = %d, want 14 (%v)", desc.StaticCaps.Len(), desc.StaticCaps.Strings())
+	if desc.StaticCaps.Len() != 20 {
+		t.Fatalf("StaticCaps len = %d, want 20 (%v)", desc.StaticCaps.Len(), desc.StaticCaps.Strings())
 	}
 	if !desc.StaticCaps.Has(capability.RuntimePrivateWeb) {
 		t.Fatalf("expected runtime.private_web")
@@ -268,7 +268,8 @@ func TestDianpingSubscriptionPollerAndNoLeak(t *testing.T) {
 func TestDianpingEmptyAuthorIDAndDynamicPoller(t *testing.T) {
 	now := time.Date(2026, 12, 28, 4, 0, 0, 0, time.UTC)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/member/ajax/NobleUserFeeds" {
+		switch r.URL.Path {
+		case "/member/ajax/NobleUserFeeds":
 			mid := r.URL.Query().Get("memberId")
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"code": 0,
@@ -278,9 +279,11 @@ func TestDianpingEmptyAuthorIDAndDynamicPoller(t *testing.T) {
 					},
 				},
 			})
-			return
+		case "/member/ajax/follow":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0})
+		default:
+			w.WriteHeader(http.StatusNotFound)
 		}
-		w.WriteHeader(http.StatusNotFound)
 	}))
 	defer srv.Close()
 
@@ -326,6 +329,229 @@ func TestDianpingEmptyAuthorIDAndDynamicPoller(t *testing.T) {
 	res, err = d.ListFeed(ctx, provider.ListFeedRequest{PageSize: 10})
 	if err != nil || len(res.Items) != 1 || res.Items[0].PublicationID != "f-88002002" {
 		t.Fatalf("expected aggregated watched feed [f-88002002], got %+v err=%v", res, err)
+	}
+}
+
+func TestDianpingGatewayReadOnlyAndHotUpgrade(t *testing.T) {
+	now := time.Date(2026, 12, 28, 4, 0, 0, 0, time.UTC)
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(map[string]any{"code": 0})
+	}))
+	defer gw.Close()
+
+	mem := NewMemoryTransport(func() time.Time { return now })
+	ctx := context.Background()
+	_ = mem.ClearCookie(ctx)
+
+	drv, err := NewFactory(WithTransport(mem)).NewDriver(ctx, provider.AccountConfig{
+		AccountID:    "dp-gw-ro",
+		ProviderType: ProviderType,
+		Platform:     Platform,
+		WriteEnabled: true,
+		Config: map[string]any{
+			"data_gateway_url": gw.URL,
+		},
+	}, provider.HostServices{Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := drv.(*Driver)
+	if err := d.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer d.Stop(ctx)
+
+	health := d.Health(ctx)
+	if health.Status != domain.AccountStatusOnline || health.Details["session_mode"] != "gateway_read_only" {
+		t.Fatalf("unexpected gateway health: %+v", health)
+	}
+	rep := d.ResolveCapabilities(ctx)
+	if rep.ActiveCaps.Len() != 15 {
+		t.Fatalf("gateway_read_only ActiveCaps = %d, want 15 (%v)", rep.ActiveCaps.Len(), rep.ActiveCaps.Strings())
+	}
+	if !rep.ActiveCaps.Has(capability.FeedArticleRead) || rep.ActiveCaps.Has(capability.EngageCommentsReply) {
+		t.Fatalf("unexpected gateway capability gating: %v", rep.ActiveCaps.Strings())
+	}
+	if _, err := d.ReplyComment(ctx, provider.ReplyCommentRequest{ContentID: "G123456", Text: "hi"}); !errors.Is(err, domain.ErrAuthRequired) {
+		t.Fatalf("expected ErrAuthRequired in gateway read-only mode, got %v", err)
+	}
+	if _, err := d.ReadArticle(ctx, provider.ReadArticleRequest{SourceID: "4100000002"}); err != nil {
+		t.Fatalf("expected ReadArticle available in gateway read-only mode, got %v", err)
+	}
+
+	// Hot-upgrade via SubmitAuth activates all 20 capabilities.
+	ch, err := d.StartAuth(ctx, provider.StartAuthRequest{Method: "code"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.SubmitAuth(ctx, domain.AuthSubmission{SessionID: ch.SessionID, Secret: "dper=fresh-token"}); err != nil {
+		t.Fatal(err)
+	}
+	if h := d.Health(ctx); h.Details["session_mode"] != "authenticated" {
+		t.Fatalf("expected authenticated mode after SubmitAuth, got %+v", h)
+	}
+	if rep := d.ResolveCapabilities(ctx); rep.ActiveCaps.Len() != 20 {
+		t.Fatalf("authenticated ActiveCaps = %d, want 20 (%v)", rep.ActiveCaps.Len(), rep.ActiveCaps.Strings())
+	}
+	if _, err := d.ReplyComment(ctx, provider.ReplyCommentRequest{ContentID: "G123456", Text: "nice"}); err != nil {
+		t.Fatalf("ReplyComment after upgrade: %v", err)
+	}
+
+	// Logout returns to gateway_read_only without dropping gateway access.
+	if err := d.Logout(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if h := d.Health(ctx); h.Details["session_mode"] != "gateway_read_only" {
+		t.Fatalf("expected gateway_read_only after Logout, got %+v", h)
+	}
+	if rep := d.ResolveCapabilities(ctx); rep.ActiveCaps.Len() != 15 {
+		t.Fatalf("post-logout ActiveCaps = %d, want 15", rep.ActiveCaps.Len())
+	}
+}
+
+func TestDianpingNewEndpointsWire(t *testing.T) {
+	now := time.Date(2026, 12, 28, 4, 0, 0, 0, time.UTC)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/search/ajax/member":
+			if r.URL.Query().Get("keyword") != "coffee" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"list": []map[string]any{{"memberId": "77001", "nickName": "Coffee Hunter", "vipLevel": 6}},
+				},
+			})
+		case "/review/ajax/addComment":
+			_ = r.ParseForm()
+			if r.FormValue("contentId") != "G1" || r.FormValue("content") != "great" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"commentId": "cmt-55", "addTime": now.Unix()}})
+		case "/review/ajax/deleteComment":
+			_ = r.ParseForm()
+			if r.FormValue("commentId") != "cmt-55" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0})
+		case "/review/ajax/flower":
+			_ = r.ParseForm()
+			if r.FormValue("contentId") != "G1" || r.FormValue("commentId") != "cmt-55" || r.FormValue("action") != "1" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0})
+		case "/member/ajax/updateProfile":
+			_ = r.ParseForm()
+			if r.FormValue("nickName") != "NewName" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"memberId": "88001", "nickName": "NewName", "userDesc": "Updated"}})
+		case "/member/ajax/feedDetail":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{"feedId": "f1", "feedType": 4208, "title": "Guide", "content": "Pua \uE100 body", "addTime": now.Unix()},
+			})
+		case "/member/ajax/addFavorShop":
+			_ = r.ParseForm()
+			if r.FormValue("shopId") != "G1" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"shopId": "G1", "shopName": "Cafe One"}})
+		case "/member/ajax/delFavorShop":
+			_ = r.ParseForm()
+			if r.FormValue("shopId") != "G1" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0})
+		case "/member/ajax/favorTags":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"list": []map[string]any{{"tagId": "t1", "name": "Coffee", "count": 3}}}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	tr := NewHTTPTransport(Config{WebBaseURL: srv.URL, MobileBaseURL: srv.URL, Cookie: "dper=1", MemberID: "88001"}, srv.Client(), func() time.Time { return now })
+	members, err := tr.SearchMembers(ctx, "coffee", 10)
+	if err != nil || len(members) != 1 || members[0].ContactID != "77001" {
+		t.Fatalf("SearchMembers = %+v err=%v", members, err)
+	}
+	cmt, err := tr.ReplyReview(ctx, "G1", "", "great")
+	if err != nil || cmt.CommentID != "cmt-55" {
+		t.Fatalf("ReplyReview = %+v err=%v", cmt, err)
+	}
+	if ok, err := tr.SetReaction(ctx, "G1", "cmt-55", "like", true); err != nil || !ok {
+		t.Fatalf("SetReaction = %v err=%v", ok, err)
+	}
+	if err := tr.DeleteReviewComment(ctx, "G1", "cmt-55"); err != nil {
+		t.Fatalf("DeleteReviewComment: %v", err)
+	}
+	prof, err := tr.UpdateOwnProfile(ctx, "NewName", "Updated", "")
+	if err != nil || prof.DisplayName != "NewName" {
+		t.Fatalf("UpdateOwnProfile = %+v err=%v", prof, err)
+	}
+	art, err := tr.ReadArticle(ctx, "f1")
+	if err != nil || art.Extras["dianping.text_obfuscated"] != true {
+		t.Fatalf("ReadArticle = %+v err=%v", art, err)
+	}
+	saved, err := tr.SaveCollection(ctx, domain.CollectionItem{SourceID: "G1", Title: "Cafe One"})
+	if err != nil || saved.ItemID != "G1" {
+		t.Fatalf("SaveCollection = %+v err=%v", saved, err)
+	}
+	tags, err := tr.ListCollectionTags(ctx)
+	if err != nil || len(tags) != 1 || tags[0].Name != "Coffee" {
+		t.Fatalf("ListCollectionTags = %+v err=%v", tags, err)
+	}
+	if err := tr.DeleteCollection(ctx, "G1"); err != nil {
+		t.Fatalf("DeleteCollection: %v", err)
+	}
+}
+
+func TestDianpingShopWatchPolling(t *testing.T) {
+	now := time.Date(2026, 12, 28, 4, 0, 0, 0, time.UTC)
+	mem := NewMemoryTransport(func() time.Time { return now })
+	ctx := context.Background()
+	drv, err := NewFactory(WithTransport(mem)).NewDriver(ctx, provider.AccountConfig{
+		AccountID:    "dp-shop-poll",
+		ProviderType: ProviderType,
+		Platform:     Platform,
+		Config: map[string]any{
+			"watch_shops":           []string{"G123456"},
+			"poll_interval_seconds": 1,
+		},
+	}, provider.HostServices{Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := drv.(*Driver)
+	if err := d.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer d.Stop(ctx)
+	time.Sleep(50 * time.Millisecond)
+
+	if _, err := mem.ReplyReview(ctx, "G123456", "", "brand new shop review"); err != nil {
+		t.Fatal(err)
+	}
+	d.poller.pollOnce(ctx)
+	select {
+	case ev := <-d.Events():
+		if ev.Topic != domain.EventTopicInboundPublication || ev.Publication == nil || ev.Publication.Extras["dianping.shop_id"] != "G123456" {
+			t.Fatalf("unexpected shop review event: %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for watch_shops polled review event")
 	}
 }
 

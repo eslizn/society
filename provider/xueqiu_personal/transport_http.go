@@ -503,6 +503,34 @@ func (t *HTTPTransport) GetOwnProfile(ctx context.Context) (domain.OwnProfile, e
 	}, nil
 }
 
+func (t *HTTPTransport) UpdateOwnProfile(ctx context.Context, req provider.UpdateOwnProfileRequest) (domain.OwnProfile, error) {
+	form := url.Values{}
+	if req.DisplayName != nil {
+		form.Set("screen_name", *req.DisplayName)
+	}
+	if req.Bio != nil {
+		form.Set("description", *req.Bio)
+	}
+	if len(form) == 0 {
+		return t.GetOwnProfile(ctx)
+	}
+	if err := t.doJSON(ctx, http.MethodPost, t.webBaseURL+"/account/update_profile.json", form, true, nil); err != nil {
+		return domain.OwnProfile{}, err
+	}
+	prof, err := t.GetOwnProfile(ctx)
+	if err != nil {
+		uid := t.SelfUserID()
+		prof = domain.OwnProfile{UserID: uid, Platform: Platform, Handle: uid, SyncedAt: t.now().UTC()}
+	}
+	if req.DisplayName != nil {
+		prof.DisplayName = *req.DisplayName
+	}
+	if req.Bio != nil {
+		prof.Bio = *req.Bio
+	}
+	return prof, nil
+}
+
 func (t *HTTPTransport) ListHotFeed(ctx context.Context, pageSize int32, pageToken string) ([]domain.Publication, string, error) {
 	if pageSize <= 0 {
 		pageSize = 20
@@ -534,6 +562,45 @@ func (t *HTTPTransport) ListHotFeed(ctx context.Context, pageSize int32, pageTok
 	}
 	out := make([]domain.Publication, 0, len(rawList))
 	for _, st := range rawList {
+		if st.idString() != "" {
+			out = append(out, st.toPublication(t.webBaseURL))
+		}
+	}
+	next := ""
+	if resp.NextMaxID > 0 {
+		next = strconv.FormatInt(resp.NextMaxID, 10)
+	}
+	return out, next, nil
+}
+
+func (t *HTTPTransport) ListHomeTimeline(ctx context.Context, pageSize int32, pageToken string) ([]domain.Publication, string, error) {
+	if pageSize <= 0 {
+		pageSize = 20
+	}
+	q := url.Values{
+		"count": {strconv.Itoa(int(pageSize))},
+	}
+	if tok := strings.TrimSpace(pageToken); tok != "" {
+		q.Set("max_id", tok)
+	}
+	var resp struct {
+		HomeTimeline []xqStatus `json:"home_timeline"`
+		Statuses     []xqStatus `json:"statuses"`
+		List         []xqStatus `json:"list"`
+		NextMaxID    int64      `json:"next_max_id"`
+	}
+	if err := t.doJSON(ctx, http.MethodGet, t.webBaseURL+"/v4/statuses/home_timeline.json?"+q.Encode(), nil, true, &resp); err != nil {
+		return nil, "", err
+	}
+	raw := resp.HomeTimeline
+	if len(raw) == 0 {
+		raw = resp.Statuses
+	}
+	if len(raw) == 0 {
+		raw = resp.List
+	}
+	out := make([]domain.Publication, 0, len(raw))
+	for _, st := range raw {
 		if st.idString() != "" {
 			out = append(out, st.toPublication(t.webBaseURL))
 		}
@@ -683,7 +750,33 @@ func (t *HTTPTransport) GetPost(ctx context.Context, postID string) (domain.Publ
 	if st.idString() == "" {
 		return domain.Publication{}, domain.WrapError(domain.ErrNotFound, fmt.Sprintf("xueqiu post %q not found", id))
 	}
-	return st.toPublication(t.webBaseURL), nil
+	pub := st.toPublication(t.webBaseURL)
+	pub.Extras["xueqiu.fav_count"] = st.FavCount
+	pub.Extras["xueqiu.view_count"] = st.ViewCount
+	return pub, nil
+}
+
+func (t *HTTPTransport) PinPost(ctx context.Context, postID string, pinned bool) (domain.Publication, error) {
+	id := strings.TrimSpace(postID)
+	if id == "" {
+		return domain.Publication{}, domain.WrapError(domain.ErrInvalidArgument, "item_id is required")
+	}
+	isTop := "0"
+	if pinned {
+		isTop = "1"
+	}
+	if err := t.doJSON(ctx, http.MethodPost, t.webBaseURL+"/statuses/top.json", url.Values{"id": {id}, "is_top": {isTop}}, true, nil); err != nil {
+		return domain.Publication{}, err
+	}
+	pub, err := t.GetPost(ctx, id)
+	if err != nil {
+		pub = domain.Publication{PublicationID: id, RemoteID: id, Platform: Platform, Status: domain.PublishStatusPublished}
+	}
+	if pub.Extras == nil {
+		pub.Extras = domain.Extras{}
+	}
+	pub.Extras["xueqiu.pinned"] = pinned
+	return pub, nil
 }
 
 func (t *HTTPTransport) ReadArticle(ctx context.Context, postID string) (domain.ArticleContent, error) {
@@ -704,6 +797,51 @@ func (t *HTTPTransport) ReadArticle(ctx context.Context, postID string) (domain.
 		PublishedAt: pub.PublishedAt,
 		Media:       pub.Media,
 		Extras:      pub.Extras,
+	}, nil
+}
+
+func (t *HTTPTransport) GetAccountMetrics(ctx context.Context) (domain.MetricSnapshot, error) {
+	prof, err := t.GetOwnProfile(ctx)
+	if err != nil {
+		return domain.MetricSnapshot{}, err
+	}
+	counters := map[string]float64{}
+	if v, ok := prof.Extras["xueqiu.followers_count"].(int64); ok {
+		counters["followers"] = float64(v)
+	}
+	if v, ok := prof.Extras["xueqiu.friends_count"].(int64); ok {
+		counters["following"] = float64(v)
+	}
+	return domain.MetricSnapshot{
+		SubjectID:  prof.UserID,
+		Platform:   Platform,
+		CapturedAt: t.now().UTC(),
+		Counters:   counters,
+	}, nil
+}
+
+func (t *HTTPTransport) GetContentMetrics(ctx context.Context, postID string) (domain.MetricSnapshot, error) {
+	pub, err := t.GetPost(ctx, postID)
+	if err != nil {
+		return domain.MetricSnapshot{}, err
+	}
+	counters := map[string]float64{}
+	for src, dst := range map[string]string{
+		"xueqiu.like_count":    "likes",
+		"xueqiu.reply_count":   "replies",
+		"xueqiu.retweet_count": "retweets",
+		"xueqiu.fav_count":     "favorites",
+		"xueqiu.view_count":    "views",
+	} {
+		if v, ok := pub.Extras[src].(int64); ok {
+			counters[dst] = float64(v)
+		}
+	}
+	return domain.MetricSnapshot{
+		SubjectID:  pub.PublicationID,
+		Platform:   Platform,
+		CapturedAt: t.now().UTC(),
+		Counters:   counters,
 	}, nil
 }
 
@@ -770,6 +908,9 @@ func (t *HTTPTransport) PublishPost(ctx context.Context, req provider.PublishCon
 	form := url.Values{"status": {req.Body}}
 	if req.Title != "" {
 		form.Set("title", req.Title)
+	}
+	if req.Kind == domain.ContentKindArticle {
+		form.Set("type", "1")
 	}
 	if len(req.Media) > 0 {
 		var pics []string

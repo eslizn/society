@@ -236,6 +236,7 @@ func checkModuleDependencies(root string) doctorCheck {
 				"github.com/eslizn/society/provider/mock",
 				"github.com/eslizn/society/provider/tiktok",
 				"github.com/eslizn/society/provider/x_guest",
+				"github.com/eslizn/society/provider/x_personal",
 				"github.com/eslizn/society/provider/xiaohongshu_personal",
 				"github.com/eslizn/society/provider/xueqiu_personal":
 				if dep != "github.com/eslizn/society/core" && dep != "github.com/eslizn/society/testing/societytest" {

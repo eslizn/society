@@ -44,7 +44,7 @@ var extraSchemas = []provider.ExtraSchema{
 	{Key: "dianping.followers", Scope: "event", Type: "integer", Title: i18n.Text{Key: "dianping.extra.followers.title", Literal: "Followers Count"}},
 }
 
-// StaticCaps returns the 14 canonical capabilities declared by dianping.personal_web
+// StaticCaps returns the 20 canonical capabilities declared by dianping.personal_web
 // across runtime.private_web and 8 optional ports.
 func StaticCaps() capability.Set {
 	return capability.NewSet(
@@ -57,6 +57,9 @@ func StaticCaps() capability.Set {
 		capability.DirectorySync,
 		// EngagementPort (#6)
 		capability.EngageCommentsRead,
+		capability.EngageCommentsReply,
+		capability.EngageCommentsDelete,
+		capability.EngageReaction,
 		// MediaPort (#7)
 		capability.MediaDownload,
 		// AnalyticsPort (#8)
@@ -64,11 +67,34 @@ func StaticCaps() capability.Set {
 		capability.AnalyticsContent,
 		// ProfilePort (#10)
 		capability.ProfileRead,
+		capability.ProfileWrite,
 		// FeedPort (#12)
 		capability.FeedRead,
+		capability.FeedArticleRead,
 		capability.SubscriptionRead,
 		capability.SubscriptionWrite,
 		// CollectionPort (#13)
+		capability.CollectionRead,
+		capability.CollectionWrite,
+	)
+}
+
+func gatewayReadOnlyCaps() capability.Set {
+	return capability.NewSet(
+		capability.RuntimePrivateWeb,
+		capability.AuthCode,
+		capability.DirectoryTargets,
+		capability.DirectoryContacts,
+		capability.DirectorySync,
+		capability.EngageCommentsRead,
+		capability.MediaDownload,
+		capability.AnalyticsAccount,
+		capability.AnalyticsContent,
+		capability.ProfileRead,
+		capability.FeedRead,
+		capability.FeedArticleRead,
+		capability.SubscriptionRead,
+		capability.SubscriptionWrite,
 		capability.CollectionRead,
 	)
 }

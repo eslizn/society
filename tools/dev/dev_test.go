@@ -25,6 +25,7 @@ func TestParseGoWorkRealWorkspace(t *testing.T) {
 		"./provider/wechat_personal",
 		"./provider/x",
 		"./provider/x_guest",
+		"./provider/x_personal",
 		"./provider/xiaohongshu_personal",
 		"./provider/xueqiu_personal",
 		"./sdk",
@@ -79,8 +80,8 @@ func TestOrderedReleaseTags(t *testing.T) {
 		t.Fatalf("parseGoWork: %v", err)
 	}
 	tags := orderedReleaseTags(mods, "v0.1.0")
-	if len(tags) != 17 {
-		t.Fatalf("got %d tags, want 17: %v", len(tags), tags)
+	if len(tags) != 18 {
+		t.Fatalf("got %d tags, want 18: %v", len(tags), tags)
 	}
 	if tags[0] != "core/v0.1.0" {
 		t.Fatalf("first tag = %q, want core/v0.1.0", tags[0])

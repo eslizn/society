@@ -21,14 +21,21 @@ type Transport interface {
 	GetUser(ctx context.Context, userID string) (domain.Contact, error)
 	SearchUsers(ctx context.Context, query string, page, size int32) ([]domain.Contact, string, error)
 	GetOwnProfile(ctx context.Context) (domain.OwnProfile, error)
+	UpdateOwnProfile(ctx context.Context, req provider.UpdateOwnProfileRequest) (domain.OwnProfile, error)
 
 	// Feed & Articles
 	ListHotFeed(ctx context.Context, pageSize int32, pageToken string) ([]domain.Publication, string, error)
+	ListHomeTimeline(ctx context.Context, pageSize int32, pageToken string) ([]domain.Publication, string, error)
 	ListUserTimeline(ctx context.Context, userID string, feedKind string, pageSize int32, pageToken string) ([]domain.Publication, string, error)
 	ListStockTimeline(ctx context.Context, symbol string, pageSize int32, pageToken string) ([]domain.Publication, string, error)
 	SearchPosts(ctx context.Context, query string, symbol string, pageSize int32, pageToken string) ([]domain.Publication, string, error)
 	GetPost(ctx context.Context, postID string) (domain.Publication, error)
+	PinPost(ctx context.Context, postID string, pinned bool) (domain.Publication, error)
 	ReadArticle(ctx context.Context, postID string) (domain.ArticleContent, error)
+
+	// Analytics
+	GetAccountMetrics(ctx context.Context) (domain.MetricSnapshot, error)
+	GetContentMetrics(ctx context.Context, postID string) (domain.MetricSnapshot, error)
 
 	// Subscriptions
 	ListSubscriptions(ctx context.Context, query string) ([]domain.Subscription, error)

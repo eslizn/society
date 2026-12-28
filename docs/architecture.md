@@ -1,13 +1,13 @@
 # Society v2 Pure Go SDK Architecture
 
-This document describes the layered in-process Go SDK architecture of Society v2, the 17-module dependency topology, core subpackage responsibilities, storage and webhook extension points, security primitives, event replay, and TCK testing conventions. Society v2 focuses on **cross-platform capability abstraction across IM and social/content platform protocols (official open APIs and private protocols)** through **pluggable `Provider` modules**.
+This document describes the layered in-process Go SDK architecture of Society v2, the 18-module dependency topology, core subpackage responsibilities, storage and webhook extension points, security primitives, event replay, and TCK testing conventions. Society v2 focuses on **cross-platform capability abstraction across IM and social/content platform protocols (official open APIs and private protocols)** through **pluggable `Provider` modules**.
 
 ---
 
 ## 1. Design Principles
 
 1. **Capability-First Abstraction & Pluggable Providers**: `AccountDriver` defines only minimal lifecycle and event streaming. Heterogeneous capabilities from official APIs and private protocols are modeled as 14 orthogonal optional segregated ports, namespaced `Extras`, and dual-layer (static + runtime) capability resolution. Each platform protocol lives in an independent pluggable `Provider` module (with official and private protocols physically isolated).
-2. **Zero-Dependency In-Process Core**: The root facade (`github.com/eslizn/society`), `core/`, `sdk/`, `testing/societytest/`, `tools/dev/`, and `provider/{dianping_personal,douyin_open,douyin_personal,mock,tiktok,x_guest,xiaohongshu_personal,xueqiu_personal}/` all maintain **0 third-party dependencies** (Go standard library only). `provider/{telegram,wechat_oa,wechat_personal,x}/` use isolated `go.mod` files.
+2. **Zero-Dependency In-Process Core**: The root facade (`github.com/eslizn/society`), `core/`, `sdk/`, `testing/societytest/`, `tools/dev/`, and `provider/{dianping_personal,douyin_open,douyin_personal,mock,tiktok,x_guest,x_personal,xiaohongshu_personal,xueqiu_personal}/` all maintain **0 third-party dependencies** (Go standard library only). `provider/{telegram,wechat_oa,wechat_personal,x}/` use isolated `go.mod` files.
 3. **Safe-by-Default Guardrails**: Write toggle (`WriteEnabled`), send cooldown (`Cooldown`), 24-hour idempotency deduplication (`IdempotencyRecord`), `SecretBox` encryption, HMAC media signing, and `ReentrancyGuard` are built directly into `core/engine`.
 4. **Zero Environment Variables & Explicit Wiring**: All dependencies, credentials, clocks, and storage backends are injected via explicit Go `Option` functions or structs. No process environment variables are ever read.
 5. **Reversible Lifecycle Scopes**: `core/scope` guarantees LIFO teardown of registered providers, event listeners, Waterfall hooks, and dynamic webhook routes when an account stops or the engine shuts down.
@@ -31,6 +31,7 @@ flowchart TD
         PMOCK["provider/mock (only society/core)"]
         PTIKTOK["provider/tiktok (only society/core)"]
         PXG["provider/x_guest (only society/core)"]
+        PXP["provider/x_personal (only society/core)"]
         PXHSP["provider/xiaohongshu_personal (only society/core)"]
         PXQP["provider/xueqiu_personal (only society/core)"]
         PTG["provider/telegram (isolated go.mod)"]

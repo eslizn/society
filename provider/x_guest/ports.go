@@ -12,18 +12,52 @@ import (
 )
 
 // -----------------------------------------------------------------------------
-// 3. DirectoryPort (DirectoryContacts only)
+// 3. DirectoryPort (DirectoryTargets, DirectoryContacts)
 // -----------------------------------------------------------------------------
 
-func (d *Driver) ListTargets(_ context.Context, _ provider.ListTargetsRequest) (provider.ListTargetsResult, error) {
-	return provider.ListTargetsResult{}, domain.WrapError(domain.ErrUnsupportedCapability, "x.guest_web does not support ListTargets")
+func (d *Driver) ListTargets(_ context.Context, req provider.ListTargetsRequest) (provider.ListTargetsResult, error) {
+	if err := d.requireOnline(); err != nil {
+		return provider.ListTargetsResult{}, err
+	}
+	if req.Kind != "" && req.Kind != domain.TargetKindUser {
+		return provider.ListTargetsResult{Targets: []domain.Target{}}, nil
+	}
+	q := strings.ToLower(strings.TrimSpace(req.Query))
+	d.mu.RLock()
+	targets := make([]domain.Target, 0, len(d.watchMap))
+	for _, s := range d.watchMap {
+		if q != "" && !strings.Contains(strings.ToLower(s.SubscriptionID+" "+s.Name+" "+s.Handle), q) {
+			continue
+		}
+		targets = append(targets, domain.Target{
+			TargetID:  s.SubscriptionID,
+			AccountID: d.cfg.AccountID,
+			Platform:  Platform,
+			Kind:      domain.TargetKindUser,
+			Name:      s.Name,
+		})
+	}
+	d.mu.RUnlock()
+	slices.SortFunc(targets, func(a, b domain.Target) int {
+		return strings.Compare(a.TargetID, b.TargetID)
+	})
+	return provider.ListTargetsResult{Targets: targets}, nil
 }
 
 func (d *Driver) GetContact(ctx context.Context, contactID string) (domain.Contact, error) {
 	if err := d.requireOnline(); err != nil {
 		return domain.Contact{}, err
 	}
-	c, err := d.transport.GetUserByScreenName(ctx, contactID)
+	clean := normalizeHandle(contactID)
+	if _, isNum := parseUint64ID(clean); isNum {
+		c, err := d.transport.GetUserByRestID(ctx, clean)
+		if err != nil {
+			return domain.Contact{}, err
+		}
+		c.AccountID = d.cfg.AccountID
+		return c, nil
+	}
+	c, err := d.transport.GetUserByScreenName(ctx, clean)
 	if err != nil {
 		return domain.Contact{}, err
 	}
@@ -37,7 +71,12 @@ func (d *Driver) SearchContacts(ctx context.Context, req provider.SearchContacts
 	}
 	size := maxInt32(req.PageSize, 20)
 	if q := normalizeHandle(req.Query); q != "" && req.IncludeRemote {
-		if c, err := d.transport.GetUserByScreenName(ctx, q); err == nil {
+		if _, isNum := parseUint64ID(q); isNum {
+			if c, err := d.transport.GetUserByRestID(ctx, q); err == nil {
+				c.AccountID = d.cfg.AccountID
+				return provider.SearchContactsResult{Contacts: []domain.Contact{c}}, nil
+			}
+		} else if c, err := d.transport.GetUserByScreenName(ctx, q); err == nil {
 			c.AccountID = d.cfg.AccountID
 			return provider.SearchContactsResult{Contacts: []domain.Contact{c}}, nil
 		}
@@ -62,6 +101,40 @@ func (d *Driver) SyncDirectory(_ context.Context, _ provider.SyncDirectoryReques
 
 func (d *Driver) HandleFriendship(_ context.Context, _ provider.HandleFriendshipRequest) (provider.HandleFriendshipResult, error) {
 	return provider.HandleFriendshipResult{}, domain.WrapError(domain.ErrUnsupportedCapability, "x.guest_web does not support HandleFriendship")
+}
+
+// -----------------------------------------------------------------------------
+// 6. EngagementPort (read-only replies)
+// -----------------------------------------------------------------------------
+
+func (d *Driver) ListComments(ctx context.Context, req provider.ListCommentsRequest) (provider.ListCommentsResult, error) {
+	if err := d.requireOnline(); err != nil {
+		return provider.ListCommentsResult{}, err
+	}
+	comments, next, err := d.transport.ListReplies(ctx, req.ContentID, maxInt32(req.PageSize, 20), req.PageToken)
+	if err != nil {
+		return provider.ListCommentsResult{}, err
+	}
+	for i := range comments {
+		comments[i].AccountID = d.cfg.AccountID
+	}
+	return provider.ListCommentsResult{Comments: comments, NextPageToken: next}, nil
+}
+
+func (d *Driver) ReplyComment(_ context.Context, _ provider.ReplyCommentRequest) (domain.Comment, error) {
+	return domain.Comment{}, domain.WrapError(domain.ErrUnsupportedCapability, "x.guest_web is read-only; use x.personal_web or x.api_v2 to reply")
+}
+
+func (d *Driver) DeleteComment(_ context.Context, _ provider.DeleteCommentRequest) error {
+	return domain.WrapError(domain.ErrUnsupportedCapability, "x.guest_web is read-only and does not support DeleteComment")
+}
+
+func (d *Driver) PinComment(_ context.Context, _ provider.PinCommentRequest) (domain.Comment, error) {
+	return domain.Comment{}, domain.WrapError(domain.ErrUnsupportedCapability, "x.guest_web does not support PinComment")
+}
+
+func (d *Driver) SetReaction(_ context.Context, _ provider.SetReactionRequest) (bool, error) {
+	return false, domain.WrapError(domain.ErrUnsupportedCapability, "x.guest_web is read-only; use x.personal_web or x.api_v2 to react")
 }
 
 // -----------------------------------------------------------------------------
@@ -170,8 +243,11 @@ func (d *Driver) PinFeedItem(_ context.Context, _ provider.PinFeedItemRequest) (
 	return domain.Publication{}, domain.WrapError(domain.ErrUnsupportedCapability, "x.guest_web is read-only and does not support PinFeedItem")
 }
 
-func (d *Driver) ReadArticle(_ context.Context, _ provider.ReadArticleRequest) (domain.ArticleContent, error) {
-	return domain.ArticleContent{}, domain.WrapError(domain.ErrUnsupportedCapability, "x.guest_web does not support ReadArticle")
+func (d *Driver) ReadArticle(ctx context.Context, req provider.ReadArticleRequest) (domain.ArticleContent, error) {
+	if err := d.requireOnline(); err != nil {
+		return domain.ArticleContent{}, err
+	}
+	return d.transport.ReadArticle(ctx, req.SourceID)
 }
 
 func (d *Driver) ListSubscriptions(_ context.Context, req provider.ListSubscriptionsRequest) (provider.ListSubscriptionsResult, error) {

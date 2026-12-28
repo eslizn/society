@@ -28,6 +28,7 @@ type HTTPTransport struct {
 
 	mu      sync.RWMutex
 	cookies map[string]string
+	b1      string
 	selfID  string
 }
 
@@ -66,7 +67,36 @@ func NewHTTPTransport(cfg Config, client *http.Client, signer RequestSigner, now
 		session: NewSessionManager(cryptoCfg, now()),
 		now:     now,
 		cookies: cookies,
+		b1:      cfg.B1,
 	}
+}
+
+func (h *HTTPTransport) SetCredentials(_ context.Context, creds Credentials) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if strings.TrimSpace(creds.Cookie) != "" {
+		for k, v := range parseCookieHeader(creds.Cookie) {
+			h.cookies[k] = v
+		}
+	}
+	if strings.TrimSpace(creds.A1) != "" {
+		h.cookies["a1"] = strings.TrimSpace(creds.A1)
+	}
+	if strings.TrimSpace(creds.WebSession) != "" {
+		h.cookies["web_session"] = strings.TrimSpace(creds.WebSession)
+	}
+	if strings.TrimSpace(creds.B1) != "" {
+		b1 := strings.TrimSpace(creds.B1)
+		h.cookies["b1"] = b1
+		h.b1 = b1
+	}
+	if h.cookies["a1"] == "" {
+		h.cookies["a1"] = GenerateA1(h.now())
+	}
+	if h.cookies["webId"] == "" {
+		h.cookies["webId"] = GenerateWebID(h.cookies["a1"])
+	}
+	return nil
 }
 
 func parseCookieHeader(raw string) map[string]string {
@@ -144,6 +174,7 @@ func (h *HTTPTransport) doSigned(ctx context.Context, method, baseURL, uri strin
 	cookies := h.snapshotCookies()
 	h.mu.RLock()
 	selfID := h.selfID
+	b1 := h.b1
 	h.mu.RUnlock()
 
 	sigHdr, err := h.signer.SignHeaders(SignHeadersRequest{
@@ -157,7 +188,7 @@ func (h *HTTPTransport) doSigned(ctx context.Context, method, baseURL, uri strin
 		SignFormat: h.pickSignFormat(uri),
 		UserID:     selfID,
 		XRap:       needsXRap(uri),
-		ExplicitB1: h.cfg.B1,
+		ExplicitB1: b1,
 	})
 	if err != nil {
 		return err
@@ -355,6 +386,41 @@ func (h *HTTPTransport) GetSelfInfo(ctx context.Context) (UserProfile, error) {
 		Nickname:  resp.Data.Nickname,
 		Desc:      resp.Data.Desc,
 		AvatarURL: resp.Data.Images,
+	}, nil
+}
+
+func (h *HTTPTransport) UpdateSelfProfile(ctx context.Context, displayName, bio, avatarURL string) (UserProfile, error) {
+	payload := map[string]any{}
+	if displayName != "" {
+		payload["nickname"] = displayName
+	}
+	if bio != "" {
+		payload["desc"] = bio
+	}
+	if avatarURL != "" {
+		payload["images"] = avatarURL
+	}
+	var resp struct {
+		Data struct {
+			UserID   string `json:"user_id"`
+			RedID    string `json:"red_id"`
+			Nickname string `json:"nickname"`
+			Desc     string `json:"desc"`
+			Images   string `json:"images"`
+		} `json:"data"`
+	}
+	if err := h.doSigned(ctx, http.MethodPost, h.cfg.APIBaseURL, "/api/sns/web/v1/user/update", nil, payload, &resp); err != nil {
+		return UserProfile{}, err
+	}
+	h.mu.RLock()
+	uid := defaultStr(resp.Data.UserID, h.selfID)
+	h.mu.RUnlock()
+	return UserProfile{
+		UserID:    uid,
+		RedID:     resp.Data.RedID,
+		Nickname:  defaultStr(resp.Data.Nickname, displayName),
+		Desc:      defaultStr(resp.Data.Desc, bio),
+		AvatarURL: defaultStr(resp.Data.Images, avatarURL),
 	}, nil
 }
 
@@ -665,6 +731,14 @@ func (h *HTTPTransport) GetNoteDetail(ctx context.Context, noteID, xsecToken, xs
 	return resp.Data.Items[0].toNote(), nil
 }
 
+func (h *HTTPTransport) PinNote(ctx context.Context, noteID string, pinned bool) (Note, error) {
+	payload := map[string]any{"note_id": noteID, "pinned": pinned}
+	if err := h.doSigned(ctx, http.MethodPost, h.cfg.APIBaseURL, "/api/sns/web/v1/note/top", nil, payload, nil); err != nil {
+		return Note{}, err
+	}
+	return Note{NoteID: noteID, Pinned: pinned}, nil
+}
+
 func (h *HTTPTransport) SetFollow(ctx context.Context, userID string, follow bool) (UserProfile, error) {
 	uri := "/api/sns/web/v1/user/unfollow"
 	if follow {
@@ -911,6 +985,18 @@ func (h *HTTPTransport) DeleteComment(ctx context.Context, noteID, commentID str
 		"note_id":    noteID,
 		"comment_id": commentID,
 	}, nil)
+}
+
+func (h *HTTPTransport) PinComment(ctx context.Context, noteID, commentID string, pinned bool) (Comment, error) {
+	payload := map[string]any{
+		"note_id":    noteID,
+		"comment_id": commentID,
+		"pinned":     pinned,
+	}
+	if err := h.doSigned(ctx, http.MethodPost, h.cfg.APIBaseURL, "/api/sns/web/v1/comment/top", nil, payload, nil); err != nil {
+		return Comment{}, err
+	}
+	return Comment{NoteID: noteID, CommentID: commentID, Pinned: pinned}, nil
 }
 
 func (h *HTTPTransport) SetNoteLike(ctx context.Context, noteID string, like bool) (bool, error) {

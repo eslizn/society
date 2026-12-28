@@ -157,6 +157,39 @@ func (m *MemoryTransport) LoginSMSCode(_ context.Context, _, code string) (UserP
 	return self, nil
 }
 
+// SeedNote inserts a note into the in-memory backend for deterministic poller tests.
+func (m *MemoryTransport) SeedNote(n Note) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if n.NoteID == "" {
+		n.NoteID = m.nextID("67000000000000000002")
+	}
+	if n.Kind == "" {
+		n.Kind = "normal"
+	}
+	if n.Status == "" {
+		n.Status = "published"
+	}
+	if n.CreatedAt.IsZero() {
+		n.CreatedAt = m.now().UTC()
+	}
+	if n.ShareURL == "" {
+		n.ShareURL = "https://www.xiaohongshu.com/explore/" + n.NoteID
+	}
+	m.notes[n.NoteID] = n
+	m.noteOrder = append([]string{n.NoteID}, m.noteOrder...)
+	return n.NoteID
+}
+
+func (m *MemoryTransport) SetCredentials(_ context.Context, creds Credentials) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if strings.TrimSpace(creds.Cookie) != "" || strings.TrimSpace(creds.WebSession) != "" {
+		m.loggedIn = true
+	}
+	return nil
+}
+
 func (m *MemoryTransport) CheckSession(_ context.Context) (bool, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -173,6 +206,21 @@ func (m *MemoryTransport) Logout(_ context.Context) error {
 func (m *MemoryTransport) GetSelfInfo(_ context.Context) (UserProfile, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	return m.self, nil
+}
+
+func (m *MemoryTransport) UpdateSelfProfile(_ context.Context, displayName, bio, avatarURL string) (UserProfile, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if displayName != "" {
+		m.self.Nickname = displayName
+	}
+	if bio != "" {
+		m.self.Desc = bio
+	}
+	if avatarURL != "" {
+		m.self.AvatarURL = avatarURL
+	}
 	return m.self, nil
 }
 
@@ -294,6 +342,18 @@ func (m *MemoryTransport) GetNoteDetail(_ context.Context, noteID, _, _ string) 
 	if !ok || n.Status == "deleted" {
 		return Note{}, domain.WrapError(domain.ErrNotFound, "xiaohongshu note not found")
 	}
+	return n, nil
+}
+
+func (m *MemoryTransport) PinNote(_ context.Context, noteID string, pinned bool) (Note, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n, ok := m.notes[noteID]
+	if !ok || n.Status == "deleted" {
+		return Note{}, domain.WrapError(domain.ErrNotFound, "xiaohongshu note not found")
+	}
+	n.Pinned = pinned
+	m.notes[noteID] = n
 	return n, nil
 }
 
@@ -427,6 +487,20 @@ func (m *MemoryTransport) DeleteComment(_ context.Context, noteID, commentID str
 		}
 	}
 	return domain.WrapError(domain.ErrNotFound, "xiaohongshu comment not found")
+}
+
+func (m *MemoryTransport) PinComment(_ context.Context, noteID, commentID string, pinned bool) (Comment, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	list := m.comments[noteID]
+	for i, c := range list {
+		if c.CommentID == commentID {
+			c.Pinned = pinned
+			list[i] = c
+			return c, nil
+		}
+	}
+	return Comment{}, domain.WrapError(domain.ErrNotFound, "xiaohongshu comment not found")
 }
 
 func (m *MemoryTransport) SetNoteLike(_ context.Context, noteID string, like bool) (bool, error) {
