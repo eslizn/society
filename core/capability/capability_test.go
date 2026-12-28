@@ -39,11 +39,15 @@ func TestSetOperationsAndDeterministicJSON(t *testing.T) {
 func TestIsWriteCapClassification(t *testing.T) {
 	writeCaps := []Cap{
 		MessagingSend, MessagingReply, MessagingRecall, MessagingEdit, MessagingForward, MessagingMarkRead,
-		DirectoryAlias,
-		RoomMembers, RoomTopic, RoomAnnounce, RoomModerate, RoomPin, RoomFriendship,
+		DirectoryAlias, DirectoryTargetSettings, DirectoryContactManage,
+		RoomMembers, RoomTopic, RoomAnnounce, RoomModerate, RoomPin, RoomFriendship, RoomCreate, RoomLeave, RoomSettings,
 		PublishText, PublishImage, PublishGallery, PublishVideo, PublishArticleHTML, PublishDraft, PublishSchedule, PublishDelete,
 		EngageCommentsReply, EngageCommentsDelete, EngageCommentsPin, EngageReaction,
 		MediaUpload,
+		ProfileWrite, ProfileStatus, PresenceTyping,
+		FeedPin, SubscriptionWrite,
+		CollectionWrite,
+		PaymentAct,
 	}
 	for _, c := range writeCaps {
 		if !IsWriteCap(c) {
@@ -52,15 +56,19 @@ func TestIsWriteCapClassification(t *testing.T) {
 	}
 
 	readOnlyCaps := []Cap{
-		RuntimeOfficialAPI, RuntimeBotAPI, RuntimeMTProto,
+		RuntimeOfficialAPI, RuntimeBotAPI, RuntimeMTProto, RuntimeNativeProtocol,
 		AuthQR, AuthCode, AuthOAuth,
-		MessagingHistory,
+		MessagingHistory, MessagingSearch, MessagingTranslate, MessagingTranscribe,
 		DirectoryTargets, DirectoryContacts, DirectorySync,
 		RoomRead,
 		EngageCommentsRead,
 		MediaDownload,
 		AnalyticsAccount, AnalyticsContent,
 		WebhookInbound,
+		ProfileRead,
+		FeedRead, FeedArticleRead, SubscriptionRead,
+		CollectionRead,
+		PaymentRead,
 	}
 	for _, c := range readOnlyCaps {
 		if IsWriteCap(c) {

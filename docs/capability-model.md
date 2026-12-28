@@ -1,6 +1,6 @@
-# 能力模型与 9 大可选端口（Capability Model & Segregated Ports）
+# 能力模型与 14 大可选端口（Capability Model & Segregated Ports）
 
-即时通讯（Telegram）与内容型社交媒体（微信公众号、X、TikTok）在认证方式、消息交互、群组治理、图文/视频发布与数据分析上存在本质差异。Society v2 通过**极简核心驱动 + 9 个正交可选端口（Optional Segregated Ports）+ 双层能力解析 + 命名空间 `Extras`**，在纯 Go 强类型体系下完整覆盖异构平台能力。
+即时通讯（Telegram、微信个人号）与内容型社交媒体（微信公众号、X、TikTok）在认证方式、消息交互、群组治理、图文/视频发布与数据分析上存在本质差异。Society v2 通过**极简核心驱动 + 14 个正交可选端口（Optional Segregated Ports）+ 双层能力解析 + 命名空间 `Extras`**，在纯 Go 强类型体系下完整覆盖异构平台能力。
 
 ---
 
@@ -33,12 +33,13 @@ type AccountDriver interface {
 ### 核心设计约束
 
 1. **严格禁止重载式 Getter/Setter**：沿用清晰对称的显式动词规范，严禁重载式 Getter/Setter（如无参读、有参写的同名方法），统一采用 `Get*` / `Set*` / `List*` / `Send*` / `Reply*` / `Add*` / `Remove*` / `Publish*` / `Delete*`。
-2. **端口按需组合**：`AccountDriver` 实现体按需实现下列 9 个可选接口中的任意子集；`core/engine` 在执行调用前校验端口实现与运行时能力状态，缺失时统一返回 `domain.ErrUnsupportedCapability`。
-3. **Provider 命名规范**：统一采用 `<platform>.<runtime>`（如 `mock.memory`、`telegram.bot`、`telegram.mtproto`、`wechat.oa`、`x.api_v2`、`tiktok.api`）。
+2. **端口按需组合**：`AccountDriver` 实现体按需实现下列 14 个可选接口中的任意子集；`core/engine` 在执行调用前校验端口实现与运行时能力状态，缺失时统一返回 `domain.ErrUnsupportedCapability`。
+3. **Provider 命名规范**：统一采用 `<platform>.<runtime>`（如 `mock.memory`、`telegram.bot`、`telegram.mtproto`、`wechat.oa`、`wechat.personal`、`x.api_v2`、`tiktok.api`）。
+4. **运行时层级能力标识**：内置 4 个运行时层级常量：`runtime.official_api`（`RuntimeOfficialAPI`）、`runtime.bot_api`（`RuntimeBotAPI`）、`runtime.mtproto`（`RuntimeMTProto`）、`runtime.native_protocol`（`RuntimeNativeProtocol`）。
 
 ---
 
-## 2. 9 大可选隔离端口（Optional Segregated Ports）
+## 2. 14 大可选隔离端口（Optional Segregated Ports）
 
 | # | 端口接口 | 规范能力标识（`core/capability`） | 核心方法（对称动词） |
 |---|---|---|---|
@@ -51,6 +52,11 @@ type AccountDriver interface {
 | 7 | `MediaPort` | `media.upload`、`media.download` | `UploadMedia`、`DownloadMedia`、`ResolveMediaRef` |
 | 8 | `AnalyticsPort` | `analytics.account`、`analytics.content` | `GetAccountMetrics`、`GetContentMetrics` |
 | 9 | `WebhookInboundPort` | `webhook.inbound` | `WebhookSpec`、`HandleWebhook`（由 `core/engine` 经 `core/scope` 动态挂载至 `/webhooks/{provider}/{account}`） |
+| 10 | `ProfilePort` | `profile.read`、`profile.write`、`profile.status`、`presence.typing` | `GetOwnProfile`、`UpdateOwnProfile`、`GetTextStatus`、`SetTextStatus`、`ClearTextStatus`、`SetTyping`（6 个方法） |
+| 11 | `ConversationPort` | `messaging.search`、`messaging.translate`、`messaging.transcribe`、`directory.target_settings`、`directory.contact_manage`、`room.create`、`room.leave`、`room.settings` | `SearchMessages`、`TranslateMessage`、`TranscribeMessage`、`SetTargetSettings`、`CreateRoom`、`LeaveRoom`、`UpdateRoomSettings`、`UpdateContact`、`ListContactLabels`、`ListFriendRequests`（10 个方法） |
+| 12 | `FeedPort` | `feed.read`、`feed.pin`、`feed.article_read`、`subscription.read`、`subscription.write` | `ListFeed`、`GetFeedItem`、`PinFeedItem`、`ReadArticle`、`ListSubscriptions`、`HandleSubscription`（6 个方法） |
+| 13 | `CollectionPort` | `collection.read`、`collection.write` | `ListCollections`、`GetCollection`、`SaveCollection`、`UpdateCollection`、`DeleteCollection`、`ListCollectionTags`（6 个方法） |
+| 14 | `PaymentPort` | `payment.read`、`payment.act` | `ListPayments`、`GetPayment`、`HandlePayment`（3 个方法；强制 `Confirm: true`，受写开关、冷却与幂等护栏约束） |
 
 ### 端口调用与引擎护栏联动
 
@@ -62,6 +68,34 @@ type AccountDriver interface {
 4. **冷却窗口校验**：检查账号级 `Cooldown`（防高频风控，触发返回 `domain.ErrCooldownActive` 并附带 `RetryAfter`）。
 5. **Waterfall 拦截**：触发 `core/event` 同步 Waterfall 钩子（允许宿主的业务回调改写内容或拦截发送）。
 6. **端口执行与事件记录**：执行真实驱动方法并写入有序 `EventEnvelope`。
+
+### 2.1 扩展端口（Ports #10–#14）能力、领域模型与 SDK 子客户端
+
+`core/capability` 共内置 **64 个**规范能力标识（4 个运行时层级 + 60 个端口能力；其中 38 个写操作能力受 `IsWriteCap` 护栏管控，26 个为只读/运行时能力）。Ports #10–#14 新增 `RuntimeNativeProtocol` 与 **21 个能力标识**（12 个写能力 + 9 个只读能力）：
+
+- **写能力（12）**：`profile.write`、`profile.status`、`presence.typing`、`directory.target_settings`、`directory.contact_manage`、`room.create`、`room.leave`、`room.settings`、`feed.pin`、`subscription.write`、`collection.write`、`payment.act`
+- **只读能力（9）**：`profile.read`、`messaging.search`、`messaging.translate`、`messaging.transcribe`、`feed.read`、`feed.article_read`、`subscription.read`、`collection.read`、`payment.read`
+
+**新增领域类型（`core/domain`）**：
+
+- **5 个 `MessageKind` 值**：`MessageKindPat`（`"pat"`）、`MessageKindGroupNote`（`"group_note"`）、`MessageKindMiniProgram`（`"mini_program"`）、`MessageKindChatHistory`（`"chat_history"`）、`MessageKindPayment`（`"payment"`）
+- **3 个枚举**：
+  - `TypingMode`：`TypingModeTyping`（`"typing"`）、`TypingModeRecording`（`"recording"`）
+  - `SubscriptionAction`：`SubscriptionActionFollow`（`"follow"`）、`SubscriptionActionUnfollow`（`"unfollow"`）、`SubscriptionActionStar`（`"star"`）、`SubscriptionActionUnstar`（`"unstar"`）、`SubscriptionActionMenuClick`（`"menu_click"`）
+  - `PaymentAction`：`PaymentActionAcceptTransfer`（`"accept_transfer"`）、`PaymentActionRefuseTransfer`（`"refuse_transfer"`）、`PaymentActionOpenRedPacket`（`"open_red_packet"`）
+- **12 个模型**：`OwnProfile`、`TextStatus`、`ContactLabel`、`FriendRequest`、`MessageTranslation`、`MessageTranscript`、`ArticleContent`、`Subscription`、`CollectionItem`、`CollectionTag`、`PaymentItem`、`PaymentActionResult`
+
+**新增 SDK 强类型子客户端（`sdk/handles.go`，共 31 个方法）**：
+
+| `AccountHandle` 访问器 | 返回子客户端 | 对应端口 | 门控能力集合 | 方法数 |
+|---|---|---|---|---|
+| `Profile()` | `*ProfileClient` | `ProfilePort` | `profile.read`、`profile.write`、`profile.status`、`presence.typing` | 6 |
+| `Conversation()` | `*ConversationClient` | `ConversationPort` | `messaging.search`、`messaging.translate`、`messaging.transcribe`、`directory.target_settings`、`directory.contact_manage`、`room.create`、`room.leave`、`room.settings` | 10 |
+| `Feed()` | `*FeedClient` | `FeedPort` | `feed.read`、`feed.pin`、`feed.article_read`、`subscription.read`、`subscription.write` | 6 |
+| `Collections()` | `*CollectionClient` | `CollectionPort` | `collection.read`、`collection.write` | 6 |
+| `Payments()` | `*PaymentClient` | `PaymentPort` | `payment.read`、`payment.act` | 3 |
+
+> **说明**：`PaymentPort.HandlePayment` 在 `core/engine` 与 `provider/wechat_personal` 双重校验 `Confirm: true`，同时受 `WriteEnabled`、`Cooldown` 与 24h `idempotency_key` 护栏约束。
 
 ---
 
@@ -116,9 +150,18 @@ flowchart LR
 
 | 平台 & Provider Type | 模块与依赖 | Auth | Messaging | Directory | RoomMod | Publishing | Engagement | Media | Analytics | Webhook | 典型 `Extras` 与运行时约束说明 |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| **Mock** (`mock.memory`) | `provider/mock`（0 外部依赖） | `●` | `●` | `●` | `●` | `●` | `●` | `●` | `●` | `●` | TCK 全端口参考实现，支持故障/延迟注入 |
+| **Mock** (`mock.memory`) | `provider/mock`（0 外部依赖） | `●` | `●` | `●` | `●` | `●` | `●` | `●` | `●` | `●` | TCK 全 14 端口参考实现，支持故障/延迟注入 |
+| **微信个人号** (`wechat.personal`) | `provider/wechat_personal`（0 外部依赖） | `●` (QR) | `◐` (无编辑) | `●` | `◐` (无禁言/踢封) | `◐` (朋友圈) | `◐` (无置顶评论) | `●` | `○` | `○` | `runtime.native_protocol`，对接 `agent-wechat` HTTP+SSE daemon（显式 `Proxy: nil`，可选 `use_in_memory_transport` 内存模拟器）；`wechat.pat_target`、`wechat.group_note`、`wechat.note_outcome`、`wechat.conflict_copy_id`、`wechat.red_packet_greeting`；遇 `needs_review` 禁重发 |
 | **微信公众号** (`wechat.oa`) | `provider/wechat_oa`（独立 `go.mod`） | `●` (AppID/Token) | `◐` (48h 客服) | `◐` (OpenID/标签) | `○` | `●` (图文/草稿) | `◐` (精选/回复) | `●` (临时/永久) | `●` | `●` (XML/AES) | `wechat_oa.author`、`wechat_oa.digest`；未认证订阅号部分能力运行时禁用 |
 | **Telegram Bot** (`telegram.bot`) | `provider/telegram`（独立 `go.mod`） | `●` (Bot Token) | `●` | `◐` (已交互会话) | `●` | `●` (频道发布) | `◐` (Reaction) | `●` (<=50MB) | `○` | `●` (Secret Header) | `telegram.parse_mode`、`telegram.reply_markup`；群管受管理员权限约束 |
 | **Telegram 用户号** (`telegram.mtproto`) | `provider/telegram`（独立 `go.mod`） | `●` (Phone/2FA/QR) | `●` | `●` | `●` | `●` (频道) | `●` | `●` (大文件) | `◐` | `○` | 支持历史拉取与完整通讯录；受 FloodWait 动态冷却保护 |
 | **X (Twitter)** (`x.api_v2`) | `provider/x`（独立 `go.mod`） | `●` (OAuth2 PKCE) | `◐` (DM 权限) | `◐` | `○` | `●` (Tweet/Thread) | `●` (回复/点赞/转推) | `●` (分片上传) | `◐` (按套餐) | `◐` (Enterprise) | `x.reply_settings`、`x.poll_options`；Free/Basic/Pro 套餐动态裁剪 `ActiveCaps` |
 | **TikTok 官方** (`tiktok.api`) | `provider/tiktok`（0 外部依赖） | `●` (OAuth2) | `○` | `○` | `○` | `●` (视频/草稿箱) | `◐` | `●` | `●` | `●` | `tiktok.privacy_level`、`tiktok.disable_duet`；未审核应用仅允许发至草稿/私有 |
+
+### 扩展端口能力矩阵（Ports #10–#14）
+
+| 平台 & Provider Type | Profile (#10) | Conversation (#11) | Feed (#12) | Collection (#13) | Payment (#14) | 说明 |
+|---|---|---|---|---|---|---|
+| **Mock** (`mock.memory`) | `●` | `●` | `●` | `●` | `●` | 全端口参考实现，均通过 `testing/societytest` 契约套件 |
+| **微信个人号** (`wechat.personal`) | `●` | `●` | `●` | `●` | `●` | 实现 12 个可选端口（不含 `AnalyticsPort` 与 `WebhookInboundPort`），声明 50 项静态能力；`HandlePayment` 强制 `Confirm: true` |
+| 其他内置 Provider（`wechat.oa`、`telegram.*`、`x.api_v2`、`tiktok.api`） | `○` | `○` | `○` | `○` | `○` | 按需扩展实现 |

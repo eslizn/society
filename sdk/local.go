@@ -459,5 +459,232 @@ func (l *localBackend) SubscribeEvents(ctx context.Context, opts engine.Subscrib
 	return l.eng.SubscribeEvents(ctx, opts)
 }
 
+// Profile & Presence
+
+func (l *localBackend) GetOwnProfile(ctx context.Context, accountID string, req provider.GetOwnProfileRequest) (domain.OwnProfile, error) {
+	if err := l.requireEngine(); err != nil {
+		return domain.OwnProfile{}, err
+	}
+	return l.eng.GetOwnProfile(ctx, accountID, req)
+}
+
+func (l *localBackend) UpdateOwnProfile(ctx context.Context, accountID string, req provider.UpdateOwnProfileRequest) (domain.OwnProfile, error) {
+	if err := l.requireEngine(); err != nil {
+		return domain.OwnProfile{}, err
+	}
+	return l.eng.UpdateOwnProfile(ctx, accountID, req)
+}
+
+func (l *localBackend) GetTextStatus(ctx context.Context, accountID string) (domain.TextStatus, error) {
+	if err := l.requireEngine(); err != nil {
+		return domain.TextStatus{}, err
+	}
+	return l.eng.GetTextStatus(ctx, accountID)
+}
+
+func (l *localBackend) SetTextStatus(ctx context.Context, accountID string, req provider.SetTextStatusRequest) (domain.TextStatus, error) {
+	if err := l.requireEngine(); err != nil {
+		return domain.TextStatus{}, err
+	}
+	return l.eng.SetTextStatus(ctx, accountID, req)
+}
+
+func (l *localBackend) ClearTextStatus(ctx context.Context, accountID string) error {
+	if err := l.requireEngine(); err != nil {
+		return err
+	}
+	return l.eng.ClearTextStatus(ctx, accountID)
+}
+
+func (l *localBackend) SetTyping(ctx context.Context, accountID string, req provider.SetTypingRequest) (provider.SetTypingResult, error) {
+	if err := l.requireEngine(); err != nil {
+		return provider.SetTypingResult{}, err
+	}
+	return l.eng.SetTyping(ctx, accountID, req)
+}
+
+// Conversation Extensions
+
+func (l *localBackend) SearchMessages(ctx context.Context, accountID string, req provider.SearchMessagesRequest) (provider.ListMessagesResult, error) {
+	if err := l.requireEngine(); err != nil {
+		return provider.ListMessagesResult{}, err
+	}
+	return l.eng.SearchMessages(ctx, accountID, req)
+}
+
+func (l *localBackend) TranslateMessage(ctx context.Context, accountID string, req provider.TranslateMessageRequest) (domain.MessageTranslation, error) {
+	if err := l.requireEngine(); err != nil {
+		return domain.MessageTranslation{}, err
+	}
+	return l.eng.TranslateMessage(ctx, accountID, req)
+}
+
+func (l *localBackend) TranscribeMessage(ctx context.Context, accountID string, req provider.TranscribeMessageRequest) (domain.MessageTranscript, error) {
+	if err := l.requireEngine(); err != nil {
+		return domain.MessageTranscript{}, err
+	}
+	return l.eng.TranscribeMessage(ctx, accountID, req)
+}
+
+func (l *localBackend) SetTargetSettings(ctx context.Context, accountID string, req provider.SetTargetSettingsRequest) (domain.Target, error) {
+	if err := l.requireEngine(); err != nil {
+		return domain.Target{}, err
+	}
+	return l.eng.SetTargetSettings(ctx, accountID, req)
+}
+
+func (l *localBackend) CreateRoom(ctx context.Context, accountID string, req provider.CreateRoomRequest) (domain.Room, error) {
+	if err := l.requireEngine(); err != nil {
+		return domain.Room{}, err
+	}
+	return l.eng.CreateRoom(ctx, accountID, req)
+}
+
+func (l *localBackend) LeaveRoom(ctx context.Context, accountID string, req provider.LeaveRoomRequest) error {
+	if err := l.requireEngine(); err != nil {
+		return err
+	}
+	return l.eng.LeaveRoom(ctx, accountID, req)
+}
+
+func (l *localBackend) UpdateRoomSettings(ctx context.Context, accountID string, req provider.UpdateRoomSettingsRequest) (domain.Room, error) {
+	if err := l.requireEngine(); err != nil {
+		return domain.Room{}, err
+	}
+	return l.eng.UpdateRoomSettings(ctx, accountID, req)
+}
+
+func (l *localBackend) UpdateContact(ctx context.Context, accountID string, req provider.UpdateContactRequest) (domain.Contact, error) {
+	if err := l.requireEngine(); err != nil {
+		return domain.Contact{}, err
+	}
+	return l.eng.UpdateContact(ctx, accountID, req)
+}
+
+func (l *localBackend) ListContactLabels(ctx context.Context, accountID string) ([]domain.ContactLabel, error) {
+	if err := l.requireEngine(); err != nil {
+		return nil, err
+	}
+	return l.eng.ListContactLabels(ctx, accountID)
+}
+
+func (l *localBackend) ListFriendRequests(ctx context.Context, accountID string, req provider.ListFriendRequestsRequest) (provider.ListFriendRequestsResult, error) {
+	if err := l.requireEngine(); err != nil {
+		return provider.ListFriendRequestsResult{}, err
+	}
+	return l.eng.ListFriendRequests(ctx, accountID, req)
+}
+
+// Feed, Articles & Subscriptions
+
+func (l *localBackend) ListFeed(ctx context.Context, accountID string, req provider.ListFeedRequest) (provider.ListFeedResult, error) {
+	if err := l.requireEngine(); err != nil {
+		return provider.ListFeedResult{}, err
+	}
+	return l.eng.ListFeed(ctx, accountID, req)
+}
+
+func (l *localBackend) GetFeedItem(ctx context.Context, accountID string, req provider.GetFeedItemRequest) (domain.Publication, error) {
+	if err := l.requireEngine(); err != nil {
+		return domain.Publication{}, err
+	}
+	return l.eng.GetFeedItem(ctx, accountID, req)
+}
+
+func (l *localBackend) PinFeedItem(ctx context.Context, accountID string, req provider.PinFeedItemRequest) (domain.Publication, error) {
+	if err := l.requireEngine(); err != nil {
+		return domain.Publication{}, err
+	}
+	return l.eng.PinFeedItem(ctx, accountID, req)
+}
+
+func (l *localBackend) ReadArticle(ctx context.Context, accountID string, req provider.ReadArticleRequest) (domain.ArticleContent, error) {
+	if err := l.requireEngine(); err != nil {
+		return domain.ArticleContent{}, err
+	}
+	return l.eng.ReadArticle(ctx, accountID, req)
+}
+
+func (l *localBackend) ListSubscriptions(ctx context.Context, accountID string, req provider.ListSubscriptionsRequest) (provider.ListSubscriptionsResult, error) {
+	if err := l.requireEngine(); err != nil {
+		return provider.ListSubscriptionsResult{}, err
+	}
+	return l.eng.ListSubscriptions(ctx, accountID, req)
+}
+
+func (l *localBackend) HandleSubscription(ctx context.Context, accountID string, req provider.HandleSubscriptionRequest) (provider.HandleSubscriptionResult, error) {
+	if err := l.requireEngine(); err != nil {
+		return provider.HandleSubscriptionResult{}, err
+	}
+	return l.eng.HandleSubscription(ctx, accountID, req)
+}
+
+// Collections
+
+func (l *localBackend) ListCollections(ctx context.Context, accountID string, req provider.ListCollectionsRequest) (provider.ListCollectionsResult, error) {
+	if err := l.requireEngine(); err != nil {
+		return provider.ListCollectionsResult{}, err
+	}
+	return l.eng.ListCollections(ctx, accountID, req)
+}
+
+func (l *localBackend) GetCollection(ctx context.Context, accountID, itemID string) (domain.CollectionItem, error) {
+	if err := l.requireEngine(); err != nil {
+		return domain.CollectionItem{}, err
+	}
+	return l.eng.GetCollection(ctx, accountID, itemID)
+}
+
+func (l *localBackend) SaveCollection(ctx context.Context, accountID string, req provider.SaveCollectionRequest) (domain.CollectionItem, error) {
+	if err := l.requireEngine(); err != nil {
+		return domain.CollectionItem{}, err
+	}
+	return l.eng.SaveCollection(ctx, accountID, req)
+}
+
+func (l *localBackend) UpdateCollection(ctx context.Context, accountID string, req provider.UpdateCollectionRequest) (domain.CollectionItem, error) {
+	if err := l.requireEngine(); err != nil {
+		return domain.CollectionItem{}, err
+	}
+	return l.eng.UpdateCollection(ctx, accountID, req)
+}
+
+func (l *localBackend) DeleteCollection(ctx context.Context, accountID, itemID string) error {
+	if err := l.requireEngine(); err != nil {
+		return err
+	}
+	return l.eng.DeleteCollection(ctx, accountID, itemID)
+}
+
+func (l *localBackend) ListCollectionTags(ctx context.Context, accountID string) ([]domain.CollectionTag, error) {
+	if err := l.requireEngine(); err != nil {
+		return nil, err
+	}
+	return l.eng.ListCollectionTags(ctx, accountID)
+}
+
+// Payments
+
+func (l *localBackend) ListPayments(ctx context.Context, accountID string, req provider.ListPaymentsRequest) (provider.ListPaymentsResult, error) {
+	if err := l.requireEngine(); err != nil {
+		return provider.ListPaymentsResult{}, err
+	}
+	return l.eng.ListPayments(ctx, accountID, req)
+}
+
+func (l *localBackend) GetPayment(ctx context.Context, accountID string, req provider.GetPaymentRequest) (domain.PaymentItem, error) {
+	if err := l.requireEngine(); err != nil {
+		return domain.PaymentItem{}, err
+	}
+	return l.eng.GetPayment(ctx, accountID, req)
+}
+
+func (l *localBackend) HandlePayment(ctx context.Context, accountID string, req provider.HandlePaymentRequest) (domain.PaymentActionResult, error) {
+	if err := l.requireEngine(); err != nil {
+		return domain.PaymentActionResult{}, err
+	}
+	return l.eng.HandlePayment(ctx, accountID, req)
+}
+
 // Close is a no-op for localBackend because the caller owns Engine.Shutdown.
 func (l *localBackend) Close(_ context.Context) error { return nil }

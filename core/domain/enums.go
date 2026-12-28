@@ -66,6 +66,11 @@ const (
 	MessageKindSystem      MessageKind = "system"
 	MessageKindRecalled    MessageKind = "recalled"
 	MessageKindCustom      MessageKind = "custom"
+	MessageKindPat         MessageKind = "pat"
+	MessageKindGroupNote   MessageKind = "group_note"
+	MessageKindMiniProgram MessageKind = "mini_program"
+	MessageKindChatHistory MessageKind = "chat_history"
+	MessageKindPayment     MessageKind = "payment"
 )
 
 func (k MessageKind) String() string { return string(k) }
@@ -74,7 +79,9 @@ func (k MessageKind) Valid() bool {
 	switch k {
 	case MessageKindText, MessageKindImage, MessageKindVideo, MessageKindAudio,
 		MessageKindFile, MessageKindLocation, MessageKindLink, MessageKindSticker,
-		MessageKindContact, MessageKindSystem, MessageKindRecalled, MessageKindCustom:
+		MessageKindContact, MessageKindSystem, MessageKindRecalled, MessageKindCustom,
+		MessageKindPat, MessageKindGroupNote, MessageKindMiniProgram,
+		MessageKindChatHistory, MessageKindPayment:
 		return true
 	default:
 		return false
@@ -226,6 +233,71 @@ func (a FriendshipAction) String() string { return string(a) }
 func (a FriendshipAction) Valid() bool {
 	switch a {
 	case FriendshipActionAccept, FriendshipActionReject, FriendshipActionRequest, FriendshipActionRemove:
+		return true
+	default:
+		return false
+	}
+}
+
+// TypingMode identifies the live indicator mode sent to a conversation.
+type TypingMode string
+
+const (
+	TypingModeUnspecified TypingMode = ""
+	TypingModeTyping      TypingMode = "typing"
+	TypingModeRecording   TypingMode = "recording"
+)
+
+func (m TypingMode) String() string { return string(m) }
+
+func (m TypingMode) Valid() bool {
+	switch m {
+	case TypingModeTyping, TypingModeRecording:
+		return true
+	default:
+		return false
+	}
+}
+
+// SubscriptionAction specifies an operation on a followed or searchable subscription/official account.
+type SubscriptionAction string
+
+const (
+	SubscriptionActionUnspecified SubscriptionAction = ""
+	SubscriptionActionFollow      SubscriptionAction = "follow"
+	SubscriptionActionUnfollow    SubscriptionAction = "unfollow"
+	SubscriptionActionStar        SubscriptionAction = "star"
+	SubscriptionActionUnstar      SubscriptionAction = "unstar"
+	SubscriptionActionMenuClick   SubscriptionAction = "menu_click"
+)
+
+func (a SubscriptionAction) String() string { return string(a) }
+
+func (a SubscriptionAction) Valid() bool {
+	switch a {
+	case SubscriptionActionFollow, SubscriptionActionUnfollow,
+		SubscriptionActionStar, SubscriptionActionUnstar, SubscriptionActionMenuClick:
+		return true
+	default:
+		return false
+	}
+}
+
+// PaymentAction specifies a financial action on a transfer or red-packet message.
+type PaymentAction string
+
+const (
+	PaymentActionUnspecified    PaymentAction = ""
+	PaymentActionAcceptTransfer PaymentAction = "accept_transfer"
+	PaymentActionRefuseTransfer PaymentAction = "refuse_transfer"
+	PaymentActionOpenRedPacket  PaymentAction = "open_red_packet"
+)
+
+func (a PaymentAction) String() string { return string(a) }
+
+func (a PaymentAction) Valid() bool {
+	switch a {
+	case PaymentActionAcceptTransfer, PaymentActionRefuseTransfer, PaymentActionOpenRedPacket:
 		return true
 	default:
 		return false

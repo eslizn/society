@@ -131,7 +131,7 @@ func RunProviderTCK(t *testing.T, opts TCKOptions) {
 		RunCoreSuite(t, opts)
 	})
 
-	// Probe driver once to discover which of the 9 optional ports are implemented.
+	// Probe driver once to discover which of the 14 optional ports are implemented.
 	probeCtx := context.Background()
 	probe, cleanupProbe := opts.newDriver(t, probeCtx)
 	_, hasAuth := provider.As[provider.AuthPort](probe)
@@ -143,6 +143,11 @@ func RunProviderTCK(t *testing.T, opts TCKOptions) {
 	_, hasMedia := provider.As[provider.MediaPort](probe)
 	_, hasAnalytics := provider.As[provider.AnalyticsPort](probe)
 	_, hasWebhook := provider.As[provider.WebhookInboundPort](probe)
+	_, hasProfile := provider.As[provider.ProfilePort](probe)
+	_, hasConversation := provider.As[provider.ConversationPort](probe)
+	_, hasFeed := provider.As[provider.FeedPort](probe)
+	_, hasCollection := provider.As[provider.CollectionPort](probe)
+	_, hasPayment := provider.As[provider.PaymentPort](probe)
 	cleanupProbe()
 
 	type suiteEntry struct {
@@ -160,6 +165,11 @@ func RunProviderTCK(t *testing.T, opts TCKOptions) {
 		{"MediaSuite", hasMedia, RunMediaSuite},
 		{"AnalyticsSuite", hasAnalytics, RunAnalyticsSuite},
 		{"WebhookInboundSuite", hasWebhook, RunWebhookInboundSuite},
+		{"ProfileSuite", hasProfile, RunProfileSuite},
+		{"ConversationSuite", hasConversation, RunConversationSuite},
+		{"FeedSuite", hasFeed, RunFeedSuite},
+		{"CollectionSuite", hasCollection, RunCollectionSuite},
+		{"PaymentSuite", hasPayment, RunPaymentSuite},
 	}
 
 	for _, s := range suites {

@@ -18,7 +18,7 @@ const (
 	Platform = "mock"
 )
 
-// Port identifies one of the 9 optional segregated provider ports.
+// Port identifies one of the 14 optional segregated provider ports.
 type Port string
 
 const (
@@ -31,6 +31,11 @@ const (
 	PortMedia          Port = "media"
 	PortAnalytics      Port = "analytics"
 	PortWebhookInbound Port = "webhook_inbound"
+	PortProfile        Port = "profile"
+	PortConversation   Port = "conversation"
+	PortFeed           Port = "feed"
+	PortCollection     Port = "collection"
+	PortPayment        Port = "payment"
 )
 
 var allPorts = []Port{
@@ -43,9 +48,14 @@ var allPorts = []Port{
 	PortMedia,
 	PortAnalytics,
 	PortWebhookInbound,
+	PortProfile,
+	PortConversation,
+	PortFeed,
+	PortCollection,
+	PortPayment,
 }
 
-// AllPorts returns a copy of all 9 optional port identifiers.
+// AllPorts returns a copy of all 14 optional port identifiers.
 func AllPorts() []Port {
 	return slices.Clone(allPorts)
 }
@@ -329,6 +339,47 @@ func staticCapsForPorts(ports map[Port]bool) capability.Set {
 	}
 	if ports[PortWebhookInbound] {
 		caps.Add(capability.WebhookInbound)
+	}
+	if ports[PortProfile] {
+		caps.Add(
+			capability.ProfileRead,
+			capability.ProfileWrite,
+			capability.ProfileStatus,
+			capability.PresenceTyping,
+		)
+	}
+	if ports[PortConversation] {
+		caps.Add(
+			capability.MessagingSearch,
+			capability.MessagingTranslate,
+			capability.MessagingTranscribe,
+			capability.DirectoryTargetSettings,
+			capability.DirectoryContactManage,
+			capability.RoomCreate,
+			capability.RoomLeave,
+			capability.RoomSettings,
+		)
+	}
+	if ports[PortFeed] {
+		caps.Add(
+			capability.FeedRead,
+			capability.FeedPin,
+			capability.FeedArticleRead,
+			capability.SubscriptionRead,
+			capability.SubscriptionWrite,
+		)
+	}
+	if ports[PortCollection] {
+		caps.Add(
+			capability.CollectionRead,
+			capability.CollectionWrite,
+		)
+	}
+	if ports[PortPayment] {
+		caps.Add(
+			capability.PaymentRead,
+			capability.PaymentAct,
+		)
 	}
 	return caps
 }

@@ -239,6 +239,132 @@ func (n *webhookNode) HandleWebhook(ctx context.Context, req provider.WebhookReq
 	return n.d.HandleWebhook(ctx, req)
 }
 
+type profileNode struct {
+	provider.AccountDriver
+	d *Driver
+}
+
+func (n *profileNode) UnwrapDriver() provider.AccountDriver { return n.AccountDriver }
+func (n *profileNode) GetOwnProfile(ctx context.Context, req provider.GetOwnProfileRequest) (domain.OwnProfile, error) {
+	return n.d.GetOwnProfile(ctx, req)
+}
+func (n *profileNode) UpdateOwnProfile(ctx context.Context, req provider.UpdateOwnProfileRequest) (domain.OwnProfile, error) {
+	return n.d.UpdateOwnProfile(ctx, req)
+}
+func (n *profileNode) GetTextStatus(ctx context.Context) (domain.TextStatus, error) {
+	return n.d.GetTextStatus(ctx)
+}
+func (n *profileNode) SetTextStatus(ctx context.Context, req provider.SetTextStatusRequest) (domain.TextStatus, error) {
+	return n.d.SetTextStatus(ctx, req)
+}
+func (n *profileNode) ClearTextStatus(ctx context.Context) error { return n.d.ClearTextStatus(ctx) }
+func (n *profileNode) SetTyping(ctx context.Context, req provider.SetTypingRequest) (provider.SetTypingResult, error) {
+	return n.d.SetTyping(ctx, req)
+}
+
+type conversationNode struct {
+	provider.AccountDriver
+	d *Driver
+}
+
+func (n *conversationNode) UnwrapDriver() provider.AccountDriver { return n.AccountDriver }
+func (n *conversationNode) SearchMessages(ctx context.Context, req provider.SearchMessagesRequest) (provider.ListMessagesResult, error) {
+	return n.d.SearchMessages(ctx, req)
+}
+func (n *conversationNode) TranslateMessage(ctx context.Context, req provider.TranslateMessageRequest) (domain.MessageTranslation, error) {
+	return n.d.TranslateMessage(ctx, req)
+}
+func (n *conversationNode) TranscribeMessage(ctx context.Context, req provider.TranscribeMessageRequest) (domain.MessageTranscript, error) {
+	return n.d.TranscribeMessage(ctx, req)
+}
+func (n *conversationNode) SetTargetSettings(ctx context.Context, req provider.SetTargetSettingsRequest) (domain.Target, error) {
+	return n.d.SetTargetSettings(ctx, req)
+}
+func (n *conversationNode) CreateRoom(ctx context.Context, req provider.CreateRoomRequest) (domain.Room, error) {
+	return n.d.CreateRoom(ctx, req)
+}
+func (n *conversationNode) LeaveRoom(ctx context.Context, req provider.LeaveRoomRequest) error {
+	return n.d.LeaveRoom(ctx, req)
+}
+func (n *conversationNode) UpdateRoomSettings(ctx context.Context, req provider.UpdateRoomSettingsRequest) (domain.Room, error) {
+	return n.d.UpdateRoomSettings(ctx, req)
+}
+func (n *conversationNode) UpdateContact(ctx context.Context, req provider.UpdateContactRequest) (domain.Contact, error) {
+	return n.d.UpdateContact(ctx, req)
+}
+func (n *conversationNode) ListContactLabels(ctx context.Context) ([]domain.ContactLabel, error) {
+	return n.d.ListContactLabels(ctx)
+}
+func (n *conversationNode) ListFriendRequests(ctx context.Context, req provider.ListFriendRequestsRequest) (provider.ListFriendRequestsResult, error) {
+	return n.d.ListFriendRequests(ctx, req)
+}
+
+type feedNode struct {
+	provider.AccountDriver
+	d *Driver
+}
+
+func (n *feedNode) UnwrapDriver() provider.AccountDriver { return n.AccountDriver }
+func (n *feedNode) ListFeed(ctx context.Context, req provider.ListFeedRequest) (provider.ListFeedResult, error) {
+	return n.d.ListFeed(ctx, req)
+}
+func (n *feedNode) GetFeedItem(ctx context.Context, req provider.GetFeedItemRequest) (domain.Publication, error) {
+	return n.d.GetFeedItem(ctx, req)
+}
+func (n *feedNode) PinFeedItem(ctx context.Context, req provider.PinFeedItemRequest) (domain.Publication, error) {
+	return n.d.PinFeedItem(ctx, req)
+}
+func (n *feedNode) ReadArticle(ctx context.Context, req provider.ReadArticleRequest) (domain.ArticleContent, error) {
+	return n.d.ReadArticle(ctx, req)
+}
+func (n *feedNode) ListSubscriptions(ctx context.Context, req provider.ListSubscriptionsRequest) (provider.ListSubscriptionsResult, error) {
+	return n.d.ListSubscriptions(ctx, req)
+}
+func (n *feedNode) HandleSubscription(ctx context.Context, req provider.HandleSubscriptionRequest) (provider.HandleSubscriptionResult, error) {
+	return n.d.HandleSubscription(ctx, req)
+}
+
+type collectionNode struct {
+	provider.AccountDriver
+	d *Driver
+}
+
+func (n *collectionNode) UnwrapDriver() provider.AccountDriver { return n.AccountDriver }
+func (n *collectionNode) ListCollections(ctx context.Context, req provider.ListCollectionsRequest) (provider.ListCollectionsResult, error) {
+	return n.d.ListCollections(ctx, req)
+}
+func (n *collectionNode) GetCollection(ctx context.Context, itemID string) (domain.CollectionItem, error) {
+	return n.d.GetCollection(ctx, itemID)
+}
+func (n *collectionNode) SaveCollection(ctx context.Context, req provider.SaveCollectionRequest) (domain.CollectionItem, error) {
+	return n.d.SaveCollection(ctx, req)
+}
+func (n *collectionNode) UpdateCollection(ctx context.Context, req provider.UpdateCollectionRequest) (domain.CollectionItem, error) {
+	return n.d.UpdateCollection(ctx, req)
+}
+func (n *collectionNode) DeleteCollection(ctx context.Context, itemID string) error {
+	return n.d.DeleteCollection(ctx, itemID)
+}
+func (n *collectionNode) ListCollectionTags(ctx context.Context) ([]domain.CollectionTag, error) {
+	return n.d.ListCollectionTags(ctx)
+}
+
+type paymentNode struct {
+	provider.AccountDriver
+	d *Driver
+}
+
+func (n *paymentNode) UnwrapDriver() provider.AccountDriver { return n.AccountDriver }
+func (n *paymentNode) ListPayments(ctx context.Context, req provider.ListPaymentsRequest) (provider.ListPaymentsResult, error) {
+	return n.d.ListPayments(ctx, req)
+}
+func (n *paymentNode) GetPayment(ctx context.Context, req provider.GetPaymentRequest) (domain.PaymentItem, error) {
+	return n.d.GetPayment(ctx, req)
+}
+func (n *paymentNode) HandlePayment(ctx context.Context, req provider.HandlePaymentRequest) (domain.PaymentActionResult, error) {
+	return n.d.HandlePayment(ctx, req)
+}
+
 func wrapSubsetDriver(drv *Driver, ports map[Port]bool) provider.AccountDriver {
 	var cur provider.AccountDriver = &coreAdapter{d: drv}
 	if ports[PortAuth] {
@@ -267,6 +393,21 @@ func wrapSubsetDriver(drv *Driver, ports map[Port]bool) provider.AccountDriver {
 	}
 	if ports[PortWebhookInbound] {
 		cur = &webhookNode{AccountDriver: cur, d: drv}
+	}
+	if ports[PortProfile] {
+		cur = &profileNode{AccountDriver: cur, d: drv}
+	}
+	if ports[PortConversation] {
+		cur = &conversationNode{AccountDriver: cur, d: drv}
+	}
+	if ports[PortFeed] {
+		cur = &feedNode{AccountDriver: cur, d: drv}
+	}
+	if ports[PortCollection] {
+		cur = &collectionNode{AccountDriver: cur, d: drv}
+	}
+	if ports[PortPayment] {
+		cur = &paymentNode{AccountDriver: cur, d: drv}
 	}
 	return cur
 }

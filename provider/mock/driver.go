@@ -85,9 +85,21 @@ type Driver struct {
 	comments     map[string]domain.Comment
 	reactions    map[reactionKey]bool
 	media        map[string]mediaItem
+
+	// Extended port state (Ports #10–#14).
+	ownProfile     domain.OwnProfile
+	textStatus     domain.TextStatus
+	typingState    map[string]provider.SetTypingResult
+	translations   map[string]domain.MessageTranslation
+	transcripts    map[string]domain.MessageTranscript
+	contactLabels  []domain.ContactLabel
+	friendRequests map[string]domain.FriendRequest
+	subscriptions  map[string]domain.Subscription
+	collections    map[string]domain.CollectionItem
+	payments       map[string]domain.PaymentItem
 }
 
-// Compile-time checks for AccountDriver and all 9 optional ports.
+// Compile-time checks for AccountDriver and all 14 optional ports.
 var (
 	_ provider.AccountDriver      = (*Driver)(nil)
 	_ provider.AuthPort           = (*Driver)(nil)
@@ -99,6 +111,11 @@ var (
 	_ provider.MediaPort          = (*Driver)(nil)
 	_ provider.AnalyticsPort      = (*Driver)(nil)
 	_ provider.WebhookInboundPort = (*Driver)(nil)
+	_ provider.ProfilePort        = (*Driver)(nil)
+	_ provider.ConversationPort   = (*Driver)(nil)
+	_ provider.FeedPort           = (*Driver)(nil)
+	_ provider.CollectionPort     = (*Driver)(nil)
+	_ provider.PaymentPort        = (*Driver)(nil)
 )
 
 func newDriver(
@@ -130,30 +147,45 @@ func newDriver(
 	webhookSecret, _ := cfg.Config["webhook_secret"].(string)
 
 	d := &Driver{
-		desc:          desc,
-		ports:         maps.Clone(ports),
-		cfg:           cfg,
-		host:          host,
-		now:           nowFn,
-		requireAuth:   reqAuth,
-		webhookSecret: webhookSecret,
-		status:        domain.AccountStatusStopped,
-		statusMsg:     "stopped",
-		events:        make(chan domain.EventEnvelope, 128),
-		authSessions:  make(map[string]*authSession),
-		targets:       make(map[string]domain.Target),
-		contacts:      make(map[string]domain.Contact),
-		rooms:         make(map[string]domain.Room),
-		roomMembers:   make(map[string]map[string]domain.RoomMember),
-		roomBanned:    make(map[string]map[string]bool),
-		messages:      make(map[string][]domain.Message),
-		lastRead:      make(map[string]string),
-		pinnedMsgs:    make(map[pinKey]bool),
-		drafts:        make(map[string]domain.ContentDraft),
-		publications:  make(map[string]domain.Publication),
-		comments:      make(map[string]domain.Comment),
-		reactions:     make(map[reactionKey]bool),
-		media:         make(map[string]mediaItem),
+		desc:           desc,
+		ports:          maps.Clone(ports),
+		cfg:            cfg,
+		host:           host,
+		now:            nowFn,
+		requireAuth:    reqAuth,
+		webhookSecret:  webhookSecret,
+		status:         domain.AccountStatusStopped,
+		statusMsg:      "stopped",
+		events:         make(chan domain.EventEnvelope, 128),
+		authSessions:   make(map[string]*authSession),
+		targets:        make(map[string]domain.Target),
+		contacts:       make(map[string]domain.Contact),
+		rooms:          make(map[string]domain.Room),
+		roomMembers:    make(map[string]map[string]domain.RoomMember),
+		roomBanned:     make(map[string]map[string]bool),
+		messages:       make(map[string][]domain.Message),
+		lastRead:       make(map[string]string),
+		pinnedMsgs:     make(map[pinKey]bool),
+		drafts:         make(map[string]domain.ContentDraft),
+		publications:   make(map[string]domain.Publication),
+		comments:       make(map[string]domain.Comment),
+		reactions:      make(map[reactionKey]bool),
+		media:          make(map[string]mediaItem),
+		typingState:    make(map[string]provider.SetTypingResult),
+		translations:   make(map[string]domain.MessageTranslation),
+		transcripts:    make(map[string]domain.MessageTranscript),
+		friendRequests: make(map[string]domain.FriendRequest),
+		subscriptions:  make(map[string]domain.Subscription),
+		collections:    make(map[string]domain.CollectionItem),
+		payments:       make(map[string]domain.PaymentItem),
+		ownProfile: domain.OwnProfile{
+			AccountID:   cfg.AccountID,
+			Platform:    desc.Platform,
+			UserID:      cfg.AccountID,
+			Handle:      cfg.Handle,
+			DisplayName: cfg.DisplayName,
+			SyncedAt:    nowFn(),
+		},
 	}
 
 	if seedData {
@@ -238,6 +270,94 @@ func (d *Driver) seedFixtures() {
 		},
 	}
 	d.roomBanned["room-general"] = make(map[string]bool)
+
+	// Extended port seed fixtures.
+	d.contactLabels = []domain.ContactLabel{
+		{LabelID: "lbl-friends", Name: "Friends", SortOrder: 1},
+		{LabelID: "lbl-work", Name: "Work", SortOrder: 2},
+	}
+	d.friendRequests["fr-charlie"] = domain.FriendRequest{
+		RequestID:   "fr-charlie",
+		AccountID:   d.cfg.AccountID,
+		Platform:    d.desc.Platform,
+		PeerID:      "contact-charlie",
+		DisplayName: "Charlie",
+		Direction:   "incoming",
+		Greeting:    "Hi, let's connect!",
+		State:       "pending",
+		Actionable:  true,
+		Version:     "v1",
+		UpdatedAt:   now,
+	}
+	d.publications["moment-1"] = domain.Publication{
+		PublicationID: "moment-1",
+		AccountID:     d.cfg.AccountID,
+		Platform:      d.desc.Platform,
+		Kind:          domain.ContentKindMoment,
+		Status:        domain.PublishStatusPublished,
+		Title:         "Mock Moment",
+		Body:          "Hello from the seeded mock feed",
+		PublishedAt:   now,
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}
+	d.subscriptions["sub-society"] = domain.Subscription{
+		SubscriptionID: "sub-society",
+		AccountID:      d.cfg.AccountID,
+		Platform:       d.desc.Platform,
+		Name:           "Society Official",
+		Handle:         "@society_official",
+		Description:    "Official Society updates",
+		Kind:           "subscription",
+		Verified:       true,
+		MenuJSON:       `[{"key":"latest","label":"Latest"}]`,
+	}
+	d.collections["col-1"] = domain.CollectionItem{
+		ItemID:     "col-1",
+		AccountID:  d.cfg.AccountID,
+		Platform:   d.desc.Platform,
+		Kind:       "note",
+		Title:      "Seeded Note",
+		Text:       "Remember to review Society v2 contracts",
+		SourceName: "Alice",
+		Tags:       []string{"society"},
+		Starred:    true,
+		CreatedAt:  now,
+		UpdatedAt:  now,
+	}
+	d.payments["pay-transfer-1"] = domain.PaymentItem{
+		PaymentID:  "pay-transfer-1",
+		AccountID:  d.cfg.AccountID,
+		Platform:   d.desc.Platform,
+		MessageID:  "msg-pay-transfer-1",
+		TargetID:   "target-alice",
+		Kind:       "transfer",
+		Direction:  "received",
+		Status:     "pending",
+		AmountText: "88.00",
+		Currency:   "CNY",
+		Memo:       "Coffee",
+		SenderID:   alice.ContactID,
+		ReceiverID: d.cfg.AccountID,
+		CreatedAt:  now,
+		ExpiresAt:  now.Add(24 * time.Hour),
+	}
+	d.payments["pay-redpacket-1"] = domain.PaymentItem{
+		PaymentID:  "pay-redpacket-1",
+		AccountID:  d.cfg.AccountID,
+		Platform:   d.desc.Platform,
+		MessageID:  "msg-pay-redpacket-1",
+		TargetID:   "room-general",
+		Kind:       "red_packet",
+		Direction:  "received",
+		Status:     "unopened",
+		AmountText: "10.00",
+		Currency:   "CNY",
+		Memo:       "Best wishes",
+		SenderID:   bob.ContactID,
+		CreatedAt:  now,
+		ExpiresAt:  now.Add(24 * time.Hour),
+	}
 }
 
 func (d *Driver) nextID(prefix string) string {

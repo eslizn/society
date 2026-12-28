@@ -80,6 +80,20 @@ func TestEnumsValidity(t *testing.T) {
 	if !FriendshipActionAccept.Valid() || FriendshipActionUnspecified.Valid() {
 		t.Fatalf("FriendshipAction.Valid mismatch")
 	}
+	for _, k := range []MessageKind{MessageKindPat, MessageKindGroupNote, MessageKindMiniProgram, MessageKindChatHistory, MessageKindPayment} {
+		if !k.Valid() {
+			t.Fatalf("expected MessageKind %q valid", k)
+		}
+	}
+	if !TypingModeTyping.Valid() || !TypingModeRecording.Valid() || TypingModeUnspecified.Valid() {
+		t.Fatalf("TypingMode.Valid mismatch")
+	}
+	if !SubscriptionActionFollow.Valid() || !SubscriptionActionMenuClick.Valid() || SubscriptionActionUnspecified.Valid() {
+		t.Fatalf("SubscriptionAction.Valid mismatch")
+	}
+	if !PaymentActionAcceptTransfer.Valid() || !PaymentActionRefuseTransfer.Valid() || !PaymentActionOpenRedPacket.Valid() || PaymentActionUnspecified.Valid() {
+		t.Fatalf("PaymentAction.Valid mismatch")
+	}
 }
 
 func TestExtrasValidationAndHelpers(t *testing.T) {

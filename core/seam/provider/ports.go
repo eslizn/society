@@ -469,3 +469,360 @@ type WebhookInboundPort interface {
 	WebhookSpec() WebhookSpec
 	HandleWebhook(ctx context.Context, req WebhookRequest) (WebhookResponse, error)
 }
+
+// -----------------------------------------------------------------------------
+// 10. ProfilePort
+// -----------------------------------------------------------------------------
+
+// GetOwnProfileRequest fetches the authenticated account's own profile.
+type GetOwnProfileRequest struct {
+	Refresh       bool          `json:"refresh,omitempty"`
+	IncludeQRCode bool          `json:"include_qr_code,omitempty"`
+	Extras        domain.Extras `json:"extras,omitempty"`
+}
+
+// UpdateOwnProfileRequest patches mutable fields on the authenticated account's profile.
+type UpdateOwnProfileRequest struct {
+	DisplayName *string          `json:"display_name,omitempty"`
+	Gender      *string          `json:"gender,omitempty"`
+	Country     *string          `json:"country,omitempty"`
+	Province    *string          `json:"province,omitempty"`
+	City        *string          `json:"city,omitempty"`
+	Bio         *string          `json:"bio,omitempty"`
+	PatSuffix   *string          `json:"pat_suffix,omitempty"`
+	Avatar      *domain.MediaRef `json:"avatar,omitempty"`
+	Cover       *domain.MediaRef `json:"cover,omitempty"`
+	Extras      domain.Extras    `json:"extras,omitempty"`
+}
+
+// SetTextStatusRequest publishes or replaces the account's personal text status.
+type SetTextStatusRequest struct {
+	IdempotencyKey     string        `json:"idempotency_key,omitempty"`
+	IconID             string        `json:"icon_id,omitempty"`
+	IconLabel          string        `json:"icon_label,omitempty"`
+	Text               string        `json:"text,omitempty"`
+	Visibility         string        `json:"visibility,omitempty"`
+	VisibilityUsers    []string      `json:"visibility_users,omitempty"`
+	VisibilityLabelIDs []int64       `json:"visibility_label_ids,omitempty"`
+	Extras             domain.Extras `json:"extras,omitempty"`
+}
+
+// SetTypingRequest sets or clears a typing or voice-recording indicator in a conversation.
+type SetTypingRequest struct {
+	TargetID string            `json:"target_id"`
+	Active   bool              `json:"active"`
+	Mode     domain.TypingMode `json:"mode,omitempty"`
+	Extras   domain.Extras     `json:"extras,omitempty"`
+}
+
+// SetTypingResult reports best-effort delivery outcome for a typing indicator.
+type SetTypingResult struct {
+	TargetID  string            `json:"target_id"`
+	Active    bool              `json:"active"`
+	Mode      domain.TypingMode `json:"mode,omitempty"`
+	Delivered bool              `json:"delivered"`
+	Status    string            `json:"status,omitempty"`
+}
+
+// ProfilePort manages the account's own profile, ephemeral text status, and presence indicators.
+type ProfilePort interface {
+	GetOwnProfile(ctx context.Context, req GetOwnProfileRequest) (domain.OwnProfile, error)
+	UpdateOwnProfile(ctx context.Context, req UpdateOwnProfileRequest) (domain.OwnProfile, error)
+	GetTextStatus(ctx context.Context) (domain.TextStatus, error)
+	SetTextStatus(ctx context.Context, req SetTextStatusRequest) (domain.TextStatus, error)
+	ClearTextStatus(ctx context.Context) error
+	SetTyping(ctx context.Context, req SetTypingRequest) (SetTypingResult, error)
+}
+
+// -----------------------------------------------------------------------------
+// 11. ConversationPort
+// -----------------------------------------------------------------------------
+
+// SearchMessagesRequest searches stored messages across one or all conversations.
+type SearchMessagesRequest struct {
+	TargetID  string        `json:"target_id,omitempty"`
+	Query     string        `json:"query"`
+	PageSize  int32         `json:"page_size,omitempty"`
+	PageToken string        `json:"page_token,omitempty"`
+	Extras    domain.Extras `json:"extras,omitempty"`
+}
+
+// TranslateMessageRequest translates or clears a translation on a message.
+type TranslateMessageRequest struct {
+	TargetID       string        `json:"target_id,omitempty"`
+	MessageID      string        `json:"message_id"`
+	TargetLanguage string        `json:"target_language,omitempty"`
+	Clear          bool          `json:"clear,omitempty"`
+	Extras         domain.Extras `json:"extras,omitempty"`
+}
+
+// TranscribeMessageRequest requests voice-to-text transcription for an audio message.
+type TranscribeMessageRequest struct {
+	TargetID  string        `json:"target_id,omitempty"`
+	MessageID string        `json:"message_id"`
+	Extras    domain.Extras `json:"extras,omitempty"`
+}
+
+// SetTargetSettingsRequest updates per-conversation mute, pin, fold, or unread mark flags.
+type SetTargetSettingsRequest struct {
+	TargetID   string        `json:"target_id"`
+	Muted      *bool         `json:"muted,omitempty"`
+	Pinned     *bool         `json:"pinned,omitempty"`
+	Folded     *bool         `json:"folded,omitempty"`
+	MarkUnread *bool         `json:"mark_unread,omitempty"`
+	Extras     domain.Extras `json:"extras,omitempty"`
+}
+
+// CreateRoomRequest creates a new multi-participant group room.
+type CreateRoomRequest struct {
+	IdempotencyKey string        `json:"idempotency_key,omitempty"`
+	Topic          string        `json:"topic,omitempty"`
+	MemberIDs      []string      `json:"member_ids"`
+	Extras         domain.Extras `json:"extras,omitempty"`
+}
+
+// LeaveRoomRequest leaves a joined group room.
+type LeaveRoomRequest struct {
+	IdempotencyKey string        `json:"idempotency_key,omitempty"`
+	RoomID         string        `json:"room_id"`
+	Extras         domain.Extras `json:"extras,omitempty"`
+}
+
+// UpdateRoomSettingsRequest updates group settings, admins, personal group remark/name, or invite QR.
+type UpdateRoomSettingsRequest struct {
+	RoomID          string        `json:"room_id"`
+	JoinApproval    *bool         `json:"join_approval,omitempty"`
+	MyDisplayName   *string       `json:"my_display_name,omitempty"`
+	Remark          *string       `json:"remark,omitempty"`
+	SavedToContacts *bool         `json:"saved_to_contacts,omitempty"`
+	AddAdminIDs     []string      `json:"add_admin_ids,omitempty"`
+	RemoveAdminIDs  []string      `json:"remove_admin_ids,omitempty"`
+	FetchInviteQR   bool          `json:"fetch_invite_qr,omitempty"`
+	Extras          domain.Extras `json:"extras,omitempty"`
+}
+
+// UpdateContactRequest updates rich contact metadata, labels, star/block, or feed privacy flags.
+type UpdateContactRequest struct {
+	ContactID       string        `json:"contact_id"`
+	Alias           *string       `json:"alias,omitempty"`
+	Description     *string       `json:"description,omitempty"`
+	LabelIDs        []string      `json:"label_ids,omitempty"`
+	ReplaceLabels   bool          `json:"replace_labels,omitempty"`
+	Starred         *bool         `json:"starred,omitempty"`
+	Blocked         *bool         `json:"blocked,omitempty"`
+	ChatsOnly       *bool         `json:"chats_only,omitempty"`
+	HideMyFeed      *bool         `json:"hide_my_feed,omitempty"`
+	HideTheirFeed   *bool         `json:"hide_their_feed,omitempty"`
+	ExpectedVersion string        `json:"expected_version,omitempty"`
+	Extras          domain.Extras `json:"extras,omitempty"`
+}
+
+// ListFriendRequestsRequest queries incoming and outgoing contact requests.
+type ListFriendRequestsRequest struct {
+	Direction      string `json:"direction,omitempty"`
+	ActionableOnly bool   `json:"actionable_only,omitempty"`
+	Query          string `json:"query,omitempty"`
+	PageSize       int32  `json:"page_size,omitempty"`
+	PageToken      string `json:"page_token,omitempty"`
+}
+
+// ListFriendRequestsResult holds a paginated slice of friend requests.
+type ListFriendRequestsResult struct {
+	Requests      []domain.FriendRequest `json:"requests"`
+	NextPageToken string                 `json:"next_page_token,omitempty"`
+}
+
+// ConversationPort provides message search/translation/transcription, conversation
+// settings, group lifecycle/settings, rich contact management, labels, and friend requests.
+type ConversationPort interface {
+	SearchMessages(ctx context.Context, req SearchMessagesRequest) (ListMessagesResult, error)
+	TranslateMessage(ctx context.Context, req TranslateMessageRequest) (domain.MessageTranslation, error)
+	TranscribeMessage(ctx context.Context, req TranscribeMessageRequest) (domain.MessageTranscript, error)
+	SetTargetSettings(ctx context.Context, req SetTargetSettingsRequest) (domain.Target, error)
+	CreateRoom(ctx context.Context, req CreateRoomRequest) (domain.Room, error)
+	LeaveRoom(ctx context.Context, req LeaveRoomRequest) error
+	UpdateRoomSettings(ctx context.Context, req UpdateRoomSettingsRequest) (domain.Room, error)
+	UpdateContact(ctx context.Context, req UpdateContactRequest) (domain.Contact, error)
+	ListContactLabels(ctx context.Context) ([]domain.ContactLabel, error)
+	ListFriendRequests(ctx context.Context, req ListFriendRequestsRequest) (ListFriendRequestsResult, error)
+}
+
+// -----------------------------------------------------------------------------
+// 12. FeedPort
+// -----------------------------------------------------------------------------
+
+// ListFeedRequest queries social feed posts, author albums, or article feeds.
+type ListFeedRequest struct {
+	FeedKind   string        `json:"feed_kind,omitempty"`
+	AuthorID   string        `json:"author_id,omitempty"`
+	Query      string        `json:"query,omitempty"`
+	PinnedOnly bool          `json:"pinned_only,omitempty"`
+	PageSize   int32         `json:"page_size,omitempty"`
+	PageToken  string        `json:"page_token,omitempty"`
+	Extras     domain.Extras `json:"extras,omitempty"`
+}
+
+// ListFeedResult holds a paginated slice of feed publications.
+type ListFeedResult struct {
+	Items         []domain.Publication `json:"items"`
+	NextPageToken string               `json:"next_page_token,omitempty"`
+}
+
+// GetFeedItemRequest retrieves a single feed post by ID.
+type GetFeedItemRequest struct {
+	ItemID  string        `json:"item_id"`
+	Refresh bool          `json:"refresh,omitempty"`
+	Extras  domain.Extras `json:"extras,omitempty"`
+}
+
+// PinFeedItemRequest pins or unpins one of the account's own feed posts.
+type PinFeedItemRequest struct {
+	ItemID string        `json:"item_id"`
+	Pinned bool          `json:"pinned"`
+	Extras domain.Extras `json:"extras,omitempty"`
+}
+
+// ReadArticleRequest extracts a linked article as Markdown from a message, moment, or favorite.
+type ReadArticleRequest struct {
+	SourceKind string        `json:"source_kind"` // "message"|"moment"|"collection"
+	SourceID   string        `json:"source_id"`
+	ItemIndex  int32         `json:"item_index,omitempty"`
+	Extras     domain.Extras `json:"extras,omitempty"`
+}
+
+// ListSubscriptionsRequest lists or searches followed subscriptions/official accounts.
+type ListSubscriptionsRequest struct {
+	Query         string `json:"query,omitempty"`
+	Kind          string `json:"kind,omitempty"`
+	StarredOnly   bool   `json:"starred_only,omitempty"`
+	IncludeRemote bool   `json:"include_remote,omitempty"`
+	PageSize      int32  `json:"page_size,omitempty"`
+	PageToken     string `json:"page_token,omitempty"`
+}
+
+// ListSubscriptionsResult holds a paginated slice of subscriptions.
+type ListSubscriptionsResult struct {
+	Subscriptions []domain.Subscription `json:"subscriptions"`
+	NextPageToken string                `json:"next_page_token,omitempty"`
+}
+
+// HandleSubscriptionRequest follows, unfollows, stars/unstars, or triggers a menu action.
+type HandleSubscriptionRequest struct {
+	IdempotencyKey string                    `json:"idempotency_key,omitempty"`
+	SubscriptionID string                    `json:"subscription_id,omitempty"`
+	TargetRef      string                    `json:"target_ref,omitempty"`
+	Action         domain.SubscriptionAction `json:"action"`
+	MenuKey        string                    `json:"menu_key,omitempty"`
+	Extras         domain.Extras             `json:"extras,omitempty"`
+}
+
+// HandleSubscriptionResult reports the outcome of a subscription action.
+type HandleSubscriptionResult struct {
+	Handled      bool                 `json:"handled"`
+	Subscription *domain.Subscription `json:"subscription,omitempty"`
+	Extras       domain.Extras        `json:"extras,omitempty"`
+}
+
+// FeedPort manages social feed browsing/pinning, article extraction, and subscription management.
+type FeedPort interface {
+	ListFeed(ctx context.Context, req ListFeedRequest) (ListFeedResult, error)
+	GetFeedItem(ctx context.Context, req GetFeedItemRequest) (domain.Publication, error)
+	PinFeedItem(ctx context.Context, req PinFeedItemRequest) (domain.Publication, error)
+	ReadArticle(ctx context.Context, req ReadArticleRequest) (domain.ArticleContent, error)
+	ListSubscriptions(ctx context.Context, req ListSubscriptionsRequest) (ListSubscriptionsResult, error)
+	HandleSubscription(ctx context.Context, req HandleSubscriptionRequest) (HandleSubscriptionResult, error)
+}
+
+// -----------------------------------------------------------------------------
+// 13. CollectionPort
+// -----------------------------------------------------------------------------
+
+// ListCollectionsRequest lists or searches saved favorites, bookmarks, or notes.
+type ListCollectionsRequest struct {
+	Kind        string `json:"kind,omitempty"`
+	Tag         string `json:"tag,omitempty"`
+	StarredOnly bool   `json:"starred_only,omitempty"`
+	Query       string `json:"query,omitempty"`
+	PageSize    int32  `json:"page_size,omitempty"`
+	PageToken   string `json:"page_token,omitempty"`
+}
+
+// ListCollectionsResult holds a paginated slice of collection items.
+type ListCollectionsResult struct {
+	Items         []domain.CollectionItem `json:"items"`
+	NextPageToken string                  `json:"next_page_token,omitempty"`
+}
+
+// SaveCollectionRequest saves a message, text snippet, or rich note into Collections.
+type SaveCollectionRequest struct {
+	IdempotencyKey  string            `json:"idempotency_key,omitempty"`
+	Kind            string            `json:"kind,omitempty"`
+	SourceMessageID string            `json:"source_message_id,omitempty"`
+	Title           string            `json:"title,omitempty"`
+	Text            string            `json:"text,omitempty"`
+	Media           []domain.MediaRef `json:"media,omitempty"`
+	Tags            []string          `json:"tags,omitempty"`
+	Extras          domain.Extras     `json:"extras,omitempty"`
+}
+
+// UpdateCollectionRequest updates note content, tags, or star state on a collection item.
+type UpdateCollectionRequest struct {
+	ItemID     string        `json:"item_id"`
+	Text       *string       `json:"text,omitempty"`
+	AddTags    []string      `json:"add_tags,omitempty"`
+	RemoveTags []string      `json:"remove_tags,omitempty"`
+	Starred    *bool         `json:"starred,omitempty"`
+	Extras     domain.Extras `json:"extras,omitempty"`
+}
+
+// CollectionPort manages saved favorites, bookmarks, rich notes, and tags.
+type CollectionPort interface {
+	ListCollections(ctx context.Context, req ListCollectionsRequest) (ListCollectionsResult, error)
+	GetCollection(ctx context.Context, itemID string) (domain.CollectionItem, error)
+	SaveCollection(ctx context.Context, req SaveCollectionRequest) (domain.CollectionItem, error)
+	UpdateCollection(ctx context.Context, req UpdateCollectionRequest) (domain.CollectionItem, error)
+	DeleteCollection(ctx context.Context, itemID string) error
+	ListCollectionTags(ctx context.Context) ([]domain.CollectionTag, error)
+}
+
+// -----------------------------------------------------------------------------
+// 14. PaymentPort
+// -----------------------------------------------------------------------------
+
+// ListPaymentsRequest lists pending transfers or payment records.
+type ListPaymentsRequest struct {
+	Direction string `json:"direction,omitempty"`
+	Kind      string `json:"kind,omitempty"`
+	PageSize  int32  `json:"page_size,omitempty"`
+	PageToken string `json:"page_token,omitempty"`
+}
+
+// ListPaymentsResult holds a paginated slice of payment items.
+type ListPaymentsResult struct {
+	Items         []domain.PaymentItem `json:"items"`
+	NextPageToken string               `json:"next_page_token,omitempty"`
+}
+
+// GetPaymentRequest inspects a transfer or red-packet status without moving funds.
+type GetPaymentRequest struct {
+	MessageID string        `json:"message_id,omitempty"`
+	PaymentID string        `json:"payment_id,omitempty"`
+	Extras    domain.Extras `json:"extras,omitempty"`
+}
+
+// HandlePaymentRequest executes a financial action (requires explicit Confirm=true).
+type HandlePaymentRequest struct {
+	IdempotencyKey string               `json:"idempotency_key,omitempty"`
+	MessageID      string               `json:"message_id,omitempty"`
+	PaymentID      string               `json:"payment_id,omitempty"`
+	Action         domain.PaymentAction `json:"action"`
+	Confirm        bool                 `json:"confirm"`
+	Extras         domain.Extras        `json:"extras,omitempty"`
+}
+
+// PaymentPort provides inspection and guardrail-protected handling of transfers and red packets.
+type PaymentPort interface {
+	ListPayments(ctx context.Context, req ListPaymentsRequest) (ListPaymentsResult, error)
+	GetPayment(ctx context.Context, req GetPaymentRequest) (domain.PaymentItem, error)
+	HandlePayment(ctx context.Context, req HandlePaymentRequest) (domain.PaymentActionResult, error)
+}

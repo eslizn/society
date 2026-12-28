@@ -18,6 +18,7 @@ func TestParseGoWorkRealWorkspace(t *testing.T) {
 		"./provider/telegram",
 		"./provider/tiktok",
 		"./provider/wechat_oa",
+		"./provider/wechat_personal",
 		"./provider/x",
 		"./sdk",
 		"./testing/societytest",

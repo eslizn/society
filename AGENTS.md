@@ -14,7 +14,7 @@
 
 ### 铁律 1：严格模块边界与零第三方依赖内核
 
-仓库使用 10 模块 Go Workspace（`go.work`），各模块依赖边界由 `make doctor` 自动化强制审计：
+仓库使用 11 模块 Go Workspace（`go.work`），各模块依赖边界由 `make doctor` 自动化强制审计：
 
 | 模块路径 | Go 模块 | 允许的依赖 | 职责范围 |
 |---|---|---|---|
@@ -23,6 +23,7 @@
 | `sdk/` | `github.com/eslizn/society/sdk` | 仅 `society/core` | 统一 `*sdk.Client`、`Backend`、`NewLocal`、能力感知子客户端 |
 | `provider/mock/` | `github.com/eslizn/society/provider/mock` | 仅 `society/core`（测试可用 `societytest`） | `mock.memory` 全端口内存参考实现 |
 | `provider/tiktok/` | `github.com/eslizn/society/provider/tiktok` | 仅 `society/core`（测试可用 `societytest`） | `tiktok.api` TikTok Content Posting API v2 |
+| `provider/wechat_personal/` | `github.com/eslizn/society/provider/wechat_personal` | 仅 `society/core`（测试可用 `societytest`） | `wechat.personal`（`runtime.native_protocol`）`agent-wechat` HTTP+SSE 原生协议适配器 |
 | `provider/telegram/` | `github.com/eslizn/society/provider/telegram` | 独立 `go.mod` | `telegram.bot` / `telegram.mtproto` |
 | `provider/wechat_oa/` | `github.com/eslizn/society/provider/wechat_oa` | 独立 `go.mod` | `wechat.oa` 微信公众号/服务号官方 API |
 | `provider/x/` | `github.com/eslizn/society/provider/x` | 独立 `go.mod` | `x.api_v2` X（Twitter）API v2 |
@@ -45,14 +46,14 @@
 ### 铁律 4：Go 1.27 工具链、并发安全与确定性测试
 
 - `go.work` 与各模块 `go.mod` 统一声明 `go 1.27`（`toolchain go1.27.5`）。
-- 全仓 10 个模块必须全部通过 `go test -race ./...`。
+- 全仓 11 个模块必须全部通过 `go test -race ./...`。
 - 冷却窗口、超时取消与优雅停机排空（Graceful Drain）等时序逻辑优先使用注入时钟或 `testing/synctest`。
 - 任何新增或修改的 Provider 必须接入 `testing/societytest` 的 `CoreSuite` 与对应能力 `PortSuites` TCK 套件并通过断言。
 
 ### 铁律 5：Provider 命名与接口对称性
 
-- Provider 类型命名严格遵循 `<platform>.<runtime>` 规范（例如 `mock.memory`、`telegram.bot`、`telegram.mtproto`、`wechat.oa`、`x.api_v2`、`tiktok.api`）。
-- 所有 `AccountDriver`、9 个可选端口与 SDK 方法严禁重载式 getter/setter，必须使用显式对称动词（`Get*` / `Set*` / `List*` / `Send*` / `Reply*` / `Add*` / `Remove*` / `Publish*` / `Delete*`）。
+- Provider 类型命名严格遵循 `<platform>.<runtime>` 规范（例如 `mock.memory`、`telegram.bot`、`telegram.mtproto`、`wechat.oa`、`wechat.personal`、`x.api_v2`、`tiktok.api`）。
+- 所有 `AccountDriver`、14 个可选端口与 SDK 方法严禁重载式 getter/setter，必须使用显式对称动词（`Get*` / `Set*` / `List*` / `Send*` / `Reply*` / `Add*` / `Remove*` / `Publish*` / `Delete*`）。
 
 ---
 
@@ -62,7 +63,7 @@
 society/
 ├── AGENTS.md                   # 本文件：工程规范与架构铁律
 ├── README.md                   # 项目总览与快速上手
-├── go.work                     # 10 模块 Go Workspace
+├── go.work                     # 11 模块 Go Workspace
 ├── go.mod                      # 根门面模块 github.com/eslizn/society
 ├── society.go                  # 根门面实现（New / NewFromEngine / Options）
 ├── core/                       # 0 外部依赖内核（纯 stdlib）
@@ -76,7 +77,7 @@ society/
 │   ├── security/               # SecretBox（AES-256-GCM/HKDF）+ MediaSigner
 │   └── storage/memory/         # 内置零依赖内存 storage.Store
 ├── sdk/                        # 0 外部依赖（仅 society/core）：*sdk.Client 与能力子客户端
-├── provider/                   # 5 个独立平台 Provider 子模块
+├── provider/                   # 6 个独立平台 Provider 子模块
 ├── testing/societytest/        # 0 外部依赖（仅 society/core）：CoreSuite + PortSuites TCK
 ├── tools/dev/                  # 0 外部依赖（纯 stdlib）：跨平台 Makefile 工具链
 ├── examples/sdk-demo/main.go   # 零环境变量纯 SDK 运行示例
@@ -87,7 +88,7 @@ society/
 
 ## 4. 变更与提交前验收清单（Definition of Done）
 
-1. **完整校验**：运行 `make check`（依次执行 `fmt-check`、`vet`、`test-race`、`doctor`、`demo`），10 个模块全部通过。
+1. **完整校验**：运行 `make check`（依次执行 `fmt-check`、`vet`、`test-race`、`doctor`、`demo`），11 个模块全部通过。
 2. **依赖与纯净度守卫**：确认 `make doctor` 通过（`go.work` 与磁盘 `go.mod` 完全一致、无禁用依赖、非测试代码零 `os.Getenv`/`os.LookupEnv`、零 UI/管理端残留导入）。
 3. **TCK 校验**：修改 Provider 或 `core/seam/provider` 时，确认对应 `testing/societytest` 套件全部通过。
 4. **文档同步**：调整公开 API、模块边界、能力端口或安全原语时，同步更新 `README.md` 与 `docs/`。
@@ -98,4 +99,4 @@ society/
 
 - 项目总览与快速开始：[README.md](README.md)
 - 系统总体架构与核心子包：[docs/architecture.md](docs/architecture.md)
-- 能力模型、9 大可选端口与平台能力矩阵：[docs/capability-model.md](docs/capability-model.md)
+- 能力模型、14 大可选端口与平台能力矩阵：[docs/capability-model.md](docs/capability-model.md)

@@ -86,6 +86,47 @@ type Backend interface {
 	// Events
 	SubscribeEvents(ctx context.Context, opts engine.SubscribeOptions) (<-chan engine.EventFrame, error)
 
+	// Profile & Presence
+	GetOwnProfile(ctx context.Context, accountID string, req provider.GetOwnProfileRequest) (domain.OwnProfile, error)
+	UpdateOwnProfile(ctx context.Context, accountID string, req provider.UpdateOwnProfileRequest) (domain.OwnProfile, error)
+	GetTextStatus(ctx context.Context, accountID string) (domain.TextStatus, error)
+	SetTextStatus(ctx context.Context, accountID string, req provider.SetTextStatusRequest) (domain.TextStatus, error)
+	ClearTextStatus(ctx context.Context, accountID string) error
+	SetTyping(ctx context.Context, accountID string, req provider.SetTypingRequest) (provider.SetTypingResult, error)
+
+	// Conversation Extensions
+	SearchMessages(ctx context.Context, accountID string, req provider.SearchMessagesRequest) (provider.ListMessagesResult, error)
+	TranslateMessage(ctx context.Context, accountID string, req provider.TranslateMessageRequest) (domain.MessageTranslation, error)
+	TranscribeMessage(ctx context.Context, accountID string, req provider.TranscribeMessageRequest) (domain.MessageTranscript, error)
+	SetTargetSettings(ctx context.Context, accountID string, req provider.SetTargetSettingsRequest) (domain.Target, error)
+	CreateRoom(ctx context.Context, accountID string, req provider.CreateRoomRequest) (domain.Room, error)
+	LeaveRoom(ctx context.Context, accountID string, req provider.LeaveRoomRequest) error
+	UpdateRoomSettings(ctx context.Context, accountID string, req provider.UpdateRoomSettingsRequest) (domain.Room, error)
+	UpdateContact(ctx context.Context, accountID string, req provider.UpdateContactRequest) (domain.Contact, error)
+	ListContactLabels(ctx context.Context, accountID string) ([]domain.ContactLabel, error)
+	ListFriendRequests(ctx context.Context, accountID string, req provider.ListFriendRequestsRequest) (provider.ListFriendRequestsResult, error)
+
+	// Feed, Articles & Subscriptions
+	ListFeed(ctx context.Context, accountID string, req provider.ListFeedRequest) (provider.ListFeedResult, error)
+	GetFeedItem(ctx context.Context, accountID string, req provider.GetFeedItemRequest) (domain.Publication, error)
+	PinFeedItem(ctx context.Context, accountID string, req provider.PinFeedItemRequest) (domain.Publication, error)
+	ReadArticle(ctx context.Context, accountID string, req provider.ReadArticleRequest) (domain.ArticleContent, error)
+	ListSubscriptions(ctx context.Context, accountID string, req provider.ListSubscriptionsRequest) (provider.ListSubscriptionsResult, error)
+	HandleSubscription(ctx context.Context, accountID string, req provider.HandleSubscriptionRequest) (provider.HandleSubscriptionResult, error)
+
+	// Collections
+	ListCollections(ctx context.Context, accountID string, req provider.ListCollectionsRequest) (provider.ListCollectionsResult, error)
+	GetCollection(ctx context.Context, accountID, itemID string) (domain.CollectionItem, error)
+	SaveCollection(ctx context.Context, accountID string, req provider.SaveCollectionRequest) (domain.CollectionItem, error)
+	UpdateCollection(ctx context.Context, accountID string, req provider.UpdateCollectionRequest) (domain.CollectionItem, error)
+	DeleteCollection(ctx context.Context, accountID, itemID string) error
+	ListCollectionTags(ctx context.Context, accountID string) ([]domain.CollectionTag, error)
+
+	// Payments
+	ListPayments(ctx context.Context, accountID string, req provider.ListPaymentsRequest) (provider.ListPaymentsResult, error)
+	GetPayment(ctx context.Context, accountID string, req provider.GetPaymentRequest) (domain.PaymentItem, error)
+	HandlePayment(ctx context.Context, accountID string, req provider.HandlePaymentRequest) (domain.PaymentActionResult, error)
+
 	// Lifecycle
 	Close(ctx context.Context) error
 }

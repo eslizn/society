@@ -19,12 +19,13 @@ type Cap string
 // CapKey is an alias for Cap for ergonomic alignment with architecture docs.
 type CapKey = Cap
 
-// Canonical capability constants covering runtime tiers and all 9 optional ports.
+// Canonical capability constants covering runtime tiers and all 14 optional ports.
 const (
 	// Runtime tier capabilities.
-	RuntimeOfficialAPI Cap = "runtime.official_api"
-	RuntimeBotAPI      Cap = "runtime.bot_api"
-	RuntimeMTProto     Cap = "runtime.mtproto"
+	RuntimeOfficialAPI    Cap = "runtime.official_api"
+	RuntimeBotAPI         Cap = "runtime.bot_api"
+	RuntimeMTProto        Cap = "runtime.mtproto"
+	RuntimeNativeProtocol Cap = "runtime.native_protocol"
 
 	// AuthPort capabilities.
 	AuthQR    Cap = "auth.qr"
@@ -82,10 +83,41 @@ const (
 
 	// WebhookInboundPort capabilities.
 	WebhookInbound Cap = "webhook.inbound"
+
+	// ProfilePort capabilities.
+	ProfileRead    Cap = "profile.read"
+	ProfileWrite   Cap = "profile.write"
+	ProfileStatus  Cap = "profile.status"
+	PresenceTyping Cap = "presence.typing"
+
+	// ConversationPort capabilities.
+	MessagingSearch         Cap = "messaging.search"
+	MessagingTranslate      Cap = "messaging.translate"
+	MessagingTranscribe     Cap = "messaging.transcribe"
+	DirectoryTargetSettings Cap = "directory.target_settings"
+	DirectoryContactManage  Cap = "directory.contact_manage"
+	RoomCreate              Cap = "room.create"
+	RoomLeave               Cap = "room.leave"
+	RoomSettings            Cap = "room.settings"
+
+	// FeedPort capabilities.
+	FeedRead          Cap = "feed.read"
+	FeedPin           Cap = "feed.pin"
+	FeedArticleRead   Cap = "feed.article_read"
+	SubscriptionRead  Cap = "subscription.read"
+	SubscriptionWrite Cap = "subscription.write"
+
+	// CollectionPort capabilities.
+	CollectionRead  Cap = "collection.read"
+	CollectionWrite Cap = "collection.write"
+
+	// PaymentPort capabilities.
+	PaymentRead Cap = "payment.read"
+	PaymentAct  Cap = "payment.act"
 )
 
 var allCaps = []Cap{
-	RuntimeOfficialAPI, RuntimeBotAPI, RuntimeMTProto,
+	RuntimeOfficialAPI, RuntimeBotAPI, RuntimeMTProto, RuntimeNativeProtocol,
 	AuthQR, AuthCode, AuthOAuth,
 	MessagingSend, MessagingReply, MessagingRecall, MessagingEdit, MessagingForward, MessagingHistory, MessagingMarkRead,
 	DirectoryTargets, DirectoryContacts, DirectoryAlias, DirectorySync,
@@ -95,6 +127,11 @@ var allCaps = []Cap{
 	MediaUpload, MediaDownload,
 	AnalyticsAccount, AnalyticsContent,
 	WebhookInbound,
+	ProfileRead, ProfileWrite, ProfileStatus, PresenceTyping,
+	MessagingSearch, MessagingTranslate, MessagingTranscribe, DirectoryTargetSettings, DirectoryContactManage, RoomCreate, RoomLeave, RoomSettings,
+	FeedRead, FeedPin, FeedArticleRead, SubscriptionRead, SubscriptionWrite,
+	CollectionRead, CollectionWrite,
+	PaymentRead, PaymentAct,
 }
 
 // AllCaps returns a defensive copy of all built-in canonical capabilities.
@@ -117,11 +154,15 @@ func Category(c Cap) string {
 func IsWriteCap(c Cap) bool {
 	switch c {
 	case MessagingSend, MessagingReply, MessagingRecall, MessagingEdit, MessagingForward, MessagingMarkRead,
-		DirectoryAlias,
-		RoomMembers, RoomTopic, RoomAnnounce, RoomModerate, RoomPin, RoomFriendship,
+		DirectoryAlias, DirectoryTargetSettings, DirectoryContactManage,
+		RoomMembers, RoomTopic, RoomAnnounce, RoomModerate, RoomPin, RoomFriendship, RoomCreate, RoomLeave, RoomSettings,
 		PublishText, PublishImage, PublishGallery, PublishVideo, PublishArticleHTML, PublishDraft, PublishSchedule, PublishDelete,
 		EngageCommentsReply, EngageCommentsDelete, EngageCommentsPin, EngageReaction,
-		MediaUpload:
+		MediaUpload,
+		ProfileWrite, ProfileStatus, PresenceTyping,
+		FeedPin, SubscriptionWrite,
+		CollectionWrite,
+		PaymentAct:
 		return true
 	default:
 		return false
