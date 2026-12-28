@@ -31,6 +31,12 @@ func RunCoreSuite(t *testing.T, opts TCKOptions) {
 		if !strings.HasPrefix(desc.Type, desc.Platform+".") {
 			t.Fatalf("Descriptor().Type %q must start with platform prefix %q", desc.Type, desc.Platform+".")
 		}
+		if desc.AccessChannel != "" && !desc.AccessChannel.Valid() {
+			t.Fatalf("Descriptor().AccessChannel %q is invalid", desc.AccessChannel)
+		}
+		if desc.AccountKind != "" && !desc.AccountKind.Valid() {
+			t.Fatalf("Descriptor().AccountKind %q is invalid", desc.AccountKind)
+		}
 		if desc.DisplayName == "" {
 			t.Fatalf("Descriptor().DisplayName must not be empty")
 		}

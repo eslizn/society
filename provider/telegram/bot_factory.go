@@ -167,14 +167,16 @@ func NewBotFactory(opts ...BotFactoryOption) *BotFactory {
 // for telegram.bot.
 func (f *BotFactory) Descriptor() provider.ProviderDescriptor {
 	return provider.ProviderDescriptor{
-		Type:         BotProviderType,
-		Platform:     Platform,
-		DisplayName:  "Telegram Bot API",
-		Description:  "Pure-Go Telegram Bot API adapter supporting messaging, channel publishing, group moderation, media, webhooks, and optional long-polling",
-		Version:      "1.0.0",
-		StaticCaps:   botStaticCaps(),
-		ConfigSchema: slices.Clone(botConfigSchema),
-		ExtraSchemas: slices.Clone(botExtraSchemas),
+		Type:          BotProviderType,
+		Platform:      Platform,
+		AccessChannel: provider.AccessChannelOfficial,
+		AccountKind:   provider.AccountKindBot,
+		DisplayName:   "Telegram Bot API",
+		Description:   "Pure-Go Telegram Bot API adapter supporting messaging, channel publishing, group moderation, media, webhooks, and optional long-polling",
+		Version:       "1.0.0",
+		StaticCaps:    botStaticCaps(),
+		ConfigSchema:  slices.Clone(botConfigSchema),
+		ExtraSchemas:  slices.Clone(botExtraSchemas),
 	}
 }
 

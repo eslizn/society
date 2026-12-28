@@ -7,7 +7,7 @@ on:
 
 jobs:
   go-test:
-    name: Go 1.27 Vet, Race Tests, Doctor & Demo (11 modules)
+    name: Go 1.27 Vet, Race Tests, Doctor & Demo (14 modules)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

@@ -177,14 +177,16 @@ func NewFactory(opts ...FactoryOption) *Factory {
 // Descriptor publishes static metadata, capabilities, ConfigSchema, and ExtraSchemas.
 func (f *Factory) Descriptor() provider.ProviderDescriptor {
 	return provider.ProviderDescriptor{
-		Type:         ProviderType,
-		Platform:     Platform,
-		DisplayName:  "TikTok Content Posting API v2",
-		Description:  "Pure-Go TikTok API v2 adapter supporting OAuth 2.0 PKCE S256, video publishing/drafts, analytics, and HMAC-SHA256 webhooks",
-		Version:      "1.0.0",
-		StaticCaps:   staticCaps(),
-		ConfigSchema: slices.Clone(configSchema),
-		ExtraSchemas: slices.Clone(extraSchemas),
+		Type:          ProviderType,
+		Platform:      Platform,
+		AccessChannel: provider.AccessChannelOfficial,
+		AccountKind:   provider.AccountKindCreator,
+		DisplayName:   "TikTok Content Posting API v2",
+		Description:   "Pure-Go TikTok API v2 adapter supporting OAuth 2.0 PKCE S256, video publishing/drafts, analytics, and HMAC-SHA256 webhooks",
+		Version:       "1.0.0",
+		StaticCaps:    staticCaps(),
+		ConfigSchema:  slices.Clone(configSchema),
+		ExtraSchemas:  slices.Clone(extraSchemas),
 	}
 }
 

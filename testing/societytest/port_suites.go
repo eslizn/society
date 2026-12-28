@@ -1101,10 +1101,24 @@ func RunFeedSuite(t *testing.T, opts TCKOptions) {
 		}
 	}
 	if caps.Has(capability.SubscriptionWrite) && subID != "" {
-		if hr, err := port.HandleSubscription(ctx, provider.HandleSubscriptionRequest{
+		hr, err := port.HandleSubscription(ctx, provider.HandleSubscriptionRequest{
 			SubscriptionID: subID,
 			Action:         domain.SubscriptionActionStar,
-		}); err != nil || !hr.Handled {
+		})
+		if errors.Is(err, domain.ErrUnsupportedCapability) {
+			if hr, err = port.HandleSubscription(ctx, provider.HandleSubscriptionRequest{
+				SubscriptionID: subID,
+				Action:         domain.SubscriptionActionFollow,
+			}); err != nil || !hr.Handled {
+				t.Fatalf("HandleSubscription(follow): %+v err=%v", hr, err)
+			}
+			if hr, err = port.HandleSubscription(ctx, provider.HandleSubscriptionRequest{
+				SubscriptionID: subID,
+				Action:         domain.SubscriptionActionUnfollow,
+			}); err != nil || !hr.Handled {
+				t.Fatalf("HandleSubscription(unfollow): %+v err=%v", hr, err)
+			}
+		} else if err != nil || !hr.Handled {
 			t.Fatalf("HandleSubscription: %+v err=%v", hr, err)
 		}
 	}

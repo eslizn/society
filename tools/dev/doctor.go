@@ -229,9 +229,12 @@ func checkModuleDependencies(root string) doctorCheck {
 				}
 			case "github.com/eslizn/society/tools/dev":
 				violations = append(violations, fmt.Sprintf("%s: tools/dev must have zero dependencies, found %q", modDir, dep))
-			case "github.com/eslizn/society/provider/mock",
+			case "github.com/eslizn/society/provider/douyin_open",
+				"github.com/eslizn/society/provider/douyin_personal",
+				"github.com/eslizn/society/provider/mock",
 				"github.com/eslizn/society/provider/tiktok",
-				"github.com/eslizn/society/provider/wechat_personal":
+				"github.com/eslizn/society/provider/wechat_personal",
+				"github.com/eslizn/society/provider/xiaohongshu_personal":
 				if dep != "github.com/eslizn/society/core" && dep != "github.com/eslizn/society/testing/societytest" {
 					violations = append(violations, fmt.Sprintf("%s: %s forbids external dependency %q", modDir, parsed.Module, dep))
 				}

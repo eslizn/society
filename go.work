@@ -5,12 +5,15 @@ toolchain go1.27.5
 use (
 	.
 	./core
+	./provider/douyin_open
+	./provider/douyin_personal
 	./provider/mock
 	./provider/telegram
 	./provider/tiktok
 	./provider/wechat_oa
 	./provider/wechat_personal
 	./provider/x
+	./provider/xiaohongshu_personal
 	./sdk
 	./testing/societytest
 	./tools/dev

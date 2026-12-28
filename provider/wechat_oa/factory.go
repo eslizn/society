@@ -189,14 +189,16 @@ func NewFactory(opts ...FactoryOption) *Factory {
 // Descriptor publishes static metadata, capabilities, ConfigSchema, and ExtraSchemas.
 func (f *Factory) Descriptor() provider.ProviderDescriptor {
 	return provider.ProviderDescriptor{
-		Type:         ProviderType,
-		Platform:     Platform,
-		DisplayName:  "WeChat Official Account",
-		Description:  "Pure-Go WeChat Official Account (公众号/服务号) API adapter supporting customer service messaging, drafts, publishing, comments, media, datacube analytics, and XML webhooks",
-		Version:      "1.0.0",
-		StaticCaps:   staticCaps(),
-		ConfigSchema: slices.Clone(configSchema),
-		ExtraSchemas: slices.Clone(extraSchemas),
+		Type:          ProviderType,
+		Platform:      Platform,
+		AccessChannel: provider.AccessChannelOfficial,
+		AccountKind:   provider.AccountKindOfficialAccount,
+		DisplayName:   "WeChat Official Account",
+		Description:   "Pure-Go WeChat Official Account (公众号/服务号) API adapter supporting customer service messaging, drafts, publishing, comments, media, datacube analytics, and XML webhooks",
+		Version:       "1.0.0",
+		StaticCaps:    staticCaps(),
+		ConfigSchema:  slices.Clone(configSchema),
+		ExtraSchemas:  slices.Clone(extraSchemas),
 	}
 }
 

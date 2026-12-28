@@ -58,7 +58,16 @@ func (w *wrapDriver) Events() <-chan domain.EventEnvelope { return w.inner.Event
 func (w *wrapDriver) UnwrapDriver() AccountDriver         { return w.inner }
 
 func TestValidateProviderType(t *testing.T) {
-	for _, valid := range []string{"mock.memory", "telegram.bot", "wechat_oa.api", "x.api_v2", "custom.webhook"} {
+	for _, valid := range []string{
+		"mock.memory",
+		"telegram.bot",
+		"wechat_oa.api",
+		"x.api_v2",
+		"douyin.open_api",
+		"douyin.personal_web",
+		"xiaohongshu.personal_web",
+		"custom.webhook",
+	} {
 		if err := ValidateProviderType(valid); err != nil {
 			t.Errorf("expected %q valid, got %v", valid, err)
 		}
@@ -66,6 +75,38 @@ func TestValidateProviderType(t *testing.T) {
 	for _, invalid := range []string{"", "mock", "mock.", ".memory", "Mock.memory", "mock.mem ory", "123.bot"} {
 		if err := ValidateProviderType(invalid); !errors.Is(err, domain.ErrInvalidArgument) {
 			t.Errorf("expected ErrInvalidArgument for %q, got %v", invalid, err)
+		}
+	}
+}
+
+func TestAccessChannelAndAccountKindValid(t *testing.T) {
+	for _, ch := range []AccessChannel{AccessChannelOfficial, AccessChannelPrivate, AccessChannelMock} {
+		if !ch.Valid() {
+			t.Errorf("expected AccessChannel %q valid", ch)
+		}
+	}
+	for _, bad := range []AccessChannel{"", "unofficial", "OFFICIAL"} {
+		if bad.Valid() {
+			t.Errorf("expected AccessChannel %q invalid", bad)
+		}
+	}
+	for _, kind := range []AccountKind{
+		AccountKindPersonal,
+		AccountKindCreator,
+		AccountKindOfficialAccount,
+		AccountKindBot,
+		AccountKindEnterprise,
+		AccountKindMerchant,
+		AccountKindOpenAuthorized,
+		AccountKindMock,
+	} {
+		if !kind.Valid() {
+			t.Errorf("expected AccountKind %q valid", kind)
+		}
+	}
+	for _, bad := range []AccountKind{"", "user", "BOT"} {
+		if bad.Valid() {
+			t.Errorf("expected AccountKind %q invalid", bad)
 		}
 	}
 }

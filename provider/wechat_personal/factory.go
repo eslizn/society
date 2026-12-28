@@ -224,14 +224,16 @@ func NewFactory(opts ...FactoryOption) *Factory {
 // Descriptor publishes static metadata, ConfigSchema, and capabilities for wechat.personal.
 func (f *Factory) Descriptor() provider.ProviderDescriptor {
 	return provider.ProviderDescriptor{
-		Type:         ProviderType,
-		Platform:     Platform,
-		DisplayName:  "WeChat Personal (agent-wechat)",
-		Description:  "Personal WeChat native protocol adapter backed by the agent-wechat HTTP + SSE daemon API",
-		Version:      "1.0.0",
-		StaticCaps:   StaticCaps(),
-		ConfigSchema: slices.Clone(configSchema),
-		ExtraSchemas: slices.Clone(extraSchemas),
+		Type:          ProviderType,
+		Platform:      Platform,
+		AccessChannel: provider.AccessChannelPrivate,
+		AccountKind:   provider.AccountKindPersonal,
+		DisplayName:   "WeChat Personal (agent-wechat)",
+		Description:   "Personal WeChat native protocol adapter backed by the agent-wechat HTTP + SSE daemon API",
+		Version:       "1.0.0",
+		StaticCaps:    StaticCaps(),
+		ConfigSchema:  slices.Clone(configSchema),
+		ExtraSchemas:  slices.Clone(extraSchemas),
 	}
 }
 

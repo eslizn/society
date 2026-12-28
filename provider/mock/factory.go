@@ -238,14 +238,16 @@ func NewFactory(opts ...FactoryOption) *Factory {
 // Descriptor publishes static metadata, capabilities, ConfigSchema, and ExtraSchemas.
 func (f *Factory) Descriptor() provider.ProviderDescriptor {
 	return provider.ProviderDescriptor{
-		Type:         f.providerType,
-		Platform:     f.platform,
-		DisplayName:  f.displayName,
-		Description:  "Zero-dependency in-memory reference provider for local development and TCK validation",
-		Version:      "1.0.0",
-		StaticCaps:   staticCapsForPorts(f.ports),
-		ConfigSchema: slices.Clone(defaultConfigSchema),
-		ExtraSchemas: slices.Clone(defaultExtraSchemas),
+		Type:          f.providerType,
+		Platform:      f.platform,
+		AccessChannel: provider.AccessChannelMock,
+		AccountKind:   provider.AccountKindMock,
+		DisplayName:   f.displayName,
+		Description:   "Zero-dependency in-memory reference provider for local development and TCK validation",
+		Version:       "1.0.0",
+		StaticCaps:    staticCapsForPorts(f.ports),
+		ConfigSchema:  slices.Clone(defaultConfigSchema),
+		ExtraSchemas:  slices.Clone(defaultExtraSchemas),
 	}
 }
 

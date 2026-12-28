@@ -26,6 +26,8 @@ const (
 	RuntimeBotAPI         Cap = "runtime.bot_api"
 	RuntimeMTProto        Cap = "runtime.mtproto"
 	RuntimeNativeProtocol Cap = "runtime.native_protocol"
+	// RuntimePrivateWeb marks unofficial/private web and creator-center signing protocol adapters.
+	RuntimePrivateWeb Cap = "runtime.private_web"
 
 	// AuthPort capabilities.
 	AuthQR    Cap = "auth.qr"
@@ -117,7 +119,7 @@ const (
 )
 
 var allCaps = []Cap{
-	RuntimeOfficialAPI, RuntimeBotAPI, RuntimeMTProto, RuntimeNativeProtocol,
+	RuntimeOfficialAPI, RuntimeBotAPI, RuntimeMTProto, RuntimeNativeProtocol, RuntimePrivateWeb,
 	AuthQR, AuthCode, AuthOAuth,
 	MessagingSend, MessagingReply, MessagingRecall, MessagingEdit, MessagingForward, MessagingHistory, MessagingMarkRead,
 	DirectoryTargets, DirectoryContacts, DirectoryAlias, DirectorySync,

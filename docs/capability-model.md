@@ -1,6 +1,6 @@
 # 能力模型与 14 大可选端口（Capability Model & Segregated Ports）
 
-即时通讯（Telegram、微信个人号）与内容型社交媒体（微信公众号、X、TikTok）在认证方式、消息交互、群组治理、图文/视频发布与数据分析上存在本质差异。Society v2 通过**极简核心驱动 + 14 个正交可选端口（Optional Segregated Ports）+ 双层能力解析 + 命名空间 `Extras`**，在纯 Go 强类型体系下完整覆盖异构平台能力。
+即时通讯（Telegram、微信个人号）与内容型社交媒体（微信公众号、X、TikTok、抖音、小红书）在认证方式、消息交互、群组治理、图文/视频发布与数据分析上存在本质差异。Society v2 通过**极简核心驱动 + 14 个正交可选端口（Optional Segregated Ports）+ 双层能力解析 + 命名空间 `Extras`**，在纯 Go 强类型体系下完整覆盖异构平台能力。
 
 ---
 
@@ -34,8 +34,8 @@ type AccountDriver interface {
 
 1. **严格禁止重载式 Getter/Setter**：沿用清晰对称的显式动词规范，严禁重载式 Getter/Setter（如无参读、有参写的同名方法），统一采用 `Get*` / `Set*` / `List*` / `Send*` / `Reply*` / `Add*` / `Remove*` / `Publish*` / `Delete*`。
 2. **端口按需组合**：`AccountDriver` 实现体按需实现下列 14 个可选接口中的任意子集；`core/engine` 在执行调用前校验端口实现与运行时能力状态，缺失时统一返回 `domain.ErrUnsupportedCapability`。
-3. **Provider 命名规范**：统一采用 `<platform>.<runtime>`（如 `mock.memory`、`telegram.bot`、`telegram.mtproto`、`wechat.oa`、`wechat.personal`、`x.api_v2`、`tiktok.api`）。
-4. **运行时层级能力标识**：内置 4 个运行时层级常量：`runtime.official_api`（`RuntimeOfficialAPI`）、`runtime.bot_api`（`RuntimeBotAPI`）、`runtime.mtproto`（`RuntimeMTProto`）、`runtime.native_protocol`（`RuntimeNativeProtocol`）。
+3. **Provider 命名与结构化元信息**：统一采用两段式 `<platform>.<runtime>`（区分官方/私有途径与账号类型时采用 `<platform>.<account>_<channel>`，如 `mock.memory`、`telegram.bot`、`telegram.mtproto`、`wechat.oa`、`wechat.personal`、`x.api_v2`、`tiktok.api`、`douyin.open_api`、`douyin.personal_web`、`xiaohongshu.personal_web`）。同时在 `ProviderDescriptor` 中声明强类型字段 `AccessChannel`（`official` / `private` / `mock`）与 `AccountKind`（`personal` / `creator` / `official_account` / `bot` / `enterprise` / `merchant` / `open_authorized` / `mock`），无需解析字符串即可按接入途径和账号类型筛选。
+4. **运行时层级能力标识**：内置 5 个运行时层级常量：`runtime.official_api`（`RuntimeOfficialAPI`）、`runtime.bot_api`（`RuntimeBotAPI`）、`runtime.mtproto`（`RuntimeMTProto`）、`runtime.native_protocol`（`RuntimeNativeProtocol`）、`runtime.private_web`（`RuntimePrivateWeb`）。
 
 ---
 
@@ -71,7 +71,7 @@ type AccountDriver interface {
 
 ### 2.1 扩展端口（Ports #10–#14）能力、领域模型与 SDK 子客户端
 
-`core/capability` 共内置 **64 个**规范能力标识（4 个运行时层级 + 60 个端口能力；其中 38 个写操作能力受 `IsWriteCap` 护栏管控，26 个为只读/运行时能力）。Ports #10–#14 新增 `RuntimeNativeProtocol` 与 **21 个能力标识**（12 个写能力 + 9 个只读能力）：
+`core/capability` 共内置 **65 个**规范能力标识（5 个运行时层级，含新增的 `RuntimePrivateWeb` + 60 个端口能力；其中 38 个写操作能力受 `IsWriteCap` 护栏管控，27 个为只读/运行时能力）。Ports #10–#14 新增 `RuntimeNativeProtocol` 与 **21 个能力标识**（12 个写能力 + 9 个只读能力）：
 
 - **写能力（12）**：`profile.write`、`profile.status`、`presence.typing`、`directory.target_settings`、`directory.contact_manage`、`room.create`、`room.leave`、`room.settings`、`feed.pin`、`subscription.write`、`collection.write`、`payment.act`
 - **只读能力（9）**：`profile.read`、`messaging.search`、`messaging.translate`、`messaging.transcribe`、`feed.read`、`feed.article_read`、`subscription.read`、`collection.read`、`payment.read`
@@ -139,7 +139,7 @@ flowchart LR
 
 为了避免单平台特有字段污染核心领域结构体，Society v2 在 `Message`、`ContentDraft`、`Publication`、`Account`、`EventEnvelope` 等对象上统一提供 **`Extras`** 映射与声明式 **`ExtraSchemas`**：
 
-- **命名规范**：所有扩展键强制采用 `<platform>.<field>` 前缀（如 `telegram.parse_mode`、`wechat_oa.need_open_comment`、`x.reply_settings`、`tiktok.privacy_level`），未带命名空间前缀的键在校验阶段被拒绝。
+- **命名规范**：所有扩展键强制采用 `<platform>.<field>` 前缀（如 `telegram.parse_mode`、`wechat_oa.need_open_comment`、`x.reply_settings`、`tiktok.privacy_level`、`douyin.visibility`、`xiaohongshu.xsec_token`），未带命名空间前缀的键在校验阶段被拒绝。
 - **自描述 Schema**：每个 `ProviderDescriptor` 通过 `ExtraSchemas` 声明接受和产出的字段类型、枚举值、默认值与多语言说明，便于宿主应用进行校验与动态配置渲染。
 
 ---
@@ -148,15 +148,18 @@ flowchart LR
 
 图例：`●` 原生完整支持 | `◐` 部分支持或受平台权限/套餐/风控条件限制 | `○` 不支持
 
-| 平台 & Provider Type | 模块与依赖 | Auth | Messaging | Directory | RoomMod | Publishing | Engagement | Media | Analytics | Webhook | 典型 `Extras` 与运行时约束说明 |
-|---|---|---|---|---|---|---|---|---|---|---|---|
-| **Mock** (`mock.memory`) | `provider/mock`（0 外部依赖） | `●` | `●` | `●` | `●` | `●` | `●` | `●` | `●` | `●` | TCK 全 14 端口参考实现，支持故障/延迟注入 |
-| **微信个人号** (`wechat.personal`) | `provider/wechat_personal`（0 外部依赖） | `●` (QR) | `◐` (无编辑) | `●` | `◐` (无禁言/踢封) | `◐` (朋友圈) | `◐` (无置顶评论) | `●` | `○` | `○` | `runtime.native_protocol`，对接 `agent-wechat` HTTP+SSE daemon（显式 `Proxy: nil`，可选 `use_in_memory_transport` 内存模拟器）；`wechat.pat_target`、`wechat.group_note`、`wechat.note_outcome`、`wechat.conflict_copy_id`、`wechat.red_packet_greeting`；遇 `needs_review` 禁重发 |
-| **微信公众号** (`wechat.oa`) | `provider/wechat_oa`（独立 `go.mod`） | `●` (AppID/Token) | `◐` (48h 客服) | `◐` (OpenID/标签) | `○` | `●` (图文/草稿) | `◐` (精选/回复) | `●` (临时/永久) | `●` | `●` (XML/AES) | `wechat_oa.author`、`wechat_oa.digest`；未认证订阅号部分能力运行时禁用 |
-| **Telegram Bot** (`telegram.bot`) | `provider/telegram`（独立 `go.mod`） | `●` (Bot Token) | `●` | `◐` (已交互会话) | `●` | `●` (频道发布) | `◐` (Reaction) | `●` (<=50MB) | `○` | `●` (Secret Header) | `telegram.parse_mode`、`telegram.reply_markup`；群管受管理员权限约束 |
-| **Telegram 用户号** (`telegram.mtproto`) | `provider/telegram`（独立 `go.mod`） | `●` (Phone/2FA/QR) | `●` | `●` | `●` | `●` (频道) | `●` | `●` (大文件) | `◐` | `○` | 支持历史拉取与完整通讯录；受 FloodWait 动态冷却保护 |
-| **X (Twitter)** (`x.api_v2`) | `provider/x`（独立 `go.mod`） | `●` (OAuth2 PKCE) | `◐` (DM 权限) | `◐` | `○` | `●` (Tweet/Thread) | `●` (回复/点赞/转推) | `●` (分片上传) | `◐` (按套餐) | `◐` (Enterprise) | `x.reply_settings`、`x.poll_options`；Free/Basic/Pro 套餐动态裁剪 `ActiveCaps` |
-| **TikTok 官方** (`tiktok.api`) | `provider/tiktok`（0 外部依赖） | `●` (OAuth2) | `○` | `○` | `○` | `●` (视频/草稿箱) | `◐` | `●` | `●` | `●` | `tiktok.privacy_level`、`tiktok.disable_duet`；未审核应用仅允许发至草稿/私有 |
+| 平台 & Provider Type | 接入途径 / 账号类型 | 模块与依赖 | Auth | Messaging | Directory | RoomMod | Publishing | Engagement | Media | Analytics | Webhook | 典型 `Extras` 与运行时约束说明 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| **Mock** (`mock.memory`) | `mock` / `mock` | `provider/mock`（0 外部依赖） | `●` | `●` | `●` | `●` | `●` | `●` | `●` | `●` | `●` | TCK 全 14 端口参考实现，支持故障/延迟注入 |
+| **微信个人号** (`wechat.personal`) | `private` / `personal` | `provider/wechat_personal`（0 外部依赖） | `●` (QR) | `◐` (无编辑) | `●` | `◐` (无禁言/踢封) | `◐` (朋友圈) | `◐` (无置顶评论) | `●` | `○` | `○` | `runtime.native_protocol`，对接 `agent-wechat` HTTP+SSE daemon（显式 `Proxy: nil`，可选 `use_in_memory_transport` 内存模拟器）；`wechat.pat_target`、`wechat.group_note`、`wechat.note_outcome`、`wechat.conflict_copy_id`、`wechat.red_packet_greeting`；遇 `needs_review` 禁重发 |
+| **微信公众号** (`wechat.oa`) | `official` / `official_account` | `provider/wechat_oa`（独立 `go.mod`） | `●` (AppID/Token) | `◐` (48h 客服) | `◐` (OpenID/标签) | `○` | `●` (图文/草稿) | `◐` (精选/回复) | `●` (临时/永久) | `●` | `●` (XML/AES) | `wechat_oa.author`、`wechat_oa.digest`；未认证订阅号部分能力运行时禁用 |
+| **Telegram Bot** (`telegram.bot`) | `official` / `bot` | `provider/telegram`（独立 `go.mod`） | `●` (Bot Token) | `●` | `◐` (已交互会话) | `●` | `●` (频道发布) | `◐` (Reaction) | `●` (<=50MB) | `○` | `●` (Secret Header) | `telegram.parse_mode`、`telegram.reply_markup`；群管受管理员权限约束 |
+| **Telegram 用户号** (`telegram.mtproto`) | `official` / `personal` | `provider/telegram`（独立 `go.mod`） | `●` (Phone/2FA/QR) | `●` | `●` | `●` | `●` (频道) | `●` | `●` (大文件) | `◐` | `○` | 支持历史拉取与完整通讯录；受 FloodWait 动态冷却保护 |
+| **X (Twitter)** (`x.api_v2`) | `official` / `open_authorized` | `provider/x`（独立 `go.mod`） | `●` (OAuth2 PKCE) | `◐` (DM 权限) | `◐` | `○` | `●` (Tweet/Thread) | `●` (回复/点赞/转推) | `●` (分片上传) | `◐` (按套餐) | `◐` (Enterprise) | `x.reply_settings`、`x.poll_options`；Free/Basic/Pro 套餐动态裁剪 `ActiveCaps` |
+| **TikTok 官方** (`tiktok.api`) | `official` / `creator` | `provider/tiktok`（0 外部依赖） | `●` (OAuth2) | `○` | `○` | `○` | `●` (视频/草稿箱) | `◐` | `●` | `●` | `●` | `tiktok.privacy_level`、`tiktok.disable_duet`；未审核应用仅允许发至草稿/私有 |
+| **抖音开放平台** (`douyin.open_api`) | `official` / `open_authorized` | `provider/douyin_open`（0 外部依赖） | `◐` (OAuth2) | `○` | `○` | `○` | `◐` (图文/视频/删除) | `◐` (评论/回复/置顶) | `●` | `●` | `●` (SHA-1) | `runtime.official_api`；声明 14 项静态能力，支持 `X-Douyin-Signature` 验签，不含私有协议代码 |
+| **抖音个人 Web** (`douyin.personal_web`) | `private` / `personal` | `provider/douyin_personal`（0 外部依赖） | `◐` (QR) | `◐` | `◐` | `○` | `◐` (图文/视频/定时/删除) | `◐` (无置顶评论) | `●` | `●` | `○` | `runtime.private_web`；纯 Go `SM3`/`a_bogus`/`X-Bogus`/火山 `ImageX`/`VOD` SigV4；`douyin.visibility`、`douyin.feed_source`、`douyin.search_sort`、`douyin.collect_folder_id`；支持 `use_in_memory_transport`，风控统一映射领域错误 |
+| **小红书个人 Web** (`xiaohongshu.personal_web`) | `private` / `personal` | `provider/xiaohongshu_personal`（0 外部依赖） | `◐` (QR/Code) | `○` | `◐` | `○` | `◐` (图文/视频/草稿/定时/删除) | `◐` (无置顶评论) | `●` | `●` | `○` | `runtime.private_web`；纯 Go `xhshow` 签名（`XYS_`/`XYW_`/`x-s-common`/`x-rap-param`）+ 可选 `rnote.dev` 数据网关回退；`xiaohongshu.xsec_token`、`xiaohongshu.note_type`、`xiaohongshu.search_sort`；支持 `use_in_memory_transport` |
 
 ### 扩展端口能力矩阵（Ports #10–#14）
 
@@ -164,4 +167,6 @@ flowchart LR
 |---|---|---|---|---|---|---|
 | **Mock** (`mock.memory`) | `●` | `●` | `●` | `●` | `●` | 全端口参考实现，均通过 `testing/societytest` 契约套件 |
 | **微信个人号** (`wechat.personal`) | `●` | `●` | `●` | `●` | `●` | 实现 12 个可选端口（不含 `AnalyticsPort` 与 `WebhookInboundPort`），声明 50 项静态能力；`HandlePayment` 强制 `Confirm: true` |
-| 其他内置 Provider（`wechat.oa`、`telegram.*`、`x.api_v2`、`tiktok.api`） | `○` | `○` | `○` | `○` | `○` | 按需扩展实现 |
+| **抖音个人 Web** (`douyin.personal_web`) | `◐` | `○` | `◐` | `●` | `○` | 实现 10 个可选端口，声明 28 项静态能力；`ProfileRead`、`FeedRead`/`Subscription*`、`CollectionRead`/`CollectionWrite` |
+| **小红书个人 Web** (`xiaohongshu.personal_web`) | `◐` | `○` | `◐` | `●` | `○` | 实现 9 个可选端口，声明 26 项静态能力；`ProfileRead`、`FeedRead`/`Subscription*`、`CollectionRead`/`CollectionWrite` |
+| 其他内置 Provider（`wechat.oa`、`telegram.*`、`x.api_v2`、`tiktok.api`、`douyin.open_api`） | `○` | `○` | `○` | `○` | `○` | 按需扩展实现 |

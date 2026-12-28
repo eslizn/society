@@ -150,14 +150,16 @@ func NewMTProtoFactory(opts ...MTProtoFactoryOption) *MTProtoFactory {
 // Descriptor publishes static metadata, ConfigSchema, and capabilities for telegram.mtproto.
 func (f *MTProtoFactory) Descriptor() provider.ProviderDescriptor {
 	return provider.ProviderDescriptor{
-		Type:         MTProtoProviderType,
-		Platform:     Platform,
-		DisplayName:  "Telegram User Account (MTProto)",
-		Description:  "Telegram MTProto user-account adapter supporting Phone/Code/2FA authentication, history, dialogs, moderation, publishing, engagement, media, and analytics",
-		Version:      "1.0.0",
-		StaticCaps:   mtprotoStaticCaps(),
-		ConfigSchema: slices.Clone(mtprotoConfigSchema),
-		ExtraSchemas: slices.Clone(botExtraSchemas),
+		Type:          MTProtoProviderType,
+		Platform:      Platform,
+		AccessChannel: provider.AccessChannelOfficial,
+		AccountKind:   provider.AccountKindPersonal,
+		DisplayName:   "Telegram User Account (MTProto)",
+		Description:   "Telegram MTProto user-account adapter supporting Phone/Code/2FA authentication, history, dialogs, moderation, publishing, engagement, media, and analytics",
+		Version:       "1.0.0",
+		StaticCaps:    mtprotoStaticCaps(),
+		ConfigSchema:  slices.Clone(mtprotoConfigSchema),
+		ExtraSchemas:  slices.Clone(botExtraSchemas),
 	}
 }
 

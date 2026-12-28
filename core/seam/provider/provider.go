@@ -18,8 +18,9 @@ import (
 )
 
 // ValidateProviderType verifies that providerType follows the canonical
-// "<platform>.<runtime>" naming convention (e.g. "mock.memory", "telegram.bot",
-// "custom.webhook").
+// "<platform>.<runtime>" naming convention (including "<platform>.<account>_<channel>",
+// e.g. "mock.memory", "telegram.bot", "douyin.open_api", "douyin.personal_web",
+// "xiaohongshu.personal_web", "custom.webhook").
 func ValidateProviderType(providerType string) error {
 	platform, runtime, ok := strings.Cut(providerType, ".")
 	if !ok || platform == "" || runtime == "" {
@@ -50,6 +51,57 @@ func isValidIdent(s string) bool {
 	return true
 }
 
+// AccessChannel classifies whether a provider integrates via an official platform
+// pathway, an unofficial/private protocol pathway, or an in-memory mock.
+type AccessChannel string
+
+const (
+	AccessChannelOfficial AccessChannel = "official"
+	AccessChannelPrivate  AccessChannel = "private"
+	AccessChannelMock     AccessChannel = "mock"
+)
+
+// Valid reports whether c is a canonical AccessChannel value.
+func (c AccessChannel) Valid() bool {
+	switch c {
+	case AccessChannelOfficial, AccessChannelPrivate, AccessChannelMock:
+		return true
+	default:
+		return false
+	}
+}
+
+// AccountKind classifies the platform account type targeted by a provider.
+type AccountKind string
+
+const (
+	AccountKindPersonal        AccountKind = "personal"
+	AccountKindCreator         AccountKind = "creator"
+	AccountKindOfficialAccount AccountKind = "official_account"
+	AccountKindBot             AccountKind = "bot"
+	AccountKindEnterprise      AccountKind = "enterprise"
+	AccountKindMerchant        AccountKind = "merchant"
+	AccountKindOpenAuthorized  AccountKind = "open_authorized"
+	AccountKindMock            AccountKind = "mock"
+)
+
+// Valid reports whether k is a canonical AccountKind value.
+func (k AccountKind) Valid() bool {
+	switch k {
+	case AccountKindPersonal,
+		AccountKindCreator,
+		AccountKindOfficialAccount,
+		AccountKindBot,
+		AccountKindEnterprise,
+		AccountKindMerchant,
+		AccountKindOpenAuthorized,
+		AccountKindMock:
+		return true
+	default:
+		return false
+	}
+}
+
 // ExtraSchema describes one platform-specific Extras field accepted or emitted
 // by a Provider for schema-driven form rendering and input validation.
 type ExtraSchema struct {
@@ -66,15 +118,17 @@ type ExtraSchema struct {
 // ProviderDescriptor publishes static metadata, capabilities, and JSON Schemas
 // for a registered provider implementation.
 type ProviderDescriptor struct {
-	Type         string          `json:"type"`
-	Platform     string          `json:"platform"`
-	DisplayName  string          `json:"display_name"`
-	Description  string          `json:"description,omitempty"`
-	Version      string          `json:"version,omitempty"`
-	StaticCaps   capability.Set  `json:"static_caps"`
-	ConfigSchema json.RawMessage `json:"config_schema,omitempty"`
-	ExtraSchemas []ExtraSchema   `json:"extra_schemas,omitempty"`
-	Extras       domain.Extras   `json:"extras,omitempty"`
+	Type          string          `json:"type"`
+	Platform      string          `json:"platform"`
+	AccessChannel AccessChannel   `json:"access_channel,omitempty"`
+	AccountKind   AccountKind     `json:"account_kind,omitempty"`
+	DisplayName   string          `json:"display_name"`
+	Description   string          `json:"description,omitempty"`
+	Version       string          `json:"version,omitempty"`
+	StaticCaps    capability.Set  `json:"static_caps"`
+	ConfigSchema  json.RawMessage `json:"config_schema,omitempty"`
+	ExtraSchemas  []ExtraSchema   `json:"extra_schemas,omitempty"`
+	Extras        domain.Extras   `json:"extras,omitempty"`
 }
 
 // HealthReport summarizes the live runtime health of an AccountDriver.

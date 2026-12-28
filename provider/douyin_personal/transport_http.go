@@ -1,0 +1,1246 @@
+package douyinpersonal
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"hash/crc32"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/eslizn/society/core/domain"
+)
+
+// HTTPWebTransport implements WebTransport against Douyin Web, Creator Center,
+// Passport, IM, and Volcengine ImageX/VOD HTTP endpoints.
+type HTTPWebTransport struct {
+	cfg    WebConfig
+	client *http.Client
+	signer RequestSigner
+	now    func() time.Time
+
+	mu     sync.RWMutex
+	cookie string
+}
+
+// NewHTTPWebTransport creates a live HTTP transport for douyin.personal_web.
+func NewHTTPWebTransport(cfg WebConfig, client *http.Client, signer RequestSigner, now func() time.Time) *HTTPWebTransport {
+	if client == nil {
+		client = newDefaultHTTPClient()
+	}
+	if signer == nil {
+		signer = newDefaultWebSigner(cfg.UserAgent)
+	}
+	if now == nil {
+		now = time.Now
+	}
+	return &HTTPWebTransport{
+		cfg:    cfg,
+		client: client,
+		signer: signer,
+		now:    now,
+		cookie: cfg.Cookie,
+	}
+}
+
+func (h *HTTPWebTransport) cookieHeader() string {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if h.cookie != "" {
+		return h.cookie
+	}
+	var parts []string
+	if h.cfg.TTWID != "" {
+		parts = append(parts, "ttwid="+h.cfg.TTWID)
+	}
+	if h.cfg.MSToken != "" {
+		parts = append(parts, "msToken="+h.cfg.MSToken)
+	}
+	return strings.Join(parts, "; ")
+}
+
+func (h *HTTPWebTransport) mergeSetCookies(hdr http.Header) {
+	if hdr == nil {
+		return
+	}
+	setCookies := hdr.Values("Set-Cookie")
+	if len(setCookies) == 0 {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	jar := parseCookieMap(h.cookie)
+	for _, sc := range setCookies {
+		pair, _, _ := strings.Cut(sc, ";")
+		k, v, ok := strings.Cut(strings.TrimSpace(pair), "=")
+		if ok && k != "" {
+			jar[k] = v
+		}
+	}
+	parts := make([]string, 0, len(jar))
+	for k, v := range jar {
+		parts = append(parts, k+"="+v)
+	}
+	h.cookie = strings.Join(parts, "; ")
+}
+
+func parseCookieMap(raw string) map[string]string {
+	out := make(map[string]string)
+	for _, part := range strings.Split(raw, ";") {
+		k, v, ok := strings.Cut(strings.TrimSpace(part), "=")
+		if ok && k != "" {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func (h *HTTPWebTransport) applyCommonParams(q url.Values, isCreator bool) {
+	q.Set("device_platform", "webapp")
+	if isCreator {
+		q.Set("aid", "2906")
+	} else {
+		q.Set("aid", "6383")
+	}
+	q.Set("channel", "channel_pc_web")
+	q.Set("cookie_enabled", "true")
+	q.Set("browser_language", "zh-CN")
+	q.Set("browser_platform", "Win32")
+	q.Set("browser_name", "Chrome")
+	if h.cfg.WebID != "" {
+		q.Set("webid", h.cfg.WebID)
+	}
+	if h.cfg.MSToken != "" {
+		q.Set("msToken", h.cfg.MSToken)
+	}
+}
+
+func (h *HTTPWebTransport) applyBrowserHeaders(req *http.Request, referer string, isWrite bool) {
+	req.Header.Set("User-Agent", h.cfg.UserAgent)
+	req.Header.Set("Accept", "application/json, text/plain, */*")
+	req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9")
+	if referer != "" {
+		req.Header.Set("Referer", referer)
+	}
+	if ck := h.cookieHeader(); ck != "" {
+		req.Header.Set("Cookie", ck)
+	}
+	if uifid := parseCookieMap(h.cookieHeader())["UIFID"]; uifid != "" {
+		req.Header.Set("uifid", uifid)
+	}
+	if h.cfg.BDTicketGuardREEPublicKey != "" {
+		req.Header.Set("bd-ticket-guard-ree-public-key", h.cfg.BDTicketGuardREEPublicKey)
+		req.Header.Set("bd-ticket-guard-version", "2")
+	}
+	if isWrite {
+		if h.cfg.BDTicketGuardClientData != "" {
+			req.Header.Set("bd-ticket-guard-client-data", h.cfg.BDTicketGuardClientData)
+		}
+		if h.cfg.SessionDTrait != "" {
+			req.Header.Set("x-tt-session-dtrait", h.cfg.SessionDTrait)
+		}
+	}
+}
+
+func (h *HTTPWebTransport) doSigned(ctx context.Context, method, baseURL, path string, query url.Values, bodyBytes []byte, contentType, referer string, isCreator, isWrite bool, out any) error {
+	if query == nil {
+		query = make(url.Values)
+	}
+	h.applyCommonParams(query, isCreator)
+
+	parsedBase, err := url.Parse(strings.TrimRight(baseURL, "/"))
+	if err != nil {
+		return domain.WrapError(domain.ErrInvalidArgument, "invalid Douyin base URL")
+	}
+	encodedQuery := query.Encode()
+	aBogus, _, err := h.signer.SignQuery(parsedBase.Host, encodedQuery, string(bodyBytes))
+	if err != nil {
+		return domain.WrapError(domain.ErrUpstreamTemporary, "failed to sign Douyin request")
+	}
+	if aBogus != "" {
+		query.Set("a_bogus", aBogus)
+	}
+
+	fullURL := strings.TrimRight(baseURL, "/") + path
+	if qStr := query.Encode(); qStr != "" {
+		fullURL += "?" + qStr
+	}
+
+	var bodyReader io.Reader
+	if len(bodyBytes) > 0 {
+		bodyReader = bytes.NewReader(bodyBytes)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, fullURL, bodyReader)
+	if err != nil {
+		return domain.WrapError(domain.ErrInvalidArgument, "failed to construct Douyin request")
+	}
+	h.applyBrowserHeaders(req, referer, isWrite)
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+
+	resp, err := h.client.Do(req)
+	if err != nil {
+		return wrapTransportError(method+" "+path, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	h.mergeSetCookies(resp.Header)
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8*1024*1024))
+	if err != nil {
+		return wrapTransportError("read "+path, err)
+	}
+	if resp.StatusCode >= 400 {
+		var statusEnv struct {
+			StatusCode int    `json:"status_code"`
+			StatusMsg  string `json:"status_msg"`
+			Message    string `json:"message"`
+		}
+		_ = json.Unmarshal(raw, &statusEnv)
+		msg := statusEnv.StatusMsg
+		if msg == "" {
+			msg = statusEnv.Message
+		}
+		return mapWebError(resp.StatusCode, statusEnv.StatusCode, msg, resp.Header, h.now())
+	}
+
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return mapWebError(resp.StatusCode, 7, "empty response from Douyin edge", resp.Header, h.now())
+	}
+	if trimmed[0] != '{' && trimmed[0] != '[' {
+		return mapWebError(http.StatusForbidden, 2154, "non-JSON response received (possible verification or risk-control page)", resp.Header, h.now())
+	}
+
+	var env struct {
+		StatusCode int    `json:"status_code"`
+		StatusMsg  string `json:"status_msg"`
+		Message    string `json:"message"`
+	}
+	if err := json.Unmarshal(trimmed, &env); err == nil && env.StatusCode != 0 {
+		msg := env.StatusMsg
+		if msg == "" {
+			msg = env.Message
+		}
+		return mapWebError(resp.StatusCode, env.StatusCode, msg, resp.Header, h.now())
+	}
+	if out != nil {
+		if err := json.Unmarshal(trimmed, out); err != nil {
+			return domain.WrapError(domain.ErrUpstreamTemporary, "invalid JSON payload from Douyin")
+		}
+	}
+	return nil
+}
+
+func (h *HTTPWebTransport) GetQRCode(ctx context.Context) (WebQRChallenge, error) {
+	q := url.Values{}
+	q.Set("next", h.cfg.APIBaseURL)
+	q.Set("need_short_url", "true")
+	q.Set("need_logo", "false")
+	q.Set("is_new_login", "1")
+	q.Set("is_from_iesaccountsaas", "1")
+
+	var resp struct {
+		Message string `json:"message"`
+		Data    struct {
+			Token          string `json:"token"`
+			QRCodeIndexURL string `json:"qrcode_index_url"`
+			QRCode         string `json:"qrcode"`
+			ErrorCode      int    `json:"error_code"`
+			Description    string `json:"description"`
+		} `json:"data"`
+	}
+	if err := h.doSigned(ctx, http.MethodGet, h.cfg.PassportBaseURL, "/passport/web/get_qrcode/", q, nil, "", h.cfg.APIBaseURL+"/", false, false, &resp); err != nil {
+		return WebQRChallenge{}, err
+	}
+	if resp.Data.ErrorCode != 0 {
+		return WebQRChallenge{}, mapWebError(http.StatusOK, resp.Data.ErrorCode, resp.Data.Description, nil, h.now())
+	}
+	qrURL := resp.Data.QRCodeIndexURL
+	if qrURL == "" {
+		qrURL = resp.Data.QRCode
+	}
+	return WebQRChallenge{
+		Token:     resp.Data.Token,
+		QRCodeURL: qrURL,
+		ExpiresAt: h.now().UTC().Add(5 * time.Minute),
+	}, nil
+}
+
+func (h *HTTPWebTransport) CheckQRCode(ctx context.Context, token string) (WebQRStatus, error) {
+	form := url.Values{}
+	form.Set("need_logo", "false")
+	form.Set("is_frontier", "true")
+	form.Set("token", token)
+	form.Set("is_new_login", "1")
+	form.Set("next", h.cfg.APIBaseURL)
+	form.Set("need_short_url", "true")
+
+	q := url.Values{"is_from_iesaccountsaas": {"1"}}
+	var resp struct {
+		Data struct {
+			Status      string `json:"status"`
+			ErrorCode   int    `json:"error_code"`
+			Description string `json:"description"`
+			SecUID      string `json:"sec_uid"`
+			UserID      string `json:"user_id_str"`
+			ScreenName  string `json:"screen_name"`
+			AvatarURL   string `json:"avatar_url"`
+		} `json:"data"`
+	}
+	if err := h.doSigned(ctx, http.MethodPost, h.cfg.PassportBaseURL, "/passport/web/check_qrconnect/", q, []byte(form.Encode()), "application/x-www-form-urlencoded", h.cfg.APIBaseURL+"/", false, true, &resp); err != nil {
+		return WebQRStatus{}, err
+	}
+	if resp.Data.ErrorCode != 0 && resp.Data.Status == "" {
+		return WebQRStatus{}, mapWebError(http.StatusOK, resp.Data.ErrorCode, resp.Data.Description, nil, h.now())
+	}
+	return WebQRStatus{
+		Status:     resp.Data.Status,
+		Cookie:     h.cookieHeader(),
+		SecUID:     resp.Data.SecUID,
+		UserID:     resp.Data.UserID,
+		Nickname:   resp.Data.ScreenName,
+		AvatarURL:  resp.Data.AvatarURL,
+		StatusDesc: resp.Data.Description,
+	}, nil
+}
+
+func (h *HTTPWebTransport) CheckSession(ctx context.Context) (bool, error) {
+	var resp struct {
+		StatusCode int `json:"status_code"`
+	}
+	err := h.doSigned(ctx, http.MethodGet, h.cfg.APIBaseURL, "/aweme/v1/web/notice/count/", url.Values{}, nil, "", h.cfg.APIBaseURL+"/", false, false, &resp)
+	if err != nil {
+		return false, err
+	}
+	return resp.StatusCode == 0, nil
+}
+
+func (h *HTTPWebTransport) Logout(_ context.Context) error {
+	h.mu.Lock()
+	h.cookie = ""
+	h.mu.Unlock()
+	return nil
+}
+
+func (h *HTTPWebTransport) GetSelfProfile(ctx context.Context) (WebUserProfile, error) {
+	var resp struct {
+		User struct {
+			UID         string `json:"uid"`
+			SecUID      string `json:"sec_uid"`
+			ShortID     string `json:"short_id"`
+			Nickname    string `json:"nickname"`
+			Signature   string `json:"signature"`
+			AvatarThumb struct {
+				URLList []string `json:"url_list"`
+			} `json:"avatar_thumb"`
+			FollowerCount  int64 `json:"follower_count"`
+			FollowingCount int64 `json:"following_count"`
+			TotalFavorited int64 `json:"total_favorited"`
+			AwemeCount     int64 `json:"aweme_count"`
+		} `json:"user"`
+	}
+	if err := h.doSigned(ctx, http.MethodGet, h.cfg.CreatorBaseURL, "/web/api/media/user/info/", url.Values{}, nil, "", h.cfg.CreatorBaseURL+"/", true, false, &resp); err != nil {
+		return WebUserProfile{}, err
+	}
+	return WebUserProfile{
+		UID:            resp.User.UID,
+		SecUID:         resp.User.SecUID,
+		ShortID:        resp.User.ShortID,
+		Nickname:       resp.User.Nickname,
+		Signature:      resp.User.Signature,
+		AvatarURL:      firstString(resp.User.AvatarThumb.URLList),
+		FollowerCount:  resp.User.FollowerCount,
+		FollowingCount: resp.User.FollowingCount,
+		TotalFavorited: resp.User.TotalFavorited,
+		AwemeCount:     resp.User.AwemeCount,
+	}, nil
+}
+
+func (h *HTTPWebTransport) GetUserProfile(ctx context.Context, secUID string) (WebUserProfile, error) {
+	q := url.Values{"sec_user_id": {secUID}}
+	var resp struct {
+		User rawDYUser `json:"user"`
+	}
+	if err := h.doSigned(ctx, http.MethodGet, h.cfg.APIBaseURL, "/aweme/v1/web/user/profile/other/", q, nil, "", h.cfg.APIBaseURL+"/", false, false, &resp); err != nil {
+		return WebUserProfile{}, err
+	}
+	if resp.User.UID == "" && resp.User.SecUID == "" {
+		return WebUserProfile{}, domain.WrapError(domain.ErrNotFound, "douyin user not found")
+	}
+	return resp.User.toProfile(), nil
+}
+
+func (h *HTTPWebTransport) ListConversations(ctx context.Context, pageSize int32, pageToken string) ([]WebConversation, string, error) {
+	payload := map[string]any{"count": maxInt32(pageSize, 20), "cursor": pageToken}
+	body, _ := json.Marshal(payload)
+	var resp struct {
+		Conversations []struct {
+			ConversationID      string `json:"conversation_id"`
+			ConversationShortID string `json:"conversation_short_id"`
+			PeerUID             string `json:"peer_uid"`
+			PeerSecUID          string `json:"peer_sec_uid"`
+			Name                string `json:"name"`
+			UnreadCount         int32  `json:"unread_count"`
+			UpdatedAt           int64  `json:"updated_at"`
+		} `json:"conversations"`
+		NextCursor string `json:"next_cursor"`
+	}
+	if err := h.doSigned(ctx, http.MethodPost, h.cfg.IMBaseURL, "/v1/message/get_by_user_init", url.Values{}, body, "application/json", h.cfg.APIBaseURL+"/", false, false, &resp); err != nil {
+		return nil, "", err
+	}
+	out := make([]WebConversation, 0, len(resp.Conversations))
+	for _, c := range resp.Conversations {
+		ts := h.now().UTC()
+		if c.UpdatedAt > 0 {
+			ts = time.Unix(c.UpdatedAt, 0).UTC()
+		}
+		out = append(out, WebConversation{
+			ConversationID:      c.ConversationID,
+			ConversationShortID: c.ConversationShortID,
+			PeerUID:             c.PeerUID,
+			PeerSecUID:          c.PeerSecUID,
+			Name:                c.Name,
+			UnreadCount:         c.UnreadCount,
+			UpdatedAt:           ts,
+		})
+	}
+	return out, resp.NextCursor, nil
+}
+
+func (h *HTTPWebTransport) SearchUsers(ctx context.Context, query string, pageSize int32, pageToken string) ([]WebUserProfile, string, error) {
+	q := url.Values{
+		"keyword":        {query},
+		"search_channel": {"aweme_user_web"},
+		"count":          {strconv.Itoa(int(maxInt32(pageSize, 20)))},
+		"offset":         {defaultStr(pageToken, "0")},
+	}
+	var resp struct {
+		UserList []struct {
+			UserInfo rawDYUser `json:"user_info"`
+		} `json:"user_list"`
+		HasMore int `json:"has_more"`
+		Cursor  int `json:"cursor"`
+	}
+	if err := h.doSigned(ctx, http.MethodGet, h.cfg.APIBaseURL, "/aweme/v1/web/discover/search/", q, nil, "", h.cfg.APIBaseURL+"/", false, false, &resp); err != nil {
+		return nil, "", err
+	}
+	out := make([]WebUserProfile, 0, len(resp.UserList))
+	for _, item := range resp.UserList {
+		out = append(out, item.UserInfo.toProfile())
+	}
+	next := ""
+	if resp.HasMore == 1 {
+		next = strconv.Itoa(resp.Cursor)
+	}
+	return out, next, nil
+}
+
+func (h *HTTPWebTransport) ListFollowing(ctx context.Context, secUID string, pageSize int32, pageToken string) ([]WebUserProfile, string, error) {
+	q := url.Values{
+		"sec_user_id": {defaultStr(secUID, h.cfg.SecUID)},
+		"count":       {strconv.Itoa(int(maxInt32(pageSize, 20)))},
+		"max_time":    {defaultStr(pageToken, "0")},
+	}
+	return h.listUserRelation(ctx, "/aweme/v1/web/user/following/list/", q, "followings")
+}
+
+func (h *HTTPWebTransport) ListFollowers(ctx context.Context, secUID string, pageSize int32, pageToken string) ([]WebUserProfile, string, error) {
+	q := url.Values{
+		"sec_user_id": {defaultStr(secUID, h.cfg.SecUID)},
+		"count":       {strconv.Itoa(int(maxInt32(pageSize, 20)))},
+		"max_time":    {defaultStr(pageToken, "0")},
+	}
+	return h.listUserRelation(ctx, "/aweme/v1/web/user/follower/list/", q, "followers")
+}
+
+func (h *HTTPWebTransport) listUserRelation(ctx context.Context, path string, q url.Values, field string) ([]WebUserProfile, string, error) {
+	var resp struct {
+		Followings []rawDYUser `json:"followings"`
+		Followers  []rawDYUser `json:"followers"`
+		HasMore    bool        `json:"has_more"`
+		MinTime    int64       `json:"min_time"`
+	}
+	if err := h.doSigned(ctx, http.MethodGet, h.cfg.APIBaseURL, path, q, nil, "", h.cfg.APIBaseURL+"/", false, false, &resp); err != nil {
+		return nil, "", err
+	}
+	src := resp.Followings
+	if field == "followers" {
+		src = resp.Followers
+	}
+	out := make([]WebUserProfile, 0, len(src))
+	for _, u := range src {
+		out = append(out, u.toProfile())
+	}
+	next := ""
+	if resp.HasMore && resp.MinTime > 0 {
+		next = strconv.FormatInt(resp.MinTime, 10)
+	}
+	return out, next, nil
+}
+
+func (h *HTTPWebTransport) ListMessages(ctx context.Context, conversationID string, pageSize int32, pageToken string) ([]WebIMMessage, string, error) {
+	payload := map[string]any{
+		"conversation_id": conversationID,
+		"limit":           maxInt32(pageSize, 20),
+		"cursor":          pageToken,
+	}
+	body, _ := json.Marshal(payload)
+	var resp struct {
+		Messages []struct {
+			MessageID      string `json:"message_id"`
+			ConversationID string `json:"conversation_id"`
+			Sender         string `json:"sender"`
+			Content        string `json:"content"`
+			CreateTime     int64  `json:"create_time"`
+		} `json:"messages"`
+		NextCursor string `json:"next_cursor"`
+	}
+	if err := h.doSigned(ctx, http.MethodPost, h.cfg.IMBaseURL, "/v1/message/get_by_conversation", url.Values{}, body, "application/json", h.cfg.APIBaseURL+"/", false, false, &resp); err != nil {
+		return nil, "", err
+	}
+	out := make([]WebIMMessage, 0, len(resp.Messages))
+	for _, m := range resp.Messages {
+		text := m.Content
+		var parsed struct {
+			Text   string `json:"text"`
+			ItemID string `json:"itemId"`
+		}
+		if json.Unmarshal([]byte(m.Content), &parsed) == nil && parsed.Text != "" {
+			text = parsed.Text
+		}
+		ts := h.now().UTC()
+		if m.CreateTime > 0 {
+			ts = time.Unix(m.CreateTime, 0).UTC()
+		}
+		out = append(out, WebIMMessage{
+			MessageID:      m.MessageID,
+			ConversationID: defaultStr(m.ConversationID, conversationID),
+			SenderID:       m.Sender,
+			Kind:           "text",
+			Text:           text,
+			ShareAwemeID:   parsed.ItemID,
+			Timestamp:      ts,
+		})
+	}
+	return out, resp.NextCursor, nil
+}
+
+func (h *HTTPWebTransport) SendMessage(ctx context.Context, conversationID, text, replyToID, shareAwemeID string) (WebIMMessage, error) {
+	msgType := 7
+	contentMap := map[string]any{"text": text}
+	kind := "text"
+	if shareAwemeID != "" {
+		msgType = 8
+		contentMap = map[string]any{"itemId": shareAwemeID, "text": text}
+		kind = "share_aweme"
+	}
+	contentBytes, _ := json.Marshal(contentMap)
+	payload := map[string]any{
+		"conversation_id": conversationID,
+		"message_type":    msgType,
+		"content":         string(contentBytes),
+	}
+	if replyToID != "" {
+		payload["reply_to_message_id"] = replyToID
+	}
+	body, _ := json.Marshal(payload)
+	var resp struct {
+		MessageID string `json:"message_id"`
+	}
+	if err := h.doSigned(ctx, http.MethodPost, h.cfg.IMBaseURL, "/v1/message/send", url.Values{}, body, "application/json", h.cfg.APIBaseURL+"/", false, true, &resp); err != nil {
+		return WebIMMessage{}, err
+	}
+	return WebIMMessage{
+		MessageID:      defaultStr(resp.MessageID, fmt.Sprintf("msg-%d", h.now().UnixNano())),
+		ConversationID: conversationID,
+		Kind:           kind,
+		Text:           text,
+		ShareAwemeID:   shareAwemeID,
+		ReplyToID:      replyToID,
+		IsOutgoing:     true,
+		Timestamp:      h.now().UTC(),
+	}, nil
+}
+
+func (h *HTTPWebTransport) MarkRead(ctx context.Context, conversationID, upToMessageID string) error {
+	payload := map[string]any{
+		"conversation_id": conversationID,
+		"read_index":      upToMessageID,
+	}
+	body, _ := json.Marshal(payload)
+	return h.doSigned(ctx, http.MethodPost, h.cfg.IMBaseURL, "/v1/conversation/mark_read", url.Values{}, body, "application/json", h.cfg.APIBaseURL+"/", false, true, nil)
+}
+
+func (h *HTTPWebTransport) ListFeed(ctx context.Context, authorID, query, sortType, publishTime string, pageSize int32, pageToken string) ([]WebAweme, string, error) {
+	countStr := strconv.Itoa(int(maxInt32(pageSize, 20)))
+	var path string
+	q := url.Values{}
+	switch {
+	case query != "":
+		path = "/aweme/v1/web/general/search/single/"
+		q.Set("keyword", query)
+		q.Set("search_channel", "aweme_general")
+		q.Set("sort_type", defaultStr(sortType, "0"))
+		q.Set("publish_time", defaultStr(publishTime, "0"))
+		q.Set("offset", defaultStr(pageToken, "0"))
+		q.Set("count", countStr)
+	case authorID != "":
+		path = "/aweme/v1/web/aweme/post/"
+		q.Set("sec_user_id", authorID)
+		q.Set("max_cursor", defaultStr(pageToken, "0"))
+		q.Set("count", countStr)
+	default:
+		path = "/aweme/v1/web/module/feed/"
+		q.Set("count", countStr)
+		q.Set("refresh_index", defaultStr(pageToken, "1"))
+	}
+
+	var resp struct {
+		AwemeList []rawDYAweme `json:"aweme_list"`
+		Data      []struct {
+			AwemeInfo rawDYAweme `json:"aweme_info"`
+		} `json:"data"`
+		HasMore   int   `json:"has_more"`
+		MaxCursor int64 `json:"max_cursor"`
+		Cursor    int64 `json:"cursor"`
+	}
+	if err := h.doSigned(ctx, http.MethodGet, h.cfg.APIBaseURL, path, q, nil, "", h.cfg.APIBaseURL+"/", false, false, &resp); err != nil {
+		return nil, "", err
+	}
+	out := make([]WebAweme, 0, len(resp.AwemeList)+len(resp.Data))
+	for _, a := range resp.AwemeList {
+		out = append(out, a.toAweme(h.cfg.APIBaseURL))
+	}
+	for _, d := range resp.Data {
+		if d.AwemeInfo.AwemeID != "" {
+			out = append(out, d.AwemeInfo.toAweme(h.cfg.APIBaseURL))
+		}
+	}
+	next := ""
+	if resp.HasMore == 1 {
+		c := resp.MaxCursor
+		if c == 0 {
+			c = resp.Cursor
+		}
+		if c > 0 {
+			next = strconv.FormatInt(c, 10)
+		}
+	}
+	return out, next, nil
+}
+
+func (h *HTTPWebTransport) GetAwemeDetail(ctx context.Context, awemeID string) (WebAweme, error) {
+	q := url.Values{"aweme_id": {awemeID}}
+	var resp struct {
+		AwemeDetail rawDYAweme `json:"aweme_detail"`
+	}
+	if err := h.doSigned(ctx, http.MethodGet, h.cfg.APIBaseURL, "/aweme/v1/web/aweme/detail/", q, nil, "", h.cfg.APIBaseURL+"/", false, false, &resp); err != nil {
+		return WebAweme{}, err
+	}
+	if resp.AwemeDetail.AwemeID == "" {
+		return WebAweme{}, domain.WrapError(domain.ErrNotFound, "douyin aweme not found")
+	}
+	return resp.AwemeDetail.toAweme(h.cfg.APIBaseURL), nil
+}
+
+func (h *HTTPWebTransport) SetFollow(ctx context.Context, targetSecUID string, follow bool) (WebUserProfile, error) {
+	typ := "0"
+	if follow {
+		typ = "1"
+	}
+	form := url.Values{
+		"sec_user_id": {targetSecUID},
+		"type":        {typ},
+	}
+	if err := h.doSigned(ctx, http.MethodPost, h.cfg.APIBaseURL, "/aweme/v1/web/commit/follow/user/", url.Values{}, []byte(form.Encode()), "application/x-www-form-urlencoded", h.cfg.APIBaseURL+"/", false, true, nil); err != nil {
+		return WebUserProfile{}, err
+	}
+	return WebUserProfile{SecUID: targetSecUID, IsFollowing: follow}, nil
+}
+
+func (h *HTTPWebTransport) ListComments(ctx context.Context, awemeID, parentCommentID string, pageSize int32, pageToken string) ([]WebComment, string, error) {
+	path := "/aweme/v1/web/comment/list/"
+	q := url.Values{
+		"aweme_id": {awemeID},
+		"cursor":   {defaultStr(pageToken, "0")},
+		"count":    {strconv.Itoa(int(maxInt32(pageSize, 20)))},
+	}
+	if parentCommentID != "" {
+		path = "/aweme/v1/web/comment/list/reply/"
+		q.Set("item_id", awemeID)
+		q.Set("comment_id", parentCommentID)
+	}
+	var resp struct {
+		Comments []struct {
+			CID        string    `json:"cid"`
+			AwemeID    string    `json:"aweme_id"`
+			ReplyID    string    `json:"reply_id"`
+			Text       string    `json:"text"`
+			DiggCount  int64     `json:"digg_count"`
+			ReplyTotal int64     `json:"reply_comment_total"`
+			CreateTime int64     `json:"create_time"`
+			User       rawDYUser `json:"user"`
+		} `json:"comments"`
+		HasMore int   `json:"has_more"`
+		Cursor  int64 `json:"cursor"`
+	}
+	if err := h.doSigned(ctx, http.MethodGet, h.cfg.APIBaseURL, path, q, nil, "", h.cfg.APIBaseURL+"/", false, false, &resp); err != nil {
+		return nil, "", err
+	}
+	out := make([]WebComment, 0, len(resp.Comments))
+	for _, c := range resp.Comments {
+		ts := h.now().UTC()
+		if c.CreateTime > 0 {
+			ts = time.Unix(c.CreateTime, 0).UTC()
+		}
+		out = append(out, WebComment{
+			CommentID:       c.CID,
+			AwemeID:         defaultStr(c.AwemeID, awemeID),
+			ParentCommentID: defaultStr(c.ReplyID, parentCommentID),
+			AuthorID:        c.User.UID,
+			AuthorName:      c.User.Nickname,
+			AuthorAvatarURL: firstString(c.User.AvatarThumb.URLList),
+			Text:            c.Text,
+			DiggCount:       c.DiggCount,
+			ReplyCount:      c.ReplyTotal,
+			CreatedAt:       ts,
+		})
+	}
+	next := ""
+	if resp.HasMore == 1 {
+		next = strconv.FormatInt(resp.Cursor, 10)
+	}
+	return out, next, nil
+}
+
+func (h *HTTPWebTransport) PublishComment(ctx context.Context, awemeID, parentCommentID, text string) (WebComment, error) {
+	form := url.Values{
+		"aweme_id": {awemeID},
+		"text":     {text},
+	}
+	if parentCommentID != "" {
+		form.Set("reply_id", parentCommentID)
+	}
+	var resp struct {
+		Comment struct {
+			CID        string `json:"cid"`
+			Text       string `json:"text"`
+			CreateTime int64  `json:"create_time"`
+		} `json:"comment"`
+	}
+	if err := h.doSigned(ctx, http.MethodPost, h.cfg.APIBaseURL, "/aweme/v1/web/comment/publish", url.Values{}, []byte(form.Encode()), "application/x-www-form-urlencoded", h.cfg.APIBaseURL+"/", false, true, &resp); err != nil {
+		return WebComment{}, err
+	}
+	ts := h.now().UTC()
+	if resp.Comment.CreateTime > 0 {
+		ts = time.Unix(resp.Comment.CreateTime, 0).UTC()
+	}
+	return WebComment{
+		CommentID:       defaultStr(resp.Comment.CID, fmt.Sprintf("cmt-%d", ts.UnixNano())),
+		AwemeID:         awemeID,
+		ParentCommentID: parentCommentID,
+		Text:            defaultStr(resp.Comment.Text, text),
+		CreatedAt:       ts,
+	}, nil
+}
+
+func (h *HTTPWebTransport) DeleteComment(ctx context.Context, awemeID, commentID string) error {
+	form := url.Values{"cid": {commentID}, "aweme_id": {awemeID}}
+	return h.doSigned(ctx, http.MethodPost, h.cfg.APIBaseURL, "/aweme/v1/web/comment/delete/", url.Values{}, []byte(form.Encode()), "application/x-www-form-urlencoded", h.cfg.APIBaseURL+"/", false, true, nil)
+}
+
+func (h *HTTPWebTransport) SetAwemeDigg(ctx context.Context, awemeID string, like bool) (bool, error) {
+	diggType := "0"
+	if like {
+		diggType = "1"
+	}
+	form := url.Values{"aweme_id": {awemeID}, "type": {diggType}}
+	if err := h.doSigned(ctx, http.MethodPost, h.cfg.APIBaseURL, "/aweme/v1/web/commit/item/digg/", url.Values{}, []byte(form.Encode()), "application/x-www-form-urlencoded", h.cfg.APIBaseURL+"/", false, true, nil); err != nil {
+		return false, err
+	}
+	return like, nil
+}
+
+func (h *HTTPWebTransport) SetCommentDigg(ctx context.Context, awemeID, commentID string, like bool) (bool, error) {
+	diggType := "0"
+	if like {
+		diggType = "1"
+	}
+	form := url.Values{"aweme_id": {awemeID}, "cid": {commentID}, "digg_type": {diggType}}
+	if err := h.doSigned(ctx, http.MethodPost, h.cfg.APIBaseURL, "/aweme/v1/web/comment/digg", url.Values{}, []byte(form.Encode()), "application/x-www-form-urlencoded", h.cfg.APIBaseURL+"/", false, true, nil); err != nil {
+		return false, err
+	}
+	return like, nil
+}
+
+func (h *HTTPWebTransport) fetchUploadSTS(ctx context.Context) (WebUploadSTS, error) {
+	var resp struct {
+		Auth struct {
+			AccessKeyID     string `json:"access_key_id"`
+			SecretAccessKey string `json:"secret_access_key"`
+			SessionToken    string `json:"session_token"`
+			SpaceName       string `json:"space_name"`
+		} `json:"auth"`
+		AccessKeyID     string `json:"access_key_id"`
+		SecretAccessKey string `json:"secret_access_key"`
+		SessionToken    string `json:"session_token"`
+		SpaceName       string `json:"space_name"`
+	}
+	if err := h.doSigned(ctx, http.MethodGet, h.cfg.CreatorBaseURL, "/web/api/media/upload/auth/v5/", url.Values{}, nil, "", h.cfg.CreatorBaseURL+"/", true, false, &resp); err != nil {
+		return WebUploadSTS{}, err
+	}
+	sts := WebUploadSTS{
+		AccessKeyID:     defaultStr(resp.Auth.AccessKeyID, resp.AccessKeyID),
+		SecretAccessKey: defaultStr(resp.Auth.SecretAccessKey, resp.SecretAccessKey),
+		SessionToken:    defaultStr(resp.Auth.SessionToken, resp.SessionToken),
+		SpaceName:       defaultStr(resp.Auth.SpaceName, resp.SpaceName),
+	}
+	if sts.AccessKeyID == "" || sts.SecretAccessKey == "" {
+		return WebUploadSTS{}, domain.WrapError(domain.ErrUpstreamTemporary, "Douyin upload STS credentials missing")
+	}
+	return sts, nil
+}
+
+func (h *HTTPWebTransport) UploadMedia(ctx context.Context, filename, mimeType string, data []byte, purpose string) (WebMediaObject, error) {
+	sts, err := h.fetchUploadSTS(ctx)
+	if err != nil {
+		return WebMediaObject{}, err
+	}
+	isVideo := strings.HasPrefix(strings.ToLower(mimeType), "video/") || purpose == "video"
+	service := VolcImageXService
+	gatewayBase := h.cfg.ImageXBaseURL
+	applyAction := "ApplyImageUpload"
+	commitAction := "CommitImageUpload"
+	if isVideo {
+		service = VolcVODService
+		gatewayBase = h.cfg.VODBaseURL
+		applyAction = "ApplyUploadInner"
+		commitAction = "CommitUploadInner"
+	}
+
+	applyQ := url.Values{
+		"Action":    {applyAction},
+		"Version":   {"2018-08-01"},
+		"ServiceId": {defaultStr(sts.SpaceName, "douyin")},
+	}
+	if isVideo {
+		applyQ.Set("SpaceName", defaultStr(sts.SpaceName, "douyin"))
+		applyQ.Set("FileType", "video")
+		applyQ.Set("FileSize", strconv.Itoa(len(data)))
+	}
+	applyHdr := SignVolcRequest(sts.AccessKeyID, sts.SecretAccessKey, sts.SessionToken, http.MethodGet, applyQ, nil, h.now(), service, VolcDefaultRegion)
+	var applyResp struct {
+		Result struct {
+			UploadAddress struct {
+				SessionKey  string   `json:"SessionKey"`
+				UploadHosts []string `json:"UploadHosts"`
+				StoreInfos  []struct {
+					StoreURI string `json:"StoreUri"`
+					Auth     string `json:"Auth"`
+				} `json:"StoreInfos"`
+			} `json:"UploadAddress"`
+			InnerUploadAddress struct {
+				UploadNodes []struct {
+					SessionKey string `json:"SessionKey"`
+					UploadHost string `json:"UploadHost"`
+					StoreInfos []struct {
+						StoreURI string `json:"StoreUri"`
+						Auth     string `json:"Auth"`
+					} `json:"StoreInfos"`
+				} `json:"UploadNodes"`
+			} `json:"InnerUploadAddress"`
+		} `json:"Result"`
+	}
+	if err := h.doVolc(ctx, http.MethodGet, gatewayBase, applyQ, applyHdr, nil, &applyResp); err != nil {
+		return WebMediaObject{}, err
+	}
+
+	var uploadHost, storeURI, ticket, sessionKey string
+	if isVideo && len(applyResp.Result.InnerUploadAddress.UploadNodes) > 0 {
+		n := applyResp.Result.InnerUploadAddress.UploadNodes[0]
+		uploadHost = n.UploadHost
+		sessionKey = n.SessionKey
+		if len(n.StoreInfos) > 0 {
+			storeURI = n.StoreInfos[0].StoreURI
+			ticket = n.StoreInfos[0].Auth
+		}
+	} else {
+		uploadHost = firstString(applyResp.Result.UploadAddress.UploadHosts)
+		sessionKey = applyResp.Result.UploadAddress.SessionKey
+		if len(applyResp.Result.UploadAddress.StoreInfos) > 0 {
+			storeURI = applyResp.Result.UploadAddress.StoreInfos[0].StoreURI
+			ticket = applyResp.Result.UploadAddress.StoreInfos[0].Auth
+		}
+	}
+
+	if uploadHost != "" && storeURI != "" {
+		uploadURL := uploadHost
+		if !strings.HasPrefix(uploadURL, "http://") && !strings.HasPrefix(uploadURL, "https://") {
+			uploadURL = "https://" + uploadURL
+		}
+		uploadURL = strings.TrimRight(uploadURL, "/") + "/upload/v1/" + strings.TrimLeft(storeURI, "/")
+		upReq, err := http.NewRequestWithContext(ctx, http.MethodPost, uploadURL, bytes.NewReader(data))
+		if err != nil {
+			return WebMediaObject{}, domain.WrapError(domain.ErrInvalidArgument, "failed to create Douyin upload request")
+		}
+		upReq.Header.Set("Authorization", ticket)
+		upReq.Header.Set("Content-CRC32", fmt.Sprintf("%08x", crc32.ChecksumIEEE(data)))
+		if mimeType != "" {
+			upReq.Header.Set("Content-Type", mimeType)
+		}
+		upResp, err := h.client.Do(upReq)
+		if err != nil {
+			return WebMediaObject{}, wrapTransportError("upload media bytes", err)
+		}
+		_ = upResp.Body.Close()
+		if upResp.StatusCode >= 400 {
+			return WebMediaObject{}, mapWebError(upResp.StatusCode, 0, "media upload failed", upResp.Header, h.now())
+		}
+	}
+
+	commitQ := url.Values{
+		"Action":    {commitAction},
+		"Version":   {"2018-08-01"},
+		"ServiceId": {defaultStr(sts.SpaceName, "douyin")},
+	}
+	if isVideo {
+		commitQ.Set("SpaceName", defaultStr(sts.SpaceName, "douyin"))
+	}
+	commitBody, _ := json.Marshal(map[string]any{"SessionKey": sessionKey})
+	commitHdr := SignVolcRequest(sts.AccessKeyID, sts.SecretAccessKey, sts.SessionToken, http.MethodPost, commitQ, commitBody, h.now(), service, VolcDefaultRegion)
+	commitHdr.Set("Content-Type", "application/json")
+	if err := h.doVolc(ctx, http.MethodPost, gatewayBase, commitQ, commitHdr, commitBody, nil); err != nil {
+		return WebMediaObject{}, err
+	}
+	if storeURI == "" {
+		storeURI = defaultStr(sessionKey, "dy-media-uploaded")
+	}
+	return WebMediaObject{
+		URI:      storeURI,
+		URL:      "https://" + strings.TrimPrefix(strings.TrimPrefix(uploadHost, "https://"), "http://") + "/" + storeURI,
+		Filename: filename,
+		MimeType: mimeType,
+	}, nil
+}
+
+func (h *HTTPWebTransport) doVolc(ctx context.Context, method, baseURL string, query url.Values, hdr http.Header, body []byte, out any) error {
+	fullURL := strings.TrimRight(baseURL, "/") + "/?" + query.Encode()
+	var r io.Reader
+	if len(body) > 0 {
+		r = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, fullURL, r)
+	if err != nil {
+		return domain.WrapError(domain.ErrInvalidArgument, "invalid Volcengine upload request")
+	}
+	for k, vs := range hdr {
+		for _, v := range vs {
+			req.Header.Add(k, v)
+		}
+	}
+	resp, err := h.client.Do(req)
+	if err != nil {
+		return wrapTransportError("volcengine "+method, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+	if err != nil {
+		return wrapTransportError("volcengine read", err)
+	}
+	if resp.StatusCode >= 400 {
+		return mapWebError(resp.StatusCode, 0, "Volcengine upload gateway error", resp.Header, h.now())
+	}
+	if out != nil && len(bytes.TrimSpace(raw)) > 0 {
+		if err := json.Unmarshal(raw, out); err != nil {
+			return domain.WrapError(domain.ErrUpstreamTemporary, "invalid JSON from Volcengine gateway")
+		}
+	}
+	return nil
+}
+
+func (h *HTTPWebTransport) DownloadMedia(ctx context.Context, uriOrURL string) (WebMediaObject, error) {
+	if !strings.HasPrefix(uriOrURL, "http://") && !strings.HasPrefix(uriOrURL, "https://") {
+		return WebMediaObject{}, domain.WrapError(domain.ErrInvalidArgument, "download target must be an http/https URL")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, uriOrURL, nil)
+	if err != nil {
+		return WebMediaObject{}, domain.WrapError(domain.ErrInvalidArgument, "invalid download URL")
+	}
+	h.applyBrowserHeaders(req, h.cfg.APIBaseURL+"/", false)
+	resp, err := h.client.Do(req)
+	if err != nil {
+		return WebMediaObject{}, wrapTransportError("download media", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode >= 400 {
+		return WebMediaObject{}, mapWebError(resp.StatusCode, 0, "failed to download Douyin media", resp.Header, h.now())
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 32*1024*1024))
+	if err != nil {
+		return WebMediaObject{}, wrapTransportError("read media", err)
+	}
+	return WebMediaObject{
+		URI:      uriOrURL,
+		URL:      uriOrURL,
+		MimeType: resp.Header.Get("Content-Type"),
+		Data:     data,
+	}, nil
+}
+
+func (h *HTTPWebTransport) CreateAweme(ctx context.Context, kind, title, desc string, mediaURIs, tags []string, visibility int, scheduledAt time.Time) (WebAweme, error) {
+	item := map[string]any{
+		"text":            desc,
+		"visibility_type": visibility,
+	}
+	if title != "" {
+		item["item_title"] = title
+	}
+	if kind == "video" && len(mediaURIs) > 0 {
+		item["video_id"] = mediaURIs[0]
+	} else if len(mediaURIs) > 0 {
+		images := make([]map[string]any, 0, len(mediaURIs))
+		for _, u := range mediaURIs {
+			images = append(images, map[string]any{"uri": u})
+		}
+		item["images"] = images
+	}
+	if len(tags) > 0 {
+		item["hashtags"] = tags
+	}
+	if !scheduledAt.IsZero() {
+		item["timing"] = scheduledAt.Unix()
+	}
+	body, _ := json.Marshal(item)
+	var resp struct {
+		AwemeID string `json:"aweme_id"`
+		ItemID  string `json:"item_id"`
+	}
+	if err := h.doSigned(ctx, http.MethodPost, h.cfg.CreatorBaseURL, "/web/api/media/aweme/create_v2/", url.Values{}, body, "application/json", h.cfg.CreatorBaseURL+"/", true, true, &resp); err != nil {
+		return WebAweme{}, err
+	}
+	id := defaultStr(resp.AwemeID, resp.ItemID)
+	status := "published"
+	if !scheduledAt.IsZero() {
+		status = "scheduled"
+	}
+	return WebAweme{
+		AwemeID:     id,
+		Kind:        kind,
+		Title:       title,
+		Desc:        desc,
+		ShareURL:    h.cfg.APIBaseURL + "/video/" + id,
+		MediaURLs:   mediaURIs,
+		Tags:        tags,
+		CreatedAt:   h.now().UTC(),
+		ScheduledAt: scheduledAt,
+		Status:      status,
+	}, nil
+}
+
+func (h *HTTPWebTransport) DeleteAweme(ctx context.Context, awemeID string) error {
+	body, _ := json.Marshal(map[string]any{"aweme_id": awemeID})
+	return h.doSigned(ctx, http.MethodPost, h.cfg.CreatorBaseURL, "/web/api/media/aweme/delete/", url.Values{}, body, "application/json", h.cfg.CreatorBaseURL+"/", true, true, nil)
+}
+
+func (h *HTTPWebTransport) ListCollectionFolders(ctx context.Context) ([]WebCollectionFolder, error) {
+	var resp struct {
+		CollectsList []struct {
+			CollectsIDStr string `json:"collects_id_str"`
+			CollectsName  string `json:"collects_name"`
+			TotalNumber   int64  `json:"total_number"`
+		} `json:"collects_list"`
+	}
+	if err := h.doSigned(ctx, http.MethodGet, h.cfg.APIBaseURL, "/aweme/v1/web/collects/list/", url.Values{}, nil, "", h.cfg.APIBaseURL+"/", false, false, &resp); err != nil {
+		return nil, err
+	}
+	out := make([]WebCollectionFolder, 0, len(resp.CollectsList))
+	for _, f := range resp.CollectsList {
+		out = append(out, WebCollectionFolder{
+			FolderID:  f.CollectsIDStr,
+			Name:      f.CollectsName,
+			ItemCount: f.TotalNumber,
+		})
+	}
+	return out, nil
+}
+
+func (h *HTTPWebTransport) ListFavorites(ctx context.Context, _ string, pageSize int32, pageToken string) ([]WebAweme, string, error) {
+	q := url.Values{
+		"sec_user_id": {h.cfg.SecUID},
+		"max_cursor":  {defaultStr(pageToken, "0")},
+		"count":       {strconv.Itoa(int(maxInt32(pageSize, 18)))},
+	}
+	var resp struct {
+		AwemeList []rawDYAweme `json:"aweme_list"`
+		HasMore   int          `json:"has_more"`
+		MaxCursor int64        `json:"max_cursor"`
+	}
+	if err := h.doSigned(ctx, http.MethodGet, h.cfg.APIBaseURL, "/aweme/v1/web/aweme/favorite/", q, nil, "", h.cfg.APIBaseURL+"/", false, false, &resp); err != nil {
+		return nil, "", err
+	}
+	out := make([]WebAweme, 0, len(resp.AwemeList))
+	for _, a := range resp.AwemeList {
+		aw := a.toAweme(h.cfg.APIBaseURL)
+		aw.Collected = true
+		out = append(out, aw)
+	}
+	next := ""
+	if resp.HasMore == 1 {
+		next = strconv.FormatInt(resp.MaxCursor, 10)
+	}
+	return out, next, nil
+}
+
+func (h *HTTPWebTransport) SetCollectAweme(ctx context.Context, awemeID string, collect bool) (WebAweme, error) {
+	action := "0"
+	if collect {
+		action = "1"
+	}
+	form := url.Values{"aweme_id": {awemeID}, "action": {action}}
+	if err := h.doSigned(ctx, http.MethodPost, h.cfg.APIBaseURL, "/aweme/v1/web/aweme/collect/", url.Values{}, []byte(form.Encode()), "application/x-www-form-urlencoded", h.cfg.APIBaseURL+"/", false, true, nil); err != nil {
+		return WebAweme{}, err
+	}
+	return WebAweme{AwemeID: awemeID, Collected: collect}, nil
+}
+
+func (h *HTTPWebTransport) MoveCollectAweme(ctx context.Context, awemeID, folderID, folderName string, remove bool) (WebAweme, error) {
+	op := "add"
+	if remove {
+		op = "remove"
+	}
+	form := url.Values{
+		"item_ids":      {awemeID},
+		"collects_id":   {folderID},
+		"collects_name": {folderName},
+		"action":        {op},
+	}
+	if err := h.doSigned(ctx, http.MethodPost, h.cfg.APIBaseURL, "/aweme/v1/web/collects/video/move/", url.Values{}, []byte(form.Encode()), "application/x-www-form-urlencoded", h.cfg.APIBaseURL+"/", false, true, nil); err != nil {
+		return WebAweme{}, err
+	}
+	return WebAweme{AwemeID: awemeID, Collected: !remove}, nil
+}
+
+type rawDYUser struct {
+	UID         string `json:"uid"`
+	SecUID      string `json:"sec_uid"`
+	ShortID     string `json:"short_id"`
+	Nickname    string `json:"nickname"`
+	Signature   string `json:"signature"`
+	AvatarThumb struct {
+		URLList []string `json:"url_list"`
+	} `json:"avatar_thumb"`
+	FollowerCount  int64 `json:"follower_count"`
+	FollowingCount int64 `json:"following_count"`
+	TotalFavorited int64 `json:"total_favorited"`
+	AwemeCount     int64 `json:"aweme_count"`
+	FollowStatus   int   `json:"follow_status"`
+}
+
+func (u rawDYUser) toProfile() WebUserProfile {
+	return WebUserProfile{
+		UID:            u.UID,
+		SecUID:         u.SecUID,
+		ShortID:        u.ShortID,
+		Nickname:       u.Nickname,
+		Signature:      u.Signature,
+		AvatarURL:      firstString(u.AvatarThumb.URLList),
+		FollowerCount:  u.FollowerCount,
+		FollowingCount: u.FollowingCount,
+		TotalFavorited: u.TotalFavorited,
+		AwemeCount:     u.AwemeCount,
+		IsFollowing:    u.FollowStatus > 0,
+	}
+}
+
+type rawDYAweme struct {
+	AwemeID    string    `json:"aweme_id"`
+	Desc       string    `json:"desc"`
+	CreateTime int64     `json:"create_time"`
+	Author     rawDYUser `json:"author"`
+	Statistics struct {
+		DiggCount    int64 `json:"digg_count"`
+		CommentCount int64 `json:"comment_count"`
+		ShareCount   int64 `json:"share_count"`
+		CollectCount int64 `json:"collect_count"`
+		PlayCount    int64 `json:"play_count"`
+	} `json:"statistics"`
+	Video struct {
+		Cover struct {
+			URLList []string `json:"url_list"`
+		} `json:"cover"`
+		PlayAddr struct {
+			URLList []string `json:"url_list"`
+		} `json:"play_addr"`
+	} `json:"video"`
+	Images []struct {
+		URLList []string `json:"url_list"`
+	} `json:"images"`
+}
+
+func (a rawDYAweme) toAweme(baseURL string) WebAweme {
+	kind := "video"
+	mediaURLs := make([]string, 0)
+	if len(a.Images) > 0 {
+		kind = "gallery"
+		for _, img := range a.Images {
+			if u := firstString(img.URLList); u != "" {
+				mediaURLs = append(mediaURLs, u)
+			}
+		}
+	} else if u := firstString(a.Video.PlayAddr.URLList); u != "" {
+		mediaURLs = append(mediaURLs, u)
+	}
+	ts := time.Time{}
+	if a.CreateTime > 0 {
+		ts = time.Unix(a.CreateTime, 0).UTC()
+	}
+	return WebAweme{
+		AwemeID:      a.AwemeID,
+		AuthorID:     a.Author.UID,
+		AuthorSecUID: a.Author.SecUID,
+		AuthorName:   a.Author.Nickname,
+		Kind:         kind,
+		Title:        a.Desc,
+		Desc:         a.Desc,
+		ShareURL:     strings.TrimRight(baseURL, "/") + "/video/" + a.AwemeID,
+		CoverURL:     firstString(a.Video.Cover.URLList),
+		MediaURLs:    mediaURLs,
+		DiggCount:    a.Statistics.DiggCount,
+		CommentCount: a.Statistics.CommentCount,
+		ShareCount:   a.Statistics.ShareCount,
+		CollectCount: a.Statistics.CollectCount,
+		PlayCount:    a.Statistics.PlayCount,
+		CreatedAt:    ts,
+		Status:       "published",
+	}
+}
+
+func firstString(ss []string) string {
+	for _, s := range ss {
+		if strings.TrimSpace(s) != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func defaultStr(s, fallback string) string {
+	if strings.TrimSpace(s) == "" {
+		return fallback
+	}
+	return s
+}
+
+func maxInt32(v, fallback int32) int32 {
+	if v <= 0 {
+		return fallback
+	}
+	return v
+}

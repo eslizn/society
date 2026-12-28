@@ -220,14 +220,16 @@ func NewFactory(opts ...FactoryOption) *Factory {
 // Descriptor publishes static metadata, capabilities, ConfigSchema, and ExtraSchemas.
 func (f *Factory) Descriptor() provider.ProviderDescriptor {
 	return provider.ProviderDescriptor{
-		Type:         ProviderType,
-		Platform:     Platform,
-		DisplayName:  "X (Twitter) API v2",
-		Description:  "Pure-Go X API v2 adapter supporting OAuth 2.0 PKCE S256, tweets/threads, DMs, engagement, chunked media upload, and public metrics",
-		Version:      "1.0.0",
-		StaticCaps:   staticCaps(),
-		ConfigSchema: slices.Clone(configSchema),
-		ExtraSchemas: slices.Clone(extraSchemas),
+		Type:          ProviderType,
+		Platform:      Platform,
+		AccessChannel: provider.AccessChannelOfficial,
+		AccountKind:   provider.AccountKindOpenAuthorized,
+		DisplayName:   "X (Twitter) API v2",
+		Description:   "Pure-Go X API v2 adapter supporting OAuth 2.0 PKCE S256, tweets/threads, DMs, engagement, chunked media upload, and public metrics",
+		Version:       "1.0.0",
+		StaticCaps:    staticCaps(),
+		ConfigSchema:  slices.Clone(configSchema),
+		ExtraSchemas:  slices.Clone(extraSchemas),
 	}
 }
 
