@@ -40,9 +40,7 @@ func WithIncludeBackfill(include bool) SubscribeOption {
 	}
 }
 
-// Client is the unified, dual-stack Society v2 SDK entry point. The exact same
-// Client API operates identically over in-process engines (NewLocal) and remote
-// ConnectRPC servers (connectsdk.Dial).
+// Client is the unified, pure in-process Society v2 Go SDK entry point.
 type Client struct {
 	backend        Backend
 	maxUploadBytes int64
@@ -67,13 +65,12 @@ func NewFromBackend(b Backend, opts ...Option) *Client {
 	return c
 }
 
-// Backend returns the underlying transport-agnostic Backend.
+// Backend returns the underlying Backend.
 func (c *Client) Backend() Backend {
 	return c.backend
 }
 
-// Providers returns the fluent client for inspecting local/remote providers
-// and bridge nodes.
+// Providers returns the fluent client for inspecting registered providers.
 func (c *Client) Providers() *ProvidersClient {
 	return &ProvidersClient{b: c.backend}
 }
@@ -95,12 +92,6 @@ func (c *Client) Account(ctx context.Context, accountID string) (*AccountHandle,
 		b:   c.backend,
 		acc: acc,
 	}, nil
-}
-
-// Plugins returns the fluent client for plugin lifecycle, validation, logs,
-// and isolated KV storage.
-func (c *Client) Plugins() *PluginsClient {
-	return &PluginsClient{b: c.backend}
 }
 
 // UploadBlob uploads a content-addressed media blob to the hub BlobStore.

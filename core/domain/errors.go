@@ -13,27 +13,24 @@ import (
 )
 
 // Platform-agnostic domain sentinel errors.
-// Transport/RPC adapters map these via Argos errmap; core/sdk/provider packages
-// must only return these sentinels (optionally wrapped in *DomainError).
+// Core, SDK, and provider packages return these sentinels (optionally wrapped
+// in *DomainError) instead of leaking raw transport or upstream protocol errors.
 var (
-	ErrUnsupportedCapability  = errors.New("society: unsupported capability")
-	ErrAccountNotReady        = errors.New("society: account not ready")
-	ErrWriteDisabled          = errors.New("society: write operations disabled")
-	ErrCooldownActive         = errors.New("society: account cooldown active")
-	ErrAuthRequired           = errors.New("society: authentication required")
-	ErrIdempotencyConflict    = errors.New("society: idempotency key conflict")
-	ErrCursorExpired          = errors.New("society: event cursor expired")
-	ErrPermissionDenied       = errors.New("society: permission denied")
-	ErrNotFound               = errors.New("society: resource not found")
-	ErrAlreadyExists          = errors.New("society: resource already exists")
-	ErrInvalidArgument        = errors.New("society: invalid argument")
-	ErrRateLimited            = errors.New("society: rate limited")
-	ErrUpstreamTemporary      = errors.New("society: upstream temporary failure")
-	ErrPayloadTooLarge        = errors.New("society: payload too large")
-	ErrMaxReentrancyDepth     = event.ErrMaxReentrancyDepth
-	ErrRemoteNodeOffline      = errors.New("society: remote bridge node offline")
-	ErrPluginValidationFailed = errors.New("society: plugin validation failed")
-	ErrSSRFBlocked            = errors.New("society: outbound request blocked by SSRF policy")
+	ErrUnsupportedCapability = errors.New("society: unsupported capability")
+	ErrAccountNotReady       = errors.New("society: account not ready")
+	ErrWriteDisabled         = errors.New("society: write operations disabled")
+	ErrCooldownActive        = errors.New("society: account cooldown active")
+	ErrAuthRequired          = errors.New("society: authentication required")
+	ErrIdempotencyConflict   = errors.New("society: idempotency key conflict")
+	ErrCursorExpired         = errors.New("society: event cursor expired")
+	ErrPermissionDenied      = errors.New("society: permission denied")
+	ErrNotFound              = errors.New("society: resource not found")
+	ErrAlreadyExists         = errors.New("society: resource already exists")
+	ErrInvalidArgument       = errors.New("society: invalid argument")
+	ErrRateLimited           = errors.New("society: rate limited")
+	ErrUpstreamTemporary     = errors.New("society: upstream temporary failure")
+	ErrPayloadTooLarge       = errors.New("society: payload too large")
+	ErrMaxReentrancyDepth    = event.ErrMaxReentrancyDepth
 )
 
 // DomainError wraps a domain sentinel error with structured human-readable

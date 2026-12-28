@@ -11,7 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/argos-io/argos/core/config"
 	"github.com/eslizn/society/core/capability"
 	"github.com/eslizn/society/core/domain"
 	"github.com/eslizn/society/core/i18n"
@@ -20,7 +19,7 @@ import (
 
 // ValidateProviderType verifies that providerType follows the canonical
 // "<platform>.<runtime>" naming convention (e.g. "mock.memory", "telegram.bot",
-// "goja.welcome_bot").
+// "custom.webhook").
 func ValidateProviderType(providerType string) error {
 	platform, runtime, ok := strings.Cut(providerType, ".")
 	if !ok || platform == "" || runtime == "" {
@@ -52,7 +51,7 @@ func isValidIdent(s string) bool {
 }
 
 // ExtraSchema describes one platform-specific Extras field accepted or emitted
-// by a Provider for SDUI form rendering and input validation.
+// by a Provider for schema-driven form rendering and input validation.
 type ExtraSchema struct {
 	Key         string    `json:"key"`
 	Scope       string    `json:"scope"` // "message"|"draft"|"publication"|"account"|"comment"|"event"
@@ -72,8 +71,6 @@ type ProviderDescriptor struct {
 	DisplayName  string          `json:"display_name"`
 	Description  string          `json:"description,omitempty"`
 	Version      string          `json:"version,omitempty"`
-	Remote       bool            `json:"remote,omitempty"`
-	NodeID       string          `json:"node_id,omitempty"`
 	StaticCaps   capability.Set  `json:"static_caps"`
 	ConfigSchema json.RawMessage `json:"config_schema,omitempty"`
 	ExtraSchemas []ExtraSchema   `json:"extra_schemas,omitempty"`
@@ -171,6 +168,43 @@ type configSchemaProp struct {
 	Sensitive bool `json:"x-sensitive"`
 }
 
+var sensitiveNameTokens = []string{
+	"secret",
+	"token",
+	"password",
+	"passwd",
+	"credential",
+	"cookie",
+	"private_key",
+	"privatekey",
+	"api_key",
+	"apikey",
+	"access_key",
+	"accesskey",
+	"signing_key",
+	"signingkey",
+	"encryption_key",
+	"encryptionkey",
+	"auth_key",
+	"authkey",
+	"bearer",
+	"aes_key",
+	"aeskey",
+}
+
+func isSensitiveName(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" {
+		return false
+	}
+	for _, tok := range sensitiveNameTokens {
+		if strings.Contains(lower, tok) {
+			return true
+		}
+	}
+	return false
+}
+
 // SecretFieldNames extracts all field names explicitly marked secret/sensitive
 // in a Draft 2020-12 ConfigSchema JSON document.
 func SecretFieldNames(rawSchema json.RawMessage) map[string]bool {
@@ -183,7 +217,7 @@ func SecretFieldNames(rawSchema json.RawMessage) map[string]bool {
 	}
 	out := make(map[string]bool)
 	for name, prop := range obj.Properties {
-		if prop.Secret || prop.XSecret || prop.WriteOnly || prop.Sensitive || config.IsSensitiveName(name) {
+		if prop.Secret || prop.XSecret || prop.WriteOnly || prop.Sensitive || isSensitiveName(name) {
 			out[name] = true
 		}
 	}
@@ -192,10 +226,10 @@ func SecretFieldNames(rawSchema json.RawMessage) map[string]bool {
 
 // IsSecretField reports whether fieldName should be encrypted by SecretBox and
 // masked as "***" when returned externally, checking both ConfigSchema and
-// Argos heuristic sensitivity rules.
+// heuristic sensitivity naming rules.
 func IsSecretField(schemaSecrets map[string]bool, fieldName string) bool {
 	if schemaSecrets != nil && schemaSecrets[fieldName] {
 		return true
 	}
-	return config.IsSensitiveName(fieldName)
+	return isSensitiveName(fieldName)
 }

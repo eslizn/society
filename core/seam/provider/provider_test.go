@@ -58,7 +58,7 @@ func (w *wrapDriver) Events() <-chan domain.EventEnvelope { return w.inner.Event
 func (w *wrapDriver) UnwrapDriver() AccountDriver         { return w.inner }
 
 func TestValidateProviderType(t *testing.T) {
-	for _, valid := range []string{"mock.memory", "telegram.bot", "wechat_oa.api", "x.api_v2", "goja.welcome-bot"} {
+	for _, valid := range []string{"mock.memory", "telegram.bot", "wechat_oa.api", "x.api_v2", "custom.webhook"} {
 		if err := ValidateProviderType(valid); err != nil {
 			t.Errorf("expected %q valid, got %v", valid, err)
 		}
@@ -95,14 +95,15 @@ func TestSecretFieldNames(t *testing.T) {
 			"bot_token": {"type": "string", "secret": true},
 			"webhook_url": {"type": "string"},
 			"client_key": {"type": "string", "writeOnly": true},
-			"api_secret": {"type": "string"}
+			"api_secret": {"type": "string"},
+			"public_key": {"type": "string"}
 		}
 	}`)
 	secrets := SecretFieldNames(raw)
-	if !IsSecretField(secrets, "bot_token") || !IsSecretField(secrets, "client_key") || !IsSecretField(secrets, "api_secret") {
+	if !IsSecretField(secrets, "bot_token") || !IsSecretField(secrets, "client_key") || !IsSecretField(secrets, "api_secret") || !IsSecretField(secrets, "password") || !IsSecretField(secrets, "access_token") {
 		t.Fatalf("expected secret fields detected, got %+v", secrets)
 	}
-	if IsSecretField(secrets, "webhook_url") {
-		t.Fatalf("expected webhook_url not marked secret")
+	if IsSecretField(secrets, "webhook_url") || IsSecretField(secrets, "public_key") || IsSecretField(secrets, "idempotency_key") {
+		t.Fatalf("expected non-secret fields not marked secret")
 	}
 }

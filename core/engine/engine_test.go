@@ -34,15 +34,8 @@ type memStore struct {
 	events      []domain.EventEnvelope
 	nextCursor  int64
 	blobs       map[string]blobItem
-	plugins     map[string]domain.PluginRecord
-	pluginKV    map[string]map[string]storage.PluginKVEntry
-	configs     map[string][]storage.ConfigRevision
 	idempotency map[string]domain.IdempotencyRecord
-	remoteNodes map[string]domain.RemoteNodeInfo
-	apiKeys     map[string]storage.APIKeyRecord
-	schedules   map[string]storage.ScheduleRecord
 	drafts      map[string]domain.ContentDraft
-	records     map[string]storage.RecordEntry
 }
 
 type blobItem struct {
@@ -54,15 +47,8 @@ func newMemStore() *memStore {
 	return &memStore{
 		accounts:    make(map[string]domain.Account),
 		blobs:       make(map[string]blobItem),
-		plugins:     make(map[string]domain.PluginRecord),
-		pluginKV:    make(map[string]map[string]storage.PluginKVEntry),
-		configs:     make(map[string][]storage.ConfigRevision),
 		idempotency: make(map[string]domain.IdempotencyRecord),
-		remoteNodes: make(map[string]domain.RemoteNodeInfo),
-		apiKeys:     make(map[string]storage.APIKeyRecord),
-		schedules:   make(map[string]storage.ScheduleRecord),
 		drafts:      make(map[string]domain.ContentDraft),
-		records:     make(map[string]storage.RecordEntry),
 	}
 }
 
@@ -231,120 +217,6 @@ func (s *memStore) DeleteBlob(_ context.Context, digest string) error {
 	return nil
 }
 
-func (s *memStore) SavePlugin(_ context.Context, rec domain.PluginRecord) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.plugins[rec.PluginID] = rec
-	return nil
-}
-func (s *memStore) GetPlugin(_ context.Context, id string) (domain.PluginRecord, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	p, ok := s.plugins[id]
-	if !ok {
-		return domain.PluginRecord{}, domain.ErrNotFound
-	}
-	return p, nil
-}
-func (s *memStore) DeletePlugin(_ context.Context, id string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.plugins, id)
-	return nil
-}
-func (s *memStore) ListPlugins(_ context.Context, _ storage.PluginFilter) ([]domain.PluginRecord, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	var out []domain.PluginRecord
-	for _, p := range s.plugins {
-		out = append(out, p)
-	}
-	return out, nil
-}
-
-func (s *memStore) GetPluginKV(_ context.Context, pid, key string) (storage.PluginKVEntry, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	e, ok := s.pluginKV[pid][key]
-	if !ok {
-		return storage.PluginKVEntry{}, domain.ErrNotFound
-	}
-	return e, nil
-}
-func (s *memStore) SetPluginKV(_ context.Context, pid, key, val string, now time.Time) (storage.PluginKVEntry, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.pluginKV[pid] == nil {
-		s.pluginKV[pid] = make(map[string]storage.PluginKVEntry)
-	}
-	e := storage.PluginKVEntry{PluginID: pid, Key: key, ValueJSON: val, UpdatedAt: now}
-	s.pluginKV[pid][key] = e
-	return e, nil
-}
-func (s *memStore) DeletePluginKV(_ context.Context, pid, key string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.pluginKV[pid], key)
-	return nil
-}
-func (s *memStore) ListPluginKV(_ context.Context, pid, prefix string, _ int) ([]storage.PluginKVEntry, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	var out []storage.PluginKVEntry
-	for k, v := range s.pluginKV[pid] {
-		if strings.HasPrefix(k, prefix) {
-			out = append(out, v)
-		}
-	}
-	return out, nil
-}
-func (s *memStore) PurgePluginKV(_ context.Context, pid string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.pluginKV, pid)
-	return nil
-}
-
-func (s *memStore) GetConfig(_ context.Context, key string) (storage.ConfigRevision, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	h := s.configs[key]
-	if len(h) == 0 {
-		return storage.ConfigRevision{}, domain.ErrNotFound
-	}
-	return h[len(h)-1], nil
-}
-func (s *memStore) SetConfig(_ context.Context, key, val, by string, now time.Time) (storage.ConfigRevision, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	rev := int64(len(s.configs[key]) + 1)
-	r := storage.ConfigRevision{Key: key, ValueJSON: val, Revision: rev, UpdatedBy: by, UpdatedAt: now}
-	s.configs[key] = append(s.configs[key], r)
-	return r, nil
-}
-func (s *memStore) DeleteConfig(_ context.Context, key string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.configs, key)
-	return nil
-}
-func (s *memStore) ListConfig(_ context.Context, prefix string) ([]storage.ConfigRevision, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	var out []storage.ConfigRevision
-	for k, h := range s.configs {
-		if strings.HasPrefix(k, prefix) && len(h) > 0 {
-			out = append(out, h[len(h)-1])
-		}
-	}
-	return out, nil
-}
-func (s *memStore) ListConfigHistory(_ context.Context, key string, _ int) ([]storage.ConfigRevision, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return slices.Clone(s.configs[key]), nil
-}
-
 func (s *memStore) GetIdempotency(_ context.Context, key string, now time.Time) (domain.IdempotencyRecord, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -376,106 +248,6 @@ func (s *memStore) PruneExpiredIdempotency(_ context.Context, now time.Time) (in
 	return n, nil
 }
 
-func (s *memStore) UpsertRemoteNode(_ context.Context, node domain.RemoteNodeInfo) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.remoteNodes[node.NodeID] = node
-	return nil
-}
-func (s *memStore) GetRemoteNode(_ context.Context, id string) (domain.RemoteNodeInfo, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	n, ok := s.remoteNodes[id]
-	if !ok {
-		return domain.RemoteNodeInfo{}, domain.ErrNotFound
-	}
-	return n, nil
-}
-func (s *memStore) DeleteRemoteNode(_ context.Context, id string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.remoteNodes, id)
-	return nil
-}
-func (s *memStore) ListRemoteNodes(_ context.Context, _ storage.RemoteNodeFilter) ([]domain.RemoteNodeInfo, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	var out []domain.RemoteNodeInfo
-	for _, n := range s.remoteNodes {
-		out = append(out, n)
-	}
-	return out, nil
-}
-
-func (s *memStore) SaveAPIKey(_ context.Context, rec storage.APIKeyRecord) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.apiKeys[rec.KeyID] = rec
-	return nil
-}
-func (s *memStore) GetAPIKey(_ context.Context, id string) (storage.APIKeyRecord, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	r, ok := s.apiKeys[id]
-	if !ok {
-		return storage.APIKeyRecord{}, domain.ErrNotFound
-	}
-	return r, nil
-}
-func (s *memStore) GetAPIKeyByHash(_ context.Context, hash string) (storage.APIKeyRecord, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	for _, r := range s.apiKeys {
-		if r.KeyHash == hash {
-			return r, nil
-		}
-	}
-	return storage.APIKeyRecord{}, domain.ErrNotFound
-}
-func (s *memStore) DeleteAPIKey(_ context.Context, id string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.apiKeys, id)
-	return nil
-}
-func (s *memStore) ListAPIKeys(_ context.Context) ([]storage.APIKeyRecord, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	var out []storage.APIKeyRecord
-	for _, r := range s.apiKeys {
-		out = append(out, r)
-	}
-	return out, nil
-}
-
-func (s *memStore) SaveSchedule(_ context.Context, rec storage.ScheduleRecord) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.schedules[rec.ScheduleID] = rec
-	return nil
-}
-func (s *memStore) GetSchedule(_ context.Context, id string) (storage.ScheduleRecord, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	r, ok := s.schedules[id]
-	if !ok {
-		return storage.ScheduleRecord{}, domain.ErrNotFound
-	}
-	return r, nil
-}
-func (s *memStore) DeleteSchedule(_ context.Context, id string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.schedules, id)
-	return nil
-}
-func (s *memStore) ListSchedules(_ context.Context, _ string) ([]storage.ScheduleRecord, error) {
-	return nil, nil
-}
-func (s *memStore) ListDueSchedules(_ context.Context, _ time.Time, _ int) ([]storage.ScheduleRecord, error) {
-	return nil, nil
-}
-
 func (s *memStore) SaveDraft(_ context.Context, d domain.ContentDraft) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -504,39 +276,6 @@ func (s *memStore) ListDrafts(_ context.Context, accID string) ([]domain.Content
 	for _, d := range s.drafts {
 		if d.AccountID == accID {
 			out = append(out, d)
-		}
-	}
-	return out, nil
-}
-
-func (s *memStore) PutRecord(_ context.Context, ns, id, payload string, now time.Time) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.records[ns+":"+id] = storage.RecordEntry{Namespace: ns, ID: id, PayloadJSON: payload, UpdatedAt: now}
-	return nil
-}
-func (s *memStore) GetRecord(_ context.Context, ns, id string) (storage.RecordEntry, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	r, ok := s.records[ns+":"+id]
-	if !ok {
-		return storage.RecordEntry{}, domain.ErrNotFound
-	}
-	return r, nil
-}
-func (s *memStore) DeleteRecord(_ context.Context, ns, id string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.records, ns+":"+id)
-	return nil
-}
-func (s *memStore) ListRecords(_ context.Context, ns, prefix string, _ int) ([]storage.RecordEntry, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	var out []storage.RecordEntry
-	for _, r := range s.records {
-		if r.Namespace == ns && strings.HasPrefix(r.ID, prefix) {
-			out = append(out, r)
 		}
 	}
 	return out, nil
@@ -1242,21 +981,21 @@ func TestProviderScopeBoundUnregistration(t *testing.T) {
 	eng, _, _ := newTestEngine(t, &now)
 	defer eng.Shutdown(context.Background())
 
-	pluginScope := scope.NewRoot("goja-plugin")
-	_, err := eng.RegisterProvider(pluginScope, &bareFactory{
-		desc: provider.ProviderDescriptor{Type: "goja.custom", Platform: "goja"},
+	customScope := scope.NewRoot("custom-provider")
+	_, err := eng.RegisterProvider(customScope, &bareFactory{
+		desc: provider.ProviderDescriptor{Type: "custom.webhook", Platform: "custom"},
 	})
 	if err != nil {
-		t.Fatalf("RegisterProvider goja.custom: %v", err)
+		t.Fatalf("RegisterProvider custom.webhook: %v", err)
 	}
-	if _, err := eng.GetProvider("goja.custom"); err != nil {
-		t.Fatalf("GetProvider goja.custom: %v", err)
+	if _, err := eng.GetProvider("custom.webhook"); err != nil {
+		t.Fatalf("GetProvider custom.webhook: %v", err)
 	}
 
-	// Closing pluginScope automatically unregisters the dynamic provider.
-	pluginScope.Close()
-	if _, err := eng.GetProvider("goja.custom"); !errors.Is(err, domain.ErrNotFound) {
-		t.Fatalf("expected ErrNotFound after pluginScope.Close, got %v", err)
+	// Closing customScope automatically unregisters the dynamic provider.
+	customScope.Close()
+	if _, err := eng.GetProvider("custom.webhook"); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound after customScope.Close, got %v", err)
 	}
 }
 

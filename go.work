@@ -3,30 +3,14 @@ go 1.27
 toolchain go1.27.5
 
 use (
-	./cmd/society
+	.
 	./core
-	./gen/go
-	./plugin
-	./plugin/bridge/ws
-	./plugin/script/goja
-	./plugin/storage/cbs
 	./provider/mock
-	./provider/remote
 	./provider/telegram
 	./provider/tiktok
 	./provider/wechat_oa
 	./provider/x
 	./sdk
-	./sdk/connect
 	./testing/societytest
 	./tools/dev
-)
-
-replace (
-	github.com/argos-io/argos/core => github.com/argos-io/argos/core v0.0.0-20261222130251-d398b8e29f50
-	github.com/argos-io/argos/plugin => github.com/argos-io/argos/plugin v0.0.0-20261222130251-d398b8e29f50
-	github.com/argos-io/argos/plugin/codec/proto => github.com/argos-io/argos/plugin/codec/proto v0.0.0-20261222130251-d398b8e29f50
-	github.com/argos-io/argos/plugin/config/yaml => github.com/argos-io/argos/plugin/config/yaml v0.0.0-20261222130251-d398b8e29f50
-	github.com/argos-io/argos/plugin/transport/ws => github.com/argos-io/argos/plugin/transport/ws v0.0.0-20261222130251-d398b8e29f50
-	github.com/argos-io/argos/testing/argostest => github.com/argos-io/argos/testing/argostest v0.0.0-20261222130251-d398b8e29f50
 )

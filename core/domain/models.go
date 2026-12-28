@@ -23,7 +23,6 @@ type Account struct {
 	WriteEnabled     bool               `json:"write_enabled"`
 	Cooldown         time.Duration      `json:"cooldown,omitempty"`
 	CoolingDownUntil time.Time          `json:"cooling_down_until,omitempty"`
-	NodeID           string             `json:"node_id,omitempty"`
 	Labels           map[string]string  `json:"labels,omitempty"`
 	Config           map[string]any     `json:"config,omitempty"`
 	Capabilities     *capability.Report `json:"capabilities,omitempty"`
@@ -268,73 +267,6 @@ type BlobMeta struct {
 	AccountID  string    `json:"account_id,omitempty"`
 	CreatedAt  time.Time `json:"created_at,omitempty"`
 	Extras     Extras    `json:"extras,omitempty"`
-}
-
-// PluginRecord represents the full persisted definition of an automation or
-// integration plugin (including source code for Goja scripts).
-type PluginRecord struct {
-	PluginID         string             `json:"plugin_id"`
-	Name             string             `json:"name"`
-	Description      string             `json:"description,omitempty"`
-	Version          string             `json:"version,omitempty"`
-	Kind             PluginKind         `json:"kind"`
-	Enabled          bool               `json:"enabled"`
-	SubscribedTopics []string           `json:"subscribed_topics,omitempty"`
-	Permissions      []PluginPermission `json:"permissions,omitempty"`
-	AllowedHosts     []string           `json:"allowed_hosts,omitempty"`
-	SourceCode       string             `json:"source_code,omitempty"`
-	LastError        string             `json:"last_error,omitempty"`
-	CreatedAt        time.Time          `json:"created_at,omitempty"`
-	UpdatedAt        time.Time          `json:"updated_at,omitempty"`
-	Extras           Extras             `json:"extras,omitempty"`
-}
-
-// Summary projects a lightweight PluginSummary without the plugin's SourceCode.
-func (p PluginRecord) Summary() PluginSummary {
-	return PluginSummary{
-		PluginID:         p.PluginID,
-		Name:             p.Name,
-		Description:      p.Description,
-		Version:          p.Version,
-		Kind:             p.Kind,
-		Enabled:          p.Enabled,
-		SubscribedTopics: p.SubscribedTopics,
-		Permissions:      p.Permissions,
-		AllowedHosts:     p.AllowedHosts,
-		LastError:        p.LastError,
-		CreatedAt:        p.CreatedAt,
-		UpdatedAt:        p.UpdatedAt,
-	}
-}
-
-// PluginSummary is a lightweight listing view of a plugin without full source code.
-type PluginSummary struct {
-	PluginID         string             `json:"plugin_id"`
-	Name             string             `json:"name"`
-	Description      string             `json:"description,omitempty"`
-	Version          string             `json:"version,omitempty"`
-	Kind             PluginKind         `json:"kind"`
-	Enabled          bool               `json:"enabled"`
-	SubscribedTopics []string           `json:"subscribed_topics,omitempty"`
-	Permissions      []PluginPermission `json:"permissions,omitempty"`
-	AllowedHosts     []string           `json:"allowed_hosts,omitempty"`
-	LastError        string             `json:"last_error,omitempty"`
-	CreatedAt        time.Time          `json:"created_at,omitempty"`
-	UpdatedAt        time.Time          `json:"updated_at,omitempty"`
-}
-
-// RemoteNodeInfo describes a connected remote bridge worker node.
-type RemoteNodeInfo struct {
-	NodeID          string            `json:"node_id"`
-	Name            string            `json:"name,omitempty"`
-	Version         string            `json:"version,omitempty"`
-	Status          BridgeNodeStatus  `json:"status"`
-	Platforms       []string          `json:"platforms,omitempty"`
-	ProviderIDs     []string          `json:"provider_ids,omitempty"`
-	Labels          map[string]string `json:"labels,omitempty"`
-	ConnectedAt     time.Time         `json:"connected_at,omitempty"`
-	LastHeartbeatAt time.Time         `json:"last_heartbeat_at,omitempty"`
-	Extras          Extras            `json:"extras,omitempty"`
 }
 
 // IdempotencyRecord caches the request fingerprint and serialized result of an

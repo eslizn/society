@@ -110,7 +110,7 @@ func LoadSecretBoxFromFile(path string) (*SecretBox, error) {
 
 // NewPlaintextBox creates an explicit development-mode SecretBox that does not
 // encrypt payloads. IsPlaintext() returns true and Warnings() emits a prominent
-// warning for startup logs, Web UI banners, and `society doctor`.
+// warning for startup logs and host diagnostics.
 func NewPlaintextBox() *SecretBox {
 	return &SecretBox{plaintext: true}
 }

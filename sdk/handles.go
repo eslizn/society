@@ -9,7 +9,6 @@ import (
 	"github.com/eslizn/society/core/domain"
 	"github.com/eslizn/society/core/engine"
 	"github.com/eslizn/society/core/seam/provider"
-	"github.com/eslizn/society/core/seam/script"
 	"github.com/eslizn/society/core/seam/storage"
 )
 
@@ -17,7 +16,7 @@ import (
 // ProvidersClient
 // -----------------------------------------------------------------------------
 
-// ProvidersClient queries registered local/remote providers and bridge nodes.
+// ProvidersClient queries registered platform providers.
 type ProvidersClient struct {
 	b Backend
 }
@@ -28,14 +27,6 @@ func (p *ProvidersClient) List(ctx context.Context, filter engine.ProviderFilter
 
 func (p *ProvidersClient) Get(ctx context.Context, providerID string) (provider.ProviderDescriptor, error) {
 	return p.b.GetProvider(ctx, providerID)
-}
-
-func (p *ProvidersClient) ListRemoteNodes(ctx context.Context, filter storage.RemoteNodeFilter) ([]domain.RemoteNodeInfo, error) {
-	return p.b.ListRemoteNodes(ctx, filter)
-}
-
-func (p *ProvidersClient) GetRemoteNode(ctx context.Context, nodeID string) (domain.RemoteNodeInfo, error) {
-	return p.b.GetRemoteNode(ctx, nodeID)
 }
 
 // -----------------------------------------------------------------------------
@@ -510,53 +501,4 @@ func (a *AuthClient) WatchAuth(ctx context.Context, sessionID string) (<-chan do
 
 func (a *AuthClient) Logout(ctx context.Context) (domain.Account, error) {
 	return a.b.LogoutAccount(ctx, a.accountID)
-}
-
-// -----------------------------------------------------------------------------
-// PluginsClient
-// -----------------------------------------------------------------------------
-
-// PluginsClient manages installed automation plugins, logs, and isolated KV.
-type PluginsClient struct {
-	b Backend
-}
-
-func (p *PluginsClient) List(ctx context.Context, filter storage.PluginFilter) ([]domain.PluginRecord, error) {
-	return p.b.ListPlugins(ctx, filter)
-}
-
-func (p *PluginsClient) Get(ctx context.Context, pluginID string) (domain.PluginRecord, error) {
-	return p.b.GetPlugin(ctx, pluginID)
-}
-
-func (p *PluginsClient) Validate(ctx context.Context, rec domain.PluginRecord) (script.ValidationResult, error) {
-	return p.b.ValidatePlugin(ctx, rec)
-}
-
-func (p *PluginsClient) Save(ctx context.Context, rec domain.PluginRecord) (domain.PluginRecord, error) {
-	return p.b.SavePlugin(ctx, rec)
-}
-
-func (p *PluginsClient) SetEnabled(ctx context.Context, pluginID string, enabled bool) (domain.PluginRecord, error) {
-	return p.b.SetPluginEnabled(ctx, pluginID, enabled)
-}
-
-func (p *PluginsClient) Delete(ctx context.Context, pluginID string, purgeKV bool) error {
-	return p.b.DeletePlugin(ctx, pluginID, purgeKV)
-}
-
-func (p *PluginsClient) Logs(ctx context.Context, pluginID, level string, afterSeq int64, limit int) ([]script.LogEntry, error) {
-	return p.b.GetPluginLogs(ctx, pluginID, level, afterSeq, limit)
-}
-
-func (p *PluginsClient) ListKV(ctx context.Context, pluginID, prefix string, limit int) ([]storage.PluginKVEntry, error) {
-	return p.b.ListPluginKV(ctx, pluginID, prefix, limit)
-}
-
-func (p *PluginsClient) SetKV(ctx context.Context, pluginID, key, valueJSON string) (storage.PluginKVEntry, error) {
-	return p.b.SetPluginKV(ctx, pluginID, key, valueJSON)
-}
-
-func (p *PluginsClient) DeleteKV(ctx context.Context, pluginID, key string) error {
-	return p.b.DeletePluginKV(ctx, pluginID, key)
 }

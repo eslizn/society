@@ -15,421 +15,11 @@ import (
 	"github.com/eslizn/society/core/capability"
 	"github.com/eslizn/society/core/domain"
 	"github.com/eslizn/society/core/engine"
-	"github.com/eslizn/society/core/scope"
 	"github.com/eslizn/society/core/seam/provider"
-	"github.com/eslizn/society/core/seam/script"
 	"github.com/eslizn/society/core/seam/storage"
+	"github.com/eslizn/society/core/storage/memory"
 	"github.com/eslizn/society/sdk"
 )
-
-// -----------------------------------------------------------------------------
-// Tiny self-contained in-package test doubles (zero 3rd-party dependencies)
-// -----------------------------------------------------------------------------
-
-type memStore struct {
-	mu       sync.RWMutex
-	accounts map[string]domain.Account
-	events   []domain.EventEnvelope
-	nextCur  int64
-	earliest int64
-	blobs    map[string]struct {
-		meta domain.BlobMeta
-		data []byte
-	}
-	plugins  map[string]domain.PluginRecord
-	pluginKV map[string]map[string]storage.PluginKVEntry
-	idem     map[string]domain.IdempotencyRecord
-	nodes    map[string]domain.RemoteNodeInfo
-	drafts   map[string]domain.ContentDraft
-}
-
-func newMemStore() *memStore {
-	return &memStore{
-		accounts: make(map[string]domain.Account),
-		blobs: make(map[string]struct {
-			meta domain.BlobMeta
-			data []byte
-		}),
-		plugins:  make(map[string]domain.PluginRecord),
-		pluginKV: make(map[string]map[string]storage.PluginKVEntry),
-		idem:     make(map[string]domain.IdempotencyRecord),
-		nodes:    make(map[string]domain.RemoteNodeInfo),
-		drafts:   make(map[string]domain.ContentDraft),
-	}
-}
-
-var _ storage.Store = (*memStore)(nil)
-
-func (s *memStore) CreateAccount(_ context.Context, acc domain.Account) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, ok := s.accounts[acc.AccountID]; ok {
-		return domain.ErrAlreadyExists
-	}
-	s.accounts[acc.AccountID] = acc
-	return nil
-}
-
-func (s *memStore) GetAccount(_ context.Context, id string) (domain.Account, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	a, ok := s.accounts[id]
-	if !ok {
-		return domain.Account{}, domain.ErrNotFound
-	}
-	return a, nil
-}
-
-func (s *memStore) UpdateAccount(_ context.Context, acc domain.Account) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.accounts[acc.AccountID] = acc
-	return nil
-}
-
-func (s *memStore) DeleteAccount(_ context.Context, id string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, ok := s.accounts[id]; !ok {
-		return domain.ErrNotFound
-	}
-	delete(s.accounts, id)
-	return nil
-}
-
-func (s *memStore) ListAccounts(_ context.Context, f storage.AccountFilter) ([]domain.Account, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	var out []domain.Account
-	for _, a := range s.accounts {
-		if f.Platform != "" && a.Platform != f.Platform {
-			continue
-		}
-		if f.ProviderID != "" && a.ProviderID != f.ProviderID {
-			continue
-		}
-		if f.Status != "" && a.Status != f.Status {
-			continue
-		}
-		out = append(out, a)
-	}
-	return out, nil
-}
-
-func (s *memStore) AppendEvent(_ context.Context, ev domain.EventEnvelope) (domain.EventEnvelope, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.nextCur++
-	ev.Cursor = s.nextCur
-	if s.earliest == 0 {
-		s.earliest = ev.Cursor
-	}
-	s.events = append(s.events, ev)
-	return ev, nil
-}
-
-func (s *memStore) ListEventsAfter(_ context.Context, after int64, filter storage.EventFilter, limit int) ([]domain.EventEnvelope, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if after > 0 && s.earliest > 1 && after < s.earliest-1 {
-		return nil, domain.ErrCursorExpired
-	}
-	var out []domain.EventEnvelope
-	for _, ev := range s.events {
-		if ev.Cursor <= after || !filter.Matches(ev) {
-			continue
-		}
-		out = append(out, ev)
-		if limit > 0 && len(out) >= limit {
-			break
-		}
-	}
-	return out, nil
-}
-
-func (s *memStore) EarliestCursor(_ context.Context) (int64, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.earliest, nil
-}
-
-func (s *memStore) LatestCursor(_ context.Context) (int64, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.nextCur, nil
-}
-
-func (s *memStore) PruneEventsBefore(_ context.Context, minCursor int64) (int64, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	kept := s.events[:0]
-	var n int64
-	for _, ev := range s.events {
-		if ev.Cursor < minCursor {
-			n++
-			continue
-		}
-		kept = append(kept, ev)
-	}
-	s.events = kept
-	if len(s.events) > 0 {
-		s.earliest = s.events[0].Cursor
-	} else if minCursor > s.earliest {
-		s.earliest = minCursor
-	}
-	return n, nil
-}
-
-func (s *memStore) PutBlob(_ context.Context, meta domain.BlobMeta, data []byte) (domain.BlobMeta, bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if e, ok := s.blobs[meta.BlobSHA256]; ok {
-		return e.meta, true, nil
-	}
-	s.blobs[meta.BlobSHA256] = struct {
-		meta domain.BlobMeta
-		data []byte
-	}{meta: meta, data: slices.Clone(data)}
-	return meta, false, nil
-}
-
-func (s *memStore) GetBlob(_ context.Context, sha string) (io.ReadCloser, domain.BlobMeta, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	e, ok := s.blobs[sha]
-	if !ok {
-		return nil, domain.BlobMeta{}, domain.ErrNotFound
-	}
-	return io.NopCloser(bytes.NewReader(slices.Clone(e.data))), e.meta, nil
-}
-
-func (s *memStore) GetBlobMeta(_ context.Context, sha string) (domain.BlobMeta, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	e, ok := s.blobs[sha]
-	if !ok {
-		return domain.BlobMeta{}, domain.ErrNotFound
-	}
-	return e.meta, nil
-}
-
-func (s *memStore) DeleteBlob(_ context.Context, sha string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.blobs, sha)
-	return nil
-}
-
-func (s *memStore) SavePlugin(_ context.Context, rec domain.PluginRecord) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.plugins[rec.PluginID] = rec
-	return nil
-}
-
-func (s *memStore) GetPlugin(_ context.Context, id string) (domain.PluginRecord, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	p, ok := s.plugins[id]
-	if !ok {
-		return domain.PluginRecord{}, domain.ErrNotFound
-	}
-	return p, nil
-}
-
-func (s *memStore) DeletePlugin(_ context.Context, id string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, ok := s.plugins[id]; !ok {
-		return domain.ErrNotFound
-	}
-	delete(s.plugins, id)
-	return nil
-}
-
-func (s *memStore) ListPlugins(_ context.Context, _ storage.PluginFilter) ([]domain.PluginRecord, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	out := make([]domain.PluginRecord, 0, len(s.plugins))
-	for _, p := range s.plugins {
-		out = append(out, p)
-	}
-	return out, nil
-}
-
-func (s *memStore) GetPluginKV(_ context.Context, pid, key string) (storage.PluginKVEntry, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if m := s.pluginKV[pid]; m != nil {
-		if e, ok := m[key]; ok {
-			return e, nil
-		}
-	}
-	return storage.PluginKVEntry{}, domain.ErrNotFound
-}
-
-func (s *memStore) SetPluginKV(_ context.Context, pid, key, val string, now time.Time) (storage.PluginKVEntry, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.pluginKV[pid] == nil {
-		s.pluginKV[pid] = make(map[string]storage.PluginKVEntry)
-	}
-	e := storage.PluginKVEntry{PluginID: pid, Key: key, ValueJSON: val, UpdatedAt: now}
-	s.pluginKV[pid][key] = e
-	return e, nil
-}
-
-func (s *memStore) DeletePluginKV(_ context.Context, pid, key string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if m := s.pluginKV[pid]; m != nil {
-		delete(m, key)
-	}
-	return nil
-}
-
-func (s *memStore) ListPluginKV(_ context.Context, pid, prefix string, _ int) ([]storage.PluginKVEntry, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	var out []storage.PluginKVEntry
-	for k, e := range s.pluginKV[pid] {
-		if prefix == "" || strings.HasPrefix(k, prefix) {
-			out = append(out, e)
-		}
-	}
-	return out, nil
-}
-
-func (s *memStore) PurgePluginKV(_ context.Context, pid string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.pluginKV, pid)
-	return nil
-}
-
-func (s *memStore) GetConfig(_ context.Context, _ string) (storage.ConfigRevision, error) {
-	return storage.ConfigRevision{}, domain.ErrNotFound
-}
-func (s *memStore) SetConfig(_ context.Context, key, val, by string, now time.Time) (storage.ConfigRevision, error) {
-	return storage.ConfigRevision{Key: key, ValueJSON: val, Revision: 1, UpdatedBy: by, UpdatedAt: now}, nil
-}
-func (s *memStore) DeleteConfig(_ context.Context, _ string) error { return nil }
-func (s *memStore) ListConfig(_ context.Context, _ string) ([]storage.ConfigRevision, error) {
-	return nil, nil
-}
-func (s *memStore) ListConfigHistory(_ context.Context, _ string, _ int) ([]storage.ConfigRevision, error) {
-	return nil, nil
-}
-
-func (s *memStore) GetIdempotency(_ context.Context, key string, now time.Time) (domain.IdempotencyRecord, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	r, ok := s.idem[key]
-	if !ok || r.IsExpired(now) {
-		return domain.IdempotencyRecord{}, domain.ErrNotFound
-	}
-	return r, nil
-}
-
-func (s *memStore) PutIdempotency(_ context.Context, rec domain.IdempotencyRecord) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.idem[rec.Key] = rec
-	return nil
-}
-
-func (s *memStore) PruneExpiredIdempotency(_ context.Context, _ time.Time) (int64, error) {
-	return 0, nil
-}
-
-func (s *memStore) UpsertRemoteNode(_ context.Context, node domain.RemoteNodeInfo) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.nodes[node.NodeID] = node
-	return nil
-}
-
-func (s *memStore) GetRemoteNode(_ context.Context, id string) (domain.RemoteNodeInfo, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	n, ok := s.nodes[id]
-	if !ok {
-		return domain.RemoteNodeInfo{}, domain.ErrNotFound
-	}
-	return n, nil
-}
-
-func (s *memStore) DeleteRemoteNode(_ context.Context, id string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.nodes, id)
-	return nil
-}
-
-func (s *memStore) ListRemoteNodes(_ context.Context, _ storage.RemoteNodeFilter) ([]domain.RemoteNodeInfo, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	out := make([]domain.RemoteNodeInfo, 0, len(s.nodes))
-	for _, n := range s.nodes {
-		out = append(out, n)
-	}
-	return out, nil
-}
-
-func (s *memStore) SaveAPIKey(_ context.Context, _ storage.APIKeyRecord) error { return nil }
-func (s *memStore) GetAPIKey(_ context.Context, _ string) (storage.APIKeyRecord, error) {
-	return storage.APIKeyRecord{}, domain.ErrNotFound
-}
-func (s *memStore) GetAPIKeyByHash(_ context.Context, _ string) (storage.APIKeyRecord, error) {
-	return storage.APIKeyRecord{}, domain.ErrNotFound
-}
-func (s *memStore) DeleteAPIKey(_ context.Context, _ string) error                 { return nil }
-func (s *memStore) ListAPIKeys(_ context.Context) ([]storage.APIKeyRecord, error)  { return nil, nil }
-func (s *memStore) SaveSchedule(_ context.Context, _ storage.ScheduleRecord) error { return nil }
-func (s *memStore) GetSchedule(_ context.Context, _ string) (storage.ScheduleRecord, error) {
-	return storage.ScheduleRecord{}, domain.ErrNotFound
-}
-func (s *memStore) DeleteSchedule(_ context.Context, _ string) error { return nil }
-func (s *memStore) ListSchedules(_ context.Context, _ string) ([]storage.ScheduleRecord, error) {
-	return nil, nil
-}
-func (s *memStore) ListDueSchedules(_ context.Context, _ time.Time, _ int) ([]storage.ScheduleRecord, error) {
-	return nil, nil
-}
-func (s *memStore) SaveDraft(_ context.Context, d domain.ContentDraft) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.drafts[d.DraftID] = d
-	return nil
-}
-func (s *memStore) GetDraft(_ context.Context, _, id string) (domain.ContentDraft, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	d, ok := s.drafts[id]
-	if !ok {
-		return domain.ContentDraft{}, domain.ErrNotFound
-	}
-	return d, nil
-}
-func (s *memStore) DeleteDraft(_ context.Context, _, id string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.drafts, id)
-	return nil
-}
-func (s *memStore) ListDrafts(_ context.Context, _ string) ([]domain.ContentDraft, error) {
-	return nil, nil
-}
-func (s *memStore) PutRecord(_ context.Context, _, _, _ string, _ time.Time) error { return nil }
-func (s *memStore) GetRecord(_ context.Context, _, _ string) (storage.RecordEntry, error) {
-	return storage.RecordEntry{}, domain.ErrNotFound
-}
-func (s *memStore) DeleteRecord(_ context.Context, _, _ string) error { return nil }
-func (s *memStore) ListRecords(_ context.Context, _, _ string, _ int) ([]storage.RecordEntry, error) {
-	return nil, nil
-}
-func (s *memStore) Ping(_ context.Context) error { return nil }
-func (s *memStore) Close() error                 { return nil }
 
 // Minimal chat-only provider (no Publishing, no Engagement) to test capability gating.
 type chatOnlyFactory struct{}
@@ -575,22 +165,6 @@ func (d *chatOnlyDriver) WatchAuth(_ context.Context, sid string) (<-chan domain
 }
 func (d *chatOnlyDriver) Logout(_ context.Context) error { return nil }
 
-type dummyScriptRT struct{}
-
-func (dummyScriptRT) Validate(_ context.Context, _ domain.PluginRecord) (script.ValidationResult, error) {
-	return script.ValidationResult{Valid: true}, nil
-}
-func (dummyScriptRT) Load(_ context.Context, _ *scope.Scope, _ domain.PluginRecord, _ script.HostAPI) (scope.DisposeFunc, error) {
-	return func() {}, nil
-}
-func (dummyScriptRT) Unload(_ context.Context, _ string) error { return nil }
-func (dummyScriptRT) State(_ string) (script.PluginRuntimeState, bool) {
-	return script.PluginRuntimeState{}, false
-}
-func (dummyScriptRT) ListStates() []script.PluginRuntimeState            { return nil }
-func (dummyScriptRT) Logs(_, _ string, _ int64, _ int) []script.LogEntry { return nil }
-func (dummyScriptRT) Close(_ context.Context) error                      { return nil }
-
 // -----------------------------------------------------------------------------
 // Unit Tests
 // -----------------------------------------------------------------------------
@@ -599,11 +173,10 @@ func TestSDKLocalFluentAndCapabilityGating(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 
-	store := newMemStore()
+	store := memory.New()
 	eng, err := engine.New(engine.Options{
-		Store:         store,
-		ScriptRuntime: dummyScriptRT{},
-		BaseURL:       "https://local.test",
+		Store:   store,
+		BaseURL: "https://local.test",
 	})
 	if err != nil {
 		t.Fatalf("engine.New: %v", err)
@@ -613,18 +186,14 @@ func TestSDKLocalFluentAndCapabilityGating(t *testing.T) {
 	if _, err := eng.RegisterProvider(nil, chatOnlyFactory{}); err != nil {
 		t.Fatalf("RegisterProvider: %v", err)
 	}
-	_ = store.UpsertRemoteNode(ctx, domain.RemoteNodeInfo{NodeID: "n1", Status: domain.BridgeNodeStatusOnline})
 
 	cli := sdk.NewLocal(eng)
 	defer cli.Close(ctx)
 
-	// Providers & RemoteNodes
+	// Providers
 	provs, err := cli.Providers().List(ctx, engine.ProviderFilter{})
 	if err != nil || len(provs) != 1 || provs[0].Type != "chat.only" {
 		t.Fatalf("Providers().List: %+v err=%v", provs, err)
-	}
-	if _, err := cli.Providers().GetRemoteNode(ctx, "n1"); err != nil {
-		t.Fatalf("GetRemoteNode: %v", err)
 	}
 
 	// Create stopped, read-only account
@@ -669,11 +238,11 @@ func TestSDKLocalFluentAndCapabilityGating(t *testing.T) {
 	if err := handle.SetWriteEnabled(ctx, true, "enabled for test"); err != nil {
 		t.Fatalf("SetWriteEnabled: %v", err)
 	}
-	m1, err := msgClient.SendText(ctx, "u-1", "hello wechaty", "idem-k1")
-	if err != nil || m1.Text != "hello wechaty" {
+	m1, err := msgClient.SendText(ctx, "u-1", "hello society", "idem-k1")
+	if err != nil || m1.Text != "hello society" {
 		t.Fatalf("SendText: %+v err=%v", m1, err)
 	}
-	m1Replay, err := msgClient.SendText(ctx, "u-1", "hello wechaty", "idem-k1")
+	m1Replay, err := msgClient.SendText(ctx, "u-1", "hello society", "idem-k1")
 	if err != nil || m1Replay.MessageID != m1.MessageID {
 		t.Fatalf("expected idempotent replay %s, got %+v err=%v", m1.MessageID, m1Replay, err)
 	}
@@ -767,27 +336,5 @@ func TestSDKLocalFluentAndCapabilityGating(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for OnMessage callback")
-	}
-
-	// Plugins
-	saved, err := cli.Plugins().Save(ctx, domain.PluginRecord{
-		PluginID:   "p1",
-		Name:       "Auto Reply",
-		Kind:       domain.PluginKindJS,
-		Enabled:    true,
-		SourceCode: "/* ok */",
-	})
-	if err != nil || saved.PluginID != "p1" {
-		t.Fatalf("Plugins().Save: %+v err=%v", saved, err)
-	}
-	if _, err := cli.Plugins().SetKV(ctx, "p1", "count", "1"); err != nil {
-		t.Fatalf("SetKV: %v", err)
-	}
-	kvs, err := cli.Plugins().ListKV(ctx, "p1", "", 10)
-	if err != nil || len(kvs) != 1 || kvs[0].ValueJSON != "1" {
-		t.Fatalf("ListKV: %+v err=%v", kvs, err)
-	}
-	if err := cli.Plugins().Delete(ctx, "p1", true); err != nil {
-		t.Fatalf("Plugins().Delete: %v", err)
 	}
 }

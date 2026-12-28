@@ -3,7 +3,6 @@ package engine
 import (
 	"context"
 	"errors"
-	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -11,17 +10,14 @@ import (
 	"github.com/eslizn/society/core/capability"
 	"github.com/eslizn/society/core/domain"
 	"github.com/eslizn/society/core/seam/provider"
-	"github.com/eslizn/society/core/seam/scheduler"
 )
 
 func TestCooldownExpiryWithSynctest(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		store := newMemStore()
-		sched := scheduler.NewCoreScheduler(scheduler.WithClock(time.Now), scheduler.WithTickInterval(time.Second))
 		eng, err := New(Options{
-			Store:     store,
-			Scheduler: sched,
-			Now:       time.Now,
+			Store: store,
+			Now:   time.Now,
 		})
 		if err != nil {
 			t.Fatalf("engine.New: %v", err)
@@ -161,42 +157,6 @@ func TestGracefulDrainWithSynctest(t *testing.T) {
 		}
 		if err := <-shutdownErrCh; err != nil {
 			t.Fatalf("Shutdown failed: %v", err)
-		}
-	})
-}
-
-func TestSchedulerCronFiringWithSynctest(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		sched := scheduler.NewCoreScheduler(
-			scheduler.WithClock(time.Now),
-			scheduler.WithTickInterval(10*time.Second),
-		)
-		store := newMemStore()
-		eng, err := New(Options{
-			Store:     store,
-			Scheduler: sched,
-			Now:       time.Now,
-		})
-		if err != nil {
-			t.Fatalf("engine.New: %v", err)
-		}
-		defer func() { _ = eng.Shutdown(context.Background()) }()
-
-		var ticks atomic.Int32
-		if _, err := sched.AddCron(eng.RootScope(), "@every 1m", func(context.Context) {
-			ticks.Add(1)
-		}); err != nil {
-			t.Fatalf("AddCron: %v", err)
-		}
-		if err := sched.Start(context.Background()); err != nil {
-			t.Fatalf("sched.Start: %v", err)
-		}
-
-		time.Sleep(3*time.Minute + 15*time.Second)
-		synctest.Wait()
-
-		if got := ticks.Load(); got != 3 {
-			t.Fatalf("expected exactly 3 cron firings in 3m15s virtual time, got %d", got)
 		}
 	})
 }

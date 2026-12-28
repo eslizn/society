@@ -52,7 +52,7 @@ func TestIsWriteCapClassification(t *testing.T) {
 	}
 
 	readOnlyCaps := []Cap{
-		RuntimeOfficialAPI, RuntimeBotAPI, RuntimeMTProto, RuntimeRemoteBridge, RuntimeGoja,
+		RuntimeOfficialAPI, RuntimeBotAPI, RuntimeMTProto,
 		AuthQR, AuthCode, AuthOAuth,
 		MessagingHistory,
 		DirectoryTargets, DirectoryContacts, DirectorySync,

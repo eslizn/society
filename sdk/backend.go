@@ -9,19 +9,14 @@ import (
 	"github.com/eslizn/society/core/domain"
 	"github.com/eslizn/society/core/engine"
 	"github.com/eslizn/society/core/seam/provider"
-	"github.com/eslizn/society/core/seam/script"
 	"github.com/eslizn/society/core/seam/storage"
 )
 
-// Backend is the transport-agnostic execution interface behind *sdk.Client.
-// Both the zero-overhead in-process engine backend (NewLocal) and remote RPC
-// backends (such as sdk/connect's connectsdk.Dial) implement Backend identically.
+// Backend is the execution interface behind *sdk.Client.
 type Backend interface {
-	// Providers & Remote Nodes
+	// Providers
 	ListProviders(ctx context.Context, filter engine.ProviderFilter) ([]provider.ProviderDescriptor, error)
 	GetProvider(ctx context.Context, providerID string) (provider.ProviderDescriptor, error)
-	ListRemoteNodes(ctx context.Context, filter storage.RemoteNodeFilter) ([]domain.RemoteNodeInfo, error)
-	GetRemoteNode(ctx context.Context, nodeID string) (domain.RemoteNodeInfo, error)
 
 	// Accounts, Lifecycle, Guardrails & Auth
 	ListAccounts(ctx context.Context, filter storage.AccountFilter) ([]domain.Account, error)
@@ -90,18 +85,6 @@ type Backend interface {
 
 	// Events
 	SubscribeEvents(ctx context.Context, opts engine.SubscribeOptions) (<-chan engine.EventFrame, error)
-
-	// Plugins
-	ListPlugins(ctx context.Context, filter storage.PluginFilter) ([]domain.PluginRecord, error)
-	GetPlugin(ctx context.Context, pluginID string) (domain.PluginRecord, error)
-	ValidatePlugin(ctx context.Context, rec domain.PluginRecord) (script.ValidationResult, error)
-	SavePlugin(ctx context.Context, rec domain.PluginRecord) (domain.PluginRecord, error)
-	SetPluginEnabled(ctx context.Context, pluginID string, enabled bool) (domain.PluginRecord, error)
-	DeletePlugin(ctx context.Context, pluginID string, purgeKV bool) error
-	GetPluginLogs(ctx context.Context, pluginID, level string, afterSeq int64, limit int) ([]script.LogEntry, error)
-	ListPluginKV(ctx context.Context, pluginID, prefix string, limit int) ([]storage.PluginKVEntry, error)
-	SetPluginKV(ctx context.Context, pluginID, key, valueJSON string) (storage.PluginKVEntry, error)
-	DeletePluginKV(ctx context.Context, pluginID, key string) error
 
 	// Lifecycle
 	Close(ctx context.Context) error

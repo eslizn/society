@@ -22,11 +22,9 @@ type CapKey = Cap
 // Canonical capability constants covering runtime tiers and all 9 optional ports.
 const (
 	// Runtime tier capabilities.
-	RuntimeOfficialAPI  Cap = "runtime.official_api"
-	RuntimeBotAPI       Cap = "runtime.bot_api"
-	RuntimeMTProto      Cap = "runtime.mtproto"
-	RuntimeRemoteBridge Cap = "runtime.remote_bridge"
-	RuntimeGoja         Cap = "runtime.goja"
+	RuntimeOfficialAPI Cap = "runtime.official_api"
+	RuntimeBotAPI      Cap = "runtime.bot_api"
+	RuntimeMTProto     Cap = "runtime.mtproto"
 
 	// AuthPort capabilities.
 	AuthQR    Cap = "auth.qr"
@@ -87,7 +85,7 @@ const (
 )
 
 var allCaps = []Cap{
-	RuntimeOfficialAPI, RuntimeBotAPI, RuntimeMTProto, RuntimeRemoteBridge, RuntimeGoja,
+	RuntimeOfficialAPI, RuntimeBotAPI, RuntimeMTProto,
 	AuthQR, AuthCode, AuthOAuth,
 	MessagingSend, MessagingReply, MessagingRecall, MessagingEdit, MessagingForward, MessagingHistory, MessagingMarkRead,
 	DirectoryTargets, DirectoryContacts, DirectoryAlias, DirectorySync,
@@ -247,8 +245,7 @@ func (s *Set) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// SummaryChip summarizes one capability or guardrail badge for SDUI cards and
-// RPC/MCP introspection.
+// SummaryChip summarizes one capability or guardrail badge for introspection.
 type SummaryChip struct {
 	Key      string    `json:"key"`
 	Label    i18n.Text `json:"label"`

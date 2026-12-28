@@ -17,10 +17,7 @@ import (
 	"github.com/eslizn/society/core/i18n"
 	"github.com/eslizn/society/core/scope"
 	"github.com/eslizn/society/core/seam/provider"
-	"github.com/eslizn/society/core/seam/scheduler"
-	"github.com/eslizn/society/core/seam/script"
 	"github.com/eslizn/society/core/seam/storage"
-	"github.com/eslizn/society/core/seam/ui"
 	"github.com/eslizn/society/core/seam/webhook"
 	"github.com/eslizn/society/core/security"
 )
@@ -37,10 +34,7 @@ type Options struct {
 	MediaSigner              *security.MediaSigner
 	EventBus                 *event.Bus
 	Catalog                  *i18n.Catalog
-	UIRegistry               *ui.Registry
-	Scheduler                scheduler.Scheduler
 	Webhooks                 webhook.Registry
-	ScriptRuntime            script.Runtime
 	BaseURL                  string
 	Now                      func() time.Time
 	Logger                   *slog.Logger
@@ -50,9 +44,7 @@ type Options struct {
 
 // ProviderFilter restricts Engine.ListProviders results.
 type ProviderFilter struct {
-	Platform   string
-	NodeID     string
-	RemoteOnly bool
+	Platform string
 }
 
 type accountRuntime struct {
@@ -82,10 +74,7 @@ type Engine struct {
 	mediaSigner              *security.MediaSigner
 	eventBus                 *event.Bus
 	catalog                  *i18n.Catalog
-	uiRegistry               *ui.Registry
-	scheduler                scheduler.Scheduler
 	webhooks                 webhook.Registry
-	scriptRuntime            script.Runtime
 	baseURL                  string
 	now                      func() time.Time
 	logger                   *slog.Logger
@@ -162,14 +151,6 @@ func New(opts Options) (*Engine, error) {
 	if cat == nil {
 		cat = i18n.NewCatalog(i18n.DefaultLocale)
 	}
-	uiReg := opts.UIRegistry
-	if uiReg == nil {
-		uiReg = ui.NewRegistry()
-	}
-	sched := opts.Scheduler
-	if sched == nil {
-		sched = scheduler.NewCoreScheduler(scheduler.WithClock(nowFn))
-	}
 	wh := opts.Webhooks
 	if wh == nil {
 		wh = webhook.NewRouter("/webhooks")
@@ -194,10 +175,7 @@ func New(opts Options) (*Engine, error) {
 		mediaSigner:              mediaSigner,
 		eventBus:                 bus,
 		catalog:                  cat,
-		uiRegistry:               uiReg,
-		scheduler:                sched,
 		webhooks:                 wh,
-		scriptRuntime:            opts.ScriptRuntime,
 		baseURL:                  strings.TrimRight(strings.TrimSpace(opts.BaseURL), "/"),
 		now:                      nowFn,
 		logger:                   logger,
@@ -220,14 +198,8 @@ func (e *Engine) EventBus() *event.Bus { return e.eventBus }
 // Catalog returns the engine's lock-free i18n catalog.
 func (e *Engine) Catalog() *i18n.Catalog { return e.catalog }
 
-// UIRegistry returns the engine's Harness-compatible SDUI registry.
-func (e *Engine) UIRegistry() *ui.Registry { return e.uiRegistry }
-
 // Store returns the underlying persistence Store.
 func (e *Engine) Store() storage.Store { return e.store }
-
-// PluginKV returns the isolated plugin KV store (implements script.HostAPI).
-func (e *Engine) PluginKV() storage.PluginKVStore { return e.store }
 
 // SecretBox returns the active SecretBox.
 func (e *Engine) SecretBox() *security.SecretBox { return e.secretBox }
@@ -235,14 +207,8 @@ func (e *Engine) SecretBox() *security.SecretBox { return e.secretBox }
 // MediaSigner returns the active HMAC MediaSigner.
 func (e *Engine) MediaSigner() *security.MediaSigner { return e.mediaSigner }
 
-// Scheduler returns the engine's Scope-bound scheduler.
-func (e *Engine) Scheduler() scheduler.Scheduler { return e.scheduler }
-
 // Webhooks returns the engine's dynamic Scope-bound webhook registry.
 func (e *Engine) Webhooks() webhook.Registry { return e.webhooks }
-
-// ScriptRuntime returns the configured optional script runtime (may be nil).
-func (e *Engine) ScriptRuntime() script.Runtime { return e.scriptRuntime }
 
 // Now returns the current time from the engine's injected clock.
 func (e *Engine) Now() time.Time { return e.now() }
@@ -254,11 +220,8 @@ func (e *Engine) IsDraining() bool {
 	return e.draining || e.closed
 }
 
-// Ensure *Engine satisfies script.HostAPI at compile time.
-var _ script.HostAPI = (*Engine)(nil)
-
-// RegisterProvider registers a ProviderFactory (static Go, Remote Bridge, or Goja)
-// bound to sc (or RootScope if sc is nil). Disposing sc unregisters the factory.
+// RegisterProvider registers a ProviderFactory bound to sc (or RootScope if sc
+// is nil). Disposing sc unregisters the factory.
 func (e *Engine) RegisterProvider(sc *scope.Scope, factory provider.ProviderFactory) (scope.DisposeFunc, error) {
 	if factory == nil {
 		return func() {}, domain.WrapError(domain.ErrInvalidArgument, "provider factory must not be nil")
@@ -325,12 +288,6 @@ func (e *Engine) ListProviders(filter ProviderFilter) []provider.ProviderDescrip
 		if filter.Platform != "" && d.Platform != filter.Platform {
 			continue
 		}
-		if filter.NodeID != "" && d.NodeID != filter.NodeID {
-			continue
-		}
-		if filter.RemoteOnly && !d.Remote {
-			continue
-		}
 		out = append(out, d)
 	}
 	e.mu.RUnlock()
@@ -346,9 +303,7 @@ func (e *Engine) nextID(prefix string) string {
 }
 
 // BeginShutdown marks the engine as draining and immediately closes all
-// long-lived event/auth subscriber streams without blocking on in-flight unary
-// operations. Composition roots call this before draining network servers so
-// active streaming handlers (SubscribeEvents, WatchAuth, SSE) exit promptly.
+// long-lived event/auth subscriber streams without blocking on in-flight calls.
 func (e *Engine) BeginShutdown() {
 	e.mu.Lock()
 	if !e.closed {
@@ -363,8 +318,7 @@ func (e *Engine) BeginShutdown() {
 //  2. Closes all long-lived event/auth streams so streaming callers exit cleanly.
 //  3. Waits for all in-flight operations to finish (bounded by ctx / DrainTimeout).
 //  4. Stops every running account driver and drains its event pump.
-//  5. Stops the script runtime and scheduler.
-//  6. Closes RootScope in strict LIFO reverse order.
+//  5. Closes RootScope in strict LIFO reverse order.
 func (e *Engine) Shutdown(ctx context.Context) error {
 	if ctx == nil {
 		var cancel context.CancelFunc
@@ -417,18 +371,11 @@ func (e *Engine) Shutdown(ctx context.Context) error {
 	// Close live event subscriber channels.
 	e.closeAllSubscribers()
 
-	if e.scriptRuntime != nil {
-		recordErr(e.scriptRuntime.Close(ctx))
-	}
-	if e.scheduler != nil {
-		recordErr(e.scheduler.Stop(ctx))
-	}
-
 	e.mu.Lock()
 	e.closed = true
 	e.mu.Unlock()
 
-	// LIFO unwind of all registered providers, hooks, webhooks, cron jobs, and UI slots.
+	// LIFO unwind of all registered providers, hooks, and webhooks.
 	e.rootScope.Close()
 	return firstErr
 }

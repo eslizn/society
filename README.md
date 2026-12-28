@@ -1,140 +1,151 @@
 # Society v2
 
-**Society v2** 是面向全平台即时通讯（IM）与社交媒体管理的 **Go SDK + ConnectRPC 服务平台**。它以 [`github.com/argos-io/argos`](https://github.com/argos-io/argos) 作为通信与契约基座、以兼容 [`github.com/eslizn/harness`](https://github.com/eslizn/harness) 的纯 Go Server-Driven UI（SDUI）作为控制面板，将微信（个人号/公众号/视频号）、Telegram（Bot/MTProto）、X、小红书、TikTok 等异构平台统一到一套**零外部依赖内核、能力感知、安全可控、可脚本化**的架构之上。
+**Society v2** 是面向全平台即时通讯（IM）与社交媒体管理的**纯 Go 进程内 SDK**。核心与门面模块保持 **0 第三方依赖**，将 Telegram（Bot / MTProto）、微信公众号/服务号（`wechat.oa`）、X（`x.api_v2`）、TikTok（`tiktok.api`）与内存模拟驱动（`mock.memory`）统一到一套能力感知、安全可控、可嵌入的 Go API 之上。
 
 ---
 
 ## 核心特性
 
-- **双栈统一 SDK（Local + Remote 同构）**：同一套 `*sdk.Client` 代码既可以通过 `sdk.NewLocal(engine)` 零网络开销嵌入进程内运行，也可以通过独立子模块 `connectsdk.Dial(ctx, url)` 透明切换至远程 ConnectRPC 服务。
-- **六边形能力模型（Minimal Driver + 9 Optional Ports）**：`AccountDriver` 仅保留最小生命周期与事件流，按需实现 9 个高度解耦的可选端口（认证、消息、通讯录、群管、内容发布、互动、媒体、数据分析、Webhook 入站），并提供**静态能力 + 运行时状态**双层解析。
-- **单端口三路复用（Argos `MuxServerTransport`）**：单一 HTTP 端口同时承载：
-  1. 纯 Go SDUI Web 管理台（TailAdmin v4 / Alpine.js v3 / HTMX 2，无需 Node 构建链）；
-  2. 动态 `Scope` 路由（`/webhooks/{provider}/{account}` 与 HMAC 签名媒体 `/media/signed/{token}`）；
-  3. Argos ConnectRPC（及可选 gRPC / HTTP-JSON / MCP AI Agent Tool 投影）。
-- **跨语言 Remote Bridge 与三态媒体中继**：Python/Node/Desktop/移动端 RPA 或协议 Worker 仅需实现极简 `BridgeService`（`ServerStream` 指令下行 + `Unary` 注册/结果/事件上行，可选 Connect WebSocket RFC 008）即可作为原生 `AccountDriver` 接入；支持 `blob_sha256` / `remote_url` / `inline_bytes (<= 2 MiB)` 三态 `MediaRef`。
+- **零第三方依赖内核与门面**：当前全部 10 个工作区模块（含 5 个内置平台 Provider）均 **0 第三方依赖**（仅使用 Go 标准库）；同时 `provider/telegram`、`provider/wechat_oa`、`provider/x` 保持隔离为独立 `go.mod` 子模块，确保后续引入平台专属传输依赖时不会污染根门面或内核。
+- **六边形能力模型（Minimal Driver + 9 Optional Ports）**：`AccountDriver` 仅保留最小生命周期与事件流，按需实现 9 个可选端口（认证、消息、通讯录、群管、内容发布、互动、媒体、数据分析、Webhook 入站），并提供**静态能力 + 运行时状态**双层解析。
 - **安全护栏内建**：
   - 账号级 `WriteEnabled` 写开关、发送冷却（Cooldown）与优雅停机排空（Graceful Drain）；
-  - 全链路 `idempotency_key`（24h 窗口）防重发；
-  - `SecretBox`（AES-GCM + HKDF，通过 `--secret-key-file` 加载）加密凭据与表单掩码回显；
-  - 零环境变量依赖与严格确定性的 5 层配置优先级。
-- **Goja 运行时脚本插件**：内置零外部依赖 Go 插件与 Goja JS 沙箱共享 `core/scope`（LIFO 可逆卸载）与 `core/event`（Waterfall 拦截 + 重入保护），支持事件自动化、消息拦截改写、声明式 SDUI 面板挂载、Cron + 隔离 KV 以及自定义轻量 Provider。
-- **零依赖内核 + 紧凑持久化**：`core/`、`sdk/`、`plugin/` 根模块与 `testing/societytest/` 均保持 **0 第三方依赖**；可选 `plugin/storage/cbs` 基于 `github.com/eslizn/cbs` 提供 6 张紧凑表（DDL `< 3000B` 稳定落入 Page 1）。
+  - 关键写操作 `idempotency_key`（24h 窗口）防重发；
+  - `SecretBox`（AES-256-GCM + HKDF）加密凭据存储与掩码回显（`***`）；
+  - `HMAC-SHA256` 短生命周期媒体签名 URL；
+  - 零环境变量读取（所有配置均通过显式 Go `Option` 与结构体注入）。
+- **事件回放与重入保护**：单调递增 `cursor` 支持断线回放与 `ErrCursorExpired` 显式检测；`core/event` 内建同步 Waterfall 拦截链与 `ReentrancyGuard`（默认 `maxDepth = 4`）。
+- **可逆生命周期作用域**：`core/scope` 按 LIFO 逆序自动清理已注册的 Provider、事件监听、Waterfall 钩子与动态 Webhook 路由。
+- **三态媒体引用**：`MediaRef` 支持 `blob_sha256`（内容寻址去重）、`remote_url`（http/https）与 `inline_bytes`（上限 `2 MiB`）。
 
 ---
 
-## 模块总览
+## 模块总览（10 个工作区模块）
 
-| 目录 | 依赖策略 | 说明 |
-|---|---|---|
-| `api/proto/society/v1/` | 纯 `.proto` | 10 个 Protobuf 契约文件（Canonical IR SSOT） |
-| `gen/go/` | `protobuf` + `argos/core` | `protoc-gen-go` 与 `argos gen` 产物（零 `grpc-go`/`connect-go`） |
-| `core/` | **0 第三方依赖** | 内核引擎、能力模型、`Scope`、`Event`、`SecretBox` 与 6 大 `seam` 端口 |
-| `sdk/` / `sdk/connect/` | 根 0 依赖 / 子模块隔离 | 统一 `*sdk.Client`（进程内 `NewLocal` 与远程 `connectsdk.Dial`） |
-| `plugin/` | 根 0 依赖 / 重依赖子模块隔离 | ConnectRPC、Bridge、SDUI Web、OAuth、MCP、Memory/CBS 存储、Goja 沙箱、WS 桥接 |
-| `provider/` | `mock`/`remote`/`tiktok` 0 依赖；其他平台独立 `go.mod` | `mock.memory`、`remote`、`telegram`、`wechat_oa`、`x`、`tiktok.api` 等适配器 |
-| `bridges/` | Python 3.12 / Node 22 零第三方依赖 | 跨语言 Remote Bridge SDK（`python/`、`typescript/`）与 RPA 参考 Worker |
-| `examples/` | 示例配置与演示代码 | 生产示例 `society.yaml` 与零环境变量 `sdk-demo` |
-| `testing/societytest/` | **0 外部依赖** | `CoreSuite` + 能力自动发现的 `PortSuites` TCK 一致性测试套件 |
-| `tools/dev/` | **0 外部依赖** | 跨平台（Windows/macOS/Linux）纯 Go 构建/测试/热重载/生成工具链 |
-| `cmd/society/` | Composition Root | CLI 入口：`serve`、`status`、`config`、`doctor`、`call` |
+| 目录 | Go 模块 | 依赖策略 | 说明 |
+|---|---|---|---|
+| `.` | `github.com/eslizn/society` | 仅 `society/core`、`society/sdk` | 顶层门面：`society.New(...)`、`NewFromEngine`、`NewMemoryStore`、函数式 `Option` |
+| `core/` | `github.com/eslizn/society/core` | **0 外部依赖**（纯 stdlib） | `engine`、`capability`、`domain`、`event`、`scope`、`i18n`、`security`、`seam/*`、`storage/memory` |
+| `sdk/` | `github.com/eslizn/society/sdk` | 仅 `society/core` | `*sdk.Client`、`Backend`、`NewLocal` 与能力感知强类型子客户端 |
+| `provider/mock/` | `github.com/eslizn/society/provider/mock` | 仅 `society/core` | `mock.memory`：全端口内存参考实现 |
+| `provider/telegram/` | `github.com/eslizn/society/provider/telegram` | 独立 `go.mod` | `telegram.bot` / `telegram.mtproto` 适配器 |
+| `provider/wechat_oa/` | `github.com/eslizn/society/provider/wechat_oa` | 独立 `go.mod` | `wechat.oa` 微信公众号/服务号官方 API 适配器 |
+| `provider/x/` | `github.com/eslizn/society/provider/x` | 独立 `go.mod` | `x.api_v2` X（Twitter）API v2 适配器 |
+| `provider/tiktok/` | `github.com/eslizn/society/provider/tiktok` | 仅 `society/core` | `tiktok.api` TikTok Content Posting API v2 适配器 |
+| `testing/societytest/` | `github.com/eslizn/society/testing/societytest` | 仅 `society/core` | `CoreSuite` + 能力自动发现的 `PortSuites` TCK 套件 |
+| `tools/dev/` | `github.com/eslizn/society/tools/dev` | **0 外部依赖**（纯 stdlib） | 跨平台（Windows/macOS/Linux）`Makefile` 后端工具链 |
 
 ---
 
 ## 快速开始
 
-### 1. 跨平台 Makefile 工具链（Windows / macOS / Linux）
-
-根目录 `Makefile` 将全部复杂逻辑委托给零第三方依赖的 `go run ./tools/dev`，不依赖 bash 循环或外部脚本：
+### 1. 安装
 
 ```bash
-make help               # 查看全部目标与变量
-make env                # 查看 OS/Arch、Go、工作区模块与可选工具
-make build              # 构建本机二进制到 bin/society[.exe]
-make build-all          # 交叉编译 Linux/macOS/Windows 六平台产物并生成 checksums.txt
-make serve              # 启动服务（支持 LISTEN / STORAGE / DSN / CONFIG / SECRET_KEY_FILE）
-make dev                # 跨平台轮询热重载开发模式
-make keygen             # 生成 32B hex SecretBox 主密钥（.society/secret.key，0600）
-make check              # 完整校验：fmt-check -> vet -> test-race -> doctor -> test-bridges
+go get github.com/eslizn/society
+# 按需引入平台 Provider
+go get github.com/eslizn/society/provider/mock
+go get github.com/eslizn/society/provider/telegram
 ```
 
-### 2. 零配置启动服务
-
-Society v2 奉行**零配置文件、零环境变量**一等公民设计。不提供任何配置文件即可使用内置内存存储与 `mock.memory` 驱动直接启动：
-
-```bash
-# 启动服务（默认监听 127.0.0.1:8080，提供 Web 管理台 + ConnectRPC + Webhook/Media 路由）
-go run ./cmd/society serve
-
-# 使用 YAML 配置与独立主密钥文件启动（生产推荐）
-go run ./cmd/society serve \
-  --config ./examples/society.yaml \
-  --secret-key-file ./secrets/master.key \
-  --set storage=cbs \
-  --set dsn=./data/society.db
-```
-
-### 3. CLI 常用子命令
-
-```bash
-# 环境与配置健康自检（支持 --json 机器可读输出）
-go run ./cmd/society doctor --json
-
-# 查看当前服务状态与在线账号/远程节点
-go run ./cmd/society status --json
-
-# 查看生效配置及各字段来源（code_default / yaml / persisted / cli_set / code_override）
-go run ./cmd/society config explain
-
-# 通过 CLI 直接调用 ConnectRPC 操作
-go run ./cmd/society call society.v1.AccountService/ListAccounts '{}'
-```
-
-### 4. Go SDK 双栈用法
+### 2. 基础用法
 
 ```go
-// 模式 A：进程内直连（零网络、零外部依赖，适合嵌入式应用与单元测试）
-localClient := sdk.NewLocal(eng)
+package main
 
-// 模式 B：远程 ConnectRPC（使用独立子模块 sdk/connect，与 Local 共享同一 *sdk.Client API）
-remoteClient, err := connectsdk.Dial(ctx, "http://127.0.0.1:8080")
-if err != nil {
-    return err
-}
+import (
+	"context"
+	"log"
+	"net/http"
 
-// 统一的业务代码（无需关心底层是 Local 还是 ConnectRPC）
-acc, err := localClient.Account(ctx, "acc_demo")
-if err != nil {
-    return err
+	"github.com/eslizn/society"
+	"github.com/eslizn/society/core/domain"
+	"github.com/eslizn/society/core/engine"
+	"github.com/eslizn/society/core/seam/storage"
+	"github.com/eslizn/society/provider/mock"
+)
+
+func main() {
+	ctx := context.Background()
+
+	client, err := society.New(
+		society.WithProvider(mock.NewFactory()),
+		// 可选：注入自定义持久化存储、SecretBox、Logger、BaseURL 等
+	)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer func() { _ = client.Close(context.Background()) }()
+
+	// 如需接收平台 Webhook，可直接将 client.Webhooks() 挂载到任意 net/http ServeMux
+	mux := http.NewServeMux()
+	mux.Handle("/webhooks/", client.Webhooks())
+
+	// 订阅入站消息
+	stop, err := client.OnMessage(storage.EventFilter{}, func(_ context.Context, msg domain.Message, _ domain.EventEnvelope) {
+		log.Printf("recv: %s -> %s", msg.AccountID, msg.Text)
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer stop()
+
+	// 创建并启动账号
+	if _, err := client.Accounts().Create(ctx, engine.CreateAccountRequest{
+		AccountID:    "demo-1",
+		ProviderID:   "mock.memory",
+		DisplayName:  "Demo Bot",
+		WriteEnabled: true,
+	}); err != nil {
+		log.Fatal(err)
+	}
+
+	acc, err := client.Account(ctx, "demo-1")
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := acc.Start(ctx); err != nil {
+		log.Fatal(err)
+	}
+
+	// 能力感知强类型子客户端
+	if msgCli, ok := acc.Messaging(); ok {
+		_, err = msgCli.SendText(ctx, "room-general", "hello from Society v2", "idem-001")
+		if err != nil {
+			log.Fatal(err)
+		}
+	}
 }
-messaging, ok := acc.Messaging()
-if !ok {
-    return nil
-}
-res, err := messaging.SendMessage(ctx, provider.SendMessageRequest{
-    TargetID:       "room_general",
-    IdempotencyKey: "msg-001",
-    Kind:           domain.MessageKindText,
-    Text:           "Hello from Society v2!",
-})
 ```
 
-### 5. 运行测试与一致性套件
+完整可运行示例见 [examples/sdk-demo/main.go](examples/sdk-demo/main.go)。
+
+### 3. 自定义扩展与生产集成
+
+- **持久化存储**：默认内置零依赖内存 `society.NewMemoryStore()`；生产环境通过 `society.WithStore(store)` 注入自定义 `core/seam/storage.Store`（仅需实现 `AccountStore`、`EventStore`、`BlobStore`、`IdempotencyStore`、`DraftStore` 与 `Ping`/`Close`）。
+- **凭据加密与媒体签名**：通过 `society.WithSecretBox(...)` 启用 AES-256-GCM + HKDF 静默加密存储，通过 `society.WithMediaSigner(...)` 与 `society.WithBaseURL(...)` 生成短期 HMAC-SHA256 签名媒体链接。
+- **自定义平台适配器与 Webhook 挂载**：通过 `society.WithProvider(...)` 或 `client.RegisterProvider(...)` 注册任意实现 `core/seam/provider.ProviderFactory` 的驱动；将 `client.Webhooks()` 直接挂载至宿主 `net/http` 路由即可接收 `/webhooks/{provider}/{account}` 入站回调。
+- **托管外部引擎**：若宿主应用自行管理 `*engine.Engine` 生命周期，可使用 `society.NewFromEngine(eng)` 包装为 `*society.Client`。
+
+### 4. 跨平台 Makefile 工具链（Windows / macOS / Linux）
+
+根目录 `Makefile` 通过零外部依赖的 `go run ./tools/dev` 提供一致的跨平台命令：
 
 ```bash
-# 全仓静态检查与竞态测试（跨平台）
-make vet
-make test-race
+make help         # 查看全部目标
+make env          # 查看 OS/Arch、Go 版本与工作区模块
+make demo         # 运行 examples/sdk-demo/main.go
+make fmt-check    # 校验代码格式
+make vet          # 全仓 10 模块静态检查
+make test-race    # 全仓 10 模块竞态测试
+make doctor       # 依赖边界、零环境变量与纯净度 AST 审计（支持 ARGS="--json"）
+make check        # 完整流水线：fmt-check -> vet -> test-race -> doctor -> demo
 ```
 
 ---
 
 ## 文档索引
 
-- **架构铁律与开发规范**：[AGENTS.md](AGENTS.md)
-- **总体架构与分层设计**：[docs/architecture.md](docs/architecture.md)
+- **工程规范与架构铁律**：[AGENTS.md](AGENTS.md)
+- **总体架构与核心子包**：[docs/architecture.md](docs/architecture.md)
 - **能力模型、9 大可选端口与平台能力矩阵**：[docs/capability-model.md](docs/capability-model.md)
-- **Goja 脚本沙箱、并发安全与插件模型**：[docs/plugin-goja.md](docs/plugin-goja.md)
-- **通信协议、Remote Bridge、媒体中继与安全体系**：[docs/protocol-and-bridge.md](docs/protocol-and-bridge.md)
-- **Python Remote Bridge SDK**：[bridges/python/README.md](bridges/python/README.md)
-- **TypeScript / Node.js Remote Bridge SDK**：[bridges/typescript/README.md](bridges/typescript/README.md)

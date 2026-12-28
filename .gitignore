@@ -2,8 +2,6 @@
 /bin/
 /dist/
 /out/
-/society
-/society.exe
 *.exe
 *.exe~
 *.dll
@@ -19,16 +17,8 @@ coverage.html
 *.prof
 *.pprof
 
-# Runtime data, local databases & secrets
-/data/
-/var/
-*.db
-*.db-wal
-*.db-shm
-*.sqlite
-*.sqlite3
+# Local secrets & env files
 *.key
-secret.key
 *.secret
 .env
 .env.*
@@ -44,7 +34,3 @@ Thumbs.db
 *.swp
 *.swo
 *~
-
-# Python cache artifacts
-__pycache__/
-*.py[cod]

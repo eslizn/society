@@ -2,17 +2,14 @@ package sdk
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
-	"strings"
 	"time"
 
 	"github.com/eslizn/society/core/capability"
 	"github.com/eslizn/society/core/domain"
 	"github.com/eslizn/society/core/engine"
 	"github.com/eslizn/society/core/seam/provider"
-	"github.com/eslizn/society/core/seam/script"
 	"github.com/eslizn/society/core/seam/storage"
 )
 
@@ -46,7 +43,7 @@ func (l *localBackend) requireEngine() error {
 	return nil
 }
 
-// Providers & Remote Nodes
+// Providers
 
 func (l *localBackend) ListProviders(_ context.Context, filter engine.ProviderFilter) ([]provider.ProviderDescriptor, error) {
 	if err := l.requireEngine(); err != nil {
@@ -60,20 +57,6 @@ func (l *localBackend) GetProvider(_ context.Context, providerID string) (provid
 		return provider.ProviderDescriptor{}, err
 	}
 	return l.eng.GetProvider(providerID)
-}
-
-func (l *localBackend) ListRemoteNodes(ctx context.Context, filter storage.RemoteNodeFilter) ([]domain.RemoteNodeInfo, error) {
-	if err := l.requireEngine(); err != nil {
-		return nil, err
-	}
-	return l.eng.Store().ListRemoteNodes(ctx, filter)
-}
-
-func (l *localBackend) GetRemoteNode(ctx context.Context, nodeID string) (domain.RemoteNodeInfo, error) {
-	if err := l.requireEngine(); err != nil {
-		return domain.RemoteNodeInfo{}, err
-	}
-	return l.eng.Store().GetRemoteNode(ctx, nodeID)
 }
 
 // Accounts & Auth
@@ -474,214 +457,6 @@ func (l *localBackend) SubscribeEvents(ctx context.Context, opts engine.Subscrib
 		return nil, err
 	}
 	return l.eng.SubscribeEvents(ctx, opts)
-}
-
-// Plugins
-
-func (l *localBackend) ListPlugins(ctx context.Context, filter storage.PluginFilter) ([]domain.PluginRecord, error) {
-	if err := l.requireEngine(); err != nil {
-		return nil, err
-	}
-	list, err := l.eng.Store().ListPlugins(ctx, filter)
-	if err != nil {
-		return nil, err
-	}
-	if rt := l.eng.ScriptRuntime(); rt != nil {
-		for i := range list {
-			if st, ok := rt.State(list[i].PluginID); ok && st.LastError != "" {
-				list[i].LastError = st.LastError
-			}
-		}
-	}
-	return list, nil
-}
-
-func (l *localBackend) GetPlugin(ctx context.Context, pluginID string) (domain.PluginRecord, error) {
-	if err := l.requireEngine(); err != nil {
-		return domain.PluginRecord{}, err
-	}
-	rec, err := l.eng.Store().GetPlugin(ctx, pluginID)
-	if err != nil {
-		return domain.PluginRecord{}, err
-	}
-	if rt := l.eng.ScriptRuntime(); rt != nil {
-		if st, ok := rt.State(rec.PluginID); ok && st.LastError != "" {
-			rec.LastError = st.LastError
-		}
-	}
-	return rec, nil
-}
-
-func (l *localBackend) ValidatePlugin(ctx context.Context, rec domain.PluginRecord) (script.ValidationResult, error) {
-	if err := l.requireEngine(); err != nil {
-		return script.ValidationResult{}, err
-	}
-	if err := rec.Extras.Validate(); err != nil {
-		return script.ValidationResult{}, err
-	}
-	if err := script.ValidatePermissions(rec.Permissions, rec.AllowedHosts); err != nil {
-		return script.ValidationResult{
-			Valid: false,
-			Diagnostics: []script.Diagnostic{
-				{Severity: "error", Code: "INVALID_PERMISSIONS", Message: err.Error()},
-			},
-		}, nil
-	}
-	if rt := l.eng.ScriptRuntime(); rt != nil && (rec.Kind == domain.PluginKindJS || rec.Kind == domain.PluginKindUnspecified) {
-		return rt.Validate(ctx, rec)
-	}
-	if rec.Kind == domain.PluginKindJS && strings.TrimSpace(rec.SourceCode) == "" {
-		return script.ValidationResult{
-			Valid: false,
-			Diagnostics: []script.Diagnostic{
-				{Severity: "error", Code: "EMPTY_SOURCE", Message: "JavaScript plugin source_code must not be empty"},
-			},
-		}, nil
-	}
-	return script.ValidationResult{Valid: true}, nil
-}
-
-func (l *localBackend) SavePlugin(ctx context.Context, rec domain.PluginRecord) (domain.PluginRecord, error) {
-	if err := l.requireEngine(); err != nil {
-		return domain.PluginRecord{}, err
-	}
-	if err := rec.Extras.Validate(); err != nil {
-		return domain.PluginRecord{}, err
-	}
-	if err := script.ValidatePermissions(rec.Permissions, rec.AllowedHosts); err != nil {
-		return domain.PluginRecord{}, err
-	}
-	if strings.TrimSpace(rec.PluginID) == "" {
-		rec.PluginID = fmt.Sprintf("plg-%d", l.eng.Now().UnixNano())
-	}
-	if rec.Kind == domain.PluginKindUnspecified {
-		rec.Kind = domain.PluginKindJS
-	}
-	now := l.eng.Now()
-	if existing, err := l.eng.Store().GetPlugin(ctx, rec.PluginID); err == nil {
-		rec.CreatedAt = existing.CreatedAt
-	} else if !errors.Is(err, domain.ErrNotFound) {
-		return domain.PluginRecord{}, err
-	} else {
-		rec.CreatedAt = now
-	}
-	rec.UpdatedAt = now
-
-	rt := l.eng.ScriptRuntime()
-	if rec.Kind == domain.PluginKindJS && rt != nil {
-		res, err := rt.Validate(ctx, rec)
-		if err != nil {
-			return domain.PluginRecord{}, err
-		}
-		if !res.Valid {
-			msg := "plugin validation failed"
-			if len(res.Diagnostics) > 0 {
-				msg = res.Diagnostics[0].Message
-			}
-			return domain.PluginRecord{}, domain.WrapError(domain.ErrPluginValidationFailed, msg)
-		}
-	}
-
-	if err := l.eng.Store().SavePlugin(ctx, rec); err != nil {
-		return domain.PluginRecord{}, err
-	}
-
-	if rec.Kind == domain.PluginKindJS && rt != nil {
-		if rec.Enabled {
-			if _, err := rt.Load(ctx, l.eng.RootScope(), rec, l.eng); err != nil {
-				rec.LastError = err.Error()
-				_ = l.eng.Store().SavePlugin(ctx, rec)
-				return domain.PluginRecord{}, err
-			}
-			rec.LastError = ""
-		} else {
-			_ = rt.Unload(ctx, rec.PluginID)
-		}
-	}
-	return rec, nil
-}
-
-func (l *localBackend) SetPluginEnabled(ctx context.Context, pluginID string, enabled bool) (domain.PluginRecord, error) {
-	if err := l.requireEngine(); err != nil {
-		return domain.PluginRecord{}, err
-	}
-	rec, err := l.eng.Store().GetPlugin(ctx, pluginID)
-	if err != nil {
-		return domain.PluginRecord{}, err
-	}
-	rec.Enabled = enabled
-	rec.UpdatedAt = l.eng.Now()
-
-	if rt := l.eng.ScriptRuntime(); rt != nil && rec.Kind == domain.PluginKindJS {
-		if enabled {
-			if _, err := rt.Load(ctx, l.eng.RootScope(), rec, l.eng); err != nil {
-				rec.LastError = err.Error()
-				_ = l.eng.Store().SavePlugin(ctx, rec)
-				return domain.PluginRecord{}, err
-			}
-			rec.LastError = ""
-		} else if err := rt.Unload(ctx, rec.PluginID); err != nil && !errors.Is(err, domain.ErrNotFound) {
-			return domain.PluginRecord{}, err
-		}
-	}
-	if err := l.eng.Store().SavePlugin(ctx, rec); err != nil {
-		return domain.PluginRecord{}, err
-	}
-	return rec, nil
-}
-
-func (l *localBackend) DeletePlugin(ctx context.Context, pluginID string, purgeKV bool) error {
-	if err := l.requireEngine(); err != nil {
-		return err
-	}
-	if rt := l.eng.ScriptRuntime(); rt != nil {
-		_ = rt.Unload(ctx, pluginID)
-	}
-	if err := l.eng.Store().DeletePlugin(ctx, pluginID); err != nil {
-		return err
-	}
-	if purgeKV {
-		_ = l.eng.Store().PurgePluginKV(ctx, pluginID)
-	}
-	return nil
-}
-
-func (l *localBackend) GetPluginLogs(ctx context.Context, pluginID, level string, afterSeq int64, limit int) ([]script.LogEntry, error) {
-	if err := l.requireEngine(); err != nil {
-		return nil, err
-	}
-	if _, err := l.eng.Store().GetPlugin(ctx, pluginID); err != nil {
-		return nil, err
-	}
-	rt := l.eng.ScriptRuntime()
-	if rt == nil {
-		return nil, nil
-	}
-	if limit <= 0 {
-		limit = 64
-	}
-	return rt.Logs(pluginID, level, afterSeq, limit), nil
-}
-
-func (l *localBackend) ListPluginKV(ctx context.Context, pluginID, prefix string, limit int) ([]storage.PluginKVEntry, error) {
-	if err := l.requireEngine(); err != nil {
-		return nil, err
-	}
-	return l.eng.Store().ListPluginKV(ctx, pluginID, prefix, limit)
-}
-
-func (l *localBackend) SetPluginKV(ctx context.Context, pluginID, key, valueJSON string) (storage.PluginKVEntry, error) {
-	if err := l.requireEngine(); err != nil {
-		return storage.PluginKVEntry{}, err
-	}
-	return l.eng.Store().SetPluginKV(ctx, pluginID, key, valueJSON, l.eng.Now())
-}
-
-func (l *localBackend) DeletePluginKV(ctx context.Context, pluginID, key string) error {
-	if err := l.requireEngine(); err != nil {
-		return err
-	}
-	return l.eng.Store().DeletePluginKV(ctx, pluginID, key)
 }
 
 // Close is a no-op for localBackend because the caller owns Engine.Shutdown.

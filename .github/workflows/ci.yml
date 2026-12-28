@@ -7,7 +7,7 @@ on:
 
 jobs:
   go-test:
-    name: Go 1.27 Vet, Race Tests & Doctor (17 modules)
+    name: Go 1.27 Vet, Race Tests, Doctor & Demo (10 modules)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -21,25 +21,7 @@ jobs:
         run: make vet
       - name: Race-test all workspace modules
         run: make test-race
-      - name: Run architecture & security doctor check
+      - name: Run architecture guardrail doctor check
         run: make doctor
-      - name: Cross-compile release matrix (Linux / macOS / Windows)
-        run: make build-all
-
-  bridge-e2e:
-    name: Cross-Language Bridge E2E (Python & Node)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version: "1.27.5"
-          cache: true
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-      - name: Run Python and Node bridge E2E tests
-        run: make test-bridges
+      - name: Run pure Go SDK demo
+        run: make demo

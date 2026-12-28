@@ -74,15 +74,6 @@ func TestEnumsValidity(t *testing.T) {
 	if !EventControlKindCursorExpired.Valid() || EventControlKindUnspecified.Valid() {
 		t.Fatalf("EventControlKind.Valid mismatch")
 	}
-	if !PluginKindJS.Valid() || PluginKindUnspecified.Valid() {
-		t.Fatalf("PluginKind.Valid mismatch")
-	}
-	if !PluginPermissionHTTPOutbound.Valid() || !PluginPermissionUI.Valid() || PluginPermissionUnspecified.Valid() {
-		t.Fatalf("PluginPermission.Valid mismatch")
-	}
-	if !BridgeNodeStatusOnline.Valid() || BridgeNodeStatusUnspecified.Valid() {
-		t.Fatalf("BridgeNodeStatus.Valid mismatch")
-	}
 	if !MemberRestrictionKindMute.Valid() || MemberRestrictionKindUnspecified.Valid() {
 		t.Fatalf("MemberRestrictionKind.Valid mismatch")
 	}
@@ -209,20 +200,6 @@ func TestMediaRefThreeStatesAndLimit(t *testing.T) {
 
 func TestModelsSummaryExpiryAndJSON(t *testing.T) {
 	now := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
-
-	rec := PluginRecord{
-		PluginID:    "welcome-bot",
-		Name:        "Welcome Bot",
-		Kind:        PluginKindJS,
-		Enabled:     true,
-		Permissions: []PluginPermission{PluginPermissionReadEvents, PluginPermissionSendMessages},
-		SourceCode:  "export default function setup(ctx) {}",
-		CreatedAt:   now,
-	}
-	sum := rec.Summary()
-	if sum.PluginID != rec.PluginID || len(sum.Permissions) != 2 {
-		t.Fatalf("unexpected PluginSummary: %+v", sum)
-	}
 
 	idem := IdempotencyRecord{
 		Key:         "send:123",

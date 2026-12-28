@@ -82,7 +82,6 @@ func (e *Engine) CreateAccount(ctx context.Context, req CreateAccountRequest) (d
 			Status:       domain.AccountStatusStopped,
 			WriteEnabled: req.WriteEnabled,
 			Cooldown:     req.Cooldown,
-			NodeID:       desc.NodeID,
 			Labels:       maps.Clone(req.Labels),
 			Config:       encCfg,
 			CreatedAt:    now,
