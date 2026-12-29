@@ -10,85 +10,152 @@ import (
 // operation idempotency records.
 const DefaultIdempotencyTTL = 24 * time.Hour
 
+// Canonical event topic constants shared between domain, engine, and SDK.
+const (
+	EventTopicInboundMessage     = "event.inbound.message"
+	EventTopicInboundPublication = "event.inbound.publication"
+	EventTopicAccountStatus      = "event.account.status"
+	EventTopicAuthChallenge      = "event.auth.challenge"
+	EventTopicEngagement         = "event.engagement"
+	EventTopicPublication        = "event.publication"
+	EventTopicRelation           = "event.relation"
+	EventTopicMutation           = "event.mutation"
+	EventTopicScheduleFailed     = "event.schedule.failed"
+	EventTopicSystem             = "event.system"
+)
+
 // Account represents a configured social or messaging platform account managed by Society.
 type Account struct {
-	AccountID        string             `json:"account_id"`
-	ProviderID       string             `json:"provider_id"`
-	Platform         string             `json:"platform"`
-	DisplayName      string             `json:"display_name,omitempty"`
-	Handle           string             `json:"handle,omitempty"`
-	AvatarURL        string             `json:"avatar_url,omitempty"`
-	Status           AccountStatus      `json:"status"`
-	StatusMessage    string             `json:"status_message,omitempty"`
-	WriteEnabled     bool               `json:"write_enabled"`
-	Cooldown         time.Duration      `json:"cooldown,omitempty"`
-	CoolingDownUntil time.Time          `json:"cooling_down_until,omitempty"`
-	Labels           map[string]string  `json:"labels,omitempty"`
-	Config           map[string]any     `json:"config,omitempty"`
-	Capabilities     *capability.Report `json:"capabilities,omitempty"`
-	CreatedAt        time.Time          `json:"created_at,omitempty"`
-	UpdatedAt        time.Time          `json:"updated_at,omitempty"`
-	LastSeenAt       time.Time          `json:"last_seen_at,omitempty"`
-	Extras           Extras             `json:"extras,omitempty"`
+	AccountID        string                                      `json:"account_id"`
+	ProviderID       string                                      `json:"provider_id"`
+	Platform         string                                      `json:"platform"`
+	DisplayName      string                                      `json:"display_name,omitempty"`
+	Handle           string                                      `json:"handle,omitempty"`
+	AvatarURL        string                                      `json:"avatar_url,omitempty"`
+	Status           AccountStatus                               `json:"status"`
+	SessionTier      SessionTier                                 `json:"session_tier,omitempty"`
+	StatusMessage    string                                      `json:"status_message,omitempty"`
+	WriteEnabled     bool                                        `json:"write_enabled"`
+	Cooldown         time.Duration                               `json:"cooldown,omitempty"`
+	BucketCooldowns  map[capability.CooldownBucket]time.Duration `json:"bucket_cooldowns,omitempty"`
+	CoolingDownUntil map[capability.CooldownBucket]time.Time     `json:"cooling_down_until,omitempty"`
+	Labels           map[string]string                           `json:"labels,omitempty"`
+	Config           map[string]any                              `json:"config,omitempty"`
+	Capabilities     *capability.Report                          `json:"capabilities,omitempty"`
+	CreatedAt        time.Time                                   `json:"created_at,omitempty"`
+	UpdatedAt        time.Time                                   `json:"updated_at,omitempty"`
+	LastSeenAt       time.Time                                   `json:"last_seen_at,omitempty"`
+	Extras           Extras                                      `json:"extras,omitempty"`
 }
 
-// Target represents a conversation destination (user, room, channel, thread, or broadcast).
-type Target struct {
-	TargetID       string     `json:"target_id"`
-	AccountID      string     `json:"account_id"`
-	Platform       string     `json:"platform,omitempty"`
-	Kind           TargetKind `json:"kind"`
-	Name           string     `json:"name,omitempty"`
-	Alias          string     `json:"alias,omitempty"`
-	AvatarURL      string     `json:"avatar_url,omitempty"`
-	MemberCount    int32      `json:"member_count,omitempty"`
-	Muted          bool       `json:"muted,omitempty"`
-	Pinned         bool       `json:"pinned,omitempty"`
-	UnreadCount    int32      `json:"unread_count,omitempty"`
-	LastActivityAt time.Time  `json:"last_activity_at,omitempty"`
-	Extras         Extras     `json:"extras,omitempty"`
+// EffectiveCooldown resolves the configured inter-write cooldown for bucket,
+// falling back to Account.Cooldown when no bucket override is configured.
+func (a Account) EffectiveCooldown(bucket capability.CooldownBucket) time.Duration {
+	if bucket == capability.CooldownBucketNone {
+		return 0
+	}
+	if d, ok := a.BucketCooldowns[bucket]; ok && d >= 0 {
+		return d
+	}
+	return a.Cooldown
 }
 
-// Contact represents a user or peer in an account's contact directory.
-type Contact struct {
-	ContactID string    `json:"contact_id"`
-	AccountID string    `json:"account_id"`
-	Platform  string    `json:"platform,omitempty"`
-	Name      string    `json:"name,omitempty"`
-	Alias     string    `json:"alias,omitempty"`
-	Handle    string    `json:"handle,omitempty"`
-	AvatarURL string    `json:"avatar_url,omitempty"`
-	Bio       string    `json:"bio,omitempty"`
-	IsFriend  bool      `json:"is_friend,omitempty"`
-	IsBlocked bool      `json:"is_blocked,omitempty"`
-	Tags      []string  `json:"tags,omitempty"`
-	UpdatedAt time.Time `json:"updated_at,omitempty"`
-	Extras    Extras    `json:"extras,omitempty"`
+// QRCode holds an invite or profile QR code image and/or URL for any Entity.
+type QRCode struct {
+	Subject   SubjectRef `json:"subject"`
+	URL       string     `json:"url,omitempty"`
+	PNG       []byte     `json:"png,omitempty"`
+	ExpiresAt time.Time  `json:"expires_at,omitempty"`
+	Extras    Extras     `json:"extras,omitempty"`
 }
 
-// Room represents metadata for a multi-participant group chat or channel.
-type Room struct {
-	RoomID       string    `json:"room_id"`
-	AccountID    string    `json:"account_id"`
-	Platform     string    `json:"platform,omitempty"`
-	Topic        string    `json:"topic,omitempty"`
-	Announcement string    `json:"announcement,omitempty"`
-	AvatarURL    string    `json:"avatar_url,omitempty"`
-	OwnerID      string    `json:"owner_id,omitempty"`
-	MemberCount  int32     `json:"member_count,omitempty"`
-	CreatedAt    time.Time `json:"created_at,omitempty"`
-	Extras       Extras    `json:"extras,omitempty"`
+// ProfileFacet holds personal profile attributes on an Entity.
+type ProfileFacet struct {
+	Gender    string `json:"gender,omitempty"`
+	Country   string `json:"country,omitempty"`
+	Province  string `json:"province,omitempty"`
+	City      string `json:"city,omitempty"`
+	PatSuffix string `json:"pat_suffix,omitempty"`
 }
 
-// RoomQRCode holds an invite QR code image and/or decoded URL for a group room.
-type RoomQRCode struct {
-	RoomID    string    `json:"room_id"`
-	AccountID string    `json:"account_id,omitempty"`
-	Platform  string    `json:"platform,omitempty"`
-	QRCodeURL string    `json:"qr_code_url,omitempty"`
-	QRCodePNG []byte    `json:"qr_code_png,omitempty"`
-	ExpiresAt time.Time `json:"expires_at,omitempty"`
-	Extras    Extras    `json:"extras,omitempty"`
+// ConversationFacet holds chat thread state on an Entity.
+type ConversationFacet struct {
+	Muted          bool      `json:"muted,omitempty"`
+	Pinned         bool      `json:"pinned,omitempty"`
+	UnreadCount    int32     `json:"unread_count,omitempty"`
+	LastActivityAt time.Time `json:"last_activity_at,omitempty"`
+}
+
+// RelationFacet holds pairwise relationship flags on an Entity.
+type RelationFacet struct {
+	IsFriend    bool `json:"is_friend,omitempty"`
+	IsFollowing bool `json:"is_following,omitempty"`
+	IsFollower  bool `json:"is_follower,omitempty"`
+	IsBlocked   bool `json:"is_blocked,omitempty"`
+	IsStarred   bool `json:"is_starred,omitempty"`
+}
+
+// RoomFacet holds multi-participant group metadata on an Entity.
+type RoomFacet struct {
+	Topic        string `json:"topic,omitempty"`
+	Announcement string `json:"announcement,omitempty"`
+	OwnerID      string `json:"owner_id,omitempty"`
+	MemberCount  int32  `json:"member_count,omitempty"`
+	Muted        bool   `json:"muted,omitempty"`
+}
+
+// OfficialFacet holds official/subscription account metadata on an Entity.
+type OfficialFacet struct {
+	MenuJSON string `json:"menu_json,omitempty"`
+	Kind     string `json:"kind,omitempty"`
+}
+
+// ShopFacet holds merchant / POI metadata on a SubjectShop Entity (e.g. Dianping).
+type ShopFacet struct {
+	City        string  `json:"city,omitempty"`
+	Address     string  `json:"address,omitempty"`
+	Category    string  `json:"category,omitempty"`
+	Rating      float64 `json:"rating,omitempty"`
+	ReviewCount int64   `json:"review_count,omitempty"`
+	PriceText   string  `json:"price_text,omitempty"`
+	Obfuscated  bool    `json:"obfuscated,omitempty"`
+}
+
+// SymbolFacet holds financial ticker metadata on a SubjectSymbol Entity (e.g. Xueqiu).
+type SymbolFacet struct {
+	Market   string  `json:"market,omitempty"`
+	Exchange string  `json:"exchange,omitempty"`
+	Price    float64 `json:"price,omitempty"`
+	Currency string  `json:"currency,omitempty"`
+	Change   float64 `json:"change,omitempty"`
+	Pct      float64 `json:"pct,omitempty"`
+}
+
+// Entity unifies OwnProfile, Contact, Target, Room, Subscription, Shop, and Symbol
+// into a single SubjectRef-addressed model with typed optional facets.
+type Entity struct {
+	Subject      SubjectRef         `json:"subject"`
+	AccountID    string             `json:"account_id"`
+	Platform     string             `json:"platform,omitempty"`
+	Handle       string             `json:"handle,omitempty"`
+	Name         string             `json:"name,omitempty"`
+	Alias        string             `json:"alias,omitempty"`
+	AvatarURL    string             `json:"avatar_url,omitempty"`
+	CoverURL     string             `json:"cover_url,omitempty"`
+	Bio          string             `json:"bio,omitempty"`
+	Verified     bool               `json:"verified,omitempty"`
+	Tags         []string           `json:"tags,omitempty"`
+	QRCode       *QRCode            `json:"qr_code,omitempty"`
+	Profile      *ProfileFacet      `json:"profile,omitempty"`
+	Conversation *ConversationFacet `json:"conversation,omitempty"`
+	Relation     *RelationFacet     `json:"relation,omitempty"`
+	Room         *RoomFacet         `json:"room,omitempty"`
+	Official     *OfficialFacet     `json:"official,omitempty"`
+	Shop         *ShopFacet         `json:"shop,omitempty"`
+	Symbol       *SymbolFacet       `json:"symbol,omitempty"`
+	CreatedAt    time.Time          `json:"created_at,omitempty"`
+	UpdatedAt    time.Time          `json:"updated_at,omitempty"`
+	Extras       Extras             `json:"extras,omitempty"`
 }
 
 // RoomMember represents a participant in a group room or channel.
@@ -104,13 +171,30 @@ type RoomMember struct {
 	Extras    Extras    `json:"extras,omitempty"`
 }
 
+// RelationEdge represents a typed social graph edge or incoming/outgoing request.
+type RelationEdge struct {
+	EdgeID    string       `json:"edge_id,omitempty"`
+	AccountID string       `json:"account_id"`
+	Platform  string       `json:"platform,omitempty"`
+	Target    SubjectRef   `json:"target"`
+	Kind      RelationKind `json:"kind"`
+	Direction string       `json:"direction,omitempty"` // "incoming"|"outgoing"
+	State     string       `json:"state,omitempty"`
+	Greeting  string       `json:"greeting,omitempty"`
+	MenuJSON  string       `json:"menu_json,omitempty"`
+	Version   string       `json:"version,omitempty"`
+	Entity    *Entity      `json:"entity,omitempty"`
+	UpdatedAt time.Time    `json:"updated_at,omitempty"`
+	Extras    Extras       `json:"extras,omitempty"`
+}
+
 // Message represents a normalized chat message sent or received on a platform.
 type Message struct {
+	Subject          SubjectRef  `json:"subject"`
 	MessageID        string      `json:"message_id"`
 	AccountID        string      `json:"account_id"`
 	Platform         string      `json:"platform,omitempty"`
-	TargetID         string      `json:"target_id"`
-	TargetKind       TargetKind  `json:"target_kind,omitempty"`
+	Target           SubjectRef  `json:"target"`
 	SenderID         string      `json:"sender_id,omitempty"`
 	SenderName       string      `json:"sender_name,omitempty"`
 	Kind             MessageKind `json:"kind"`
@@ -121,40 +205,53 @@ type Message struct {
 	IsOutgoing       bool        `json:"is_outgoing,omitempty"`
 	IsRecalled       bool        `json:"is_recalled,omitempty"`
 	IsEdited         bool        `json:"is_edited,omitempty"`
+	Pinned           bool        `json:"pinned,omitempty"`
+	ScheduledAt      time.Time   `json:"scheduled_at,omitempty"`
 	Timestamp        time.Time   `json:"timestamp,omitempty"`
 	EditedAt         time.Time   `json:"edited_at,omitempty"`
 	Extras           Extras      `json:"extras,omitempty"`
 }
 
-// ContentDraft represents an unpublished social content draft.
+// ContentDraft represents an unpublished or scheduled social content draft.
 type ContentDraft struct {
-	DraftID    string      `json:"draft_id"`
-	AccountID  string      `json:"account_id"`
-	Platform   string      `json:"platform,omitempty"`
-	Kind       ContentKind `json:"kind"`
-	Title      string      `json:"title,omitempty"`
-	Body       string      `json:"body,omitempty"`
-	Media      []MediaRef  `json:"media,omitempty"`
-	Cover      *MediaRef   `json:"cover,omitempty"`
-	Tags       []string    `json:"tags,omitempty"`
-	Visibility string      `json:"visibility,omitempty"`
-	Location   string      `json:"location,omitempty"`
-	CreatedAt  time.Time   `json:"created_at,omitempty"`
-	UpdatedAt  time.Time   `json:"updated_at,omitempty"`
-	Extras     Extras      `json:"extras,omitempty"`
+	Subject       SubjectRef  `json:"subject"`
+	DraftID       string      `json:"draft_id"`
+	AccountID     string      `json:"account_id"`
+	Platform      string      `json:"platform,omitempty"`
+	Mode          DraftMode   `json:"mode,omitempty"`
+	State         DraftState  `json:"state,omitempty"`
+	Destination   SubjectRef  `json:"destination,omitempty"`
+	ReplyTo       *SubjectRef `json:"reply_to,omitempty"`
+	Kind          ContentKind `json:"kind"`
+	Title         string      `json:"title,omitempty"`
+	Body          string      `json:"body,omitempty"`
+	Media         []MediaRef  `json:"media,omitempty"`
+	Cover         *MediaRef   `json:"cover,omitempty"`
+	Tags          []string    `json:"tags,omitempty"`
+	Visibility    string      `json:"visibility,omitempty"`
+	Location      string      `json:"location,omitempty"`
+	RemoteDraftID string      `json:"remote_draft_id,omitempty"`
+	PublicationID string      `json:"publication_id,omitempty"`
+	ScheduledAt   time.Time   `json:"scheduled_at,omitempty"`
+	AttemptCount  int         `json:"attempt_count,omitempty"`
+	MaxAttempts   int         `json:"max_attempts,omitempty"`
+	NextAttemptAt time.Time   `json:"next_attempt_at,omitempty"`
+	LeaseUntil    time.Time   `json:"lease_until,omitempty"`
+	LastError     string      `json:"last_error,omitempty"`
+	CreatedAt     time.Time   `json:"created_at,omitempty"`
+	UpdatedAt     time.Time   `json:"updated_at,omitempty"`
+	Extras        Extras      `json:"extras,omitempty"`
 }
-
-// EventTopicInboundPublication is the canonical topic emitted when a provider
-// ingests a new post/publication from a subscribed external user or feed.
-// Distinct from outbound "event.publication" emitted by PublishingPort.
-const EventTopicInboundPublication = "event.inbound.publication"
 
 // Publication represents a scheduled, in-flight, or published social content item.
 type Publication struct {
+	Subject         SubjectRef    `json:"subject"`
 	PublicationID   string        `json:"publication_id"`
 	DraftID         string        `json:"draft_id,omitempty"`
 	AccountID       string        `json:"account_id"`
 	Platform        string        `json:"platform,omitempty"`
+	Container       *SubjectRef   `json:"container,omitempty"`
+	ReplyTo         *SubjectRef   `json:"reply_to,omitempty"`
 	Kind            ContentKind   `json:"kind"`
 	Status          PublishStatus `json:"status"`
 	RemoteID        string        `json:"remote_id,omitempty"`
@@ -168,6 +265,9 @@ type Publication struct {
 	Media           []MediaRef    `json:"media,omitempty"`
 	Cover           *MediaRef     `json:"cover,omitempty"`
 	Tags            []string      `json:"tags,omitempty"`
+	Visibility      string        `json:"visibility,omitempty"`
+	Location        string        `json:"location,omitempty"`
+	Pinned          bool          `json:"pinned,omitempty"`
 	ErrorMessage    string        `json:"error_message,omitempty"`
 	ScheduledAt     time.Time     `json:"scheduled_at,omitempty"`
 	PublishedAt     time.Time     `json:"published_at,omitempty"`
@@ -176,12 +276,13 @@ type Publication struct {
 	Extras          Extras        `json:"extras,omitempty"`
 }
 
-// Comment represents a comment or reply on a published content item.
+// Comment represents a comment or reply targeting a publication, shop, or moment.
 type Comment struct {
+	Subject         SubjectRef `json:"subject"`
 	CommentID       string     `json:"comment_id"`
 	AccountID       string     `json:"account_id"`
 	Platform        string     `json:"platform,omitempty"`
-	ContentID       string     `json:"content_id"`
+	Target          SubjectRef `json:"target"`
 	ParentCommentID string     `json:"parent_comment_id,omitempty"`
 	AuthorID        string     `json:"author_id,omitempty"`
 	AuthorName      string     `json:"author_name,omitempty"`
@@ -193,6 +294,48 @@ type Comment struct {
 	Pinned          bool       `json:"pinned,omitempty"`
 	CreatedAt       time.Time  `json:"created_at,omitempty"`
 	Extras          Extras     `json:"extras,omitempty"`
+}
+
+// CollectionItem represents a saved bookmark, favorite, or rich note.
+type CollectionItem struct {
+	Subject   SubjectRef  `json:"subject"`
+	ItemID    string      `json:"item_id"`
+	AccountID string      `json:"account_id"`
+	Platform  string      `json:"platform,omitempty"`
+	Kind      string      `json:"kind,omitempty"`
+	Title     string      `json:"title,omitempty"`
+	Text      string      `json:"text,omitempty"`
+	Source    *SubjectRef `json:"source,omitempty"`
+	URL       string      `json:"url,omitempty"`
+	Media     []MediaRef  `json:"media,omitempty"`
+	Tags      []string    `json:"tags,omitempty"`
+	Starred   bool        `json:"starred,omitempty"`
+	CreatedAt time.Time   `json:"created_at,omitempty"`
+	UpdatedAt time.Time   `json:"updated_at,omitempty"`
+	Extras    Extras      `json:"extras,omitempty"`
+}
+
+// Tag unifies contact labels, collection tags/folders, and subscriber tags.
+type Tag struct {
+	Scope     TagScope `json:"scope"`
+	TagID     string   `json:"tag_id"`
+	Name      string   `json:"name"`
+	Count     int64    `json:"count,omitempty"`
+	SortOrder int64    `json:"sort_order,omitempty"`
+	Extras    Extras   `json:"extras,omitempty"`
+}
+
+// ArticleContent represents a fetched article rendered as Markdown.
+type ArticleContent struct {
+	Subject     SubjectRef `json:"subject,omitempty"`
+	Title       string     `json:"title,omitempty"`
+	Author      string     `json:"author,omitempty"`
+	SourceName  string     `json:"source_name,omitempty"`
+	URL         string     `json:"url,omitempty"`
+	Markdown    string     `json:"markdown,omitempty"`
+	PublishedAt time.Time  `json:"published_at,omitempty"`
+	Media       []MediaRef `json:"media,omitempty"`
+	Extras      Extras     `json:"extras,omitempty"`
 }
 
 // MetricPoint represents a single timestamped observation in a metric series.
@@ -209,10 +352,9 @@ type MetricSeries struct {
 	Points []MetricPoint `json:"points,omitempty"`
 }
 
-// MetricSnapshot aggregates point-in-time counters and optional time series
-// for an account or content item.
+// MetricSnapshot aggregates point-in-time counters and optional time series for any SubjectRef.
 type MetricSnapshot struct {
-	SubjectID  string             `json:"subject_id"`
+	Subject    SubjectRef         `json:"subject"`
 	AccountID  string             `json:"account_id"`
 	Platform   string             `json:"platform,omitempty"`
 	CapturedAt time.Time          `json:"captured_at,omitempty"`
@@ -221,27 +363,75 @@ type MetricSnapshot struct {
 	Extras     Extras             `json:"extras,omitempty"`
 }
 
+// WatchRule represents a persisted engine-managed monitoring subscription.
+type WatchRule struct {
+	RuleID         string        `json:"rule_id"`
+	AccountID      string        `json:"account_id"`
+	Target         SubjectRef    `json:"target"`
+	FeedKind       string        `json:"feed_kind,omitempty"`
+	Interval       time.Duration `json:"interval,omitempty"`
+	BaselineSeeded bool          `json:"baseline_seeded,omitempty"`
+	MaxNumericID   uint64        `json:"max_numeric_id,omitempty"`
+	HighWaterTime  time.Time     `json:"high_water_time,omitempty"`
+	RecentIDs      []string      `json:"recent_ids,omitempty"`
+	NextPollAt     time.Time     `json:"next_poll_at,omitempty"`
+	BackoffUntil   time.Time     `json:"backoff_until,omitempty"`
+	FailureCount   int           `json:"failure_count,omitempty"`
+	LastError      string        `json:"last_error,omitempty"`
+	CreatedAt      time.Time     `json:"created_at,omitempty"`
+	UpdatedAt      time.Time     `json:"updated_at,omitempty"`
+	Extras         Extras        `json:"extras,omitempty"`
+}
+
+// InteractionEvent captures reaction or pin state transitions on any SubjectRef.
+type InteractionEvent struct {
+	Subject  SubjectRef `json:"subject"`
+	ActorID  string     `json:"actor_id,omitempty"`
+	Kind     string     `json:"kind"` // "reaction"|"pin"
+	Reaction string     `json:"reaction,omitempty"`
+	Active   bool       `json:"active"`
+	Extras   Extras     `json:"extras,omitempty"`
+}
+
+// RelationEvent captures social graph edge updates.
+type RelationEvent struct {
+	Target SubjectRef     `json:"target"`
+	Action RelationAction `json:"action"`
+	Edge   *RelationEdge  `json:"edge,omitempty"`
+	Extras Extras         `json:"extras,omitempty"`
+}
+
+// MutationEvent captures delete/recall/draft-schedule lifecycle mutations.
+type MutationEvent struct {
+	Subject SubjectRef `json:"subject"`
+	Kind    string     `json:"kind"` // "deleted"|"recalled"|"schedule_failed"|"draft_published"
+	Error   string     `json:"error,omitempty"`
+	Extras  Extras     `json:"extras,omitempty"`
+}
+
 // EventEnvelope wraps a durable, cursor-ordered domain event emitted by Society.
 type EventEnvelope struct {
-	Cursor      int64        `json:"cursor"`
-	EventID     string       `json:"event_id"`
-	Topic       string       `json:"topic"`
-	AccountID   string       `json:"account_id,omitempty"`
-	Platform    string       `json:"platform,omitempty"`
-	TargetID    string       `json:"target_id,omitempty"`
-	Timestamp   time.Time    `json:"timestamp,omitempty"`
-	PayloadJSON string       `json:"payload_json,omitempty"`
-	Message     *Message     `json:"message,omitempty"`
-	Comment     *Comment     `json:"comment,omitempty"`
-	Publication *Publication `json:"publication,omitempty"`
-	Account     *Account     `json:"account,omitempty"`
-	Extras      Extras       `json:"extras,omitempty"`
+	Cursor      int64             `json:"cursor"`
+	EventID     string            `json:"event_id"`
+	Topic       string            `json:"topic"`
+	AccountID   string            `json:"account_id,omitempty"`
+	Platform    string            `json:"platform,omitempty"`
+	Subject     *SubjectRef       `json:"subject,omitempty"`
+	Timestamp   time.Time         `json:"timestamp,omitempty"`
+	PayloadJSON string            `json:"payload_json,omitempty"`
+	Message     *Message          `json:"message,omitempty"`
+	Comment     *Comment          `json:"comment,omitempty"`
+	Publication *Publication      `json:"publication,omitempty"`
+	Interaction *InteractionEvent `json:"interaction,omitempty"`
+	Relation    *RelationEvent    `json:"relation,omitempty"`
+	Mutation    *MutationEvent    `json:"mutation,omitempty"`
+	Account     *Account          `json:"account,omitempty"`
+	Extras      Extras            `json:"extras,omitempty"`
 }
 
 // ControlFrame carries stream lifecycle signals such as heartbeats or cursor
-// expiration notices on EventService and BridgeService streams.
+// expiration notices on event streams.
 type ControlFrame struct {
-	// DeliveredCursor is the last matching event sent on this stream, not an ACK.
 	DeliveredCursor int64            `json:"delivered_cursor,omitempty"`
 	Kind            EventControlKind `json:"kind"`
 	EarliestCursor  int64            `json:"earliest_cursor,omitempty"`
@@ -251,7 +441,7 @@ type ControlFrame struct {
 }
 
 // AuthChallenge describes one interactive step or challenge in an account
-// authentication session (QR code, SMS/TOTP code, OAuth URL, completion, etc.).
+// authentication session.
 type AuthChallenge struct {
 	SessionID    string       `json:"session_id"`
 	AccountID    string       `json:"account_id"`
@@ -321,170 +511,4 @@ func (r IdempotencyRecord) IsExpired(now time.Time) bool {
 		return false
 	}
 	return !now.Before(r.ExpiresAt)
-}
-
-// OwnProfile represents the authenticated account's own personal profile.
-type OwnProfile struct {
-	AccountID   string    `json:"account_id"`
-	Platform    string    `json:"platform,omitempty"`
-	UserID      string    `json:"user_id,omitempty"`
-	Handle      string    `json:"handle,omitempty"`
-	DisplayName string    `json:"display_name,omitempty"`
-	AvatarURL   string    `json:"avatar_url,omitempty"`
-	CoverURL    string    `json:"cover_url,omitempty"`
-	Bio         string    `json:"bio,omitempty"`
-	Gender      string    `json:"gender,omitempty"`
-	Country     string    `json:"country,omitempty"`
-	Province    string    `json:"province,omitempty"`
-	City        string    `json:"city,omitempty"`
-	PatSuffix   string    `json:"pat_suffix,omitempty"`
-	QRCodeURL   string    `json:"qr_code_url,omitempty"`
-	QRCodePNG   []byte    `json:"qr_code_png,omitempty"`
-	SyncedAt    time.Time `json:"synced_at,omitempty"`
-	Extras      Extras    `json:"extras,omitempty"`
-}
-
-// TextStatus represents an ephemeral (e.g. 24-hour) personal text status.
-type TextStatus struct {
-	AccountID          string    `json:"account_id"`
-	StatusID           string    `json:"status_id,omitempty"`
-	Active             bool      `json:"active"`
-	IconID             string    `json:"icon_id,omitempty"`
-	IconLabel          string    `json:"icon_label,omitempty"`
-	Text               string    `json:"text,omitempty"`
-	Visibility         string    `json:"visibility,omitempty"`
-	VisibilityUsers    []string  `json:"visibility_users,omitempty"`
-	VisibilityLabelIDs []int64   `json:"visibility_label_ids,omitempty"`
-	CreatedAt          time.Time `json:"created_at,omitempty"`
-	ExpiresAt          time.Time `json:"expires_at,omitempty"`
-	Extras             Extras    `json:"extras,omitempty"`
-}
-
-// ContactLabel represents a contact grouping label or tag.
-type ContactLabel struct {
-	LabelID   string `json:"label_id"`
-	Name      string `json:"name"`
-	SortOrder int64  `json:"sort_order,omitempty"`
-	Extras    Extras `json:"extras,omitempty"`
-}
-
-// FriendRequest represents an incoming or outgoing contact request conversation.
-type FriendRequest struct {
-	RequestID   string    `json:"request_id"`
-	AccountID   string    `json:"account_id"`
-	Platform    string    `json:"platform,omitempty"`
-	PeerID      string    `json:"peer_id"`
-	DisplayName string    `json:"display_name,omitempty"`
-	Direction   string    `json:"direction"` // "incoming"|"outgoing"
-	Greeting    string    `json:"greeting,omitempty"`
-	State       string    `json:"state,omitempty"`
-	Actionable  bool      `json:"actionable,omitempty"`
-	Version     string    `json:"version,omitempty"`
-	UpdatedAt   time.Time `json:"updated_at,omitempty"`
-	Extras      Extras    `json:"extras,omitempty"`
-}
-
-// MessageTranslation holds a platform-provided translation of a message.
-type MessageTranslation struct {
-	MessageID      string `json:"message_id"`
-	Provider       string `json:"provider,omitempty"`
-	TargetLanguage string `json:"target_language,omitempty"`
-	Text           string `json:"text,omitempty"`
-	Extras         Extras `json:"extras,omitempty"`
-}
-
-// MessageTranscript holds a voice-to-text transcript of an audio message.
-type MessageTranscript struct {
-	MessageID string `json:"message_id"`
-	Provider  string `json:"provider,omitempty"`
-	Status    string `json:"status,omitempty"`
-	Text      string `json:"text,omitempty"`
-	Extras    Extras `json:"extras,omitempty"`
-}
-
-// ArticleContent represents a fetched article rendered as Markdown.
-type ArticleContent struct {
-	Title       string     `json:"title,omitempty"`
-	Author      string     `json:"author,omitempty"`
-	SourceName  string     `json:"source_name,omitempty"`
-	URL         string     `json:"url,omitempty"`
-	Markdown    string     `json:"markdown,omitempty"`
-	PublishedAt time.Time  `json:"published_at,omitempty"`
-	Media       []MediaRef `json:"media,omitempty"`
-	Extras      Extras     `json:"extras,omitempty"`
-}
-
-// Subscription represents a followed or searchable subscription/official account.
-type Subscription struct {
-	SubscriptionID string `json:"subscription_id"`
-	AccountID      string `json:"account_id"`
-	Platform       string `json:"platform,omitempty"`
-	Name           string `json:"name,omitempty"`
-	Handle         string `json:"handle,omitempty"`
-	Description    string `json:"description,omitempty"`
-	AvatarURL      string `json:"avatar_url,omitempty"`
-	Kind           string `json:"kind,omitempty"`
-	Starred        bool   `json:"starred,omitempty"`
-	Verified       bool   `json:"verified,omitempty"`
-	MenuJSON       string `json:"menu_json,omitempty"`
-	Extras         Extras `json:"extras,omitempty"`
-}
-
-// CollectionItem represents a saved favorite, bookmark, or rich note.
-type CollectionItem struct {
-	ItemID     string     `json:"item_id"`
-	AccountID  string     `json:"account_id"`
-	Platform   string     `json:"platform,omitempty"`
-	Kind       string     `json:"kind,omitempty"`
-	Title      string     `json:"title,omitempty"`
-	Text       string     `json:"text,omitempty"`
-	SourceID   string     `json:"source_id,omitempty"`
-	SourceName string     `json:"source_name,omitempty"`
-	URL        string     `json:"url,omitempty"`
-	Media      []MediaRef `json:"media,omitempty"`
-	Tags       []string   `json:"tags,omitempty"`
-	Starred    bool       `json:"starred,omitempty"`
-	CreatedAt  time.Time  `json:"created_at,omitempty"`
-	UpdatedAt  time.Time  `json:"updated_at,omitempty"`
-	Extras     Extras     `json:"extras,omitempty"`
-}
-
-// CollectionTag represents a tag applied to saved collection items.
-type CollectionTag struct {
-	TagID  string `json:"tag_id"`
-	Name   string `json:"name"`
-	Count  int64  `json:"count,omitempty"`
-	Extras Extras `json:"extras,omitempty"`
-}
-
-// PaymentItem represents a transfer or red-packet record in a conversation.
-type PaymentItem struct {
-	PaymentID  string    `json:"payment_id"`
-	AccountID  string    `json:"account_id"`
-	Platform   string    `json:"platform,omitempty"`
-	MessageID  string    `json:"message_id,omitempty"`
-	TargetID   string    `json:"target_id,omitempty"`
-	Kind       string    `json:"kind"`      // "transfer"|"red_packet"
-	Direction  string    `json:"direction"` // "sent"|"received"
-	Status     string    `json:"status,omitempty"`
-	AmountText string    `json:"amount_text,omitempty"`
-	Currency   string    `json:"currency,omitempty"`
-	Memo       string    `json:"memo,omitempty"`
-	SenderID   string    `json:"sender_id,omitempty"`
-	ReceiverID string    `json:"receiver_id,omitempty"`
-	ExpiresAt  time.Time `json:"expires_at,omitempty"`
-	CreatedAt  time.Time `json:"created_at,omitempty"`
-	Extras     Extras    `json:"extras,omitempty"`
-}
-
-// PaymentActionResult reports the outcome of accepting/refusing a transfer or opening a red packet.
-type PaymentActionResult struct {
-	PaymentID string        `json:"payment_id,omitempty"`
-	MessageID string        `json:"message_id,omitempty"`
-	Action    PaymentAction `json:"action"`
-	Outcome   string        `json:"outcome,omitempty"`
-	Status    string        `json:"status,omitempty"`
-	Message   string        `json:"message,omitempty"`
-	Payment   *PaymentItem  `json:"payment,omitempty"`
-	Extras    Extras        `json:"extras,omitempty"`
 }

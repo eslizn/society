@@ -11,10 +11,39 @@ import (
 	"github.com/eslizn/society/core/seam/provider"
 )
 
-// validateExtrasForScope validates namespace rules on extras and checks any
-// matching provider ExtraSchema entries for required presence, value type, and
-// enum membership. Unknown forward-compatible "<platform>.<field>" keys are
-// preserved as long as they pass domain.Extras.Validate().
+// injectExtraDefaults populates missing/nil ExtraSchema.Default values into a
+// cloned Extras map without mutating caller state.
+func injectExtraDefaults(extras domain.Extras, schemas []provider.ExtraSchema, scope string) domain.Extras {
+	if len(schemas) == 0 {
+		return extras
+	}
+	var out domain.Extras
+	for _, s := range schemas {
+		if s.Key == "" || s.Default == nil {
+			continue
+		}
+		if s.Scope != "" && s.Scope != scope {
+			continue
+		}
+		if extras != nil {
+			if v, ok := extras[s.Key]; ok && v != nil {
+				continue
+			}
+		}
+		if out == nil {
+			out = extras.Clone()
+			if out == nil {
+				out = make(domain.Extras)
+			}
+		}
+		out[s.Key] = s.Default
+	}
+	if out != nil {
+		return out
+	}
+	return extras
+}
+
 func validateExtrasForScope(extras domain.Extras, schemas []provider.ExtraSchema, scope string) error {
 	if err := extras.Validate(); err != nil {
 		return err
@@ -22,7 +51,6 @@ func validateExtrasForScope(extras domain.Extras, schemas []provider.ExtraSchema
 	if len(schemas) == 0 {
 		return nil
 	}
-
 	for _, s := range schemas {
 		if s.Scope != "" && s.Scope != scope {
 			continue
@@ -48,7 +76,6 @@ func validateExtrasForScope(extras domain.Extras, schemas []provider.ExtraSchema
 				return domain.WrapError(
 					domain.ErrInvalidArgument,
 					fmt.Sprintf("required extra %q for scope %q cannot be empty", s.Key, scope),
-					domain.WithRemediation(fmt.Sprintf("provide a non-empty value for extras[%q]", s.Key)),
 					domain.WithDetail("key", s.Key),
 					domain.WithDetail("scope", scope),
 				)
@@ -63,7 +90,6 @@ func validateExtrasForScope(extras domain.Extras, schemas []provider.ExtraSchema
 			return domain.WrapError(
 				domain.ErrInvalidArgument,
 				fmt.Sprintf("extra %q value %v is not in allowed enum %v", s.Key, val, s.Enum),
-				domain.WithRemediation(fmt.Sprintf("choose one of %v for extras[%q]", s.Enum, s.Key)),
 				domain.WithDetail("key", s.Key),
 				domain.WithDetail("scope", scope),
 			)
@@ -101,14 +127,12 @@ func validateExtraValueType(key, scope, want string, val any) error {
 			ok = rv.Kind() == reflect.Map && rv.Type().Key().Kind() == reflect.String
 		}
 	default:
-		// Unknown schema type is treated permissively for forward compatibility.
 		ok = true
 	}
 	if !ok {
 		return domain.WrapError(
 			domain.ErrInvalidArgument,
 			fmt.Sprintf("extra %q for scope %q expects %s, got %T", key, scope, want, val),
-			domain.WithRemediation(fmt.Sprintf("set extras[%q] to a %s value", key, want)),
 			domain.WithDetail("key", key),
 			domain.WithDetail("scope", scope),
 		)
@@ -118,8 +142,7 @@ func validateExtraValueType(key, scope, want string, val any) error {
 
 func isIntegerValue(val any) bool {
 	switch v := val.(type) {
-	case int, int8, int16, int32, int64,
-		uint, uint8, uint16, uint32, uint64:
+	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
 		return true
 	case float32:
 		f := float64(v)
@@ -136,8 +159,7 @@ func isIntegerValue(val any) bool {
 
 func isNumberValue(val any) bool {
 	switch v := val.(type) {
-	case int, int8, int16, int32, int64,
-		uint, uint8, uint16, uint32, uint64:
+	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
 		return true
 	case float32:
 		f := float64(v)

@@ -1,6 +1,6 @@
-// Package capability defines canonical platform capability keys, dual-layer
-// static/runtime Capability Reports, and engine guardrail overlays (read-only
-// and cooldown enforcement).
+// Package capability defines canonical target-dimensional flat platform capability
+// keys, cooldown buckets, dual-layer static/runtime Capability Reports, and
+// engine guardrail overlays (read-only and bucketed cooldown enforcement).
 package capability
 
 import (
@@ -19,124 +19,159 @@ type Cap string
 // CapKey is an alias for Cap for ergonomic alignment with architecture docs.
 type CapKey = Cap
 
-// Canonical capability constants covering runtime tiers and all 14 optional ports.
+// CooldownBucket groups write operations into independent anti-risk-control
+// locking and cooldown windows.
+type CooldownBucket string
+
 const (
-	// Runtime tier capabilities.
+	CooldownBucketNone        CooldownBucket = "none"
+	CooldownBucketInteractive CooldownBucket = "interactive"
+	CooldownBucketPublic      CooldownBucket = "public"
+)
+
+// Valid reports whether b is a canonical CooldownBucket value.
+func (b CooldownBucket) Valid() bool {
+	switch b {
+	case CooldownBucketNone, CooldownBucketInteractive, CooldownBucketPublic:
+		return true
+	default:
+		return false
+	}
+}
+
+// String returns the string form of b.
+func (b CooldownBucket) String() string { return string(b) }
+
+// Canonical target-dimensional flat capability constants covering runtime tiers,
+// auth methods, all 13 real-protocol-backed domain ports, and engine-derived local features.
+const (
+	// Runtime tier capabilities (5).
 	RuntimeOfficialAPI    Cap = "runtime.official_api"
 	RuntimeBotAPI         Cap = "runtime.bot_api"
 	RuntimeMTProto        Cap = "runtime.mtproto"
 	RuntimeNativeProtocol Cap = "runtime.native_protocol"
-	// RuntimePrivateWeb marks unofficial/private web and creator-center signing protocol adapters.
-	RuntimePrivateWeb Cap = "runtime.private_web"
+	RuntimePrivateWeb     Cap = "runtime.private_web"
 
-	// AuthPort capabilities.
-	AuthQR    Cap = "auth.qr"
-	AuthCode  Cap = "auth.code"
-	AuthOAuth Cap = "auth.oauth"
+	// AuthPort capabilities (4).
+	AuthQR     Cap = "auth.qr"
+	AuthCode   Cap = "auth.code"
+	AuthOAuth  Cap = "auth.oauth"
+	AuthCookie Cap = "auth.cookie"
 
-	// MessagingPort capabilities.
+	// EntityPort read capabilities (10).
+	EntityReadSelf            Cap = "entity.read.self"
+	EntityReadUser            Cap = "entity.read.user"
+	EntityReadConversation    Cap = "entity.read.conversation"
+	EntityReadRoom            Cap = "entity.read.room"
+	EntityReadOfficialAccount Cap = "entity.read.official_account"
+	EntityReadShop            Cap = "entity.read.shop"
+	EntityReadSymbol          Cap = "entity.read.symbol"
+	EntityQRSelf              Cap = "entity.qr.self"
+	EntityQRRoom              Cap = "entity.qr.room"
+	EntitySync                Cap = "entity.sync"
+
+	// EntityPort write capabilities (4).
+	EntityWriteSelf         Cap = "entity.write.self"
+	EntityWriteUser         Cap = "entity.write.user"
+	EntityWriteConversation Cap = "entity.write.conversation"
+	EntityWriteRoom         Cap = "entity.write.room"
+
+	// RelationPort capabilities (8).
+	RelationReadFollow         Cap = "relation.read.follow"
+	RelationReadFriend         Cap = "relation.read.friend"
+	RelationReadBlock          Cap = "relation.read.block"
+	RelationActUser            Cap = "relation.act.user"
+	RelationActOfficialAccount Cap = "relation.act.official_account"
+	RelationActShop            Cap = "relation.act.shop"
+	RelationActSymbol          Cap = "relation.act.symbol"
+	RelationActFriend          Cap = "relation.act.friend"
+
+	// RoomPort capabilities (6).
+	RoomMembersRead   Cap = "room.members_read"
+	RoomCreate        Cap = "room.create"
+	RoomLeave         Cap = "room.leave"
+	RoomMembersAdd    Cap = "room.members_add"
+	RoomMembersRemove Cap = "room.members_remove"
+	RoomModerate      Cap = "room.moderate"
+
+	// MessagingPort capabilities (7).
+	MessagingHistory  Cap = "messaging.history"
+	MessagingSearch   Cap = "messaging.search"
+	MessagingMarkRead Cap = "messaging.mark_read"
+	MessagingTyping   Cap = "messaging.typing"
 	MessagingSend     Cap = "messaging.send"
-	MessagingReply    Cap = "messaging.reply"
-	MessagingRecall   Cap = "messaging.recall"
 	MessagingEdit     Cap = "messaging.edit"
 	MessagingForward  Cap = "messaging.forward"
-	MessagingHistory  Cap = "messaging.history"
-	MessagingMarkRead Cap = "messaging.mark_read"
 
-	// DirectoryPort capabilities.
-	DirectoryTargets  Cap = "directory.targets"
-	DirectoryContacts Cap = "directory.contacts"
-	DirectoryAlias    Cap = "directory.alias"
-	DirectorySync     Cap = "directory.sync"
+	// ContentPort & RemoteDraftPort capabilities (12) + Engine-derived local caps (3).
+	ContentRead           Cap = "content.read"
+	ContentSearch         Cap = "content.search"
+	CommentRead           Cap = "comment.read"
+	PublishRemoteDraft    Cap = "publish.remote_draft"
+	PublishText           Cap = "publish.text"
+	PublishImage          Cap = "publish.image"
+	PublishGallery        Cap = "publish.gallery"
+	PublishVideo          Cap = "publish.video"
+	PublishArticleHTML    Cap = "publish.article_html"
+	PublishReviewShop     Cap = "publish.review_shop"
+	PublishRemoteSchedule Cap = "publish.remote_schedule"
+	CommentWrite          Cap = "comment.write"
+	DraftLocal            Cap = "draft.local"
+	ScheduleLocal         Cap = "schedule.local"
+	WatchLocal            Cap = "watch.local"
 
-	// RoomModerationPort capabilities.
-	RoomRead       Cap = "room.read"
-	RoomMembers    Cap = "room.members"
-	RoomTopic      Cap = "room.topic"
-	RoomAnnounce   Cap = "room.announce"
-	RoomModerate   Cap = "room.moderate"
-	RoomPin        Cap = "room.pin"
-	RoomFriendship Cap = "room.friendship"
+	// InteractionPort capabilities (11).
+	ReactMessage      Cap = "react.message"
+	ReactPublication  Cap = "react.publication"
+	ReactComment      Cap = "react.comment"
+	PinConversation   Cap = "pin.conversation"
+	PinMessage        Cap = "pin.message"
+	PinPublication    Cap = "pin.publication"
+	PinComment        Cap = "pin.comment"
+	DeleteMessage     Cap = "delete.message"
+	DeletePublication Cap = "delete.publication"
+	DeleteComment     Cap = "delete.comment"
+	DeleteCollection  Cap = "delete.collection"
 
-	// PublishingPort capabilities.
-	PublishText        Cap = "publish.text"
-	PublishImage       Cap = "publish.image"
-	PublishGallery     Cap = "publish.gallery"
-	PublishVideo       Cap = "publish.video"
-	PublishArticleHTML Cap = "publish.article_html"
-	PublishDraft       Cap = "publish.draft"
-	PublishSchedule    Cap = "publish.schedule"
-	PublishDelete      Cap = "publish.delete"
+	// CollectionPort & TaxonomyPort capabilities (6).
+	CollectionRead     Cap = "collection.read"
+	CollectionBookmark Cap = "collection.bookmark"
+	CollectionNote     Cap = "collection.note"
+	TagRead            Cap = "tag.read"
+	TagManage          Cap = "tag.manage"
+	TagAssign          Cap = "tag.assign"
 
-	// EngagementPort capabilities.
-	EngageCommentsRead   Cap = "engage.comments_read"
-	EngageCommentsReply  Cap = "engage.comments_reply"
-	EngageCommentsDelete Cap = "engage.comments_delete"
-	EngageCommentsPin    Cap = "engage.comments_pin"
-	EngageReaction       Cap = "engage.reaction"
-
-	// MediaPort capabilities.
-	MediaUpload   Cap = "media.upload"
-	MediaDownload Cap = "media.download"
-
-	// AnalyticsPort capabilities.
-	AnalyticsAccount Cap = "analytics.account"
-	AnalyticsContent Cap = "analytics.content"
-
-	// WebhookInboundPort capabilities.
-	WebhookInbound Cap = "webhook.inbound"
-
-	// ProfilePort capabilities.
-	ProfileRead    Cap = "profile.read"
-	ProfileWrite   Cap = "profile.write"
-	ProfileStatus  Cap = "profile.status"
-	PresenceTyping Cap = "presence.typing"
-
-	// ConversationPort capabilities.
-	MessagingSearch         Cap = "messaging.search"
-	MessagingTranslate      Cap = "messaging.translate"
-	MessagingTranscribe     Cap = "messaging.transcribe"
-	DirectoryTargetSettings Cap = "directory.target_settings"
-	DirectoryContactManage  Cap = "directory.contact_manage"
-	DirectoryLabelsRead     Cap = "directory.labels_read"
-	RoomCreate              Cap = "room.create"
-	RoomLeave               Cap = "room.leave"
-	RoomSettings            Cap = "room.settings"
-	RoomQRCode              Cap = "room.qr_code"
-	RoomFriendshipRead      Cap = "room.friendship_read"
-
-	// FeedPort capabilities.
-	FeedRead          Cap = "feed.read"
-	FeedPin           Cap = "feed.pin"
-	FeedArticleRead   Cap = "feed.article_read"
-	SubscriptionRead  Cap = "subscription.read"
-	SubscriptionWrite Cap = "subscription.write"
-
-	// CollectionPort capabilities.
-	CollectionRead  Cap = "collection.read"
-	CollectionWrite Cap = "collection.write"
-
-	// PaymentPort capabilities.
-	PaymentRead Cap = "payment.read"
-	PaymentAct  Cap = "payment.act"
+	// MediaPort, InsightPort & WebhookInboundPort capabilities (7).
+	MediaUpload           Cap = "media.upload"
+	MediaDownload         Cap = "media.download"
+	InsightMetricsAccount Cap = "insight.metrics.account"
+	InsightMetricsContent Cap = "insight.metrics.content"
+	InsightMetricsEntity  Cap = "insight.metrics.entity"
+	InsightArticleExtract Cap = "insight.article_extract"
+	WebhookInbound        Cap = "webhook.inbound"
 )
 
 var allCaps = []Cap{
 	RuntimeOfficialAPI, RuntimeBotAPI, RuntimeMTProto, RuntimeNativeProtocol, RuntimePrivateWeb,
-	AuthQR, AuthCode, AuthOAuth,
-	MessagingSend, MessagingReply, MessagingRecall, MessagingEdit, MessagingForward, MessagingHistory, MessagingMarkRead,
-	DirectoryTargets, DirectoryContacts, DirectoryAlias, DirectorySync,
-	RoomRead, RoomMembers, RoomTopic, RoomAnnounce, RoomModerate, RoomPin, RoomFriendship,
-	PublishText, PublishImage, PublishGallery, PublishVideo, PublishArticleHTML, PublishDraft, PublishSchedule, PublishDelete,
-	EngageCommentsRead, EngageCommentsReply, EngageCommentsDelete, EngageCommentsPin, EngageReaction,
+	AuthQR, AuthCode, AuthOAuth, AuthCookie,
+	EntityReadSelf, EntityReadUser, EntityReadConversation, EntityReadRoom, EntityReadOfficialAccount,
+	EntityReadShop, EntityReadSymbol, EntityQRSelf, EntityQRRoom, EntitySync,
+	EntityWriteSelf, EntityWriteUser, EntityWriteConversation, EntityWriteRoom,
+	RelationReadFollow, RelationReadFriend, RelationReadBlock,
+	RelationActUser, RelationActOfficialAccount, RelationActShop, RelationActSymbol, RelationActFriend,
+	RoomMembersRead, RoomCreate, RoomLeave, RoomMembersAdd, RoomMembersRemove, RoomModerate,
+	MessagingHistory, MessagingSearch, MessagingMarkRead, MessagingTyping, MessagingSend, MessagingEdit, MessagingForward,
+	ContentRead, ContentSearch, CommentRead, PublishRemoteDraft,
+	PublishText, PublishImage, PublishGallery, PublishVideo, PublishArticleHTML, PublishReviewShop, PublishRemoteSchedule, CommentWrite,
+	DraftLocal, ScheduleLocal, WatchLocal,
+	ReactMessage, ReactPublication, ReactComment,
+	PinConversation, PinMessage, PinPublication, PinComment,
+	DeleteMessage, DeletePublication, DeleteComment, DeleteCollection,
+	CollectionRead, CollectionBookmark, CollectionNote,
+	TagRead, TagManage, TagAssign,
 	MediaUpload, MediaDownload,
-	AnalyticsAccount, AnalyticsContent,
+	InsightMetricsAccount, InsightMetricsContent, InsightMetricsEntity, InsightArticleExtract,
 	WebhookInbound,
-	ProfileRead, ProfileWrite, ProfileStatus, PresenceTyping,
-	MessagingSearch, MessagingTranslate, MessagingTranscribe, DirectoryTargetSettings, DirectoryContactManage, DirectoryLabelsRead, RoomCreate, RoomLeave, RoomSettings, RoomQRCode, RoomFriendshipRead,
-	FeedRead, FeedPin, FeedArticleRead, SubscriptionRead, SubscriptionWrite,
-	CollectionRead, CollectionWrite,
-	PaymentRead, PaymentAct,
 }
 
 // AllCaps returns a defensive copy of all built-in canonical capabilities.
@@ -153,32 +188,55 @@ func Category(c Cap) string {
 	return s
 }
 
-// IsWriteCap reports whether c represents an outbound write, publish,
-// engagement mutation, or room moderation action subject to account-level
-// WriteEnabled guardrails.
+// IsWriteCap reports whether c represents an outbound mutation subject to the
+// account-level WriteEnabled guardrail. Engine-local monitoring (WatchLocal)
+// is intentionally read-only and never blocked when WriteEnabled is false.
 func IsWriteCap(c Cap) bool {
 	switch c {
-	case MessagingSend, MessagingReply, MessagingRecall, MessagingEdit, MessagingForward, MessagingMarkRead,
-		DirectoryAlias, DirectoryTargetSettings, DirectoryContactManage,
-		RoomMembers, RoomTopic, RoomAnnounce, RoomModerate, RoomPin, RoomFriendship, RoomCreate, RoomLeave, RoomSettings,
-		PublishText, PublishImage, PublishGallery, PublishVideo, PublishArticleHTML, PublishDraft, PublishSchedule, PublishDelete,
-		EngageCommentsReply, EngageCommentsDelete, EngageCommentsPin, EngageReaction,
-		MediaUpload,
-		ProfileWrite, ProfileStatus, PresenceTyping,
-		FeedPin, SubscriptionWrite,
-		CollectionWrite,
-		PaymentAct:
+	case EntityWriteSelf, EntityWriteUser, EntityWriteConversation, EntityWriteRoom,
+		RelationActUser, RelationActOfficialAccount, RelationActShop, RelationActSymbol, RelationActFriend,
+		RoomCreate, RoomLeave, RoomMembersAdd, RoomMembersRemove, RoomModerate,
+		MessagingMarkRead, MessagingTyping, MessagingSend, MessagingEdit, MessagingForward,
+		PublishRemoteDraft, PublishText, PublishImage, PublishGallery, PublishVideo,
+		PublishArticleHTML, PublishReviewShop, PublishRemoteSchedule, CommentWrite,
+		DraftLocal, ScheduleLocal,
+		ReactMessage, ReactPublication, ReactComment,
+		PinConversation, PinMessage, PinPublication, PinComment,
+		DeleteMessage, DeletePublication, DeleteComment, DeleteCollection,
+		CollectionBookmark, CollectionNote,
+		TagManage, TagAssign,
+		MediaUpload:
 		return true
 	default:
 		return false
 	}
 }
 
-// IsCooldownWriteCap reports whether c is subject to the account-level write
-// cooldown window. Staging writes (MediaUpload and PublishDraft) still require
-// WriteEnabled=true but are exempt from cooldown enforcement.
+// BucketOf returns the CooldownBucket governing c. Non-write capabilities and
+// staging/ephemeral writes return CooldownBucketNone.
+func BucketOf(c Cap) CooldownBucket {
+	switch c {
+	case MessagingSend, MessagingEdit, MessagingForward,
+		ReactMessage, ReactPublication, ReactComment:
+		return CooldownBucketInteractive
+	case EntityWriteSelf, EntityWriteUser, EntityWriteConversation, EntityWriteRoom,
+		RelationActUser, RelationActOfficialAccount, RelationActShop, RelationActSymbol, RelationActFriend,
+		RoomCreate, RoomLeave, RoomMembersAdd, RoomMembersRemove, RoomModerate,
+		PublishText, PublishImage, PublishGallery, PublishVideo,
+		PublishArticleHTML, PublishReviewShop, PublishRemoteSchedule, CommentWrite,
+		PinConversation, PinMessage, PinPublication, PinComment,
+		DeleteMessage, DeletePublication, DeleteComment, DeleteCollection,
+		CollectionBookmark, CollectionNote,
+		TagManage, TagAssign:
+		return CooldownBucketPublic
+	default:
+		return CooldownBucketNone
+	}
+}
+
+// IsCooldownWriteCap reports whether c participates in a non-none cooldown bucket.
 func IsCooldownWriteCap(c Cap) bool {
-	return IsWriteCap(c) && c != MediaUpload && c != PublishDraft
+	return BucketOf(c) != CooldownBucketNone
 }
 
 // Set is a deduplicated collection of canonical capabilities with deterministic
@@ -384,14 +442,12 @@ func (r *Report) Disable(cap Cap, reason i18n.Text) {
 
 // ApplyGuardrails overlays engine safety policies onto report without mutating
 // the input Report:
-//   - When writeEnabled is false, every active write/publish/engage/moderate
-//     capability is stripped from ActiveCaps, its DisabledReasons entry is
-//     populated, and a warning SummaryChip ("guardrail.write_disabled") is appended.
-//   - When coolingDownUntil is strictly after now, every remaining active
-//     non-staging write capability (IsCooldownWriteCap) is stripped from
-//     ActiveCaps, its DisabledReasons entry is populated with remaining duration
-//     metadata, and a warning SummaryChip ("guardrail.cooldown") is appended.
-func ApplyGuardrails(report Report, writeEnabled bool, coolingDownUntil time.Time, now time.Time) Report {
+//   - When writeEnabled is false, every active write capability (IsWriteCap) is
+//     removed from ActiveCaps (WatchLocal remains active).
+//   - For each CooldownBucket with an expiry strictly after now, only capabilities
+//     assigned to that bucket are disabled; CooldownBucketNone and other buckets
+//     remain active.
+func ApplyGuardrails(report Report, writeEnabled bool, coolingUntil map[CooldownBucket]time.Time, now time.Time) Report {
 	out := report.Clone()
 	if out.DisabledReasons == nil {
 		out.DisabledReasons = make(map[Cap]i18n.Text)
@@ -421,18 +477,23 @@ func ApplyGuardrails(report Report, writeEnabled bool, coolingDownUntil time.Tim
 		})
 	}
 
-	if !coolingDownUntil.IsZero() && coolingDownUntil.After(now) {
-		remaining := coolingDownUntil.Sub(now).Round(time.Millisecond)
+	for _, bucket := range []CooldownBucket{CooldownBucketInteractive, CooldownBucketPublic} {
+		until, ok := coolingUntil[bucket]
+		if !ok || until.IsZero() || !until.After(now) {
+			continue
+		}
+		remaining := until.Sub(now).Round(time.Millisecond)
 		reason := i18n.Text{
 			Key:     "capability.disabled.cooldown_active",
-			Literal: "Account is cooling down ({{remaining}} remaining)",
+			Literal: "Account {{bucket}} cooldown active ({{remaining}} remaining)",
 			Args: map[string]any{
+				"bucket":    string(bucket),
 				"remaining": remaining.String(),
-				"until":     coolingDownUntil.UTC().Format(time.RFC3339),
+				"until":     until.UTC().Format(time.RFC3339),
 			},
 		}
 		for _, c := range out.ActiveCaps.Slice() {
-			if IsCooldownWriteCap(c) {
+			if BucketOf(c) == bucket {
 				out.ActiveCaps.Remove(c)
 				if _, exists := out.DisabledReasons[c]; !exists {
 					out.DisabledReasons[c] = reason
@@ -441,7 +502,7 @@ func ApplyGuardrails(report Report, writeEnabled bool, coolingDownUntil time.Tim
 		}
 		out.Notes = append(out.Notes, reason)
 		out.SummaryChips = append(out.SummaryChips, SummaryChip{
-			Key:      "guardrail.cooldown",
+			Key:      "guardrail.cooldown." + string(bucket),
 			Label:    i18n.Text{Key: "capability.chip.cooldown", Literal: "Cooldown Active"},
 			Enabled:  false,
 			Tone:     "warning",

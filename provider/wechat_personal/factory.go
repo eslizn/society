@@ -3,7 +3,6 @@ package wechatpersonal
 import (
 	"context"
 	"encoding/json"
-	"net/http"
 	"slices"
 	"strconv"
 	"strings"
@@ -26,12 +25,6 @@ var configSchema = json.RawMessage(`{
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "properties": {
-    "transport_mode": {
-      "type": "string",
-      "title": "Transport Mode",
-      "description": "Protocol transport mode: native (default pure-Go Linux PC protocol), daemon (agent-wechat HTTP+SSE), or memory (in-memory simulator)",
-      "enum": ["native", "daemon", "memory"]
-    },
     "state_dir": {
       "type": "string",
       "title": "Native State Directory",
@@ -108,28 +101,6 @@ var configSchema = json.RawMessage(`{
       "type": "string",
       "title": "Short-Link Host",
       "description": "Optional override for the native MMTLS short-link host (default short.weixin.qq.com)"
-    },
-    "daemon_url": {
-      "type": "string",
-      "title": "agent-wechat Daemon URL",
-      "description": "Base HTTP URL of the optional agent-wechat daemon (required when transport_mode is daemon)"
-    },
-    "api_token": {
-      "type": "string",
-      "title": "API Token",
-      "description": "Bearer token for authenticating against the agent-wechat daemon",
-      "secret": true
-    },
-    "daemon_account_id": {
-      "type": "string",
-      "title": "Daemon Account ID",
-      "description": "Optional account ID inside agent-wechat (defaults to Society account_id)"
-    },
-    "use_in_memory_transport": {
-      "type": "boolean",
-      "title": "Use In-Memory Simulator",
-      "description": "Explicitly opt into the deterministic pure-Go in-memory WeChat simulator for local development or testing",
-      "default": false
     }
   }
 }`)
@@ -243,24 +214,24 @@ var extraSchemas = []provider.ExtraSchema{
 	},
 	{
 		Key:         "wechat.label_names",
-		Scope:       "contact",
+		Scope:       "entity",
 		Type:        "array",
 		Title:       i18n.Text{Key: "wechat.extra.label_names", Literal: "Contact Label Names"},
-		Description: i18n.Text{Key: "wechat.extra.label_names_desc", Literal: "Assign contact labels by name during UpdateContact"},
+		Description: i18n.Text{Key: "wechat.extra.label_names_desc", Literal: "Assign contact labels by name during UpdateEntity"},
 	},
 	{
 		Key:         "wechat.auto_create_labels",
-		Scope:       "contact",
+		Scope:       "entity",
 		Type:        "boolean",
 		Title:       i18n.Text{Key: "wechat.extra.auto_create_labels", Literal: "Auto-Create Missing Labels"},
 		Description: i18n.Text{Key: "wechat.extra.auto_create_labels_desc", Literal: "Create missing labels when referenced in wechat.label_names"},
 	},
 	{
 		Key:         "wechat.remove_label_ids",
-		Scope:       "contact",
+		Scope:       "entity",
 		Type:        "array",
 		Title:       i18n.Text{Key: "wechat.extra.remove_label_ids", Literal: "Remove Contact Label IDs"},
-		Description: i18n.Text{Key: "wechat.extra.remove_label_ids_desc", Literal: "Numeric WeChat label IDs to remove during UpdateContact"},
+		Description: i18n.Text{Key: "wechat.extra.remove_label_ids_desc", Literal: "Numeric WeChat label IDs to remove during UpdateEntity"},
 	},
 	{
 		Key:         "wechat.admin_ids",
@@ -269,163 +240,40 @@ var extraSchemas = []provider.ExtraSchema{
 		Title:       i18n.Text{Key: "wechat.extra.admin_ids", Literal: "Room Administrator IDs"},
 		Description: i18n.Text{Key: "wechat.extra.admin_ids_desc", Literal: "Administrator user IDs reported for a WeChat group room"},
 	},
-	{
-		Key:         "wechat.invite_qr_url",
-		Scope:       "room",
-		Type:        "string",
-		Title:       i18n.Text{Key: "wechat.extra.invite_qr_url", Literal: "Room Invite QR URL"},
-		Description: i18n.Text{Key: "wechat.extra.invite_qr_url_desc", Literal: "Decoded invite URL embedded in the group QR code"},
-	},
-	{
-		Key:         "wechat.invite_qr_png_b64",
-		Scope:       "room",
-		Type:        "string",
-		Title:       i18n.Text{Key: "wechat.extra.invite_qr_png_b64", Literal: "Room Invite QR PNG (Base64)"},
-		Description: i18n.Text{Key: "wechat.extra.invite_qr_png_b64_desc", Literal: "Base64-encoded PNG image bytes of the group invite QR code"},
-	},
-	{
-		Key:         "wechat.note_outcome",
-		Scope:       "collection",
-		Type:        "string",
-		Enum:        []any{"applied", "conflict_copy", "refused", "unconfirmed"},
-		Title:       i18n.Text{Key: "wechat.extra.note_outcome", Literal: "Favorite Note Edit Outcome"},
-		Description: i18n.Text{Key: "wechat.extra.note_outcome_desc", Literal: "Outcome returned by PUT /favorites/{id}/note"},
-	},
-	{
-		Key:         "wechat.conflict_copy_id",
-		Scope:       "collection",
-		Type:        "integer",
-		Title:       i18n.Text{Key: "wechat.extra.conflict_copy_id", Literal: "Favorite Conflict Copy ID"},
-		Description: i18n.Text{Key: "wechat.extra.conflict_copy_id_desc", Literal: "Server ID of the conflict copy note when outcome is conflict_copy"},
-	},
-	{
-		Key:         "wechat.red_packet_greeting",
-		Scope:       "payment",
-		Type:        "string",
-		Title:       i18n.Text{Key: "wechat.extra.red_packet_greeting", Literal: "Red Packet Greeting"},
-		Description: i18n.Text{Key: "wechat.extra.red_packet_greeting_desc", Literal: "Greeting message attached to a WeChat red packet"},
-	},
 }
 
-// StaticCaps returns the canonical static capability set for wechat.personal
-// covering runtime.native_protocol and all 12 implemented optional ports
-// (excluding AnalyticsPort and WebhookInboundPort).
+// StaticCaps returns the 27 flat capabilities backed by the pure-Go native
+// Linux PC WeChat protocol stack across 8 domain ports.
 func StaticCaps() capability.Set {
-	return capability.NewSet(
-		capability.RuntimeNativeProtocol,
-		// AuthPort
-		capability.AuthQR,
-		// MessagingPort
-		capability.MessagingSend,
-		capability.MessagingReply,
-		capability.MessagingRecall,
-		capability.MessagingForward,
-		capability.MessagingHistory,
-		capability.MessagingMarkRead,
-		// DirectoryPort
-		capability.DirectoryTargets,
-		capability.DirectoryContacts,
-		capability.DirectoryAlias,
-		capability.DirectorySync,
-		// RoomModerationPort
-		capability.RoomRead,
-		capability.RoomMembers,
-		capability.RoomTopic,
-		capability.RoomAnnounce,
-		capability.RoomPin,
-		capability.RoomFriendship,
-		// PublishingPort (Moments)
-		capability.PublishText,
-		capability.PublishImage,
-		capability.PublishGallery,
-		capability.PublishVideo,
-		capability.PublishDelete,
-		// EngagementPort (Moments)
-		capability.EngageCommentsRead,
-		capability.EngageCommentsReply,
-		capability.EngageCommentsDelete,
-		capability.EngageReaction,
-		// MediaPort
-		capability.MediaUpload,
-		capability.MediaDownload,
-		// ProfilePort
-		capability.ProfileRead,
-		capability.ProfileWrite,
-		capability.ProfileStatus,
-		capability.PresenceTyping,
-		// ConversationPort
-		capability.MessagingSearch,
-		capability.MessagingTranslate,
-		capability.MessagingTranscribe,
-		capability.DirectoryTargetSettings,
-		capability.DirectoryContactManage,
-		capability.DirectoryLabelsRead,
-		capability.RoomCreate,
-		capability.RoomLeave,
-		capability.RoomSettings,
-		capability.RoomQRCode,
-		capability.RoomFriendshipRead,
-		// FeedPort
-		capability.FeedRead,
-		capability.FeedPin,
-		capability.FeedArticleRead,
-		capability.SubscriptionRead,
-		capability.SubscriptionWrite,
-		// CollectionPort
-		capability.CollectionRead,
-		capability.CollectionWrite,
-		// PaymentPort
-		capability.PaymentRead,
-		capability.PaymentAct,
-	)
+	caps := capability.NewSet()
+	for c, ok := range nativeActiveCaps {
+		if ok {
+			caps.Add(c)
+		}
+	}
+	return caps
 }
 
 // FactoryOption customizes a Factory.
 type FactoryOption func(*Factory)
 
-// WithTransportFactory injects a custom Transport constructor per driver.
-func WithTransportFactory(fn func(cfg provider.AccountConfig) Transport) FactoryOption {
+// WithTransportFactory injects a custom *NativeTransport constructor per driver (for tests).
+func WithTransportFactory(fn func(cfg provider.AccountConfig) *NativeTransport) FactoryOption {
 	return func(f *Factory) {
 		f.transportFactory = fn
 	}
 }
 
-// WithHTTPClient sets the HTTP client used for standard REST requests.
-func WithHTTPClient(client *http.Client) FactoryOption {
-	return func(f *Factory) {
-		f.httpClient = client
-	}
-}
-
-// WithStreamHTTPClient sets the HTTP client used for SSE streams and media downloads.
-func WithStreamHTTPClient(client *http.Client) FactoryOption {
-	return func(f *Factory) {
-		f.streamClient = client
-	}
-}
-
-// WithAllowInMemoryFallback permits NewDriver to fall back to InMemoryTransport
-// when neither a transport factory, transport_mode, nor config.daemon_url is supplied.
-// Disabled by default so native mode is the default transport.
-func WithAllowInMemoryFallback(allow bool) FactoryOption {
-	return func(f *Factory) {
-		f.allowInMemory = allow
-	}
-}
-
-// WithPollInterval configures async operation and auth polling cadence.
+// WithPollInterval configures auth polling cadence.
 func WithPollInterval(interval time.Duration) FactoryOption {
 	return func(f *Factory) {
 		f.pollInterval = interval
 	}
 }
 
-// Factory implements provider.ProviderFactory for wechat.personal.
+// Factory implements provider.ProviderFactory for pure-Go native wechat.personal.
 type Factory struct {
-	transportFactory func(cfg provider.AccountConfig) Transport
-	httpClient       *http.Client
-	streamClient     *http.Client
-	allowInMemory    bool
+	transportFactory func(cfg provider.AccountConfig) *NativeTransport
 	pollInterval     time.Duration
 	nativeOpts       NativeTransportOptions
 }
@@ -451,11 +299,15 @@ func (f *Factory) Descriptor() provider.ProviderDescriptor {
 		AccessChannel: provider.AccessChannelPrivate,
 		AccountKind:   provider.AccountKindPersonal,
 		DisplayName:   "WeChat Personal (Native Protocol)",
-		Description:   "Personal WeChat adapter using pure-Go native Linux PC protocol by default, with optional agent-wechat HTTP + SSE daemon mode",
-		Version:       "1.0.0",
+		Description:   "Pure-Go native Linux PC WeChat MMTLS protocol adapter (no external daemon)",
+		Version:       "2.0.0",
 		StaticCaps:    StaticCaps(),
-		ConfigSchema:  slices.Clone(configSchema),
-		ExtraSchemas:  slices.Clone(extraSchemas),
+		MediaPolicy: provider.MediaPolicy{
+			AutoPreUpload:  true,
+			MaxUploadBytes: defaultNativeMaxFileBytes,
+		},
+		ConfigSchema: slices.Clone(configSchema),
+		ExtraSchemas: slices.Clone(extraSchemas),
 	}
 }
 
@@ -467,16 +319,6 @@ func configString(m map[string]any, key string) string {
 		return strings.TrimSpace(v)
 	}
 	return ""
-}
-
-func configBool(m map[string]any, key string) bool {
-	if m == nil {
-		return false
-	}
-	if v, ok := m[key].(bool); ok {
-		return v
-	}
-	return false
 }
 
 func configBoolSet(m map[string]any, key string) (bool, bool) {
@@ -508,7 +350,7 @@ func configInt(m map[string]any, key string) (int, bool) {
 	return 0, false
 }
 
-// NewDriver constructs an AccountDriver implementing all 12 personal WeChat ports.
+// NewDriver constructs an AccountDriver backed solely by NativeTransport.
 func (f *Factory) NewDriver(_ context.Context, cfg provider.AccountConfig, host provider.HostServices) (provider.AccountDriver, error) {
 	if cfg.AccountID == "" {
 		return nil, domain.WrapError(domain.ErrInvalidArgument, "account_id is required")
@@ -518,42 +360,10 @@ func (f *Factory) NewDriver(_ context.Context, cfg provider.AccountConfig, host 
 		nowFn = time.Now
 	}
 
-	mode := strings.ToLower(configString(cfg.Config, "transport_mode"))
-	daemonURL := configString(cfg.Config, "daemon_url")
-
-	var tr Transport
-	switch {
-	case f.transportFactory != nil:
+	var tr *NativeTransport
+	if f.transportFactory != nil {
 		tr = f.transportFactory(cfg)
-	case mode == "memory" || configBool(cfg.Config, "use_in_memory_transport"):
-		tr = NewInMemoryTransport(cfg.AccountID, nowFn)
-	case mode == "daemon" || (mode == "" && daemonURL != ""):
-		if daemonURL == "" {
-			return nil, domain.WrapError(
-				domain.ErrInvalidArgument,
-				"wechat.personal daemon transport mode requires config.daemon_url",
-				domain.WithRemediation("Set daemon_url to the agent-wechat HTTP daemon endpoint, or omit transport_mode to use the pure-Go native protocol."),
-			)
-		}
-		daemonAcct := configString(cfg.Config, "daemon_account_id")
-		if daemonAcct == "" {
-			daemonAcct = cfg.AccountID
-		}
-		var err error
-		tr, err = NewHTTPTransport(HTTPTransportConfig{
-			BaseURL:      daemonURL,
-			AccountID:    daemonAcct,
-			APIToken:     configString(cfg.Config, "api_token"),
-			HTTPClient:   f.httpClient,
-			StreamClient: f.streamClient,
-			PollInterval: f.pollInterval,
-		})
-		if err != nil {
-			return nil, err
-		}
-	case f.allowInMemory && mode == "":
-		tr = NewInMemoryTransport(cfg.AccountID, nowFn)
-	case mode == "" || mode == "native":
+	} else {
 		opts := f.nativeOpts
 		if v := configString(cfg.Config, "long_host"); v != "" {
 			opts.LongHost = v
@@ -591,9 +401,6 @@ func (f *Factory) NewDriver(_ context.Context, cfg provider.AccountConfig, host 
 		if n, ok := configInt(cfg.Config, "max_file_bytes"); ok {
 			opts.MaxFileBytes = n
 		}
-		if opts.HTTPClient == nil && f.httpClient != nil {
-			opts.HTTPClient = f.httpClient
-		}
 		if rawKey := configString(cfg.Config, "encryption_key"); rawKey != "" {
 			keyBytes, err := parseEncryptionKey(rawKey)
 			if err != nil {
@@ -619,15 +426,9 @@ func (f *Factory) NewDriver(_ context.Context, cfg provider.AccountConfig, host 
 		if err != nil {
 			return nil, err
 		}
-	default:
-		return nil, domain.WrapError(
-			domain.ErrInvalidArgument,
-			"invalid transport_mode: "+mode,
-			domain.WithRemediation("Use transport_mode \"native\", \"daemon\", or \"memory\"."),
-		)
 	}
 
-	drv := newDriver(cfg, host, tr, f.Descriptor(), nowFn)
+	drv := newDriver(cfg, host, tr, f.Descriptor())
 	drv.pollInterval = f.pollInterval
 	return drv, nil
 }

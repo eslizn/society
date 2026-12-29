@@ -1,20 +1,20 @@
 # Society v2 Pure Go SDK Architecture
 
-This document describes the layered in-process Go SDK architecture of Society v2, the 18-module dependency topology, core subpackage responsibilities, storage and webhook extension points, security primitives, event replay, and TCK testing conventions. Society v2 focuses on **cross-platform capability abstraction across IM and social/content platform protocols (official open APIs and private protocols)** through **pluggable `Provider` modules**.
+This document describes the layered in-process Go SDK architecture of Society v2, the 7-module workspace dependency topology, core subpackage responsibilities, 7-interface storage seam, security primitives, event replay, and TCK conformance testing.
 
 ---
 
 ## 1. Design Principles
 
-1. **Capability-First Abstraction & Pluggable Providers**: `AccountDriver` defines only minimal lifecycle and event streaming. Heterogeneous capabilities from official APIs and private protocols are modeled as 14 orthogonal optional segregated ports, namespaced `Extras`, and dual-layer (static + runtime) capability resolution. Each platform protocol lives in an independent pluggable `Provider` module (with official and private protocols physically isolated).
-2. **Zero-Dependency In-Process Core**: The root facade (`github.com/eslizn/society`), `core/`, `sdk/`, `testing/societytest/`, `tools/dev/`, and `provider/{dianping_personal,douyin_open,douyin_personal,mock,tiktok,x_guest,x_personal,xiaohongshu_personal,xueqiu_personal}/` all maintain **0 third-party dependencies** (Go standard library only). `provider/{telegram,wechat_oa,wechat_personal,x}/` use isolated `go.mod` files.
-3. **Safe-by-Default Guardrails**: Write toggle (`WriteEnabled`), send cooldown (`Cooldown`, with staging writes `UploadMedia` and `SaveDraft` exempted from cooldown while still gated on `WriteEnabled`), 24-hour idempotency deduplication (`IdempotencyRecord`), `SecretBox` encryption (including optional `SessionPersistenceHook` for interactive login/logout), HMAC media signing, and `ReentrancyGuard` are built directly into `core/engine`.
-4. **Zero Environment Variables & Explicit Wiring**: All dependencies, credentials, clocks, and storage backends are injected via explicit Go `Option` functions or structs. No process environment variables are ever read.
-5. **Reversible Lifecycle Scopes**: `core/scope` guarantees LIFO teardown of registered providers, event listeners, Waterfall hooks, and dynamic webhook routes when an account stops or the engine shuts down.
+1. **Subject-Addressed Capability Abstraction**: `AccountDriver` defines only minimal lifecycle and event streaming. All platform interactions are modeled across 13 real-protocol-backed orthogonal optional ports (46 methods), unified `domain.SubjectRef` addressing, typed `domain.Entity` facets, namespaced `Extras`, and dual-layer capability resolution.
+2. **7-Module Workspace with Zero-Dependency Core & Shared Provider Module**: The root facade, `core/` (including `core/providerkit`), `provider/` (12 flat single-`NewFactory()` providers + `internal/`), `sdk/`, `testing/societytest/`, and `tools/dev/` all maintain **0 third-party dependencies** (Go stdlib only). Only `provider/wechat_personal/` uses an isolated nested `go.mod` for its pure-Go native MMTLS protocol dependencies.
+3. **Safe-by-Default Guardrails**: Account `WriteEnabled`, bucketed cooldown windows (`interactive` / `public` / `none`), atomic 24-hour `CompareAndSwapIdempotency`, `SecretBox` encryption, HMAC `MediaSigner`, universal Waterfall hooks, and `ReentrancyGuard` live directly inside `core/engine`.
+4. **Zero Environment Variables & Explicit Wiring**: Zero `os.Getenv`/`os.LookupEnv` calls exist in non-test `.go` files. Default HTTP transports set `Proxy: nil`. All dependencies, credentials, clocks, and stores are injected explicitly.
+5. **Reversible Lifecycle Scopes**: `core/scope` enforces LIFO teardown of registered providers, event streams, Waterfall hooks, schedulers, and dynamic webhook routes.
 
 ---
 
-## 2. Layered Architecture & Dependency Topology
+## 2. Layered Architecture & 7-Module Topology
 
 ```mermaid
 flowchart TD
@@ -24,31 +24,21 @@ flowchart TD
     TCK["testing/societytest/ (only society/core)"]
     DEV["tools/dev/ (stdlib only)"]
 
-    subgraph Providers["provider/ (<platform>.<runtime|account_channel>)"]
-        PDPP["provider/dianping_personal (only society/core)"]
-        PDYO["provider/douyin_open (only society/core)"]
-        PDYP["provider/douyin_personal (only society/core)"]
-        PMOCK["provider/mock (only society/core)"]
-        PTIKTOK["provider/tiktok (only society/core)"]
-        PXG["provider/x_guest (only society/core)"]
-        PXP["provider/x_personal (only society/core)"]
-        PXHSP["provider/xiaohongshu_personal (only society/core)"]
-        PXQP["provider/xueqiu_personal (only society/core)"]
-        PTG["provider/telegram (isolated go.mod)"]
-        PWX["provider/wechat_oa (isolated go.mod)"]
-        PWXP["provider/wechat_personal (isolated go.mod)"]
-        PX["provider/x (isolated go.mod)"]
+    subgraph Providers["Platform Providers (13 flat single-NewFactory)"]
+        PSTD["provider/ (0 external deps: 12 providers + internal/)"]
+        PWXP["provider/wechat_personal/ (isolated nested go.mod)"]
     end
 
     subgraph Core["core/ (0 external deps: Go stdlib only)"]
-        ENGINE["core/engine (lifecycle, guardrails, drain)"]
-        DOMAIN["core/domain (models, Extras, MediaRef, errors)"]
-        CAP["core/capability (dual-layer resolution)"]
+        ENGINE["core/engine (lifecycle, guardrails, schedulers, drain)"]
+        PKIT["core/providerkit (DriverBase, OAuth2Manager, AuthWatcherHub)"]
+        DOMAIN["core/domain (SubjectRef, Entity facets, MediaRef, errors)"]
+        CAP["core/capability (83 flat caps, buckets, dual-layer Report)"]
         SEC["core/security (SecretBox + MediaSigner)"]
         EVT["core/event (EventBus, Waterfall, ReentrancyGuard)"]
         SCOPE["core/scope (LIFO scope) & core/i18n"]
         SEAM["core/seam/{provider,storage,webhook}"]
-        MEM["core/storage/memory (built-in Store)"]
+        MEM["core/storage/memory (built-in 7-interface Store)"]
     end
 
     APP --> FACADE
@@ -56,7 +46,8 @@ flowchart TD
     FACADE --> SDK
     FACADE --> Core
     SDK --> Core
-    Providers --> Core
+    PSTD --> Core
+    PWXP --> Core
     TCK --> Core
     DEV -.->|Makefile| APP
 ```
@@ -66,12 +57,11 @@ flowchart TD
 ## 3. Root Facade & `sdk/`
 
 - **Root facade `github.com/eslizn/society`** ([society.go](../society.go)):
-  - `society.New(opts ...Option) (*Client, error)`: Constructs and owns a default `core/storage/memory` store and `*engine.Engine`, configured via `WithStore`, `WithProvider`, `WithSecretBox`, `WithMediaSigner`, `WithEventBus`, `WithCatalog`, `WithWebhooks`, `WithBaseURL`, `WithClock`, `WithLogger`, `WithDrainTimeout`, and `WithMaxUploadBytes`.
-  - `society.NewFromEngine(eng *engine.Engine, opts ...sdk.Option) (*Client, error)`: Wraps a caller-managed `*engine.Engine` (`Close` closes only subscriptions and does not shut down `eng`).
-  - `Client.Engine()`, `Client.Webhooks()`, `Client.RegisterProvider(...)`, and `Client.Close(ctx)`.
+  - `society.New(opts ...Option) (*Client, error)`: Constructs and owns a default `core/storage/memory` store and `*engine.Engine`, configured via functional `Option`s (`WithStore`, `WithProvider`, `WithSecretBox`, `WithMediaSigner`, `WithEventBus`, `WithCatalog`, `WithWebhooks`, `WithBaseURL`, `WithClock`, `WithLogger`, `WithDrainTimeout`, `WithMaxUploadBytes`).
+  - `society.NewFromEngine(eng *engine.Engine, opts ...sdk.Option) (*Client, error)`: Wraps a caller-managed `*engine.Engine` (`Close` closes only subscriptions and never shuts down `eng`).
 - **`sdk/`**:
-  - Provides `*sdk.Client`, the internal `Backend` interface, and `sdk.NewLocal(eng, opts...)`.
-  - Exposes typed, capability-gated handles: `Providers()`, `Accounts()`, `Account(ctx, id)` (with 13 capability sub-clients: `Messaging()`, `Directory()`, `RoomModeration()`, `Publishing()`, `Engagement()`, `Media()`, `Analytics()`, `Auth()`, `Profile()`, `Conversation()`, `Feed()`, `Collections()`, and `Payments()`), plus `UploadBlob`, `DownloadBlob`, `GetBlobMeta`, `CreateSignedURL`, `SubscribeEvents`, `OnMessage`, and `OnPublication` (subscribes to `engine.TopicInboundPublication` by default, isolated from outbound `engine.TopicPublication`).
+  - Provides `*sdk.Client`, `Backend`, and `sdk.NewLocal(eng, opts...)`.
+  - `*sdk.AccountHandle` exposes **12 live single-value sub-clients** (no `, bool` gating): `Auth()`, `Entities()`, `Relations()`, `Rooms()`, `Messaging()`, `Content()`, `Interactions()`, `Collections()`, `Tags()`, `Watches()`, `Media()`, and `Insights()`. Every call dispatches straight through `core/engine` guardrails and returns `domain.ErrUnsupportedCapability` if inactive or unimplemented.
 
 ---
 
@@ -79,72 +69,53 @@ flowchart TD
 
 | Subpackage | Responsibilities & Core Abstractions |
 |---|---|
-| `core/scope` | Cordis-style hierarchical reversible lifecycle scopes (`Scope`). Cleanup callbacks run strictly in **LIFO** order on disposal. |
-| `core/event` | Typed event bus, priority-ordered synchronous **Waterfall interceptor chain** (`hook.inbound.message`, `hook.outbound.send_message`, `hook.outbound.publish`, `hook.outbound.reply_comment`), and `context.Context`-based **`ReentrancyGuard`** (default `maxDepth = 4`). |
-| `core/i18n` | Lock-free multilingual text primitives (`i18n.Text`, `i18n.Catalog`) for capability disable reasons and structured messages. |
-| `core/capability` | Dual-layer capability resolver merging static `StaticCaps` with runtime account health, write toggle, and cooldown state into `Report{StaticCaps, ActiveCaps, DisabledReasons, Notes, SummaryChips}`. Defines 65 canonical capability keys (5 runtime tiers including `runtime.native_protocol` and `runtime.private_web` + 60 port capabilities). |
-| `core/domain` | Pure domain models (`Account`, `Target`, `Contact`, `Room`, `RoomQRCode`, `RoomMember`, `Message`, `ContentDraft`, `Publication` with optional author metadata `AuthorID`/`AuthorName`/`AuthorHandle`/`AuthorAvatarURL`, `Comment`, `MetricSnapshot`, `BlobMeta`, `EventEnvelope` with `EventTopicInboundPublication = "event.inbound.publication"`, plus extended port models `OwnProfile`, `TextStatus`, `ContactLabel`, `FriendRequest`, `MessageTranslation`, `MessageTranscript`, `ArticleContent`, `Subscription`, `CollectionItem`, `CollectionTag`, `PaymentItem`, `PaymentActionResult`), extended message kinds (`Pat`, `GroupNote`, `MiniProgram`, `ChatHistory`, `Payment`), enums (`TypingMode`, `SubscriptionAction`, `PaymentAction`), 24-hour `IdempotencyRecord`, namespaced `Extras`, three-state `MediaRef`, and platform-agnostic sentinel errors. |
-| `core/security` | 1. **`SecretBox`**: AES-256-GCM + HKDF-SHA256 with context-derived DEKs. The default facade uses a fresh key per owned memory store. Both `WithStore` and direct `engine.New` require an explicit SecretBox. Use a stable key for persistent data; explicit development plaintext mode logs a warning. Auth events contain only account/session IDs, step and expiration; obtain challenge details via the auth API. Masks secret fields as `***` on read and preserves stored ciphertext on empty or masked updates.<br>2. **`MediaSigner`**: Mints and constant-time verifies expiry- and `blob_sha256`-bound HMAC-SHA256 signed media URL tokens. |
-| `core/engine` | Core orchestration engine: provider registry, account lifecycle, write-toggle and cooldown guardrails, 24-hour idempotency interception, isolated dispatch of `TopicInboundPublication` vs `TopicPublication`, and graceful shutdown drain (`BeginShutdown` / `Shutdown`). |
-| `core/seam/provider` | `ProviderFactory`, `AccountDriver`, `ProviderDescriptor` (with structured `AccessChannel` and `AccountKind` including `AccountKindGuest`), 14 optional segregated ports, and stdlib-only secret field inspection (`SecretFieldNames` / `IsSecretField`). |
-| `core/seam/storage` | Minimal 5-interface persistence seam (see Section 5). |
-| `core/seam/webhook` | Dynamic `Scope`-bound `webhook.Registry` (implements `http.Handler`), mounting and unmounting `/webhooks/{provider}/{account}` as accounts start and stop. |
-| `core/storage/memory` | Built-in concurrency-safe, zero-dependency in-memory `storage.Store`. |
+| `core/scope` | Cordis-style hierarchical reversible lifecycle scopes (`Scope`) executing cleanup callbacks strictly in LIFO order. |
+| `core/event` | Typed event bus, priority-ordered synchronous Waterfall hooks (`TopicHookOutboundCommand`, `TopicHookInboundEvent`), and `context.Context`-based `ReentrancyGuard`. |
+| `core/i18n` | Lock-free multilingual text primitives (`i18n.Text`, `i18n.Catalog`) for capability disable reasons and notes. |
+| `core/capability` | 83 canonical target-dimensional flat capability constants, `CooldownBucket` (`none`, `interactive`, `public`), `BucketOf`, `IsWriteCap` (`watch.local` remains read-only), and dual-layer `Report` merger with bucketed guardrail overlays. |
+| `core/domain` | `SubjectRef` addressing (`self`, `user`, `conversation`, `room`, `official_account`, `shop`, `symbol`, `feed`, `message`, `publication`, `draft`, `comment`, `collection`), unified `Entity` with typed facets (`ProfileFacet`, `ConversationFacet`, `RelationFacet`, `RoomFacet`, `OfficialFacet`, `ShopFacet`, `SymbolFacet`), `RelationEdge`, `Message`, `ContentDraft`, `Publication`, `Comment`, `CollectionItem`, `Tag`, `ArticleContent`, `MetricSnapshot`, `WatchRule`, `SessionTier`, three-state `MediaRef`, `Extras`, and sentinel errors. |
+| `core/providerkit` | Reusable zero-dep adapter building blocks: `DriverBase`, `OAuth2Manager`, `AuthWatcherHub`, `NewHTTPClient` (`Proxy: nil`), `ReadBounded`, `FetchSafeURL`, `MapTransportError`, and `Unimplemented*Port` embeds. |
+| `core/security` | `SecretBox` (AES-256-GCM + HKDF-SHA256 with `***` masking and ciphertext preservation) and `MediaSigner` (HMAC-SHA256 expiry- and digest-bound URL tokens). |
+| `core/engine` | Account lifecycle, write/bucketed-cooldown/idempotency guardrails, session persistence hooks, `WatchScheduler`, `DraftScheduleRunner`, isolated `TopicInboundPublication` vs `TopicPublication` dispatch, and graceful shutdown drain. |
+| `core/seam/provider` | `ProviderFactory`, `AccountDriver`, `ProviderDescriptor` (with `AccessChannel`, `AccountKind`, `MediaPolicy`, `ConfigSchema`, `ExtraSchemas` using 13 canonical scopes), 13 optional domain ports (46 methods), and secret field helpers. |
+| `core/seam/storage` | Composed 7-interface persistence seam (see Section 5). |
+| `core/seam/webhook` | Dynamic `Scope`-bound `webhook.Registry` (`http.Handler`) mounting `/webhooks/{provider}/{account}`. |
+| `core/storage/memory` | Built-in concurrency-safe, zero-dependency 7-interface `storage.Store`. |
 
 ---
 
-## 5. Storage Seams, Three-State Media & Event Cursors
+## 5. Storage Seam, Three-State Media & Schedulers
 
-### 5.1 Custom Storage Extensions (`core/seam/storage.Store`)
+### 5.1 Mandatory 7-Interface Storage Seam (`core/seam/storage.Store`)
 
-Host applications can inject any persistence adapter implementing these 5 sub-interfaces (plus `Ping` and `Close`):
+Custom stores implement these 7 composed sub-interfaces plus `Ping` and `Close`:
 
-1. `AccountStore`: Account records, write/cooldown settings, and encrypted `Config`. Implementations must provide atomic `MutateAccount` (rollback on callback error) and nonblocking `TryLockWrite` reservations shared by engines using that store. Reservations span the provider call and cooldown commit, not a database transaction. Lifecycle transitions are serialized per account within each engine.
+1. `AccountStore`: Account records, write/bucketed-cooldown settings, encrypted `Config`, atomic `MutateAccount`, and nonblocking `TryLockWrite`.
 2. `EventStore`: Monotonically increasing `cursor` event log, filtered replay, and trimming (`ErrCursorExpired`).
 3. `BlobStore`: Content-addressed media blob deduplication keyed by lowercase SHA-256 digest.
-4. `IdempotencyStore`: 24-hour TTL write-operation request fingerprints and cached serialized responses.
-5. `DraftStore`: Unpublished content drafts.
+4. `IdempotencyStore`: 24-hour TTL write-operation fingerprints with atomic `CompareAndSwapIdempotency`.
+5. `DraftStore`: Durable local drafts and scheduled sends/publications (`DraftScheduleRunner`).
+6. `WatchStore`: Persisted `domain.WatchRule` entries and deduplication cursors (`WatchScheduler`).
+7. `SessionStore`: Durable provider session/state snapshots outside static account config where supported.
 
 ### 5.2 Three-State Media References (`MediaRef`)
 
-| State | Field | Constraints & Purpose |
+| State | Field | Constraints |
 |---|---|---|
-| `blob` | `blob_sha256` | References a content-addressed `BlobStore` object for deduplication and HMAC-signed direct URLs (`CreateSignedURL`). |
-| `remote_url` | `remote_url` | Allows only absolute `http` / `https` URLs. |
-| `inline` | `inline_bytes` | Inline bytes for small attachments, strictly capped at **`<= 2 MiB`**; exceeding returns `domain.ErrPayloadTooLarge`. |
+| `blob` | `blob_sha256` | Content-addressed `BlobStore` reference supporting streaming `OpenMedia` and HMAC `CreateSignedURL`. |
+| `remote_url` | `remote_url` | Absolute `http` / `https` URL only. |
+| `inline` | `inline_bytes` | Inline bytes strictly capped at `<= 2 MiB`; larger payloads return `domain.ErrPayloadTooLarge`. |
 
-### 5.3 Event Replay & `ErrCursorExpired`
+### 5.3 Event Replay, Keyed Write Recovery & Graceful Drain
 
-- `EventStore.AppendEvent` assigns each event a monotonically increasing integer `cursor` starting at `1`.
-- `client.SubscribeEvents` replays events strictly after a positive cursor. Zero means live only unless `sdk.WithIncludeBackfill(true)` is set. Replay reads ordered pages up to the subscription snapshot and then emits `replay_complete`. Live delivery uses the same cursor loop. Notifications may coalesce; a periodic store check also catches external appends even when heartbeat frames are disabled.
-- `LatestCursor` is the store snapshot, while `DeliveredCursor` is the last matching event sent on this stream, not a consumer acknowledgement. Persist each event cursor only after processing. Use the same filter on resume. A cursor immediately before the earliest available event remains valid.
-- If retention overtakes the consumer, `cursor_expired` signals a gap before delivery resumes at the earliest retained event. Resynchronize missing state separately. Store read failures during streaming produce `backpressure` and retry without declaring replay complete. Use the frame API rather than callback helpers when control notifications matter.
+- **Event Replay**: `SubscribeEvents` streams retained events strictly after a positive cursor, emits `replay_complete` at the snapshot boundary, and emits `cursor_expired` when retention overtakes a consumer.
+- **Keyed Write Recovery**: Atomic `CompareAndSwapIdempotency` guards keyed writes for 24 hours; pending records older than 24 hours transition to `unknown` until reconciled via `client.ResolveIdempotency`.
+- **Graceful Shutdown**: `client.Close(ctx)` and `engine.Shutdown(ctx)` trigger a single background drain, cancel streams, wait for admitted work within the deadline, stop drivers with fresh cleanup contexts, dispose `core/scope` callbacks in LIFO order, and close owned stores.
 
 ---
 
-## 6. Graceful Drain & TCK Testing
+## 6. `testing/societytest` TCK
 
-### 6.1 Graceful Shutdown Drain
-
-Closing starts a single background cleanup. Each call to `client.Close(ctx)` or `engine.Shutdown(ctx)` waits for at most the shorter of its caller deadline and the configured drain timeout (default 15 seconds). Cancellation ends only that wait. Repeat the call to obtain the final result. `CloseAsync()` and `ShutdownAsync()` return the shared completion channel.
-
-- The SDK refuses new subscriptions and cancels existing streams. Listener stop functions request cancellation without joining the goroutine, so callbacks may stop themselves. Use Close outside the callback to wait for callback completion.
-- Independently, an owned engine rejects new dispatches, cancels streams and waits for admitted work. Drivers stop with fresh cleanup contexts. Root scope disposal precedes owned store closure. A blocked application callback does not delay driver cleanup.
-- `NewFromEngine` never shuts down its borrowed engine. Custom stores remain caller-owned. Background completion requires cooperation from callbacks, stores and drivers; Go cannot forcibly terminate arbitrary user code.
-
-### 6.2 `testing/societytest` TCK
-
-- `CoreSuite`: Validates `ProviderDescriptor`, `Start`/`Stop` idempotency, `Health` transitions, `ResolveCapabilities` consistency, `Events()` channel handling, and `domain.ErrUnsupportedCapability` for unimplemented capabilities.
-- `PortSuites`: Auto-discovers implemented optional ports via interface assertions and executes only the corresponding contract suites.
-
-### Keyed write recovery
-
-Stores must implement atomic `CompareAndSwapIdempotency` across all engines. An empty expected key means absent or expired; otherwise match the key, attempt ID, state and request hash. Pending and unknown records never expire. Successful and definitively failed attempts expire 24 hours after completion. Keyed activity opportunistically prunes expired records at most hourly per engine. A failed attempt permits a new attempt with the same fingerprint. A successful result is committed independently of caller cancellation. Unkeyed operations do not receive these guarantees.
-
-A pending operation blocks duplicate execution. After 24 hours it is treated as unknown for manual review, not as a cache miss. A lost commit acknowledgement may leave a pending, unknown or already completed record; inspect the stored status before taking action. This is not an exactly-once guarantee for external providers.
-
-Use `client.GetIdempotencyStatus(ctx, engine.IdempotencyRef{AccountID: id, Operation: "PublishContent", Key: key})` (account ID `global` for CreateAccount). Only after verifying the external outcome and confirming the original worker has stopped, call `client.ResolveIdempotency(ctx, ref, status.AttemptID, outcome)` on an unknown attempt. Use `domain.IdempotencyFailed` only if nothing executed. Use `domain.IdempotencySucceeded` to block repeats for 24 hours without fabricating a response; replay returns ErrIdempotencyConflict with state succeeded. Stale attempt IDs cannot change newer decisions. Implementations of remote backends can opt into sdk.IdempotencyBackend.
-
-### Account snapshots and errors
-
-Account handles synchronize access to their last fetched snapshot. Use Refresh to observe changes made elsewhere. Config and Extras clone nested map and slice containers while retaining typed values; treat host-specific opaque objects as immutable. Engine storage and port adapters normalize external errors to domain sentinels and preserve context cancellation and deadlines.
+- `CoreSuite`: Validates `ProviderDescriptor`, `Start`/`Stop` lifecycle, `Health`, `SessionTier`, and `ResolveCapabilities` invariants.
+- `CapabilityParitySuite`: Verifies every capability declared in `StaticCaps` is backed by its matching Go domain port interface.
+- `PortSuites`: Auto-discovers and exercises all 13 optional port suites against real `httptest.Server` wire stubs (or `provider/mock`).

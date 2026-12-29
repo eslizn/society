@@ -1,4 +1,4 @@
-// Package storage defines the persistence port contracts for Society v2.
+// Package storage defines the persistence port contracts for Society.
 // Both the built-in zero-dependency in-memory store (core/storage/memory) and
 // custom persistence adapters implement Store so core/engine stays storage-agnostic.
 package storage
@@ -9,6 +9,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/eslizn/society/core/capability"
 	"github.com/eslizn/society/core/domain"
 )
 
@@ -31,10 +32,9 @@ type AccountStore interface {
 	// MutateAccount serializes read-modify-write against all account updates.
 	// The callback must not call the store. An error aborts the mutation.
 	MutateAccount(ctx context.Context, id string, change func(*domain.Account) error) (domain.Account, error)
-	// TryLockWrite reserves an account across engines sharing this store.
-	// Return ErrCooldownActive immediately on contention. The caller releases
-	// the reservation after committing the cooldown or abandoning the write.
-	TryLockWrite(ctx context.Context, id string) (release func(), err error)
+	// TryLockWrite reserves (accountID, bucket) across engines sharing this store.
+	// Contention returns domain.ErrCooldownActive immediately.
+	TryLockWrite(ctx context.Context, id string, bucket capability.CooldownBucket) (release func(), err error)
 	DeleteAccount(ctx context.Context, accountID string) error
 	ListAccounts(ctx context.Context, filter AccountFilter) ([]domain.Account, error)
 }
@@ -67,37 +67,21 @@ func (f EventFilter) Matches(ev domain.EventEnvelope) bool {
 // EventStore persists monotonic cursor-ordered domain events supporting replay
 // and explicit cursor expiration checks.
 type EventStore interface {
-	// AppendEvent assigns the next monotonic cursor (> 0) and persists ev.
-	// Publishing a cursor must make all earlier retained events readable.
 	AppendEvent(ctx context.Context, ev domain.EventEnvelope) (domain.EventEnvelope, error)
-
-	// ListEventsAfter returns matching events in strictly increasing cursor order
-	// after afterCursor. An empty page means no further matching events.
-	// If afterCursor > 0 and afterCursor < EarliestCursor()-1 (when retained events
-	// exist and earlier cursors were pruned), implementations MUST return
-	// domain.ErrCursorExpired (optionally wrapped with earliest_cursor details).
 	ListEventsAfter(ctx context.Context, afterCursor int64, filter EventFilter, limit int) ([]domain.EventEnvelope, error)
-
-	// EarliestCursor returns the smallest retained cursor (0 if store is empty).
 	EarliestCursor(ctx context.Context) (int64, error)
-
-	// LatestCursor returns the highest assigned cursor (0 if no events ever appended).
 	LatestCursor(ctx context.Context) (int64, error)
-
-	// PruneEventsBefore deletes retained events with cursor < minCursor, advancing EarliestCursor.
 	PruneEventsBefore(ctx context.Context, minCursor int64) (int64, error)
 }
 
 // -----------------------------------------------------------------------------
-// 3. BlobStore
+// 3. BlobStore (streaming)
 // -----------------------------------------------------------------------------
 
 // BlobStore persists content-addressed media blobs keyed by lowercase SHA-256 hex digest.
 type BlobStore interface {
-	// PutBlob stores data under its SHA-256 digest, returning stored metadata and
-	// deduplicated=true if an identical digest already existed.
-	PutBlob(ctx context.Context, meta domain.BlobMeta, data []byte) (stored domain.BlobMeta, deduplicated bool, err error)
-	GetBlob(ctx context.Context, sha256 string) (io.ReadCloser, domain.BlobMeta, error)
+	PutBlobStream(ctx context.Context, meta domain.BlobMeta, r io.Reader) (stored domain.BlobMeta, deduplicated bool, err error)
+	OpenBlob(ctx context.Context, sha256 string) (domain.ReadSeekCloser, domain.BlobMeta, error)
 	GetBlobMeta(ctx context.Context, sha256 string) (domain.BlobMeta, error)
 	DeleteBlob(ctx context.Context, sha256 string) error
 }
@@ -108,9 +92,6 @@ type BlobStore interface {
 
 // IdempotencyStore caches 24h idempotency fingerprints and serialized results.
 type IdempotencyStore interface {
-	// CompareAndSwapIdempotency atomically checks the expected attempt and state
-	// and replaces it. Empty expected.Key matches only absent or expired records.
-	// Contention returns false, nil. Pending and unknown never expire.
 	CompareAndSwapIdempotency(ctx context.Context, expected, next domain.IdempotencyRecord, now time.Time) (bool, error)
 	GetIdempotency(ctx context.Context, key string, now time.Time) (domain.IdempotencyRecord, error)
 	PutIdempotency(ctx context.Context, rec domain.IdempotencyRecord) error
@@ -118,25 +99,54 @@ type IdempotencyStore interface {
 }
 
 // -----------------------------------------------------------------------------
-// 5. DraftStore
+// 5. DraftStore (with atomic scheduled claim)
 // -----------------------------------------------------------------------------
 
-// DraftStore persists unpublished content drafts.
+// DraftStore persists local/remote drafts and scheduled publishing state machines.
 type DraftStore interface {
 	SaveDraft(ctx context.Context, draft domain.ContentDraft) error
 	GetDraft(ctx context.Context, accountID, draftID string) (domain.ContentDraft, error)
 	DeleteDraft(ctx context.Context, accountID, draftID string) error
 	ListDrafts(ctx context.Context, accountID string) ([]domain.ContentDraft, error)
+	// ClaimDueScheduledDrafts atomically transitions due scheduled drafts (or
+	// expired publishing leases) for accountID into DraftStatePublishing.
+	ClaimDueScheduledDrafts(ctx context.Context, accountID string, now time.Time, leaseTTL time.Duration, limit int) ([]domain.ContentDraft, error)
 }
 
-// Store is the unified persistence port implemented by core/storage/memory and
-// custom persistence adapters.
+// -----------------------------------------------------------------------------
+// 6. WatchStore
+// -----------------------------------------------------------------------------
+
+// WatchStore persists engine-managed WatchRules and pinned-post-safe watermarks.
+type WatchStore interface {
+	SaveWatch(ctx context.Context, rule domain.WatchRule) error
+	GetWatch(ctx context.Context, accountID, ruleID string) (domain.WatchRule, error)
+	DeleteWatch(ctx context.Context, accountID, ruleID string) error
+	ListWatches(ctx context.Context, accountID string) ([]domain.WatchRule, error)
+}
+
+// -----------------------------------------------------------------------------
+// 7. MediaCacheStore
+// -----------------------------------------------------------------------------
+
+// MediaCacheStore caches reusable platform-uploaded ProviderMediaIDs / RemoteURLs.
+// Providers with single-use tickets set MediaPolicy.ReusableMediaTTL = 0 and bypass this store.
+type MediaCacheStore interface {
+	GetCachedMedia(ctx context.Context, accountID, purpose, sha256 string, now time.Time) (domain.MediaRef, bool, error)
+	PutCachedMedia(ctx context.Context, accountID, purpose, sha256 string, ref domain.MediaRef, expiresAt time.Time) error
+	PruneExpiredMediaCache(ctx context.Context, now time.Time) (int64, error)
+}
+
+// Store is the mandatory composed persistence contract implemented by
+// core/storage/memory and custom persistence adapters.
 type Store interface {
 	AccountStore
 	EventStore
 	BlobStore
 	IdempotencyStore
 	DraftStore
+	WatchStore
+	MediaCacheStore
 
 	Ping(ctx context.Context) error
 	Close() error

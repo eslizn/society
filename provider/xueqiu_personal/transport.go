@@ -8,8 +8,7 @@ import (
 	"github.com/eslizn/society/core/seam/provider"
 )
 
-// Transport abstracts Xueqiu Web/App API calls so unit tests can exercise the
-// driver with either the seeded in-memory backend or a live HTTP wire stub.
+// Transport abstracts Xueqiu Web/App API calls.
 type Transport interface {
 	// Session & Cookie management
 	SetCookie(ctx context.Context, cookie string) error
@@ -17,11 +16,11 @@ type Transport interface {
 	HasLoginSession() bool
 	SelfUserID() string
 
-	// Directory & Profile
-	GetUser(ctx context.Context, userID string) (domain.Contact, error)
-	SearchUsers(ctx context.Context, query string, page, size int32) ([]domain.Contact, string, error)
-	GetOwnProfile(ctx context.Context) (domain.OwnProfile, error)
-	UpdateOwnProfile(ctx context.Context, req provider.UpdateOwnProfileRequest) (domain.OwnProfile, error)
+	// Entity & Profile
+	GetUser(ctx context.Context, userID string) (domain.Entity, error)
+	SearchUsers(ctx context.Context, query string, page, size int32) ([]domain.Entity, string, error)
+	GetOwnProfile(ctx context.Context) (domain.Entity, error)
+	UpdateOwnProfile(ctx context.Context, displayName, bio *string) (domain.Entity, error)
 
 	// Feed & Articles
 	ListHotFeed(ctx context.Context, pageSize int32, pageToken string) ([]domain.Publication, string, error)
@@ -37,9 +36,9 @@ type Transport interface {
 	GetAccountMetrics(ctx context.Context) (domain.MetricSnapshot, error)
 	GetContentMetrics(ctx context.Context, postID string) (domain.MetricSnapshot, error)
 
-	// Subscriptions
-	ListSubscriptions(ctx context.Context, query string) ([]domain.Subscription, error)
-	FollowUser(ctx context.Context, userID string) (domain.Subscription, error)
+	// Relations
+	ListSubscriptions(ctx context.Context, query string) ([]domain.RelationEdge, error)
+	FollowUser(ctx context.Context, userID string) (domain.RelationEdge, error)
 	UnfollowUser(ctx context.Context, userID string) error
 
 	// Publishing
@@ -49,7 +48,7 @@ type Transport interface {
 
 	// Engagement
 	ListComments(ctx context.Context, postID string, pageSize int32, pageToken string) ([]domain.Comment, string, error)
-	ReplyComment(ctx context.Context, req provider.ReplyCommentRequest) (domain.Comment, error)
+	ReplyComment(ctx context.Context, postID, parentCommentID, text string) (domain.Comment, error)
 	DeleteComment(ctx context.Context, commentID string) error
 	SetLike(ctx context.Context, postID string, active bool) (bool, error)
 

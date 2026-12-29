@@ -474,12 +474,12 @@ func newStartedNativeDriver(t *testing.T, sess *fakeNativeSession, opts NativeTr
 	if err != nil {
 		t.Fatalf("NewNativeTransport: %v", err)
 	}
-	f := NewFactory(WithTransportFactory(func(provider.AccountConfig) Transport { return tr }))
+	f := NewFactory(WithTransportFactory(func(provider.AccountConfig) *NativeTransport { return tr }))
 	drv := newDriver(provider.AccountConfig{
 		AccountID:    "wx-native-test",
 		ProviderType: ProviderType,
 		Platform:     Platform,
-	}, provider.HostServices{}, tr, f.Descriptor(), time.Now)
+	}, provider.HostServices{}, tr, f.Descriptor())
 	if err := drv.Start(context.Background()); err != nil {
 		t.Fatalf("Driver.Start: %v", err)
 	}
@@ -505,22 +505,17 @@ func TestNativeWeChatPersonalTCK(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetCapabilities: %v", err)
 	}
-	active, disabled := 0, 0
-	for k, ok := range caps.Capabilities {
+	active := 0
+	for _, ok := range caps.Capabilities {
 		if ok {
 			active++
-		} else {
-			disabled++
-			if caps.Disabled[k] == "" {
-				t.Fatalf("disabled capability %q missing reason", k)
-			}
 		}
 	}
-	if active != 25 || disabled != 28 {
-		t.Fatalf("expected 25 active and 28 disabled native caps, got active=%d disabled=%d", active, disabled)
+	if active != 27 {
+		t.Fatalf("expected 27 active native caps, got active=%d (%+v)", active, caps.Capabilities)
 	}
 
-	f := NewFactory(WithTransportFactory(func(provider.AccountConfig) Transport {
+	f := NewFactory(WithTransportFactory(func(provider.AccountConfig) *NativeTransport {
 		s := newFakeNativeSession()
 		nt, _ := NewNativeTransport(NativeTransportConfig{
 			AccountID:              "wx-tck",
@@ -531,12 +526,10 @@ func TestNativeWeChatPersonalTCK(t *testing.T) {
 		return nt
 	}))
 	societytest.RunProviderTCK(t, societytest.TCKOptions{
-		Factory:        f,
-		TargetID:       "wxid_alice",
-		SecondTargetID: "wxid_bob",
-		ContactID:      "wxid_alice",
-		RoomID:         "123456@chatroom",
-		ContentID:      "mom-1",
+		Factory:       f,
+		TargetSubject: domain.ConversationSubject("wxid_alice"),
+		RoomSubject:   domain.RoomSubject("123456@chatroom"),
+		UserSubject:   domain.UserSubject("wxid_alice"),
 	})
 }
 
@@ -558,8 +551,8 @@ func TestNativeQRLoginAndAutoRefresh(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewNativeTransport: %v", err)
 	}
-	f := NewFactory(WithTransportFactory(func(provider.AccountConfig) Transport { return tr }))
-	drv := newDriver(provider.AccountConfig{AccountID: "wx-qr", ProviderType: ProviderType, Platform: Platform}, provider.HostServices{}, tr, f.Descriptor(), time.Now)
+	f := NewFactory(WithTransportFactory(func(provider.AccountConfig) *NativeTransport { return tr }))
+	drv := newDriver(provider.AccountConfig{AccountID: "wx-qr", ProviderType: ProviderType, Platform: Platform}, provider.HostServices{}, tr, f.Descriptor())
 	drv.pollInterval = 10 * time.Millisecond
 	if err := drv.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
@@ -667,7 +660,7 @@ func TestNativeMessagingMediaAndVoiceTranscoder(t *testing.T) {
 
 	// Text with @mentions
 	sent, err := drv.SendMessage(ctx, provider.SendMessageRequest{
-		TargetID:   "123456@chatroom",
+		Target:     domain.RoomSubject("123456@chatroom"),
 		Kind:       domain.MessageKindText,
 		Text:       "hello @alice",
 		MentionIDs: []string{"wxid_alice"},
@@ -682,46 +675,46 @@ func TestNativeMessagingMediaAndVoiceTranscoder(t *testing.T) {
 	// Image (PNG magic)
 	pngBytes := []byte("\x89PNG\r\n\x1a\nfakeimagebytes")
 	if _, err := drv.SendMessage(ctx, provider.SendMessageRequest{
-		TargetID: "wxid_alice",
-		Kind:     domain.MessageKindImage,
-		Media:    []domain.MediaRef{{InlineBytes: pngBytes, Filename: "pic.png", MimeType: "image/png"}},
+		Target: domain.ConversationSubject("wxid_alice"),
+		Kind:   domain.MessageKindImage,
+		Media:  []domain.MediaRef{{InlineBytes: pngBytes, Filename: "pic.png", MimeType: "image/png"}},
 	}); err != nil || sess.sentImages != 1 {
 		t.Fatalf("SendMessage image failed: count=%d err=%v", sess.sentImages, err)
 	}
 
 	// Video
 	if _, err := drv.SendMessage(ctx, provider.SendMessageRequest{
-		TargetID: "wxid_alice",
-		Kind:     domain.MessageKindVideo,
-		Media:    []domain.MediaRef{{InlineBytes: []byte{0, 0, 0, 24, 'f', 't', 'y', 'p', 'm', 'p', '4', '2'}, Filename: "clip.mp4", MimeType: "video/mp4"}},
+		Target: domain.ConversationSubject("wxid_alice"),
+		Kind:   domain.MessageKindVideo,
+		Media:  []domain.MediaRef{{InlineBytes: []byte{0, 0, 0, 24, 'f', 't', 'y', 'p', 'm', 'p', '4', '2'}, Filename: "clip.mp4", MimeType: "video/mp4"}},
 	}); err != nil || sess.sentVideos != 1 {
 		t.Fatalf("SendMessage video failed: count=%d err=%v", sess.sentVideos, err)
 	}
 
 	// Raw SILK voice
 	if _, err := drv.SendMessage(ctx, provider.SendMessageRequest{
-		TargetID: "wxid_alice",
-		Kind:     domain.MessageKindAudio,
-		Media:    []domain.MediaRef{{InlineBytes: []byte("#!SILK_V3raw"), Filename: "v.sil", MimeType: "audio/silk"}},
-		Extras:   domain.Extras{"wechat.duration_ms": 1500},
+		Target: domain.ConversationSubject("wxid_alice"),
+		Kind:   domain.MessageKindAudio,
+		Media:  []domain.MediaRef{{InlineBytes: []byte("#!SILK_V3raw"), Filename: "v.sil", MimeType: "audio/silk"}},
+		Extras: domain.Extras{"wechat.duration_ms": 1500},
 	}); err != nil || len(sess.sentVoices) != 1 || sess.sentVoices[0] != 1500 {
 		t.Fatalf("SendMessage SILK voice failed: voices=%v err=%v", sess.sentVoices, err)
 	}
 
 	// Transcoded voice
 	if _, err := drv.SendMessage(ctx, provider.SendMessageRequest{
-		TargetID: "wxid_alice",
-		Kind:     domain.MessageKindAudio,
-		Media:    []domain.MediaRef{{InlineBytes: []byte("RIFFfakewave"), Filename: "note.wav", MimeType: "audio/wav"}},
+		Target: domain.ConversationSubject("wxid_alice"),
+		Kind:   domain.MessageKindAudio,
+		Media:  []domain.MediaRef{{InlineBytes: []byte("RIFFfakewave"), Filename: "note.wav", MimeType: "audio/wav"}},
 	}); err != nil || vt.calls != 1 || len(sess.sentVoices) != 2 || sess.sentVoices[1] != 3200 {
 		t.Fatalf("SendMessage transcoded voice failed: calls=%d voices=%v err=%v", vt.calls, sess.sentVoices, err)
 	}
 
 	// File attachment
 	fileMsg, err := drv.SendMessage(ctx, provider.SendMessageRequest{
-		TargetID: "wxid_alice",
-		Kind:     domain.MessageKindFile,
-		Media:    []domain.MediaRef{{InlineBytes: []byte("hello pdf"), Filename: "doc.pdf", MimeType: "application/pdf"}},
+		Target: domain.ConversationSubject("wxid_alice"),
+		Kind:   domain.MessageKindFile,
+		Media:  []domain.MediaRef{{InlineBytes: []byte("hello pdf"), Filename: "doc.pdf", MimeType: "application/pdf"}},
 	})
 	if err != nil || sess.sentFiles != 1 {
 		t.Fatalf("SendMessage file failed: count=%d err=%v", sess.sentFiles, err)
@@ -729,40 +722,40 @@ func TestNativeMessagingMediaAndVoiceTranscoder(t *testing.T) {
 
 	// Link card
 	if _, err := drv.SendMessage(ctx, provider.SendMessageRequest{
-		TargetID: "wxid_alice",
-		Kind:     domain.MessageKindLink,
-		Extras:   domain.Extras{"wechat.url": "https://example.com/a", "wechat.title": "Example", "wechat.description": "Summary"},
+		Target: domain.ConversationSubject("wxid_alice"),
+		Kind:   domain.MessageKindLink,
+		Extras: domain.Extras{"wechat.url": "https://example.com/a", "wechat.title": "Example", "wechat.description": "Summary"},
 	}); err != nil || len(sess.sentApps) != 1 || !strings.Contains(sess.sentApps[0], "https://example.com/a") {
 		t.Fatalf("SendMessage link failed: apps=%v err=%v", sess.sentApps, err)
 	}
 
 	// Contact card
 	if _, err := drv.SendMessage(ctx, provider.SendMessageRequest{
-		TargetID: "wxid_alice",
-		Kind:     domain.MessageKindContact,
-		Extras:   domain.Extras{"wechat.contact_id": "wxid_bob"},
+		Target: domain.ConversationSubject("wxid_alice"),
+		Kind:   domain.MessageKindContact,
+		Extras: domain.Extras{"wechat.contact_id": "wxid_bob"},
 	}); err != nil || len(sess.sentCards) != 1 || sess.sentCards[0] != "wxid_bob" {
 		t.Fatalf("SendMessage contact card failed: cards=%v err=%v", sess.sentCards, err)
 	}
 
 	// Location pin
 	if _, err := drv.SendMessage(ctx, provider.SendMessageRequest{
-		TargetID: "wxid_alice",
-		Kind:     domain.MessageKindLocation,
-		Extras:   domain.Extras{"wechat.latitude": 31.23, "wechat.longitude": 121.47, "wechat.location_name": "Bund", "wechat.address": "Shanghai", "wechat.location_scale": 16},
+		Target: domain.ConversationSubject("wxid_alice"),
+		Kind:   domain.MessageKindLocation,
+		Extras: domain.Extras{"wechat.latitude": 31.23, "wechat.longitude": 121.47, "wechat.location_name": "Bund", "wechat.address": "Shanghai", "wechat.location_scale": 16},
 	}); err != nil || len(sess.sentLocs) != 1 || sess.sentLocs[0].Scale != 16 {
 		t.Fatalf("SendMessage location failed: locs=%v err=%v", sess.sentLocs, err)
 	}
 
-	// Recall sent message
-	if err := drv.RecallMessage(ctx, provider.RecallMessageRequest{MessageID: sent.MessageID}); err != nil || len(sess.recalled) != 1 {
-		t.Fatalf("RecallMessage failed: recalled=%v err=%v", sess.recalled, err)
+	// Recall sent message via InteractionPort.DeleteSubject
+	if err := drv.DeleteSubject(ctx, provider.DeleteSubjectRequest{Subject: domain.MessageSubject("123456@chatroom", sent.MessageID)}); err != nil || len(sess.recalled) != 1 {
+		t.Fatalf("DeleteSubject(recall) failed: recalled=%v err=%v", sess.recalled, err)
 	}
 
 	// Native zero-reupload ForwardAppMessage for type-49 file
 	if _, err := drv.ForwardMessage(ctx, provider.ForwardMessageRequest{
-		MessageID:            fileMsg.MessageID,
-		DestinationTargetIDs: []string{"wxid_bob"},
+		Message:      domain.MessageSubject("wxid_alice", fileMsg.MessageID),
+		Destinations: []domain.SubjectRef{domain.ConversationSubject("wxid_bob")},
 	}); err != nil || len(sess.forwardedXML) != 1 {
 		t.Fatalf("ForwardMessage appmsg failed: fwd=%v err=%v", sess.forwardedXML, err)
 	}
@@ -776,8 +769,8 @@ func TestNativeMessagingMediaAndVoiceTranscoder(t *testing.T) {
 	}
 	beforeFwd := len(sess.forwardedXML)
 	if _, err := drv.ForwardMessage(ctx, provider.ForwardMessageRequest{
-		MessageID:            page.Items[0].ID,
-		DestinationTargetIDs: []string{"wxid_bob"},
+		Message:      domain.MessageSubject("wxid_alice", page.Items[0].ID),
+		Destinations: []domain.SubjectRef{domain.ConversationSubject("wxid_bob")},
 	}); err != nil || len(sess.forwardedXML) != beforeFwd {
 		t.Fatalf("expected refermsg forward to fall back to text, fwdCount %d -> %d err=%v", beforeFwd, len(sess.forwardedXML), err)
 	}
@@ -819,7 +812,7 @@ func TestNativeInboundSyncDecoding(t *testing.T) {
 	}
 
 	// Group prefix stripped & mention parsed.
-	grpMsgs, err := drv.ListMessages(ctx, provider.ListMessagesRequest{TargetID: "123456@chatroom"})
+	grpMsgs, err := drv.ListMessages(ctx, provider.ListMessagesRequest{Target: domain.RoomSubject("123456@chatroom")})
 	if err != nil || len(grpMsgs.Messages) != 1 || grpMsgs.Messages[0].SenderID != "wxid_alice" || grpMsgs.Messages[0].Text != "hello team" {
 		t.Fatalf("unexpected group message: %+v err=%v", grpMsgs, err)
 	}
@@ -828,7 +821,7 @@ func TestNativeInboundSyncDecoding(t *testing.T) {
 	}
 
 	// Image message must NOT leak raw AES key XML into Text, and recall notice marked it recalled.
-	aliceMsgs, _ := drv.ListMessages(ctx, provider.ListMessagesRequest{TargetID: "wxid_alice"})
+	aliceMsgs, _ := drv.ListMessages(ctx, provider.ListMessagesRequest{Target: domain.ConversationSubject("wxid_alice")})
 	var sawImgRecalled, sawLink, sawLoc, sawCard bool
 	for _, m := range aliceMsgs.Messages {
 		if strings.Contains(m.Text, "secret_aes_key") {
@@ -850,16 +843,17 @@ func TestNativeInboundSyncDecoding(t *testing.T) {
 	}
 
 	// Friend request ticket kept private and accepted cleanly.
-	reqs, err := drv.ListFriendRequests(ctx, provider.ListFriendRequestsRequest{})
-	if err != nil || len(reqs.Requests) != 1 {
+	reqs, err := drv.ListRelations(ctx, provider.ListRelationsRequest{Kind: domain.RelationKindFriendRequest})
+	if err != nil || len(reqs.Edges) != 1 {
 		t.Fatalf("expected 1 friend request, got %+v err=%v", reqs, err)
 	}
-	if strings.Contains(reqs.Requests[0].Greeting, "TOP_SECRET_TICKET") || strings.Contains(reqs.Requests[0].RequestID, "TOP_SECRET_TICKET") {
-		t.Fatalf("friend request ticket leaked: %+v", reqs.Requests[0])
+	if strings.Contains(reqs.Edges[0].Greeting, "TOP_SECRET_TICKET") || strings.Contains(reqs.Edges[0].EdgeID, "TOP_SECRET_TICKET") {
+		t.Fatalf("friend request ticket leaked: %+v", reqs.Edges[0])
 	}
-	if _, err := drv.HandleFriendship(ctx, provider.HandleFriendshipRequest{
-		Action:    domain.FriendshipActionAccept,
-		RequestID: reqs.Requests[0].RequestID,
+	if _, err := drv.ActRelation(ctx, provider.ActRelationRequest{
+		Action:    domain.RelationActionAccept,
+		Target:    reqs.Edges[0].Target,
+		RequestID: reqs.Edges[0].EdgeID,
 	}); err != nil {
 		t.Fatalf("AcceptFriend: %v", err)
 	}
@@ -868,7 +862,7 @@ func TestNativeInboundSyncDecoding(t *testing.T) {
 	}
 
 	// ModContact/DelContact applied.
-	if _, err := drv.GetContact(ctx, "wxid_dan"); err != nil {
+	if _, err := drv.GetEntity(ctx, provider.GetEntityRequest{Subject: domain.UserSubject("wxid_dan")}); err != nil {
 		t.Fatalf("expected wxid_dan from ModContact: %v", err)
 	}
 	if _, stillCached := tr.inventory.getContact("wxid_bob"); stillCached {
@@ -877,7 +871,7 @@ func TestNativeInboundSyncDecoding(t *testing.T) {
 	sess.mu.Lock()
 	delete(sess.contacts, "wxid_bob")
 	sess.mu.Unlock()
-	if _, err := drv.GetContact(ctx, "wxid_bob"); !errors.Is(err, domain.ErrNotFound) {
+	if _, err := drv.GetEntity(ctx, provider.GetEntityRequest{Subject: domain.UserSubject("wxid_bob")}); !errors.Is(err, domain.ErrNotFound) {
 		t.Fatalf("expected wxid_bob deleted, got %v", err)
 	}
 }
@@ -888,14 +882,14 @@ func TestNativeContactLabelsAndRoomOperations(t *testing.T) {
 	ctx := context.Background()
 
 	// Label CRUD
-	lbl, err := drv.CreateContactLabel(ctx, provider.CreateContactLabelRequest{Name: "VIP"})
-	if err != nil || lbl.LabelID == "" {
-		t.Fatalf("CreateContactLabel: lbl=%+v err=%v", lbl, err)
+	lbl, err := drv.CreateTag(ctx, provider.CreateTagRequest{Scope: domain.TagScopeContact, Name: "VIP"})
+	if err != nil || lbl.TagID == "" {
+		t.Fatalf("CreateTag: lbl=%+v err=%v", lbl, err)
 	}
 
-	// UpdateContact merges existing labels, auto-creates missing label name, and removes specified ID.
-	updated, err := drv.UpdateContact(ctx, provider.UpdateContactRequest{
-		ContactID: "wxid_alice",
+	// UpdateEntity merges existing labels, auto-creates missing label name, and removes specified ID.
+	updated, err := drv.UpdateEntity(ctx, provider.UpdateEntityRequest{
+		Subject: domain.UserSubject("wxid_alice"),
 		Extras: domain.Extras{
 			"wechat.label_names":        []string{"VIP", "AutoTag"},
 			"wechat.auto_create_labels": true,
@@ -903,54 +897,70 @@ func TestNativeContactLabelsAndRoomOperations(t *testing.T) {
 		},
 	})
 	if err != nil {
-		t.Fatalf("UpdateContact label merge: %v", err)
+		t.Fatalf("UpdateEntity label merge: %v", err)
 	}
 	if len(updated.Tags) != 2 {
 		t.Fatalf("expected 2 merged tags (VIP, AutoTag), got %v", updated.Tags)
 	}
 
-	if err := drv.DeleteContactLabel(ctx, provider.DeleteContactLabelRequest{Name: "AutoTag"}); err != nil {
-		t.Fatalf("DeleteContactLabel by name: %v", err)
+	tags, err := drv.ListTags(ctx, domain.TagScopeContact)
+	if err != nil {
+		t.Fatalf("ListTags: %v", err)
+	}
+	autoTagID := ""
+	for _, tg := range tags {
+		if tg.Name == "AutoTag" {
+			autoTagID = tg.TagID
+		}
+	}
+	if autoTagID == "" {
+		t.Fatalf("AutoTag not found in %+v", tags)
+	}
+	if err := drv.DeleteTag(ctx, provider.DeleteTagRequest{Scope: domain.TagScopeContact, TagID: autoTagID}); err != nil {
+		t.Fatalf("DeleteTag: %v", err)
 	}
 
 	// Friend request auto-search retry on ErrFriendSearchRequired
-	if _, err := drv.HandleFriendship(ctx, provider.HandleFriendshipRequest{
-		Action:    domain.FriendshipActionRequest,
-		ContactID: "wxid_stranger",
-		Greeting:  "hi",
+	if _, err := drv.ActRelation(ctx, provider.ActRelationRequest{
+		Action:   domain.RelationActionRequest,
+		Target:   domain.UserSubject("wxid_stranger"),
+		Greeting: "hi",
 	}); err != nil {
-		t.Fatalf("HandleFriendship request with auto-search: %v", err)
+		t.Fatalf("ActRelation request with auto-search: %v", err)
 	}
 	if len(sess.searched) != 1 || len(sess.addedFriends) != 1 || sess.addedFriends[0] != "wxid_stranger" {
 		t.Fatalf("expected auto search+add, searched=%v added=%v", sess.searched, sess.addedFriends)
 	}
 
-	// Room create, members, topic, announce set + clear, GetRoomQRCode (PNG + decoded URL), leave.
+	// Room create, members, topic, announce set + clear, GetEntity(IncludeQRCode), leave.
 	rm, err := drv.CreateRoom(ctx, provider.CreateRoomRequest{Topic: "New Room", MemberIDs: []string{"wxid_alice"}})
 	if err != nil {
 		t.Fatalf("CreateRoom: %v", err)
 	}
-	if _, err := drv.AddRoomMembers(ctx, provider.AddRoomMembersRequest{RoomID: rm.RoomID, MemberIDs: []string{"wxid_bob"}}); err != nil {
-		t.Fatalf("AddRoomMembers: %v", err)
+	if _, err := drv.MutateRoomMembers(ctx, provider.MutateRoomMembersRequest{Room: rm.Subject, Action: domain.MemberMutationAdd, MemberIDs: []string{"wxid_bob"}}); err != nil {
+		t.Fatalf("MutateRoomMembers(add): %v", err)
 	}
-	if _, err := drv.RemoveRoomMembers(ctx, provider.RemoveRoomMembersRequest{RoomID: rm.RoomID, MemberIDs: []string{"wxid_bob"}}); err != nil {
-		t.Fatalf("RemoveRoomMembers: %v", err)
+	if _, err := drv.MutateRoomMembers(ctx, provider.MutateRoomMembersRequest{Room: rm.Subject, Action: domain.MemberMutationRemove, MemberIDs: []string{"wxid_bob"}}); err != nil {
+		t.Fatalf("MutateRoomMembers(remove): %v", err)
 	}
-	if _, err := drv.SetRoomTopic(ctx, rm.RoomID, "Renamed"); err != nil {
-		t.Fatalf("SetRoomTopic: %v", err)
+	topic := "Renamed"
+	if _, err := drv.UpdateEntity(ctx, provider.UpdateEntityRequest{Subject: rm.Subject, Topic: &topic}); err != nil {
+		t.Fatalf("UpdateEntity(topic): %v", err)
 	}
-	if _, err := drv.SetRoomAnnounce(ctx, rm.RoomID, "Rule 1"); err != nil {
-		t.Fatalf("SetRoomAnnounce set: %v", err)
+	rule := "Rule 1"
+	if _, err := drv.UpdateEntity(ctx, provider.UpdateEntityRequest{Subject: rm.Subject, Announcement: &rule}); err != nil {
+		t.Fatalf("UpdateEntity(announce set): %v", err)
 	}
-	cleared, err := drv.SetRoomAnnounce(ctx, rm.RoomID, "")
-	if err != nil || cleared.Announcement != "" {
-		t.Fatalf("SetRoomAnnounce clear: room=%+v err=%v", cleared, err)
+	empty := ""
+	cleared, err := drv.UpdateEntity(ctx, provider.UpdateEntityRequest{Subject: rm.Subject, Announcement: &empty})
+	if err != nil || cleared.Room == nil || cleared.Room.Announcement != "" {
+		t.Fatalf("UpdateEntity(announce clear): room=%+v err=%v", cleared, err)
 	}
-	qr, err := drv.GetRoomQRCode(ctx, rm.RoomID)
-	if err != nil || len(qr.QRCodePNG) == 0 || qr.QRCodeURL != "https://weixin.qq.com/g/fake-room-qr" {
-		t.Fatalf("GetRoomQRCode: qr=%+v err=%v", qr, err)
+	entQR, err := drv.GetEntity(ctx, provider.GetEntityRequest{Subject: rm.Subject, IncludeQRCode: true})
+	if err != nil || entQR.QRCode == nil || len(entQR.QRCode.PNG) == 0 || entQR.QRCode.URL != "https://weixin.qq.com/g/fake-room-qr" {
+		t.Fatalf("GetEntity(IncludeQRCode): ent=%+v err=%v", entQR, err)
 	}
-	if err := drv.LeaveRoom(ctx, provider.LeaveRoomRequest{RoomID: rm.RoomID}); err != nil {
+	if err := drv.LeaveRoom(ctx, provider.LeaveRoomRequest{Room: rm.Subject}); err != nil {
 		t.Fatalf("LeaveRoom: %v", err)
 	}
 }

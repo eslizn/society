@@ -11,23 +11,6 @@ import (
 	"github.com/eslizn/society/core/seam/provider"
 )
 
-// beginOp admits an operation on accountID, tracking in-flight execution for
-// graceful drain and enforcing unbypassable write & cooldown guardrails.
-func (e *Engine) beginOp(ctx context.Context, accountID string, writeOp bool) (func(), domain.Account, *accountRuntime, error) {
-	return e.admitOp(ctx, accountID, writeOp, false, true)
-}
-
-// beginStagingWrite admits a staging write (UploadMedia, SaveDraft) that still
-// enforces WriteEnabled=true but is exempt from cooldown reservation/checking.
-func (e *Engine) beginStagingWrite(ctx context.Context, accountID string) (func(), domain.Account, *accountRuntime, error) {
-	return e.admitOp(ctx, accountID, true, false, false)
-}
-
-// Idempotent writes reserve a cooldown slot only on a cache miss.
-func (e *Engine) beginKeyedWrite(ctx context.Context, accountID string) (func(), domain.Account, *accountRuntime, error) {
-	return e.admitOp(ctx, accountID, true, true, true)
-}
-
 func (e *Engine) admitRuntime(ctx context.Context, accountID string) (func(), *accountRuntime, error) {
 	if accountID == "" {
 		return nil, nil, domain.WrapError(domain.ErrInvalidArgument, "account_id must not be empty")
@@ -56,7 +39,6 @@ func (e *Engine) admitRuntime(ctx context.Context, accountID string) (func(), *a
 	rt := e.runtimes[accountID]
 	if rt == nil {
 		e.mu.RUnlock()
-		// Distinguish not-found from stopped account.
 		if _, err := e.store.GetAccount(ctx, accountID); err != nil {
 			return nil, nil, domain.NormalizeError(err)
 		}
@@ -85,61 +67,49 @@ func (e *Engine) admitRuntime(ctx context.Context, accountID string) (func(), *a
 		rt.inflight.Done()
 		e.inflightWG.Done()
 	}
-
 	return release, rt, nil
 }
 
-func (e *Engine) admitOp(ctx context.Context, accountID string, writeOp, keyed, enforceCooldown bool) (func(), domain.Account, *accountRuntime, error) {
-	release, rt, err := e.admitRuntime(ctx, accountID)
-	if err != nil {
-		return nil, domain.Account{}, nil, err
-	}
+func (e *Engine) admitAccountHealth(ctx context.Context, accountID string, rt *accountRuntime, writeOp bool) (domain.Account, error) {
 	acc, err := e.store.GetAccount(ctx, accountID)
 	if err != nil {
-		release()
-		return nil, domain.Account{}, nil, domain.NormalizeError(err)
+		return domain.Account{}, domain.NormalizeError(err)
 	}
-
 	health := rt.driver.Health(ctx)
-	if health.Status == domain.AccountStatusAuthRequired {
-		release()
-		return nil, domain.Account{}, nil, domain.WrapError(
+	if health.Status == domain.AccountStatusAuthRequired || health.SessionTier == domain.SessionTierAuthRequired {
+		return domain.Account{}, domain.WrapError(
 			domain.ErrAuthRequired,
 			fmt.Sprintf("account %q requires authentication", accountID),
 			domain.WithRemediation("Run StartAuth / SubmitAuth to complete account login"),
 		)
 	}
 	if health.Status == domain.AccountStatusStopped || health.Status == domain.AccountStatusLoggedOut || health.Status == domain.AccountStatusError {
-		release()
-		return nil, domain.Account{}, nil, domain.WrapError(
+		return domain.Account{}, domain.WrapError(
 			domain.ErrAccountNotReady,
 			fmt.Sprintf("account %q status is %s: %s", accountID, health.Status, health.Message),
 		)
 	}
-
 	if writeOp {
 		if !acc.WriteEnabled {
-			release()
-			return nil, domain.Account{}, nil, domain.WrapError(
+			return domain.Account{}, domain.WrapError(
 				domain.ErrWriteDisabled,
 				fmt.Sprintf("outbound write operations are disabled for account %q", accountID),
 				domain.WithRemediation("Enable write_enabled via SetWriteEnabled before issuing outbound writes"),
 				domain.WithDetail("account_id", accountID),
 			)
 		}
-		if enforceCooldown && !keyed {
-			unlock, err := e.reserveWrite(ctx, accountID)
-			if err != nil {
-				release()
-				return nil, domain.Account{}, nil, domain.NormalizeError(err)
-			}
-			return func() { unlock(); release() }, acc, rt, nil
+		if health.SessionTier == domain.SessionTierGuestReadOnly {
+			return domain.Account{}, domain.WrapError(
+				domain.ErrAuthRequired,
+				fmt.Sprintf("account %q is in read-only guest/fallback session mode", accountID),
+				domain.WithRemediation("Authenticate this account before executing outbound writes"),
+			)
 		}
 	}
-	return release, acc, rt, nil
+	return acc, nil
 }
 
-func (e *Engine) reserveWrite(ctx context.Context, id string) (func(), error) {
+func (e *Engine) reserveWrite(ctx context.Context, id string, bucket capability.CooldownBucket) (func(), error) {
 	acc, err := e.store.GetAccount(ctx, id)
 	if err != nil {
 		return nil, domain.NormalizeError(err)
@@ -147,14 +117,13 @@ func (e *Engine) reserveWrite(ctx context.Context, id string) (func(), error) {
 	if !acc.WriteEnabled {
 		return nil, domain.ErrWriteDisabled
 	}
-	if acc.Cooldown <= 0 {
+	if bucket == capability.CooldownBucketNone || acc.EffectiveCooldown(bucket) <= 0 {
 		return func() {}, nil
 	}
-	unlock, err := e.store.TryLockWrite(ctx, id)
+	unlock, err := e.store.TryLockWrite(ctx, id, bucket)
 	if err != nil {
 		return nil, domain.NormalizeError(err)
 	}
-	// A previous writer may have committed between the snapshot and reservation.
 	acc, err = e.store.GetAccount(ctx, id)
 	if err != nil {
 		unlock()
@@ -164,103 +133,88 @@ func (e *Engine) reserveWrite(ctx context.Context, id string) (func(), error) {
 		unlock()
 		return nil, domain.ErrWriteDisabled
 	}
-	if remaining := acc.CoolingDownUntil.Sub(e.Now()); remaining > 0 {
-		unlock()
-		return nil, domain.WrapError(domain.ErrCooldownActive, fmt.Sprintf("account %q is in cooldown", id), domain.WithRetryable(true, remaining), domain.WithRemediation("Wait until the cooldown expires"), domain.WithDetail("account_id", id), domain.WithDetail("cooling_down_until", acc.CoolingDownUntil.UTC().Format(time.RFC3339Nano)))
+	if until, ok := acc.CoolingDownUntil[bucket]; ok {
+		if remaining := until.Sub(e.Now()); remaining > 0 {
+			unlock()
+			return nil, domain.WrapError(
+				domain.ErrCooldownActive,
+				fmt.Sprintf("account %q %s cooldown is active", id, bucket),
+				domain.WithRetryable(true, remaining),
+				domain.WithRemediation("Wait until the bucket cooldown expires"),
+				domain.WithDetail("account_id", id),
+				domain.WithDetail("bucket", string(bucket)),
+				domain.WithDetail("cooling_down_until", until.UTC().Format(time.RFC3339Nano)),
+			)
+		}
 	}
 	return unlock, nil
 }
 
-// Keep the reservation through the post-success commit even if the caller left.
-func (e *Engine) recordWriteCooldown(ctx context.Context, id string) {
+func (e *Engine) recordWriteCooldown(ctx context.Context, id string, bucket capability.CooldownBucket) {
+	if bucket == capability.CooldownBucketNone {
+		return
+	}
 	commit, cancel := context.WithTimeout(context.WithoutCancel(ctx), e.drainTimeout)
 	defer cancel()
 	_, err := e.store.MutateAccount(commit, id, func(a *domain.Account) error {
-		if a.Cooldown > 0 {
-			a.UpdatedAt = e.Now()
-			a.CoolingDownUntil = a.UpdatedAt.Add(a.Cooldown)
+		cd := a.EffectiveCooldown(bucket)
+		if cd > 0 {
+			if a.CoolingDownUntil == nil {
+				a.CoolingDownUntil = make(map[capability.CooldownBucket]time.Time)
+			}
+			now := e.Now()
+			a.CoolingDownUntil[bucket] = now.Add(cd)
+			a.UpdatedAt = now
 		}
 		return nil
 	})
 	if err != nil {
-		e.logger.Error("cannot persist write cooldown", "account_id", id)
+		e.logger.Error("cooldown commit failed", "account_id", id, "bucket", bucket)
 	}
 }
 
-// requirePort asserts that driver implements segregated optional port P and
-// reports capability requiredCap when non-empty.
-func requirePort[P any](ctx context.Context, driver provider.AccountDriver, portName string, requiredCap capability.Cap) (P, error) {
-	var zero P
-	port, ok := provider.As[P](driver)
-	if !ok {
-		desc := driver.Descriptor()
-		return zero, domain.WrapError(
+func (e *Engine) requireBaseCap(ctx context.Context, acc domain.Account, rt *accountRuntime, cap capability.Cap) error {
+	desc := rt.driver.Descriptor()
+	rep := e.resolveCapabilitiesForRuntime(ctx, acc, desc, rt)
+	// Strip transient cooldown guardrails: callers must reach Step 2 (idempotency)
+	// and Step 3 (bucketed reserveWrite returning ErrCooldownActive).
+	if !rep.Has(cap) {
+		if r, ok := rep.Reason(cap); ok && r.Key == "capability.disabled.cooldown_active" {
+			return nil
+		}
+		msg := fmt.Sprintf("capability %q is not active", cap)
+		remediation := ""
+		if r, ok := rep.Reason(cap); ok && r.Literal != "" {
+			msg = fmt.Sprintf("capability %q is disabled: %s", cap, r.Literal)
+			remediation = r.Literal
+		}
+		if !acc.WriteEnabled && capability.IsWriteCap(cap) {
+			return domain.WrapError(domain.ErrWriteDisabled, msg, domain.WithRemediation("Enable write_enabled via SetWriteEnabled"))
+		}
+		return domain.WrapError(
 			domain.ErrUnsupportedCapability,
-			fmt.Sprintf("provider %q does not implement %s", desc.Type, portName),
-			domain.WithRemediation(fmt.Sprintf("Use a provider supporting %s or inspect GetCapabilities before invoking this operation", portName)),
-			domain.WithDetail("provider", desc.Type),
-			domain.WithDetail("port", portName),
-			domain.WithDetail("capability", string(requiredCap)),
+			msg,
+			domain.WithRemediation(remediation),
+			domain.WithDetail("capability", string(cap)),
 		)
-	}
-	if requiredCap != "" {
-		rep := driver.ResolveCapabilities(ctx)
-		// If the driver publishes capabilities and explicitly marks requiredCap
-		// unavailable (present in StaticCaps but disabled, or absent from non-empty ActiveCaps),
-		// surface ErrUnsupportedCapability with any disabled reason.
-		if rep.StaticCaps.Len() > 0 && !rep.Has(requiredCap) {
-			msg := fmt.Sprintf("capability %q is currently inactive for provider %q", requiredCap, driver.Descriptor().Type)
-			if reason, hasReason := rep.Reason(requiredCap); hasReason && !reason.IsZero() {
-				msg = fmt.Sprintf("%s: %s", msg, reason.Resolve(nil, "en-US"))
-			}
-			return zero, domain.WrapError(
-				domain.ErrUnsupportedCapability,
-				msg,
-				domain.WithRemediation("Inspect GetCapabilities for disabled_reasons before calling this operation"),
-				domain.WithDetail("capability", string(requiredCap)),
-			)
-		}
-	}
-	return port, nil
-}
-
-func validateMediaRefs(refs []domain.MediaRef, cover *domain.MediaRef) error {
-	for i, ref := range refs {
-		if err := ref.Validate(); err != nil {
-			return wrapMediaRefError(fmt.Sprintf("media[%d]", i), err)
-		}
-	}
-	if cover != nil {
-		if err := cover.Validate(); err != nil {
-			return wrapMediaRefError("cover", err)
-		}
 	}
 	return nil
 }
 
-func wrapMediaRefError(field string, err error) error {
-	if de, ok := domain.AsDomainError(err); ok && de.Sentinel != nil {
-		opts := []domain.ErrorOption{domain.WithDetail("field", field)}
-		if de.Remediation != "" {
-			opts = append(opts, domain.WithRemediation(de.Remediation))
-		}
-		if de.Retryable || de.RetryAfter > 0 {
-			opts = append(opts, domain.WithRetryable(de.Retryable, de.RetryAfter))
-		}
-		for k, v := range de.Details {
-			opts = append(opts, domain.WithDetail(k, v))
-		}
-		msg := de.Message
-		if msg == "" {
-			msg = err.Error()
-		}
-		return domain.WrapError(de.Sentinel, fmt.Sprintf("%s: %s", field, msg), opts...)
-	}
-	return domain.WrapError(domain.ErrInvalidArgument, fmt.Sprintf("%s: %s", field, err.Error()), domain.WithDetail("field", field))
+func (e *Engine) requireCap(ctx context.Context, acc domain.Account, rt *accountRuntime, cap capability.Cap) error {
+	return e.requireBaseCap(ctx, acc, rt, cap)
 }
 
-// Normalize external results before crossing the public engine boundary.
-func checked[T any](value T, err error) (T, error) { return value, domain.NormalizeError(err) }
-func checkedPair[T, U any](a T, b U, err error) (T, U, error) {
-	return a, b, domain.NormalizeError(err)
+func requirePort[T any](rt *accountRuntime, portName string) (T, error) {
+	port, ok := provider.As[T](rt.driver)
+	if !ok {
+		var zero T
+		return zero, domain.WrapError(
+			domain.ErrUnsupportedCapability,
+			fmt.Sprintf("provider %q does not implement %s", rt.providerType, portName),
+			domain.WithDetail("port", portName),
+			domain.WithDetail("provider", rt.providerType),
+		)
+	}
+	return port, nil
 }

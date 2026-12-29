@@ -26,23 +26,22 @@ func (s AccountStatus) Valid() bool {
 	}
 }
 
-// TargetKind classifies a messaging destination.
-type TargetKind string
+// SessionTier captures live authentication depth independent of online reachability.
+// Fallback-capable web providers stay AccountStatusOnline in SessionTierGuestReadOnly.
+type SessionTier string
 
 const (
-	TargetKindUnspecified TargetKind = ""
-	TargetKindUser        TargetKind = "user"
-	TargetKindRoom        TargetKind = "room"
-	TargetKindChannel     TargetKind = "channel"
-	TargetKindThread      TargetKind = "thread"
-	TargetKindBroadcast   TargetKind = "broadcast"
+	SessionTierUnspecified   SessionTier = ""
+	SessionTierAuthenticated SessionTier = "authenticated"
+	SessionTierGuestReadOnly SessionTier = "guest_readonly"
+	SessionTierAuthRequired  SessionTier = "auth_required"
 )
 
-func (k TargetKind) String() string { return string(k) }
+func (t SessionTier) String() string { return string(t) }
 
-func (k TargetKind) Valid() bool {
-	switch k {
-	case TargetKindUser, TargetKindRoom, TargetKindChannel, TargetKindThread, TargetKindBroadcast:
+func (t SessionTier) Valid() bool {
+	switch t {
+	case SessionTierAuthenticated, SessionTierGuestReadOnly, SessionTierAuthRequired:
 		return true
 	default:
 		return false
@@ -70,7 +69,6 @@ const (
 	MessageKindGroupNote   MessageKind = "group_note"
 	MessageKindMiniProgram MessageKind = "mini_program"
 	MessageKindChatHistory MessageKind = "chat_history"
-	MessageKindPayment     MessageKind = "payment"
 )
 
 func (k MessageKind) String() string { return string(k) }
@@ -80,8 +78,7 @@ func (k MessageKind) Valid() bool {
 	case MessageKindText, MessageKindImage, MessageKindVideo, MessageKindAudio,
 		MessageKindFile, MessageKindLocation, MessageKindLink, MessageKindSticker,
 		MessageKindContact, MessageKindSystem, MessageKindRecalled, MessageKindCustom,
-		MessageKindPat, MessageKindGroupNote, MessageKindMiniProgram,
-		MessageKindChatHistory, MessageKindPayment:
+		MessageKindPat, MessageKindGroupNote, MessageKindMiniProgram, MessageKindChatHistory:
 		return true
 	default:
 		return false
@@ -101,6 +98,7 @@ const (
 	ContentKindThread       ContentKind = "thread"
 	ContentKindStory        ContentKind = "story"
 	ContentKindMoment       ContentKind = "moment"
+	ContentKindReview       ContentKind = "review"
 )
 
 func (k ContentKind) String() string { return string(k) }
@@ -108,7 +106,7 @@ func (k ContentKind) String() string { return string(k) }
 func (k ContentKind) Valid() bool {
 	switch k {
 	case ContentKindPost, ContentKindArticle, ContentKindShortVideo, ContentKindVideo,
-		ContentKindImageGallery, ContentKindThread, ContentKindStory, ContentKindMoment:
+		ContentKindImageGallery, ContentKindThread, ContentKindStory, ContentKindMoment, ContentKindReview:
 		return true
 	default:
 		return false
@@ -134,6 +132,51 @@ func (s PublishStatus) Valid() bool {
 	switch s {
 	case PublishStatusDraft, PublishStatusScheduled, PublishStatusPublishing,
 		PublishStatusPublished, PublishStatusFailed, PublishStatusDeleted:
+		return true
+	default:
+		return false
+	}
+}
+
+// DraftMode controls whether a draft stays local in Engine DraftStore or syncs remotely.
+type DraftMode string
+
+const (
+	DraftModeUnspecified DraftMode = ""
+	DraftModeLocal       DraftMode = "local"
+	DraftModeRemote      DraftMode = "remote"
+)
+
+func (m DraftMode) String() string { return string(m) }
+
+func (m DraftMode) Valid() bool {
+	switch m {
+	case DraftModeLocal, DraftModeRemote:
+		return true
+	default:
+		return false
+	}
+}
+
+// DraftState tracks the lifecycle of a ContentDraft including bounded scheduled retries.
+type DraftState string
+
+const (
+	DraftStateUnspecified DraftState = ""
+	DraftStateDraft       DraftState = "draft"
+	DraftStateScheduled   DraftState = "scheduled"
+	DraftStatePublishing  DraftState = "publishing"
+	DraftStatePublished   DraftState = "published"
+	DraftStateFailed      DraftState = "failed"
+	DraftStateCanceled    DraftState = "canceled"
+)
+
+func (s DraftState) String() string { return string(s) }
+
+func (s DraftState) Valid() bool {
+	switch s {
+	case DraftStateDraft, DraftStateScheduled, DraftStatePublishing,
+		DraftStatePublished, DraftStateFailed, DraftStateCanceled:
 		return true
 	default:
 		return false
@@ -170,7 +213,7 @@ func (k AuthStepKind) Valid() bool {
 	}
 }
 
-// EventControlKind identifies non-domain control frames on event and command streams.
+// EventControlKind identifies non-domain control frames on event streams.
 type EventControlKind string
 
 const (
@@ -217,22 +260,100 @@ func (k MemberRestrictionKind) Valid() bool {
 	}
 }
 
-// FriendshipAction specifies the action to take on a contact friendship request or relationship.
-type FriendshipAction string
+// MemberMutationAction specifies a batch room membership/role mutation.
+type MemberMutationAction string
 
 const (
-	FriendshipActionUnspecified FriendshipAction = ""
-	FriendshipActionAccept      FriendshipAction = "accept"
-	FriendshipActionReject      FriendshipAction = "reject"
-	FriendshipActionRequest     FriendshipAction = "request"
-	FriendshipActionRemove      FriendshipAction = "remove"
+	MemberMutationUnspecified MemberMutationAction = ""
+	MemberMutationAdd         MemberMutationAction = "add"
+	MemberMutationRemove      MemberMutationAction = "remove"
+	MemberMutationSetAdmin    MemberMutationAction = "set_admin"
+	MemberMutationUnsetAdmin  MemberMutationAction = "unset_admin"
 )
 
-func (a FriendshipAction) String() string { return string(a) }
+func (a MemberMutationAction) String() string { return string(a) }
 
-func (a FriendshipAction) Valid() bool {
+func (a MemberMutationAction) Valid() bool {
 	switch a {
-	case FriendshipActionAccept, FriendshipActionReject, FriendshipActionRequest, FriendshipActionRemove:
+	case MemberMutationAdd, MemberMutationRemove, MemberMutationSetAdmin, MemberMutationUnsetAdmin:
+		return true
+	default:
+		return false
+	}
+}
+
+// RelationKind classifies a social graph edge.
+type RelationKind string
+
+const (
+	RelationKindUnspecified   RelationKind = ""
+	RelationKindFollowing     RelationKind = "following"
+	RelationKindFollower      RelationKind = "follower"
+	RelationKindFriend        RelationKind = "friend"
+	RelationKindFriendRequest RelationKind = "friend_request"
+	RelationKindSubscription  RelationKind = "subscription"
+	RelationKindBlocked       RelationKind = "blocked"
+	RelationKindStarred       RelationKind = "starred"
+)
+
+func (k RelationKind) String() string { return string(k) }
+
+func (k RelationKind) Valid() bool {
+	switch k {
+	case RelationKindFollowing, RelationKindFollower, RelationKindFriend,
+		RelationKindFriendRequest, RelationKindSubscription, RelationKindBlocked, RelationKindStarred:
+		return true
+	default:
+		return false
+	}
+}
+
+// RelationAction specifies a mutation on a social graph edge or official account menu.
+type RelationAction string
+
+const (
+	RelationActionUnspecified RelationAction = ""
+	RelationActionFollow      RelationAction = "follow"
+	RelationActionUnfollow    RelationAction = "unfollow"
+	RelationActionRequest     RelationAction = "request"
+	RelationActionAccept      RelationAction = "accept"
+	RelationActionReject      RelationAction = "reject"
+	RelationActionRemove      RelationAction = "remove"
+	RelationActionBlock       RelationAction = "block"
+	RelationActionUnblock     RelationAction = "unblock"
+	RelationActionStar        RelationAction = "star"
+	RelationActionUnstar      RelationAction = "unstar"
+	RelationActionMenuClick   RelationAction = "menu_click"
+)
+
+func (a RelationAction) String() string { return string(a) }
+
+func (a RelationAction) Valid() bool {
+	switch a {
+	case RelationActionFollow, RelationActionUnfollow, RelationActionRequest, RelationActionAccept,
+		RelationActionReject, RelationActionRemove, RelationActionBlock, RelationActionUnblock,
+		RelationActionStar, RelationActionUnstar, RelationActionMenuClick:
+		return true
+	default:
+		return false
+	}
+}
+
+// TagScope distinguishes taxonomy namespaces across contacts, collections, and subscribers.
+type TagScope string
+
+const (
+	TagScopeUnspecified TagScope = ""
+	TagScopeContact     TagScope = "contact"
+	TagScopeCollection  TagScope = "collection"
+	TagScopeSubscriber  TagScope = "subscriber"
+)
+
+func (s TagScope) String() string { return string(s) }
+
+func (s TagScope) Valid() bool {
+	switch s {
+	case TagScopeContact, TagScopeCollection, TagScopeSubscriber:
 		return true
 	default:
 		return false
@@ -253,51 +374,6 @@ func (m TypingMode) String() string { return string(m) }
 func (m TypingMode) Valid() bool {
 	switch m {
 	case TypingModeTyping, TypingModeRecording:
-		return true
-	default:
-		return false
-	}
-}
-
-// SubscriptionAction specifies an operation on a followed or searchable subscription/official account.
-type SubscriptionAction string
-
-const (
-	SubscriptionActionUnspecified SubscriptionAction = ""
-	SubscriptionActionFollow      SubscriptionAction = "follow"
-	SubscriptionActionUnfollow    SubscriptionAction = "unfollow"
-	SubscriptionActionStar        SubscriptionAction = "star"
-	SubscriptionActionUnstar      SubscriptionAction = "unstar"
-	SubscriptionActionMenuClick   SubscriptionAction = "menu_click"
-)
-
-func (a SubscriptionAction) String() string { return string(a) }
-
-func (a SubscriptionAction) Valid() bool {
-	switch a {
-	case SubscriptionActionFollow, SubscriptionActionUnfollow,
-		SubscriptionActionStar, SubscriptionActionUnstar, SubscriptionActionMenuClick:
-		return true
-	default:
-		return false
-	}
-}
-
-// PaymentAction specifies a financial action on a transfer or red-packet message.
-type PaymentAction string
-
-const (
-	PaymentActionUnspecified    PaymentAction = ""
-	PaymentActionAcceptTransfer PaymentAction = "accept_transfer"
-	PaymentActionRefuseTransfer PaymentAction = "refuse_transfer"
-	PaymentActionOpenRedPacket  PaymentAction = "open_red_packet"
-)
-
-func (a PaymentAction) String() string { return string(a) }
-
-func (a PaymentAction) Valid() bool {
-	switch a {
-	case PaymentActionAcceptTransfer, PaymentActionRefuseTransfer, PaymentActionOpenRedPacket:
 		return true
 	default:
 		return false

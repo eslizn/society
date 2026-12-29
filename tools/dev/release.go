@@ -66,7 +66,7 @@ func orderedReleaseTags(mods []string, version string) []string {
 			root = append(root, version)
 		case norm == "./core":
 			core = append(core, "core/"+version)
-		case strings.HasPrefix(norm, "./provider/"):
+		case norm == "./provider" || strings.HasPrefix(norm, "./provider/"):
 			providers = append(providers, strings.TrimPrefix(norm, "./")+"/"+version)
 		default:
 			mid = append(mid, strings.TrimPrefix(norm, "./")+"/"+version)
@@ -413,18 +413,19 @@ import (
 	"os"
 
 	"github.com/eslizn/society"
+	"github.com/eslizn/society/core/domain"
 	"github.com/eslizn/society/core/engine"
 	dianpingpersonal "github.com/eslizn/society/provider/dianping_personal"
 	douyinopen "github.com/eslizn/society/provider/douyin_open"
 	douyinpersonal "github.com/eslizn/society/provider/douyin_personal"
 	"github.com/eslizn/society/provider/mock"
-	"github.com/eslizn/society/provider/telegram"
-	"github.com/eslizn/society/provider/tiktok"
+	telegrambot "github.com/eslizn/society/provider/telegram_bot"
+	telegrammtproto "github.com/eslizn/society/provider/telegram_mtproto"
+	tiktokapi "github.com/eslizn/society/provider/tiktok_api"
 	wechatoa "github.com/eslizn/society/provider/wechat_oa"
 	wechatpersonal "github.com/eslizn/society/provider/wechat_personal"
-	xofficial "github.com/eslizn/society/provider/x"
-	xguest "github.com/eslizn/society/provider/x_guest"
-	xpersonal "github.com/eslizn/society/provider/x_personal"
+	xapi "github.com/eslizn/society/provider/x_api"
+	xweb "github.com/eslizn/society/provider/x_web"
 	xiaohongshupersonal "github.com/eslizn/society/provider/xiaohongshu_personal"
 	xueqiupersonal "github.com/eslizn/society/provider/xueqiu_personal"
 )
@@ -433,14 +434,13 @@ func main() {
 	ctx := context.Background()
 	client, err := society.New(society.WithProvider(
 		mock.NewFactory(),
-		telegram.NewBotFactory(),
-		telegram.NewMTProtoFactory(),
+		telegrambot.NewFactory(),
+		telegrammtproto.NewFactory(),
 		wechatoa.NewFactory(),
 		wechatpersonal.NewFactory(),
-		xofficial.NewFactory(),
-		xguest.NewFactory(),
-		xpersonal.NewFactory(),
-		tiktok.NewFactory(),
+		xapi.NewFactory(),
+		xweb.NewFactory(),
+		tiktokapi.NewFactory(),
 		douyinopen.NewFactory(),
 		douyinpersonal.NewFactory(),
 		xiaohongshupersonal.NewFactory(),
@@ -458,8 +458,8 @@ func main() {
 		fmt.Fprintf(os.Stderr, "Providers.List: %v\n", err)
 		os.Exit(1)
 	}
-	if len(provs) != 14 {
-		fmt.Fprintf(os.Stderr, "expected 14 providers, got %d\n", len(provs))
+	if len(provs) != 13 {
+		fmt.Fprintf(os.Stderr, "expected 13 providers, got %d\n", len(provs))
 		os.Exit(1)
 	}
 	if _, err := client.Accounts().Create(ctx, engine.CreateAccountRequest{
@@ -479,12 +479,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "Start: %v\n", err)
 		os.Exit(1)
 	}
-	msgCli, ok := acc.Messaging()
-	if !ok {
-		fmt.Fprintln(os.Stderr, "expected Messaging() active on mock.memory")
-		os.Exit(1)
-	}
-	if _, err := msgCli.SendText(ctx, "smoke-room", "consumer smoke ok"); err != nil {
+	if _, err := acc.Messaging().SendText(ctx, domain.ConversationSubject("smoke-room"), "consumer smoke ok"); err != nil {
 		fmt.Fprintf(os.Stderr, "SendText: %v\n", err)
 		os.Exit(1)
 	}

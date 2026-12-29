@@ -2,7 +2,7 @@ package sdk
 
 import (
 	"context"
-	"sync"
+	"io"
 	"time"
 
 	"github.com/eslizn/society/core/capability"
@@ -12,388 +12,448 @@ import (
 	"github.com/eslizn/society/core/seam/storage"
 )
 
-// -----------------------------------------------------------------------------
-// ProvidersClient
-// -----------------------------------------------------------------------------
-
 // ProvidersClient queries registered platform providers.
-type ProvidersClient struct {
-	b Backend
-}
+type ProvidersClient struct{ b Backend }
 
 func (p *ProvidersClient) List(ctx context.Context, filter engine.ProviderFilter) ([]provider.ProviderDescriptor, error) {
 	return p.b.ListProviders(ctx, filter)
 }
-
 func (p *ProvidersClient) Get(ctx context.Context, providerID string) (provider.ProviderDescriptor, error) {
 	return p.b.GetProvider(ctx, providerID)
 }
 
-// -----------------------------------------------------------------------------
-// AccountsClient
-// -----------------------------------------------------------------------------
-
 // AccountsClient manages account CRUD, lifecycle, guardrails, and capabilities.
-type AccountsClient struct {
-	b Backend
-}
+type AccountsClient struct{ b Backend }
 
 func (a *AccountsClient) List(ctx context.Context, filter storage.AccountFilter) ([]domain.Account, error) {
 	return a.b.ListAccounts(ctx, filter)
 }
-
 func (a *AccountsClient) Get(ctx context.Context, accountID string) (domain.Account, error) {
 	return a.b.GetAccount(ctx, accountID)
 }
-
 func (a *AccountsClient) Create(ctx context.Context, req engine.CreateAccountRequest) (domain.Account, error) {
 	return a.b.CreateAccount(ctx, req)
 }
-
 func (a *AccountsClient) Update(ctx context.Context, req engine.UpdateAccountRequest) (domain.Account, error) {
 	return a.b.UpdateAccount(ctx, req)
 }
-
 func (a *AccountsClient) Delete(ctx context.Context, accountID string, force bool) error {
 	return a.b.DeleteAccount(ctx, accountID, force)
 }
-
 func (a *AccountsClient) Start(ctx context.Context, accountID string) (domain.Account, error) {
 	return a.b.StartAccount(ctx, accountID)
 }
-
 func (a *AccountsClient) Stop(ctx context.Context, accountID string) (domain.Account, error) {
 	return a.b.StopAccount(ctx, accountID)
 }
-
 func (a *AccountsClient) SetWriteEnabled(ctx context.Context, accountID string, enabled bool, reason string) (domain.Account, error) {
 	return a.b.SetWriteEnabled(ctx, accountID, enabled, reason)
 }
-
-func (a *AccountsClient) SetCooldown(ctx context.Context, accountID string, cooldown time.Duration) (domain.Account, error) {
-	return a.b.SetCooldown(ctx, accountID, cooldown)
+func (a *AccountsClient) SetCooldown(ctx context.Context, accountID string, defaultCooldown time.Duration, bucketOverrides map[capability.CooldownBucket]time.Duration) (domain.Account, error) {
+	return a.b.SetCooldown(ctx, accountID, defaultCooldown, bucketOverrides)
 }
-
 func (a *AccountsClient) Capabilities(ctx context.Context, accountID string) (capability.Report, error) {
 	return a.b.GetCapabilities(ctx, accountID)
 }
-
 func (a *AccountsClient) Logout(ctx context.Context, accountID string) (domain.Account, error) {
 	return a.b.LogoutAccount(ctx, accountID)
 }
 
-// -----------------------------------------------------------------------------
-// AccountHandle (Capability-Aware Fluent Handle)
-// -----------------------------------------------------------------------------
-
-var (
-	messagingCaps = []capability.Cap{
-		capability.MessagingSend, capability.MessagingReply, capability.MessagingRecall,
-		capability.MessagingEdit, capability.MessagingForward, capability.MessagingHistory,
-		capability.MessagingMarkRead,
-	}
-	directoryCaps = []capability.Cap{
-		capability.DirectoryTargets, capability.DirectoryContacts, capability.DirectoryAlias,
-		capability.DirectorySync, capability.RoomFriendship,
-	}
-	roomModerationCaps = []capability.Cap{
-		capability.RoomRead, capability.RoomMembers, capability.RoomTopic,
-		capability.RoomAnnounce, capability.RoomModerate, capability.RoomPin,
-	}
-	publishingCaps = []capability.Cap{
-		capability.PublishText, capability.PublishImage, capability.PublishGallery,
-		capability.PublishVideo, capability.PublishArticleHTML, capability.PublishDraft,
-		capability.PublishSchedule, capability.PublishDelete,
-	}
-	engagementCaps = []capability.Cap{
-		capability.EngageCommentsRead, capability.EngageCommentsReply,
-		capability.EngageCommentsDelete, capability.EngageCommentsPin, capability.EngageReaction,
-	}
-	mediaCaps = []capability.Cap{
-		capability.MediaUpload, capability.MediaDownload,
-	}
-	analyticsCaps = []capability.Cap{
-		capability.AnalyticsAccount, capability.AnalyticsContent,
-	}
-	authCaps = []capability.Cap{
-		capability.AuthQR, capability.AuthCode, capability.AuthOAuth,
-	}
-	profileCaps = []capability.Cap{
-		capability.ProfileRead, capability.ProfileWrite, capability.ProfileStatus, capability.PresenceTyping,
-	}
-	conversationCaps = []capability.Cap{
-		capability.MessagingSearch, capability.MessagingTranslate, capability.MessagingTranscribe,
-		capability.DirectoryTargetSettings, capability.DirectoryContactManage, capability.DirectoryLabelsRead,
-		capability.RoomCreate, capability.RoomLeave, capability.RoomSettings, capability.RoomQRCode, capability.RoomFriendshipRead,
-	}
-	feedCaps = []capability.Cap{
-		capability.FeedRead, capability.FeedPin, capability.FeedArticleRead,
-		capability.SubscriptionRead, capability.SubscriptionWrite,
-	}
-	collectionCaps = []capability.Cap{
-		capability.CollectionRead, capability.CollectionWrite,
-	}
-	paymentCaps = []capability.Cap{
-		capability.PaymentRead, capability.PaymentAct,
-	}
-)
-
-// AccountHandle binds to a single account and provides capability-gated typed
-// accessors for Messaging, Directory, RoomModeration, Publishing, Engagement,
-// Media, Analytics, and Auth.
+// AccountHandle binds to an account ID and returns 12 non-nil single-value domain
+// sub-clients directly (no stale cached capability snapshots).
 type AccountHandle struct {
-	mu  sync.RWMutex
-	b   Backend
-	acc domain.Account
+	b         Backend
+	accountID string
 }
 
-// ID returns the bound account's identifier.
-func (h *AccountHandle) ID() string {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	return h.acc.AccountID
+func (h *AccountHandle) ID() string { return h.accountID }
+func (h *AccountHandle) Get(ctx context.Context) (domain.Account, error) {
+	return h.b.GetAccount(ctx, h.accountID)
 }
-
-// Info returns the last-fetched domain.Account snapshot.
-func (h *AccountHandle) Info() domain.Account {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	return h.acc.Clone()
-}
-
-// Capabilities returns the account's resolved dual-layer capability.Report.
-func (h *AccountHandle) Capabilities() capability.Report {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	if h.acc.Capabilities == nil {
-		return capability.Report{}
-	}
-	return h.acc.Capabilities.Clone()
-}
-
-// HasCapability reports whether cap is currently active on this account.
-func (h *AccountHandle) HasCapability(c capability.Cap) bool {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	return h.acc.Capabilities != nil && h.acc.Capabilities.Has(c)
-}
-
-// HasStaticCapability reports whether cap is statically declared by the provider.
-func (h *AccountHandle) HasStaticCapability(c capability.Cap) bool {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	return h.acc.Capabilities != nil && h.acc.Capabilities.HasStatic(c)
-}
-
-// Refresh reloads live status and capabilities from the backend.
-func (h *AccountHandle) Refresh(ctx context.Context) error {
-	acc, err := h.b.GetAccount(ctx, h.ID())
-	if err != nil {
-		return err
-	}
-	h.mu.Lock()
-	h.acc = acc.Clone()
-	h.mu.Unlock()
-	return nil
-}
-
-// Start starts the account runtime and refreshes this handle's snapshot.
 func (h *AccountHandle) Start(ctx context.Context) error {
-	acc, err := h.b.StartAccount(ctx, h.ID())
-	if err != nil {
-		return err
-	}
-	h.mu.Lock()
-	h.acc = acc.Clone()
-	h.mu.Unlock()
-	return nil
+	_, err := h.b.StartAccount(ctx, h.accountID)
+	return err
 }
-
-// Stop gracefully stops the account runtime and refreshes this handle's snapshot.
 func (h *AccountHandle) Stop(ctx context.Context) error {
-	acc, err := h.b.StopAccount(ctx, h.ID())
-	if err != nil {
-		return err
-	}
-	h.mu.Lock()
-	h.acc = acc.Clone()
-	h.mu.Unlock()
-	return nil
+	_, err := h.b.StopAccount(ctx, h.accountID)
+	return err
 }
-
-// SetWriteEnabled toggles the account write guardrail and refreshes this handle.
+func (h *AccountHandle) Capabilities(ctx context.Context) (capability.Report, error) {
+	return h.b.GetCapabilities(ctx, h.accountID)
+}
+func (h *AccountHandle) Can(ctx context.Context, c capability.Cap) (bool, error) {
+	rep, err := h.b.GetCapabilities(ctx, h.accountID)
+	if err != nil {
+		return false, err
+	}
+	return rep.Has(c), nil
+}
 func (h *AccountHandle) SetWriteEnabled(ctx context.Context, enabled bool, reason string) error {
-	acc, err := h.b.SetWriteEnabled(ctx, h.ID(), enabled, reason)
+	_, err := h.b.SetWriteEnabled(ctx, h.accountID, enabled, reason)
+	return err
+}
+func (h *AccountHandle) SetCooldown(ctx context.Context, defaultCooldown time.Duration, bucketOverrides map[capability.CooldownBucket]time.Duration) error {
+	_, err := h.b.SetCooldown(ctx, h.accountID, defaultCooldown, bucketOverrides)
+	return err
+}
+
+func (h *AccountHandle) Auth() *AuthClient          { return &AuthClient{b: h.b, id: h.accountID} }
+func (h *AccountHandle) Entities() *EntityClient    { return &EntityClient{b: h.b, id: h.accountID} }
+func (h *AccountHandle) Relations() *RelationClient { return &RelationClient{b: h.b, id: h.accountID} }
+func (h *AccountHandle) Rooms() *RoomClient         { return &RoomClient{b: h.b, id: h.accountID} }
+func (h *AccountHandle) Messaging() *MessagingClient {
+	return &MessagingClient{b: h.b, id: h.accountID}
+}
+func (h *AccountHandle) Content() *ContentClient { return &ContentClient{b: h.b, id: h.accountID} }
+func (h *AccountHandle) Interactions() *InteractionClient {
+	return &InteractionClient{b: h.b, id: h.accountID}
+}
+func (h *AccountHandle) Collections() *CollectionClient {
+	return &CollectionClient{b: h.b, id: h.accountID}
+}
+func (h *AccountHandle) Tags() *TagClient         { return &TagClient{b: h.b, id: h.accountID} }
+func (h *AccountHandle) Watches() *WatchClient    { return &WatchClient{b: h.b, id: h.accountID} }
+func (h *AccountHandle) Media() *MediaClient      { return &MediaClient{b: h.b, id: h.accountID} }
+func (h *AccountHandle) Insights() *InsightClient { return &InsightClient{b: h.b, id: h.accountID} }
+
+// 1. AuthClient
+type AuthClient struct {
+	b  Backend
+	id string
+}
+
+func (c *AuthClient) Start(ctx context.Context, req provider.StartAuthRequest) (domain.AuthChallenge, error) {
+	return c.b.StartAuth(ctx, c.id, req)
+}
+func (c *AuthClient) Submit(ctx context.Context, sub domain.AuthSubmission) (domain.AuthChallenge, error) {
+	return c.b.SubmitAuth(ctx, c.id, sub)
+}
+func (c *AuthClient) Watch(ctx context.Context, sessionID string) (<-chan domain.AuthChallenge, error) {
+	return c.b.WatchAuth(ctx, c.id, sessionID)
+}
+func (c *AuthClient) Logout(ctx context.Context) (domain.Account, error) {
+	return c.b.LogoutAccount(ctx, c.id)
+}
+
+// 2. EntityClient
+type EntityClient struct {
+	b  Backend
+	id string
+}
+
+func (c *EntityClient) Get(ctx context.Context, subj domain.SubjectRef) (domain.Entity, error) {
+	return c.b.GetEntity(ctx, c.id, provider.GetEntityRequest{Subject: subj})
+}
+func (c *EntityClient) GetSelf(ctx context.Context) (domain.Entity, error) {
+	return c.Get(ctx, domain.SelfSubject())
+}
+func (c *EntityClient) UpdateSelf(ctx context.Context, req provider.UpdateEntityRequest) (domain.Entity, error) {
+	req.Subject = domain.SelfSubject()
+	return c.b.UpdateEntity(ctx, c.id, req)
+}
+func (c *EntityClient) List(ctx context.Context, req provider.ListEntitiesRequest) (provider.ListEntitiesResult, error) {
+	return c.b.ListEntities(ctx, c.id, req)
+}
+func (c *EntityClient) Search(ctx context.Context, kind domain.SubjectKind, query string, pageSize int32) (provider.ListEntitiesResult, error) {
+	return c.b.ListEntities(ctx, c.id, provider.ListEntitiesRequest{Kind: kind, Query: query, IncludeRemote: true, PageSize: pageSize})
+}
+func (c *EntityClient) Update(ctx context.Context, req provider.UpdateEntityRequest) (domain.Entity, error) {
+	return c.b.UpdateEntity(ctx, c.id, req)
+}
+func (c *EntityClient) GetQRCode(ctx context.Context, subj domain.SubjectRef) (*domain.QRCode, error) {
+	ent, err := c.b.GetEntity(ctx, c.id, provider.GetEntityRequest{Subject: subj, IncludeQRCode: true})
 	if err != nil {
-		return err
+		return nil, err
 	}
-	h.mu.Lock()
-	h.acc = acc.Clone()
-	h.mu.Unlock()
-	return nil
+	return ent.QRCode, nil
+}
+func (c *EntityClient) Sync(ctx context.Context, req provider.SyncEntitiesRequest) (provider.SyncEntitiesResult, error) {
+	return c.b.SyncEntities(ctx, c.id, req)
 }
 
-// SetCooldown configures the inter-write cooldown interval and refreshes this handle.
-func (h *AccountHandle) SetCooldown(ctx context.Context, cooldown time.Duration) error {
-	acc, err := h.b.SetCooldown(ctx, h.ID(), cooldown)
-	if err != nil {
-		return err
-	}
-	h.mu.Lock()
-	h.acc = acc.Clone()
-	h.mu.Unlock()
-	return nil
+// 3. RelationClient
+type RelationClient struct {
+	b  Backend
+	id string
 }
 
-// Messaging returns a typed MessagingClient if any messaging capability is active.
-func (h *AccountHandle) Messaging() (*MessagingClient, bool) {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	if h.acc.Capabilities == nil || !h.acc.Capabilities.HasAny(messagingCaps...) {
-		return nil, false
+func (c *RelationClient) List(ctx context.Context, req provider.ListRelationsRequest) (provider.ListRelationsResult, error) {
+	return c.b.ListRelations(ctx, c.id, req)
+}
+func (c *RelationClient) Act(ctx context.Context, req provider.ActRelationRequest) (provider.ActRelationResult, error) {
+	return c.b.ActRelation(ctx, c.id, req)
+}
+func (c *RelationClient) Follow(ctx context.Context, target domain.SubjectRef) (provider.ActRelationResult, error) {
+	return c.Act(ctx, provider.ActRelationRequest{Target: target, Action: domain.RelationActionFollow})
+}
+func (c *RelationClient) Unfollow(ctx context.Context, target domain.SubjectRef) (provider.ActRelationResult, error) {
+	return c.Act(ctx, provider.ActRelationRequest{Target: target, Action: domain.RelationActionUnfollow})
+}
+func (c *RelationClient) RequestFriend(ctx context.Context, userID, greeting string) (provider.ActRelationResult, error) {
+	return c.Act(ctx, provider.ActRelationRequest{Target: domain.UserSubject(userID), Action: domain.RelationActionRequest, Greeting: greeting})
+}
+func (c *RelationClient) AcceptFriend(ctx context.Context, requestID string) (provider.ActRelationResult, error) {
+	return c.Act(ctx, provider.ActRelationRequest{RequestID: requestID, Action: domain.RelationActionAccept})
+}
+func (c *RelationClient) RejectFriend(ctx context.Context, requestID string) (provider.ActRelationResult, error) {
+	return c.Act(ctx, provider.ActRelationRequest{RequestID: requestID, Action: domain.RelationActionReject})
+}
+func (c *RelationClient) RemoveFriend(ctx context.Context, userID string) (provider.ActRelationResult, error) {
+	return c.Act(ctx, provider.ActRelationRequest{Target: domain.UserSubject(userID), Action: domain.RelationActionRemove})
+}
+func (c *RelationClient) Block(ctx context.Context, target domain.SubjectRef) (provider.ActRelationResult, error) {
+	return c.Act(ctx, provider.ActRelationRequest{Target: target, Action: domain.RelationActionBlock})
+}
+func (c *RelationClient) Unblock(ctx context.Context, target domain.SubjectRef) (provider.ActRelationResult, error) {
+	return c.Act(ctx, provider.ActRelationRequest{Target: target, Action: domain.RelationActionUnblock})
+}
+func (c *RelationClient) Star(ctx context.Context, target domain.SubjectRef, active bool) (provider.ActRelationResult, error) {
+	act := domain.RelationActionStar
+	if !active {
+		act = domain.RelationActionUnstar
 	}
-	return &MessagingClient{b: h.b, accountID: h.acc.AccountID}, true
+	return c.Act(ctx, provider.ActRelationRequest{Target: target, Action: act})
+}
+func (c *RelationClient) ClickMenu(ctx context.Context, oaID, menuKey string) (provider.ActRelationResult, error) {
+	return c.Act(ctx, provider.ActRelationRequest{Target: domain.OfficialAccountSubject(oaID), Action: domain.RelationActionMenuClick, MenuKey: menuKey})
 }
 
-// Directory returns a typed DirectoryClient if any directory capability is active.
-func (h *AccountHandle) Directory() (*DirectoryClient, bool) {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	if h.acc.Capabilities == nil || !h.acc.Capabilities.HasAny(directoryCaps...) {
-		return nil, false
-	}
-	return &DirectoryClient{b: h.b, accountID: h.acc.AccountID}, true
+// 4. RoomClient
+type RoomClient struct {
+	b  Backend
+	id string
 }
 
-// RoomModeration returns a typed RoomModerationClient if any room capability is active.
-func (h *AccountHandle) RoomModeration() (*RoomModerationClient, bool) {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	if h.acc.Capabilities == nil || !h.acc.Capabilities.HasAny(roomModerationCaps...) {
-		return nil, false
+func (c *RoomClient) Create(ctx context.Context, req provider.CreateRoomRequest) (domain.Entity, error) {
+	return c.b.CreateRoom(ctx, c.id, req)
+}
+func (c *RoomClient) Leave(ctx context.Context, roomID string) error {
+	return c.b.LeaveRoom(ctx, c.id, provider.LeaveRoomRequest{Room: domain.RoomSubject(roomID)})
+}
+func (c *RoomClient) ListMembers(ctx context.Context, roomID string, pageSize int32, pageToken string) (provider.ListRoomMembersResult, error) {
+	return c.b.ListRoomMembers(ctx, c.id, provider.ListRoomMembersRequest{Room: domain.RoomSubject(roomID), PageSize: pageSize, PageToken: pageToken})
+}
+func (c *RoomClient) AddMembers(ctx context.Context, roomID string, memberIDs ...string) (provider.MutateRoomMembersResult, error) {
+	return c.b.MutateRoomMembers(ctx, c.id, provider.MutateRoomMembersRequest{Room: domain.RoomSubject(roomID), Action: domain.MemberMutationAdd, MemberIDs: memberIDs})
+}
+func (c *RoomClient) RemoveMembers(ctx context.Context, roomID string, memberIDs ...string) (provider.MutateRoomMembersResult, error) {
+	return c.b.MutateRoomMembers(ctx, c.id, provider.MutateRoomMembersRequest{Room: domain.RoomSubject(roomID), Action: domain.MemberMutationRemove, MemberIDs: memberIDs})
+}
+func (c *RoomClient) SetAdmins(ctx context.Context, roomID string, add bool, memberIDs ...string) (provider.MutateRoomMembersResult, error) {
+	act := domain.MemberMutationSetAdmin
+	if !add {
+		act = domain.MemberMutationUnsetAdmin
 	}
-	return &RoomModerationClient{b: h.b, accountID: h.acc.AccountID}, true
+	return c.b.MutateRoomMembers(ctx, c.id, provider.MutateRoomMembersRequest{Room: domain.RoomSubject(roomID), Action: act, MemberIDs: memberIDs})
+}
+func (c *RoomClient) RestrictMember(ctx context.Context, req provider.RestrictRoomMemberRequest) (provider.RestrictRoomMemberResult, error) {
+	return c.b.RestrictRoomMember(ctx, c.id, req)
 }
 
-// Publishing returns a typed PublishingClient if any publishing capability is active
-// (or temporarily suppressed solely by write/cooldown guardrails so GetStatus remains usable).
-func (h *AccountHandle) Publishing() (*PublishingClient, bool) {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	if h.acc.Capabilities == nil || (!h.acc.Capabilities.HasAny(publishingCaps...) && !hasGuardrailOnlyDisabled(h.acc.Capabilities, publishingCaps...)) {
-		return nil, false
-	}
-	return &PublishingClient{b: h.b, accountID: h.acc.AccountID}, true
+// 5. MessagingClient
+type MessagingClient struct {
+	b  Backend
+	id string
 }
 
-// Engagement returns a typed EngagementClient if any engagement capability is active.
-func (h *AccountHandle) Engagement() (*EngagementClient, bool) {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	if h.acc.Capabilities == nil || !h.acc.Capabilities.HasAny(engagementCaps...) {
-		return nil, false
+func (c *MessagingClient) Send(ctx context.Context, req provider.SendMessageRequest) (domain.Message, error) {
+	return c.b.SendMessage(ctx, c.id, req)
+}
+func (c *MessagingClient) SendText(ctx context.Context, target domain.SubjectRef, text string, idempotencyKey ...string) (domain.Message, error) {
+	idem := ""
+	if len(idempotencyKey) > 0 {
+		idem = idempotencyKey[0]
 	}
-	return &EngagementClient{b: h.b, accountID: h.acc.AccountID}, true
+	return c.Send(ctx, provider.SendMessageRequest{IdempotencyKey: idem, Target: target, Kind: domain.MessageKindText, Text: text})
+}
+func (c *MessagingClient) ReplyText(ctx context.Context, target domain.SubjectRef, replyToMessageID, text string, idempotencyKey ...string) (domain.Message, error) {
+	idem := ""
+	if len(idempotencyKey) > 0 {
+		idem = idempotencyKey[0]
+	}
+	return c.Send(ctx, provider.SendMessageRequest{IdempotencyKey: idem, Target: target, ReplyToMessageID: replyToMessageID, Kind: domain.MessageKindText, Text: text})
+}
+func (c *MessagingClient) List(ctx context.Context, req provider.ListMessagesRequest) (provider.ListMessagesResult, error) {
+	return c.b.ListMessages(ctx, c.id, req)
+}
+func (c *MessagingClient) Search(ctx context.Context, target domain.SubjectRef, query string, pageSize int32) (provider.ListMessagesResult, error) {
+	return c.b.ListMessages(ctx, c.id, provider.ListMessagesRequest{Target: target, Query: query, PageSize: pageSize})
+}
+func (c *MessagingClient) Edit(ctx context.Context, req provider.EditMessageRequest) (domain.Message, error) {
+	return c.b.EditMessage(ctx, c.id, req)
+}
+func (c *MessagingClient) Forward(ctx context.Context, req provider.ForwardMessageRequest) ([]domain.Message, error) {
+	return c.b.ForwardMessage(ctx, c.id, req)
+}
+func (c *MessagingClient) MarkRead(ctx context.Context, target domain.SubjectRef, upToMessageID string) error {
+	return c.b.SetConversationState(ctx, c.id, provider.SetConversationStateRequest{Target: target, UpToMessageID: upToMessageID})
+}
+func (c *MessagingClient) SetTyping(ctx context.Context, target domain.SubjectRef, active bool, mode domain.TypingMode) error {
+	return c.b.SetConversationState(ctx, c.id, provider.SetConversationStateRequest{Target: target, Typing: &active, TypingMode: mode})
 }
 
-// Media returns an account-scoped media helper if any media capability is active.
-func (h *AccountHandle) Media() (*AccountMediaClient, bool) {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	if h.acc.Capabilities == nil || !h.acc.Capabilities.HasAny(mediaCaps...) {
-		return nil, false
-	}
-	return &AccountMediaClient{b: h.b, accountID: h.acc.AccountID}, true
+// 6. ContentClient
+type ContentClient struct {
+	b  Backend
+	id string
 }
 
-// Analytics returns a typed AnalyticsClient if any analytics capability is active.
-func (h *AccountHandle) Analytics() (*AnalyticsClient, bool) {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	if h.acc.Capabilities == nil || !h.acc.Capabilities.HasAny(analyticsCaps...) {
-		return nil, false
-	}
-	return &AnalyticsClient{b: h.b, accountID: h.acc.AccountID}, true
+func (c *ContentClient) Publish(ctx context.Context, req provider.PublishContentRequest) (domain.Publication, error) {
+	return c.b.PublishContent(ctx, c.id, req)
+}
+func (c *ContentClient) ReviewShop(ctx context.Context, shopID, body string, media []domain.MediaRef, extras domain.Extras) (domain.Publication, error) {
+	return c.Publish(ctx, provider.PublishContentRequest{Destination: domain.ShopSubject(shopID), Kind: domain.ContentKindReview, Body: body, Media: media, Extras: extras})
+}
+func (c *ContentClient) Get(ctx context.Context, subj domain.SubjectRef) (domain.Publication, error) {
+	return c.b.GetContent(ctx, c.id, provider.GetContentRequest{Subject: subj})
+}
+func (c *ContentClient) List(ctx context.Context, req provider.ListContentRequest) (provider.ListContentResult, error) {
+	return c.b.ListContent(ctx, c.id, req)
+}
+func (c *ContentClient) ListWatchFeed(ctx context.Context, pageSize int32) (provider.ListContentResult, error) {
+	return c.List(ctx, provider.ListContentRequest{Target: domain.FeedSubject("watch"), FeedKind: "watch", PageSize: pageSize})
+}
+func (c *ContentClient) Search(ctx context.Context, query string, pageSize int32, pageToken string) (provider.ListContentResult, error) {
+	return c.List(ctx, provider.ListContentRequest{Query: query, PageSize: pageSize, PageToken: pageToken})
+}
+func (c *ContentClient) ListComments(ctx context.Context, req provider.ListCommentsRequest) (provider.ListCommentsResult, error) {
+	return c.b.ListComments(ctx, c.id, req)
+}
+func (c *ContentClient) PostComment(ctx context.Context, req provider.PostCommentRequest) (domain.Comment, error) {
+	return c.b.PostComment(ctx, c.id, req)
+}
+func (c *ContentClient) SaveDraft(ctx context.Context, req engine.SaveDraftRequest) (domain.ContentDraft, error) {
+	return c.b.SaveDraft(ctx, c.id, req)
+}
+func (c *ContentClient) Schedule(ctx context.Context, req engine.SaveDraftRequest) (domain.ContentDraft, error) {
+	return c.b.SaveDraft(ctx, c.id, req)
+}
+func (c *ContentClient) GetDraft(ctx context.Context, draftID string) (domain.ContentDraft, error) {
+	return c.b.GetDraft(ctx, c.id, draftID)
+}
+func (c *ContentClient) ListDrafts(ctx context.Context) ([]domain.ContentDraft, error) {
+	return c.b.ListDrafts(ctx, c.id)
+}
+func (c *ContentClient) DeleteDraft(ctx context.Context, draftID string) error {
+	return c.b.DeleteDraft(ctx, c.id, draftID)
+}
+func (c *ContentClient) RunDueSchedules(ctx context.Context) (int, error) {
+	return c.b.RunDueSchedules(ctx, c.id)
 }
 
-// Auth returns a typed AuthClient if any auth capability is active (or statically
-// declared while the account is in auth_required status).
-func (h *AccountHandle) Auth() (*AuthClient, bool) {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	if h.acc.Capabilities == nil {
-		return nil, false
-	}
-	if h.acc.Capabilities.HasAny(authCaps...) ||
-		((h.acc.Status == domain.AccountStatusAuthRequired || h.acc.Status == domain.AccountStatusLoggedOut) && h.acc.Capabilities.StaticCaps.HasAny(authCaps...)) {
-		return &AuthClient{b: h.b, accountID: h.acc.AccountID, handle: h}, true
-	}
-	return nil, false
+// 7. InteractionClient
+type InteractionClient struct {
+	b  Backend
+	id string
 }
 
-// Profile returns a typed ProfileClient if any profile or presence capability is active.
-func (h *AccountHandle) Profile() (*ProfileClient, bool) {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	if h.acc.Capabilities == nil || !h.acc.Capabilities.HasAny(profileCaps...) {
-		return nil, false
-	}
-	return &ProfileClient{b: h.b, accountID: h.acc.AccountID}, true
+func (c *InteractionClient) SetReaction(ctx context.Context, req provider.SetReactionRequest) (bool, error) {
+	return c.b.SetReaction(ctx, c.id, req)
+}
+func (c *InteractionClient) Like(ctx context.Context, subj domain.SubjectRef) (bool, error) {
+	return c.SetReaction(ctx, provider.SetReactionRequest{Subject: subj, Reaction: "like", Active: true})
+}
+func (c *InteractionClient) Unlike(ctx context.Context, subj domain.SubjectRef) (bool, error) {
+	return c.SetReaction(ctx, provider.SetReactionRequest{Subject: subj, Reaction: "like", Active: false})
+}
+func (c *InteractionClient) SetPinned(ctx context.Context, subj domain.SubjectRef, pinned bool) (bool, error) {
+	return c.b.SetPinned(ctx, c.id, provider.SetPinnedRequest{Subject: subj, Pinned: pinned})
+}
+func (c *InteractionClient) Pin(ctx context.Context, subj domain.SubjectRef) (bool, error) {
+	return c.SetPinned(ctx, subj, true)
+}
+func (c *InteractionClient) Unpin(ctx context.Context, subj domain.SubjectRef) (bool, error) {
+	return c.SetPinned(ctx, subj, false)
+}
+func (c *InteractionClient) Delete(ctx context.Context, subj domain.SubjectRef) error {
+	return c.b.DeleteSubject(ctx, c.id, provider.DeleteSubjectRequest{Subject: subj})
 }
 
-// Conversation returns a typed ConversationClient if any extended conversation capability is active
-// (or temporarily suppressed solely by write/cooldown guardrails so read operations remain usable).
-func (h *AccountHandle) Conversation() (*ConversationClient, bool) {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	if h.acc.Capabilities == nil || (!h.acc.Capabilities.HasAny(conversationCaps...) && !hasGuardrailOnlyDisabled(h.acc.Capabilities, conversationCaps...)) {
-		return nil, false
-	}
-	return &ConversationClient{b: h.b, accountID: h.acc.AccountID}, true
+// 8. CollectionClient
+type CollectionClient struct {
+	b  Backend
+	id string
 }
 
-func hasGuardrailOnlyDisabled(rep *capability.Report, caps ...capability.Cap) bool {
-	if rep == nil {
-		return false
-	}
-	for _, c := range caps {
-		if !rep.StaticCaps.Has(c) {
-			continue
-		}
-		if reason, ok := rep.Reason(c); ok &&
-			(reason.Key == "capability.disabled.write_disabled" || reason.Key == "capability.disabled.cooldown_active") {
-			return true
-		}
-	}
-	return false
+func (c *CollectionClient) List(ctx context.Context, req provider.ListCollectionsRequest) (provider.ListCollectionsResult, error) {
+	return c.b.ListCollections(ctx, c.id, req)
+}
+func (c *CollectionClient) Get(ctx context.Context, subj domain.SubjectRef) (domain.CollectionItem, error) {
+	return c.b.GetCollection(ctx, c.id, subj)
+}
+func (c *CollectionClient) Bookmark(ctx context.Context, source domain.SubjectRef) (domain.CollectionItem, error) {
+	return c.b.SaveCollection(ctx, c.id, provider.SaveCollectionRequest{Source: &source})
+}
+func (c *CollectionClient) SaveNote(ctx context.Context, req provider.SaveCollectionRequest) (domain.CollectionItem, error) {
+	return c.b.SaveCollection(ctx, c.id, req)
+}
+func (c *CollectionClient) UpdateNote(ctx context.Context, req provider.UpdateCollectionRequest) (domain.CollectionItem, error) {
+	return c.b.UpdateCollection(ctx, c.id, req)
 }
 
-// Feed returns a typed FeedClient if any feed, article, or subscription capability is active.
-func (h *AccountHandle) Feed() (*FeedClient, bool) {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	if h.acc.Capabilities == nil || !h.acc.Capabilities.HasAny(feedCaps...) {
-		return nil, false
-	}
-	return &FeedClient{b: h.b, accountID: h.acc.AccountID}, true
+// 9. TagClient
+type TagClient struct {
+	b  Backend
+	id string
 }
 
-// Collections returns a typed CollectionClient if any collection capability is active.
-func (h *AccountHandle) Collections() (*CollectionClient, bool) {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	if h.acc.Capabilities == nil || !h.acc.Capabilities.HasAny(collectionCaps...) {
-		return nil, false
-	}
-	return &CollectionClient{b: h.b, accountID: h.acc.AccountID}, true
+func (c *TagClient) List(ctx context.Context, scope domain.TagScope) ([]domain.Tag, error) {
+	return c.b.ListTags(ctx, c.id, scope)
+}
+func (c *TagClient) Create(ctx context.Context, scope domain.TagScope, name string) (domain.Tag, error) {
+	return c.b.CreateTag(ctx, c.id, provider.CreateTagRequest{Scope: scope, Name: name})
+}
+func (c *TagClient) Delete(ctx context.Context, scope domain.TagScope, tagID string) error {
+	return c.b.DeleteTag(ctx, c.id, provider.DeleteTagRequest{Scope: scope, TagID: tagID})
+}
+func (c *TagClient) Assign(ctx context.Context, req provider.AssignTagsRequest) error {
+	return c.b.AssignTags(ctx, c.id, req)
 }
 
-// Payments returns a typed PaymentClient if any payment capability is active.
-func (h *AccountHandle) Payments() (*PaymentClient, bool) {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	if h.acc.Capabilities == nil || !h.acc.Capabilities.HasAny(paymentCaps...) {
-		return nil, false
-	}
-	return &PaymentClient{b: h.b, accountID: h.acc.AccountID}, true
+// 10. WatchClient
+type WatchClient struct {
+	b  Backend
+	id string
+}
+
+func (c *WatchClient) Add(ctx context.Context, req engine.AddWatchRequest) (domain.WatchRule, error) {
+	return c.b.AddWatch(ctx, c.id, req)
+}
+func (c *WatchClient) Remove(ctx context.Context, ruleID string) error {
+	return c.b.RemoveWatch(ctx, c.id, ruleID)
+}
+func (c *WatchClient) List(ctx context.Context) ([]domain.WatchRule, error) {
+	return c.b.ListWatches(ctx, c.id)
+}
+func (c *WatchClient) PollNow(ctx context.Context) (int, error) {
+	return c.b.PollWatchesNow(ctx, c.id)
+}
+
+// 11. MediaClient
+type MediaClient struct {
+	b  Backend
+	id string
+}
+
+func (c *MediaClient) Upload(ctx context.Context, req provider.UploadMediaRequest) (domain.MediaRef, error) {
+	return c.b.UploadMedia(ctx, c.id, req)
+}
+func (c *MediaClient) Download(ctx context.Context, ref domain.MediaRef) (io.ReadCloser, domain.BlobMeta, error) {
+	return c.b.DownloadMedia(ctx, c.id, ref)
+}
+func (c *MediaClient) Resolve(ctx context.Context, ref domain.MediaRef) (domain.MediaRef, error) {
+	return c.b.ResolveMediaRef(ctx, c.id, ref)
+}
+
+// 12. InsightClient
+type InsightClient struct {
+	b  Backend
+	id string
+}
+
+func (c *InsightClient) GetMetrics(ctx context.Context, req provider.GetMetricsRequest) (domain.MetricSnapshot, error) {
+	return c.b.GetMetrics(ctx, c.id, req)
+}
+func (c *InsightClient) ExtractArticle(ctx context.Context, req provider.ExtractArticleRequest) (domain.ArticleContent, error) {
+	return c.b.ExtractArticle(ctx, c.id, req)
 }

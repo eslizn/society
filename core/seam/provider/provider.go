@@ -1,13 +1,13 @@
 // Package provider defines the minimal hexagonal contracts for pluggable
 // platform providers across official APIs and private protocols
-// (ProviderFactory and AccountDriver), plus 14 segregated optional capability
-// ports.
+// (ProviderFactory and AccountDriver), plus 13 real-protocol-backed domain ports.
 package provider
 
 import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"strings"
 	"time"
@@ -19,9 +19,8 @@ import (
 )
 
 // ValidateProviderType verifies that providerType follows the canonical
-// "<platform>.<runtime>" naming convention (including "<platform>.<account>_<channel>",
-// e.g. "mock.memory", "telegram.bot", "douyin.open_api", "douyin.personal_web",
-// "xiaohongshu.personal_web", "custom.webhook").
+// "<platform>.<runtime>" naming convention (for example "mock.memory",
+// "telegram.bot", "x.web", "douyin.open_api", "xiaohongshu.personal_web").
 func ValidateProviderType(providerType string) error {
 	platform, runtime, ok := strings.Cut(providerType, ".")
 	if !ok || platform == "" || runtime == "" {
@@ -105,11 +104,34 @@ func (k AccountKind) Valid() bool {
 	}
 }
 
+// MediaPolicy declaratively specifies how core/engine handles media attachments
+// before invoking a driver port.
+type MediaPolicy struct {
+	// AutoPreUpload instructs core/engine to pre-upload local Blob/Inline MediaRefs
+	// via MediaPort.UploadMedia prior to dispatching outbound commands. Set false for
+	// coupled init+upload APIs such as tiktok.api and telegram.bot.
+	AutoPreUpload bool `json:"auto_pre_upload,omitempty"`
+	// FetchRemoteURL instructs core/engine to fetch external RemoteURLs safely when
+	// the upstream API cannot ingest remote URLs directly.
+	FetchRemoteURL bool `json:"fetch_remote_url,omitempty"`
+	// ReusableMediaTTL controls MediaCacheStore reuse for uploaded ProviderMediaIDs.
+	// Zero disables cross-command reuse (required for single-use upload tickets).
+	ReusableMediaTTL time.Duration `json:"reusable_media_ttl,omitempty"`
+	// MaxUploadBytes bounds stream size enforced during pre-upload / OpenMedia.
+	MaxUploadBytes int64 `json:"max_upload_bytes,omitempty"`
+}
+
+// Canonical ExtraSchema.Scope values across all 13 domain ports.
+var CanonicalExtraScopes = []string{
+	"account", "entity", "relation", "room", "message", "publication",
+	"draft", "comment", "interaction", "collection", "tag", "media", "event",
+}
+
 // ExtraSchema describes one platform-specific Extras field accepted or emitted
-// by a Provider for schema-driven form rendering and input validation.
+// by a Provider for schema-driven validation and default injection.
 type ExtraSchema struct {
 	Key         string    `json:"key"`
-	Scope       string    `json:"scope"` // "message"|"draft"|"publication"|"account"|"comment"|"event"
+	Scope       string    `json:"scope"` // One of CanonicalExtraScopes
 	Type        string    `json:"type"`  // "string"|"boolean"|"integer"|"number"|"array"|"object"
 	Required    bool      `json:"required,omitempty"`
 	Default     any       `json:"default,omitempty"`
@@ -118,8 +140,8 @@ type ExtraSchema struct {
 	Description i18n.Text `json:"description,omitempty"`
 }
 
-// ProviderDescriptor publishes static metadata, capabilities, and JSON Schemas
-// for a registered provider implementation.
+// ProviderDescriptor publishes static metadata, capabilities, media policy, and
+// JSON Schemas for a registered provider implementation.
 type ProviderDescriptor struct {
 	Type          string          `json:"type"`
 	Platform      string          `json:"platform"`
@@ -129,45 +151,50 @@ type ProviderDescriptor struct {
 	Description   string          `json:"description,omitempty"`
 	Version       string          `json:"version,omitempty"`
 	StaticCaps    capability.Set  `json:"static_caps"`
+	MediaPolicy   MediaPolicy     `json:"media_policy,omitempty"`
 	ConfigSchema  json.RawMessage `json:"config_schema,omitempty"`
 	ExtraSchemas  []ExtraSchema   `json:"extra_schemas,omitempty"`
 	Extras        domain.Extras   `json:"extras,omitempty"`
 }
 
-// HealthReport summarizes the live runtime health of an AccountDriver.
+// HealthReport summarizes the live runtime health and SessionTier of an AccountDriver.
 type HealthReport struct {
-	Status    domain.AccountStatus `json:"status"`
-	Message   string               `json:"message,omitempty"`
-	CheckedAt time.Time            `json:"checked_at,omitempty"`
-	Latency   time.Duration        `json:"latency,omitempty"`
-	Details   map[string]any       `json:"details,omitempty"`
+	Status      domain.AccountStatus `json:"status"`
+	SessionTier domain.SessionTier   `json:"session_tier,omitempty"`
+	Message     string               `json:"message,omitempty"`
+	CheckedAt   time.Time            `json:"checked_at,omitempty"`
+	Latency     time.Duration        `json:"latency,omitempty"`
+	Details     map[string]any       `json:"details,omitempty"`
 }
 
 // AccountConfig carries decrypted account settings passed to ProviderFactory.NewDriver.
 type AccountConfig struct {
-	AccountID    string            `json:"account_id"`
-	ProviderType string            `json:"provider_type"`
-	Platform     string            `json:"platform"`
-	DisplayName  string            `json:"display_name,omitempty"`
-	Handle       string            `json:"handle,omitempty"`
-	WriteEnabled bool              `json:"write_enabled"`
-	Cooldown     time.Duration     `json:"cooldown,omitempty"`
-	Labels       map[string]string `json:"labels,omitempty"`
-	Config       map[string]any    `json:"config,omitempty"`
-	Extras       domain.Extras     `json:"extras,omitempty"`
+	AccountID       string                                      `json:"account_id"`
+	ProviderType    string                                      `json:"provider_type"`
+	Platform        string                                      `json:"platform"`
+	DisplayName     string                                      `json:"display_name,omitempty"`
+	Handle          string                                      `json:"handle,omitempty"`
+	WriteEnabled    bool                                        `json:"write_enabled"`
+	Cooldown        time.Duration                               `json:"cooldown,omitempty"`
+	BucketCooldowns map[capability.CooldownBucket]time.Duration `json:"bucket_cooldowns,omitempty"`
+	Labels          map[string]string                           `json:"labels,omitempty"`
+	Config          map[string]any                              `json:"config,omitempty"`
+	Extras          domain.Extras                               `json:"extras,omitempty"`
 }
 
 // HostServices provides runtime callbacks and scoped resources injected by
 // core/engine into each constructed AccountDriver.
 type HostServices struct {
-	Scope         *scope.Scope
-	Logger        *slog.Logger
-	Now           func() time.Time
-	WebhookBase   string
-	EmitEvent     func(ctx context.Context, ev domain.EventEnvelope) error
-	ResolveBlob   func(ctx context.Context, sha256 string) ([]byte, domain.BlobMeta, error)
-	StoreBlob     func(ctx context.Context, meta domain.BlobMeta, data []byte) (domain.BlobMeta, error)
-	CreateSignURL func(ctx context.Context, sha256 string, ttl time.Duration) (string, time.Time, error)
+	Scope                     *scope.Scope
+	Logger                    *slog.Logger
+	Now                       func() time.Time
+	WebhookBase               string
+	EmitEvent                 func(ctx context.Context, ev domain.EventEnvelope) error
+	OpenMedia                 func(ctx context.Context, ref domain.MediaRef) (domain.ReadSeekCloser, domain.BlobMeta, error)
+	StoreBlobStream           func(ctx context.Context, meta domain.BlobMeta, r io.Reader) (domain.BlobMeta, error)
+	CreateSignURL             func(ctx context.Context, sha256 string, ttl time.Duration) (string, time.Time, error)
+	PersistSessionConfig      func(ctx context.Context, patch map[string]any, clearKeys []string) error
+	NotifyCapabilitiesChanged func()
 }
 
 // ProviderFactory describes a platform provider and constructs AccountDriver instances.
@@ -177,7 +204,7 @@ type ProviderFactory interface {
 }
 
 // AccountDriver is the minimal lifecycle contract implemented by every platform
-// driver. Feature-specific operations live in the 14 optional segregated ports.
+// driver. Feature-specific operations live in the 13 domain ports.
 type AccountDriver interface {
 	Descriptor() ProviderDescriptor
 	Start(ctx context.Context) error
@@ -193,7 +220,7 @@ type Unwrapper interface {
 	UnwrapDriver() AccountDriver
 }
 
-// As performs a type assertion for an optional segregated port T on driver,
+// As performs a type assertion for an optional domain port T on driver,
 // walking any Unwrapper chain safely.
 func As[T any](driver AccountDriver) (T, bool) {
 	var zero T

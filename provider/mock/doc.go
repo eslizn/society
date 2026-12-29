@@ -1,2 +1,3 @@
-// Package mock provides the in-memory mock.memory provider for local development and TCK baselines.
+// Package mock implements the mock.memory full 13-port in-memory reference
+// provider for Society tests, demos, and local development.
 package mock

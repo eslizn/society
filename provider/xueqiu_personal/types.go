@@ -15,7 +15,7 @@ const (
 	defaultAPIBaseURL = "https://xueqiu.com"
 	defaultWebBaseURL = "https://xueqiu.com"
 	defaultUserAgent  = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-	maxMediaBytes     = 32 << 20
+	maxMediaBytes     = 20 << 20
 )
 
 // Config holds normalized settings for a xueqiu.personal_web driver instance.
@@ -23,13 +23,9 @@ type Config struct {
 	Cookie                 string
 	UserID                 string
 	AllowAnonymousFallback bool
-	WatchUsers             []string
-	WatchSymbols           []string
-	PollInterval           time.Duration
 	UserAgent              string
 	APIBaseURL             string
 	WebBaseURL             string
-	UseInMemoryTransport   bool
 }
 
 func parseConfig(raw map[string]any) Config {
@@ -38,21 +34,13 @@ func parseConfig(raw map[string]any) Config {
 	if userID == "" {
 		userID = extractCookieValue(cookie, "u")
 	}
-	pollSec := configInt(raw, "poll_interval_seconds", 0)
-	if pollSec < 0 {
-		pollSec = 0
-	}
 	return Config{
 		Cookie:                 cookie,
 		UserID:                 userID,
 		AllowAnonymousFallback: configBool(raw, "allow_anonymous_fallback", true),
-		WatchUsers:             configStringSlice(raw, "watch_users"),
-		WatchSymbols:           configStringSlice(raw, "watch_symbols"),
-		PollInterval:           time.Duration(pollSec) * time.Second,
 		UserAgent:              defaultStr(configString(raw, "user_agent"), defaultUserAgent),
 		APIBaseURL:             strings.TrimRight(defaultStr(configString(raw, "api_base_url"), defaultAPIBaseURL), "/"),
 		WebBaseURL:             strings.TrimRight(defaultStr(configString(raw, "web_base_url"), defaultWebBaseURL), "/"),
-		UseInMemoryTransport:   configBool(raw, "use_in_memory_transport", false),
 	}
 }
 

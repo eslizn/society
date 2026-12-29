@@ -6,27 +6,27 @@ import (
 	"maps"
 	"time"
 
+	"github.com/eslizn/society/core/capability"
 	"github.com/eslizn/society/core/domain"
 	"github.com/eslizn/society/core/seam/storage"
 )
 
 // CreateAccountRequest configures a newly registered account.
 type CreateAccountRequest struct {
-	IdempotencyKey string            `json:"idempotency_key,omitempty"`
-	AccountID      string            `json:"account_id,omitempty"`
-	ProviderID     string            `json:"provider_id"`
-	DisplayName    string            `json:"display_name,omitempty"`
-	Handle         string            `json:"handle,omitempty"`
-	WriteEnabled   bool              `json:"write_enabled"`
-	Cooldown       time.Duration     `json:"cooldown,omitempty"`
-	Labels         map[string]string `json:"labels,omitempty"`
-	Config         map[string]any    `json:"config,omitempty"`
-	Extras         domain.Extras     `json:"extras,omitempty"`
+	IdempotencyKey  string                                      `json:"idempotency_key,omitempty"`
+	AccountID       string                                      `json:"account_id,omitempty"`
+	ProviderID      string                                      `json:"provider_id"`
+	DisplayName     string                                      `json:"display_name,omitempty"`
+	Handle          string                                      `json:"handle,omitempty"`
+	WriteEnabled    bool                                        `json:"write_enabled"`
+	Cooldown        time.Duration                               `json:"cooldown,omitempty"`
+	BucketCooldowns map[capability.CooldownBucket]time.Duration `json:"bucket_cooldowns,omitempty"`
+	Labels          map[string]string                           `json:"labels,omitempty"`
+	Config          map[string]any                              `json:"config,omitempty"`
+	Extras          domain.Extras                               `json:"extras,omitempty"`
 }
 
 // UpdateAccountRequest mutates display metadata, labels, or config of an existing account.
-// Submitting "" or "***" for any secret field preserves the previously stored ciphertext;
-// specify ClearSecretFields to explicitly erase a secret field.
 type UpdateAccountRequest struct {
 	AccountID         string            `json:"account_id"`
 	DisplayName       *string           `json:"display_name,omitempty"`
@@ -48,22 +48,24 @@ func (e *Engine) CreateAccount(ctx context.Context, req CreateAccountRequest) (d
 	if req.Cooldown < 0 {
 		return domain.Account{}, domain.WrapError(domain.ErrInvalidArgument, "cooldown must not be negative")
 	}
+	for b, d := range req.BucketCooldowns {
+		if !b.Valid() || d < 0 {
+			return domain.Account{}, domain.WrapError(domain.ErrInvalidArgument, "invalid bucket cooldown")
+		}
+	}
 	if req.ProviderID == "" {
 		return domain.Account{}, domain.WrapError(domain.ErrInvalidArgument, "provider_id must not be empty")
 	}
-	if err := req.Extras.Validate(); err != nil {
-		return domain.Account{}, err
-	}
-
 	desc, err := e.GetProvider(req.ProviderID)
 	if err != nil {
 		return domain.Account{}, err
 	}
+	req.Extras = injectExtraDefaults(req.Extras, desc.ExtraSchemas, "account")
 	if err := validateExtrasForScope(req.Extras, desc.ExtraSchemas, "account"); err != nil {
 		return domain.Account{}, err
 	}
 
-	return runIdempotent(ctx, e, "global", "CreateAccount", req.IdempotencyKey, req, func() (domain.Account, error) {
+	return runIdempotent(ctx, e, "global", "CreateAccount", capability.CooldownBucketNone, req.IdempotencyKey, req, func() (domain.Account, error) {
 		accID := req.AccountID
 		if accID == "" {
 			accID = e.nextID("acc")
@@ -76,19 +78,20 @@ func (e *Engine) CreateAccount(ctx context.Context, req CreateAccountRequest) (d
 
 		now := e.Now()
 		acc := domain.Account{
-			AccountID:    accID,
-			ProviderID:   desc.Type,
-			Platform:     desc.Platform,
-			DisplayName:  req.DisplayName,
-			Handle:       req.Handle,
-			Status:       domain.AccountStatusStopped,
-			WriteEnabled: req.WriteEnabled,
-			Cooldown:     req.Cooldown,
-			Labels:       maps.Clone(req.Labels),
-			Config:       encCfg,
-			CreatedAt:    now,
-			UpdatedAt:    now,
-			Extras:       req.Extras.Clone(),
+			AccountID:       accID,
+			ProviderID:      desc.Type,
+			Platform:        desc.Platform,
+			DisplayName:     req.DisplayName,
+			Handle:          req.Handle,
+			Status:          domain.AccountStatusStopped,
+			WriteEnabled:    req.WriteEnabled,
+			Cooldown:        req.Cooldown,
+			BucketCooldowns: maps.Clone(req.BucketCooldowns),
+			Labels:          maps.Clone(req.Labels),
+			Config:          encCfg,
+			CreatedAt:       now,
+			UpdatedAt:       now,
+			Extras:          req.Extras.Clone(),
 		}
 		if err := e.store.CreateAccount(ctx, acc); err != nil {
 			return domain.Account{}, domain.NormalizeError(err)

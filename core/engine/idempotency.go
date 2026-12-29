@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/eslizn/society/core/capability"
 	"github.com/eslizn/society/core/domain"
 )
 
@@ -37,7 +38,6 @@ type IdempotencyStatus struct {
 }
 
 func (ref IdempotencyRef) scoped() string {
-	// Keep existing keys for ordinary IDs; delimit account IDs unambiguously.
 	return ref.Operation + ":" + strings.NewReplacer("%", "%25", ":", "%3A").Replace(ref.AccountID) + ":" + ref.Key
 }
 
@@ -61,16 +61,13 @@ func effectiveState(r domain.IdempotencyRecord, now time.Time) domain.Idempotenc
 	if r.State == "" && r.ResponseJSON != "" {
 		return domain.IdempotencySucceeded
 	}
-	// Abandoned attempts become reviewable, never automatically retryable.
 	if r.State == domain.IdempotencyPending && !now.Before(r.CreatedAt.Add(domain.DefaultIdempotencyTTL)) {
 		return domain.IdempotencyUnknown
 	}
 	return r.State
 }
 
-// ResolveIdempotency records a verified outcome after the original worker has
-// stopped. Succeeded blocks duplicates without fabricating a provider response.
-// Failed permits another attempt with the same request fingerprint.
+// ResolveIdempotency records a verified outcome after the original worker has stopped.
 func (e *Engine) ResolveIdempotency(ctx context.Context, ref IdempotencyRef, attemptID string, outcome domain.IdempotencyState) error {
 	if attemptID == "" || (outcome != domain.IdempotencyFailed && outcome != domain.IdempotencySucceeded) {
 		return domain.ErrInvalidArgument
@@ -120,11 +117,13 @@ type preDispatchError struct{ err error }
 func (e preDispatchError) Error() string { return e.err.Error() }
 func (e preDispatchError) Unwrap() error { return e.err }
 
-func runIdempotent[T any](ctx context.Context, e *Engine, accountID, operation, key string, payload any, fn func() (T, error)) (T, error) {
+// runIdempotent executes Step 2 (CAS lookup/replay on raw payload fingerprint)
+// BEFORE acquiring bucketed locks, running Waterfall hooks, or uploading media.
+func runIdempotent[T any](ctx context.Context, e *Engine, accountID, operation string, bucket capability.CooldownBucket, key string, rawPayload any, fn func() (T, error)) (T, error) {
 	var zero T
 	execute := func() (T, error) {
-		if operation != "CreateAccount" {
-			release, err := e.reserveWrite(ctx, accountID)
+		if operation != "CreateAccount" && bucket != capability.CooldownBucketNone {
+			release, err := e.reserveWrite(ctx, accountID, bucket)
 			if err != nil {
 				return zero, preDispatchError{err: domain.NormalizeError(err)}
 			}
@@ -135,13 +134,16 @@ func runIdempotent[T any](ctx context.Context, e *Engine, accountID, operation, 
 	if key == "" {
 		return checked(execute())
 	}
-	hash, err := fingerprintJSON(payload)
+	hash, err := fingerprintJSON(rawPayload)
 	if err != nil {
 		return zero, domain.ErrInvalidArgument
 	}
 	ref := IdempotencyRef{accountID, operation, key}
 	e.pruneIdempotency(ctx, e.Now())
-	pending := domain.IdempotencyRecord{Key: ref.scoped(), AccountID: accountID, Operation: operation, RequestHash: hash, AttemptID: rand.Text(), State: domain.IdempotencyPending}
+	pending := domain.IdempotencyRecord{
+		Key: ref.scoped(), AccountID: accountID, Operation: operation,
+		RequestHash: hash, AttemptID: rand.Text(), State: domain.IdempotencyPending,
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return zero, err
@@ -168,7 +170,6 @@ func runIdempotent[T any](ctx context.Context, e *Engine, accountID, operation, 
 				}
 				return cached, nil
 			case domain.IdempotencyFailed:
-			// Only a definitive rejection permits automatic re-execution.
 			default:
 				return zero, blockedAttempt(prior, state)
 			}
@@ -201,8 +202,6 @@ func runIdempotent[T any](ctx context.Context, e *Engine, accountID, operation, 
 	defer cancel()
 	ok, err := e.store.CompareAndSwapIdempotency(commit, pending, next, now)
 	if err != nil || !ok {
-		// A lost acknowledgement may mean the first commit succeeded. Never
-		// overwrite a terminal decision, even when marking the attempt uncertain.
 		unknown := pending
 		unknown.State = domain.IdempotencyUnknown
 		_, _ = e.store.CompareAndSwapIdempotency(commit, pending, unknown, now)
@@ -219,7 +218,12 @@ func definiteRejection(err error) bool {
 	if errors.As(err, &pre) {
 		return true
 	}
-	for _, s := range []error{domain.ErrWriteDisabled, domain.ErrCooldownActive, domain.ErrInvalidArgument, domain.ErrPermissionDenied, domain.ErrUnsupportedCapability, domain.ErrAuthRequired, domain.ErrAccountNotReady, domain.ErrPayloadTooLarge, domain.ErrRateLimited, domain.ErrNotFound, domain.ErrAlreadyExists, domain.ErrMaxReentrancyDepth} {
+	for _, s := range []error{
+		domain.ErrWriteDisabled, domain.ErrCooldownActive, domain.ErrInvalidArgument,
+		domain.ErrPermissionDenied, domain.ErrUnsupportedCapability, domain.ErrAuthRequired,
+		domain.ErrAccountNotReady, domain.ErrPayloadTooLarge, domain.ErrRateLimited,
+		domain.ErrNotFound, domain.ErrAlreadyExists, domain.ErrMaxReentrancyDepth,
+	} {
 		if errors.Is(err, s) {
 			return true
 		}

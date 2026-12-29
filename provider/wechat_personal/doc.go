@@ -1,7 +1,8 @@
-// Package wechatpersonal implements the Society v2 personal WeChat provider
-// ("wechat.personal", platform "wechat", runtime.native_protocol), defaulting
-// to pure-Go native Linux PC WeChat protocol mode (25 active caps) with an
-// optional agent-wechat HTTP + SSE daemon mode (53 active caps).
+// Package wechatpersonal implements the pure-Go native personal WeChat provider
+// ("wechat.personal", platform "wechat", runtime.native_protocol) using the
+// Linux PC WeChat MMTLS protocol stack with 27 active capabilities across 8
+// domain ports (Auth, Entity, Relation, Room, Messaging, Interaction, Taxonomy,
+// and Media).
 //
 // This module never reads process environment variables implicitly; custom HTTP
 // transports explicitly set Proxy: nil.

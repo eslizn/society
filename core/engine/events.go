@@ -26,9 +26,9 @@ type SubscribeOptions struct {
 	IncludeBackfill   bool
 }
 
-// IngestEvent runs inbound Waterfall hooks (for message events), persists ev to
-// EventStore with a monotonic cursor, broadcasts to live subscribers, and
-// dispatches onto typed EventBus topics.
+// IngestEvent runs the universal TopicHookInboundEvent Waterfall across all
+// inbound events, persists ev to EventStore with a monotonic cursor, wakes live
+// subscribers, and dispatches onto typed EventBus topics.
 func (e *Engine) IngestEvent(ctx context.Context, ev domain.EventEnvelope) (domain.EventEnvelope, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -43,20 +43,17 @@ func (e *Engine) IngestEvent(ctx context.Context, ev domain.EventEnvelope) (doma
 		ev.Topic = inferEventTopic(ev)
 	}
 
-	// Run inbound Waterfall hook for incoming messages before persistence/broadcast.
-	if ev.Message != nil && !ev.Message.IsOutgoing {
-		hooked, err := event.Waterfall(ctx, e.eventBus, TopicHookInboundMessage, InboundMessageHook{
-			AccountID: ev.AccountID,
-			Envelope:  ev,
-		})
-		if err != nil {
-			return domain.EventEnvelope{}, domain.NormalizeError(err)
-		}
-		if hooked.Drop {
-			return hooked.Envelope, nil
-		}
-		ev = hooked.Envelope
+	hooked, err := event.Waterfall(ctx, e.eventBus, TopicHookInboundEvent, InboundEventHook{
+		AccountID: ev.AccountID,
+		Envelope:  ev,
+	})
+	if err != nil {
+		return domain.EventEnvelope{}, domain.NormalizeError(err)
 	}
+	if hooked.Drop {
+		return hooked.Envelope, nil
+	}
+	ev = hooked.Envelope
 
 	stored, err := e.store.AppendEvent(ctx, ev)
 	if err != nil {
@@ -72,8 +69,12 @@ func inferEventTopic(ev domain.EventEnvelope) string {
 	switch {
 	case ev.Message != nil:
 		return TopicInboundMessage.Name()
-	case ev.Comment != nil:
+	case ev.Comment != nil, ev.Interaction != nil:
 		return TopicEngagement.Name()
+	case ev.Relation != nil:
+		return TopicRelation.Name()
+	case ev.Mutation != nil:
+		return TopicMutation.Name()
 	case ev.Publication != nil:
 		return TopicPublication.Name()
 	case ev.Account != nil:
@@ -97,6 +98,12 @@ func (e *Engine) dispatchBusTopic(ctx context.Context, ev domain.EventEnvelope) 
 		_ = event.Emit(ctx, e.eventBus, TopicEngagement, ev)
 	case TopicPublication.Name():
 		_ = event.Emit(ctx, e.eventBus, TopicPublication, ev)
+	case TopicRelation.Name():
+		_ = event.Emit(ctx, e.eventBus, TopicRelation, ev)
+	case TopicMutation.Name():
+		_ = event.Emit(ctx, e.eventBus, TopicMutation, ev)
+	case TopicScheduleFailed.Name():
+		_ = event.Emit(ctx, e.eventBus, TopicScheduleFailed, ev)
 	default:
 		_ = event.Emit(ctx, e.eventBus, TopicSystem, ev)
 	}
@@ -138,7 +145,6 @@ func (e *Engine) broadcastEvent(ev domain.EventEnvelope) {
 		select {
 		case sub.wake <- struct{}{}:
 		default:
-			// A wakeup is already queued. Events remain in the store.
 		}
 	}
 }
@@ -154,7 +160,8 @@ func (e *Engine) addSubscriber(filter storage.EventFilter, cancel context.Cancel
 	sub := &eventSubscriber{
 		id:     e.nextSubID,
 		filter: filter,
-		wake:   make(chan struct{}, 1), cancel: cancel,
+		wake:   make(chan struct{}, 1),
+		cancel: cancel,
 	}
 	e.subscribers[sub.id] = sub
 	return sub
@@ -187,8 +194,7 @@ func (e *Engine) closeAllSubscribers() {
 	}
 }
 
-// SubscribeEvents snapshots the replay boundary before returning. Live notifications
-// are hints only: both history and live events are read in durable cursor order.
+// SubscribeEvents snapshots the replay boundary before returning.
 func (e *Engine) SubscribeEvents(ctx context.Context, opts SubscribeOptions) (<-chan EventFrame, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -197,7 +203,11 @@ func (e *Engine) SubscribeEvents(ctx context.Context, opts SubscribeOptions) (<-
 		return nil, domain.WrapError(domain.ErrInvalidArgument, "negative event cursor")
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	filter := storage.EventFilter{AccountIDs: slices.Clone(opts.Filter.AccountIDs), Platforms: slices.Clone(opts.Filter.Platforms), Topics: slices.Clone(opts.Filter.Topics)}
+	filter := storage.EventFilter{
+		AccountIDs: slices.Clone(opts.Filter.AccountIDs),
+		Platforms:  slices.Clone(opts.Filter.Platforms),
+		Topics:     slices.Clone(opts.Filter.Topics),
+	}
 	sub := e.addSubscriber(filter, cancel)
 	if sub == nil {
 		cancel()
@@ -248,8 +258,6 @@ func (s *eventStream) control(kind domain.EventControlKind, message string) bool
 	}})
 }
 
-// catchUp stops at a fixed snapshot even when producers continuously append.
-// after tracks scanned rows; delivered advances only after a successful send.
 func (s *eventStream) catchUp() error {
 	for {
 		earliest, err := s.engine.store.EarliestCursor(s.ctx)
@@ -286,7 +294,6 @@ func (s *eventStream) catchUp() error {
 		}
 		page, err := s.engine.store.ListEventsAfter(s.ctx, s.after, s.sub.filter, 256)
 		if errors.Is(err, domain.ErrCursorExpired) {
-			// Retention advanced between the bounds check and the page read.
 			next, readErr := s.engine.store.EarliestCursor(s.ctx)
 			if readErr != nil {
 				return readErr
@@ -298,8 +305,6 @@ func (s *eventStream) catchUp() error {
 		if err != nil {
 			return err
 		}
-		// Cursor zero is a special "from beginning" query: stores may
-		// silently skip pruned rows, so verify retention after the read.
 		if s.after == 0 {
 			current, readErr := s.engine.store.EarliestCursor(s.ctx)
 			if readErr != nil {
@@ -334,8 +339,6 @@ func (s *eventStream) catchUp() error {
 func (s *eventStream) run(interval time.Duration) {
 	defer close(s.out)
 	defer s.engine.removeSubscriber(s.sub.id)
-	// Poll even when heartbeat frames are disabled: another engine may append
-	// through the same store without sending a local notification.
 	poll := interval
 	if poll <= 0 {
 		poll = defaultHeartbeatInterval

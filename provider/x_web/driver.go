@@ -1,0 +1,134 @@
+package xweb
+
+import (
+	"context"
+	"strings"
+
+	"github.com/eslizn/society/core/capability"
+	"github.com/eslizn/society/core/domain"
+	"github.com/eslizn/society/core/i18n"
+	"github.com/eslizn/society/core/providerkit"
+	"github.com/eslizn/society/core/seam/provider"
+)
+
+// Driver implements AccountDriver and 10 domain ports for unified x.web.
+type Driver struct {
+	*providerkit.DriverBase
+	providerkit.UnimplementedEntityPort
+	providerkit.UnimplementedMessagingPort
+	providerkit.UnimplementedInteractionPort
+	providerkit.UnimplementedCollectionPort
+	providerkit.UnimplementedTaxonomyPort
+
+	cfg     Config
+	tr      *httpTransport
+	authHub *providerkit.AuthWatcherHub
+}
+
+var (
+	_ provider.AccountDriver   = (*Driver)(nil)
+	_ provider.AuthPort        = (*Driver)(nil)
+	_ provider.EntityPort      = (*Driver)(nil)
+	_ provider.RelationPort    = (*Driver)(nil)
+	_ provider.MessagingPort   = (*Driver)(nil)
+	_ provider.ContentPort     = (*Driver)(nil)
+	_ provider.InteractionPort = (*Driver)(nil)
+	_ provider.CollectionPort  = (*Driver)(nil)
+	_ provider.TaxonomyPort    = (*Driver)(nil)
+	_ provider.MediaPort       = (*Driver)(nil)
+	_ provider.InsightPort     = (*Driver)(nil)
+)
+
+func newDriver(desc provider.ProviderDescriptor, acctCfg provider.AccountConfig, parsed Config, host provider.HostServices, tr *httpTransport) *Driver {
+	if acctCfg.AccountID == "" {
+		acctCfg.AccountID = "x-web"
+	}
+	if acctCfg.Platform == "" {
+		acctCfg.Platform = Platform
+	}
+	if parsed.GuestOnly {
+		_ = tr.ClearCredentials(context.Background())
+	}
+	return &Driver{
+		DriverBase: providerkit.NewDriverBase(acctCfg, host, desc, 128),
+		cfg:        parsed,
+		tr:         tr,
+		authHub:    providerkit.NewAuthWatcherHub(),
+	}
+}
+
+func (d *Driver) Start(ctx context.Context) error {
+	if ctx != nil && ctx.Err() != nil {
+		return wrapTransportError(ctx.Err())
+	}
+	status, tier, msg := d.desiredState()
+	_, _ = d.MarkStarted(status, tier, msg)
+	return nil
+}
+
+func (d *Driver) Stop(ctx context.Context) error {
+	if ctx != nil && ctx.Err() != nil {
+		return wrapTransportError(ctx.Err())
+	}
+	d.authHub.Reset()
+	d.MarkStopped("stopped")
+	return nil
+}
+
+func (d *Driver) desiredState() (domain.AccountStatus, domain.SessionTier, string) {
+	if d.cfg.GuestOnly {
+		return domain.AccountStatusOnline, domain.SessionTierGuestReadOnly, "guest-only read-only mode"
+	}
+	if d.tr.HasAuthTicket() {
+		return domain.AccountStatusOnline, domain.SessionTierAuthenticated, "authenticated"
+	}
+	if d.cfg.AllowGuestFallback {
+		return domain.AccountStatusOnline, domain.SessionTierGuestReadOnly, "guest read-only fallback active"
+	}
+	return domain.AccountStatusAuthRequired, domain.SessionTierAuthRequired, "X auth_token and ct0 required"
+}
+
+func (d *Driver) ResolveCapabilities(_ context.Context) capability.Report {
+	rep := d.BaseCapabilities(capability.AuthCookie)
+	if rep.ActiveCaps.Len() == 0 {
+		return rep
+	}
+	tier := d.SessionTier()
+	if tier == domain.SessionTierGuestReadOnly {
+		allowed := guestReadOnlyCaps(!d.cfg.GuestOnly)
+		reason := i18n.Text{
+			Key:     "x.capability.guest_readonly",
+			Literal: "Authenticated X session credentials (auth_token and ct0) required",
+		}
+		if d.cfg.GuestOnly {
+			reason = i18n.Text{
+				Key:     "x.capability.guest_only",
+				Literal: "Account is locked to guest_only read-only mode",
+			}
+		}
+		for _, c := range rep.ActiveCaps.Slice() {
+			if !allowed.Has(c) {
+				rep.Disable(c, reason)
+			}
+		}
+		rep.Notes = append(rep.Notes, i18n.Text{
+			Key:     "x.capability.tier_guest",
+			Literal: "Running in SessionTierGuestReadOnly via X public guest GraphQL endpoints",
+		})
+	}
+	return rep
+}
+
+func (d *Driver) persistSession(ctx context.Context, patch map[string]any, clearKeys []string) {
+	if d.Host().PersistSessionConfig != nil {
+		_ = d.Host().PersistSessionConfig(ctx, patch, clearKeys)
+	}
+}
+
+func (d *Driver) refreshTier(msg string) {
+	status, tier, fallbackMsg := d.desiredState()
+	if strings.TrimSpace(msg) == "" {
+		msg = fallbackMsg
+	}
+	d.SetState(status, tier, msg)
+}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -13,7 +14,7 @@ import (
 
 	"github.com/eslizn/society/core/capability"
 	"github.com/eslizn/society/core/domain"
-	"github.com/eslizn/society/core/i18n"
+	"github.com/eslizn/society/core/providerkit"
 	"github.com/eslizn/society/core/seam/provider"
 )
 
@@ -22,32 +23,13 @@ const (
 	defaultOpenAPIAuthorize = "https://open.douyin.com/platform/oauth/connect/"
 )
 
-type dyAuthWatcher struct {
-	ch   chan domain.AuthChallenge
-	done chan struct{}
-	once sync.Once
-}
-
-func (w *dyAuthWatcher) close() {
-	w.once.Do(func() {
-		close(w.done)
-		close(w.ch)
-	})
-}
-
-type dyAuthSession struct {
-	state     string
-	challenge domain.AuthChallenge
-	watchers  map[*dyAuthWatcher]struct{}
-}
-
-// Driver implements AccountDriver and 6 optional ports for douyin.open_api.
+// Driver implements AccountDriver and 6 domain ports for douyin.open_api.
 type Driver struct {
-	desc         provider.ProviderDescriptor
-	cfg          provider.AccountConfig
-	host         provider.HostServices
+	*providerkit.DriverBase
+	providerkit.UnimplementedInteractionPort
+	providerkit.UnimplementedInsightPort
+
 	client       *http.Client
-	events       chan domain.EventEnvelope
 	clientKey    string
 	clientSecret string
 	redirectURI  string
@@ -55,201 +37,127 @@ type Driver struct {
 	apiBaseURL   string
 	authorizeURL string
 
-	mu           sync.RWMutex
-	tokenMu      sync.Mutex
-	started      bool
-	stopped      bool
-	eventsClosed bool
-	accessToken  string
-	refreshToken string
-	openID       string
-	lastCheck    time.Time
-	authSessions map[string]*dyAuthSession
-	eventSeq     int64
+	mu       sync.RWMutex
+	oauth    *providerkit.OAuth2Manager
+	authHub  *providerkit.AuthWatcherHub
+	openID   string
+	eventSeq uint64
 }
 
 var (
 	_ provider.AccountDriver      = (*Driver)(nil)
 	_ provider.AuthPort           = (*Driver)(nil)
-	_ provider.PublishingPort     = (*Driver)(nil)
-	_ provider.EngagementPort     = (*Driver)(nil)
+	_ provider.ContentPort        = (*Driver)(nil)
+	_ provider.InteractionPort    = (*Driver)(nil)
 	_ provider.MediaPort          = (*Driver)(nil)
-	_ provider.AnalyticsPort      = (*Driver)(nil)
+	_ provider.InsightPort        = (*Driver)(nil)
 	_ provider.WebhookInboundPort = (*Driver)(nil)
 )
 
 func newDriver(desc provider.ProviderDescriptor, cfg provider.AccountConfig, host provider.HostServices, client *http.Client) *Driver {
-	if host.Now == nil {
-		host.Now = time.Now
-	}
 	if client == nil {
-		client = newDefaultHTTPClient()
-	} else if client.Transport == nil {
-		cloned := *client
-		cloned.Transport = newDefaultHTTPClient().Transport
-		client = &cloned
+		client = providerkit.NewHTTPClient(30 * time.Second)
 	}
-	return &Driver{
-		desc:         desc,
-		cfg:          cfg,
-		host:         host,
+	if cfg.AccountID == "" {
+		cfg.AccountID = "douyin-open"
+	}
+	if cfg.Platform == "" {
+		cfg.Platform = Platform
+	}
+	d := &Driver{
+		DriverBase:   providerkit.NewDriverBase(cfg, host, desc, 64),
 		client:       client,
-		events:       make(chan domain.EventEnvelope, 64),
 		clientKey:    configString(cfg.Config, "client_key"),
 		clientSecret: configString(cfg.Config, "client_secret"),
-		accessToken:  configString(cfg.Config, "access_token"),
-		refreshToken: configString(cfg.Config, "refresh_token"),
 		openID:       configString(cfg.Config, "open_id"),
 		redirectURI:  configString(cfg.Config, "redirect_uri"),
 		webhookSec:   configString(cfg.Config, "webhook_secret"),
 		apiBaseURL:   strings.TrimRight(defaultStr(configString(cfg.Config, "api_base_url"), defaultOpenAPIBaseURL), "/"),
 		authorizeURL: defaultStr(configString(cfg.Config, "authorize_url"), defaultOpenAPIAuthorize),
-		authSessions: make(map[string]*dyAuthSession),
+		authHub:      providerkit.NewAuthWatcherHub(),
 	}
+	initial := providerkit.OAuthTokens{
+		AccessToken:  configString(cfg.Config, "access_token"),
+		RefreshToken: configString(cfg.Config, "refresh_token"),
+	}
+	d.oauth = providerkit.NewOAuth2Manager(
+		initial,
+		d.Now,
+		d.refreshOAuthTokens,
+		func(ctx context.Context, patch map[string]any, clearKeys []string) error {
+			if host.PersistSessionConfig != nil {
+				return host.PersistSessionConfig(ctx, patch, clearKeys)
+			}
+			return nil
+		},
+	)
+	return d
 }
 
-func (d *Driver) now() time.Time { return d.host.Now().UTC() }
-
-func (d *Driver) Descriptor() provider.ProviderDescriptor { return d.desc }
-
-func (d *Driver) Events() <-chan domain.EventEnvelope {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-	return d.events
-}
-
-func (d *Driver) Start(_ context.Context) error {
-	d.mu.Lock()
-	if d.eventsClosed || d.events == nil {
-		d.events = make(chan domain.EventEnvelope, 64)
-		d.eventsClosed = false
+func (d *Driver) Start(ctx context.Context) error {
+	if ctx != nil && ctx.Err() != nil {
+		return wrapTransportError("start", ctx.Err())
 	}
-	d.started = true
-	d.stopped = false
-	d.lastCheck = d.now()
-	d.mu.Unlock()
+	status := domain.AccountStatusAuthRequired
+	tier := domain.SessionTierAuthRequired
+	msg := "Douyin OAuth 2.0 access_token required"
+	if d.oauth.Tokens().AccessToken != "" {
+		status = domain.AccountStatusOnline
+		tier = domain.SessionTierAuthenticated
+		msg = "online"
+	}
+	if _, started := d.MarkStarted(status, tier, msg); !started {
+		return nil
+	}
 	return nil
 }
 
-func (d *Driver) Stop(_ context.Context) error {
-	d.mu.Lock()
-	d.started = false
-	d.stopped = true
-	d.lastCheck = d.now()
-	for _, sess := range d.authSessions {
-		for w := range sess.watchers {
-			w.close()
-		}
-		clear(sess.watchers)
+func (d *Driver) Stop(ctx context.Context) error {
+	if ctx != nil && ctx.Err() != nil {
+		return wrapTransportError("stop", ctx.Err())
 	}
-	if !d.eventsClosed && d.events != nil {
-		close(d.events)
-		d.eventsClosed = true
-	}
-	d.mu.Unlock()
+	d.authHub.Reset()
+	d.MarkStopped("stopped")
 	return nil
-}
-
-func (d *Driver) Health(_ context.Context) provider.HealthReport {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-	status := domain.AccountStatusStopped
-	if d.started && !d.stopped {
-		if d.accessToken != "" {
-			status = domain.AccountStatusOnline
-		} else {
-			status = domain.AccountStatusAuthRequired
-		}
-	}
-	return provider.HealthReport{Status: status, CheckedAt: d.lastCheck}
 }
 
 func (d *Driver) ResolveCapabilities(_ context.Context) capability.Report {
-	d.mu.RLock()
-	started := d.started && !d.stopped
-	authed := d.accessToken != ""
-	d.mu.RUnlock()
-
-	rep := capability.NewReport(d.desc.StaticCaps.Slice()...)
-	if !started {
-		reason := i18n.Text{Key: "douyin.open_api.cap.stopped", Literal: "Douyin Open API driver is stopped"}
-		for _, c := range rep.StaticCaps.Slice() {
-			rep.Disable(c, reason)
-		}
-		return rep
-	}
-	if !authed {
-		reason := i18n.Text{Key: "douyin.open_api.cap.auth_required", Literal: "Douyin OAuth 2.0 access_token required"}
-		for _, c := range rep.StaticCaps.Slice() {
-			if c != capability.RuntimeOfficialAPI && c != capability.AuthOAuth && c != capability.WebhookInbound {
-				rep.Disable(c, reason)
-			}
-		}
-	}
-	return rep
+	return d.BaseCapabilities(capability.AuthOAuth, capability.WebhookInbound)
 }
 
-func (d *Driver) requireStarted() error {
-	d.mu.RLock()
-	started := d.started && !d.stopped
-	d.mu.RUnlock()
-	if !started {
-		return domain.WrapError(domain.ErrAccountNotReady, "douyin.open_api driver is not started")
-	}
-	return nil
+func (d *Driver) nextEventID() (uint64, string) {
+	d.mu.Lock()
+	d.eventSeq++
+	seq := d.eventSeq
+	d.mu.Unlock()
+	return seq, fmt.Sprintf("dy-wh-%d", seq)
 }
 
-func (d *Driver) requireOnline() error {
-	d.mu.RLock()
-	started := d.started && !d.stopped
-	tok := d.accessToken
-	d.mu.RUnlock()
-	if !started {
-		return domain.WrapError(domain.ErrAccountNotReady, "douyin.open_api driver is not started")
-	}
-	if tok == "" {
-		return domain.WrapError(domain.ErrAuthRequired, "douyin.open_api requires OAuth access_token")
-	}
-	return nil
-}
-
-func (d *Driver) refreshAccessToken(ctx context.Context, staleToken string) (bool, error) {
-	d.tokenMu.Lock()
-	defer d.tokenMu.Unlock()
-
-	d.mu.RLock()
-	curTok := d.accessToken
-	rt := d.refreshToken
-	d.mu.RUnlock()
-	if rt == "" {
-		return false, nil
-	}
-	if curTok != "" && curTok != staleToken {
-		return true, nil
-	}
+func (d *Driver) refreshOAuthTokens(ctx context.Context, refreshToken string) (providerkit.OAuthTokens, error) {
 	form := url.Values{
 		"client_key":    {d.clientKey},
 		"grant_type":    {"refresh_token"},
-		"refresh_token": {rt},
+		"refresh_token": {refreshToken},
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.apiBaseURL+"/oauth/refresh_token/", strings.NewReader(form.Encode()))
 	if err != nil {
-		return false, domain.WrapError(domain.ErrInvalidArgument, "failed to build Douyin OAuth refresh request")
+		return providerkit.OAuthTokens{}, domain.WrapError(domain.ErrInvalidArgument, "failed to build Douyin OAuth refresh request")
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	resp, err := d.client.Do(req)
 	if err != nil {
-		return false, wrapTransportError("oauth refresh_token", err)
+		return providerkit.OAuthTokens{}, wrapTransportError("oauth refresh_token", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	raw, err := providerkit.ReadBounded(resp.Body, 1<<20)
 	if err != nil {
-		return false, wrapTransportError("read oauth refresh_token", err)
+		return providerkit.OAuthTokens{}, err
 	}
 	var parsed struct {
 		Data struct {
 			AccessToken  string `json:"access_token"`
 			RefreshToken string `json:"refresh_token"`
+			ExpiresIn    int64  `json:"expires_in"`
 			ErrorCode    int    `json:"error_code"`
 			Description  string `json:"description"`
 		} `json:"data"`
@@ -259,28 +167,33 @@ func (d *Driver) refreshAccessToken(ctx context.Context, staleToken string) (boo
 		} `json:"extra"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return false, domain.WrapError(domain.ErrUpstreamTemporary, "invalid JSON from OAuth refresh endpoint")
+		return providerkit.OAuthTokens{}, domain.WrapError(domain.ErrUpstreamTemporary, "invalid JSON from OAuth refresh endpoint")
 	}
 	errCode, desc := parsed.Extra.ErrorCode, parsed.Extra.Description
 	if errCode == 0 && parsed.Data.ErrorCode != 0 {
 		errCode, desc = parsed.Data.ErrorCode, parsed.Data.Description
 	}
 	if resp.StatusCode >= 400 || errCode != 0 {
-		return false, mapOpenAPIError(resp.StatusCode, errCode, desc, resp.Header, d.now())
+		return providerkit.OAuthTokens{}, mapOpenAPIError(resp.StatusCode, errCode, desc, resp.Header, d.Now())
 	}
 	if parsed.Data.AccessToken == "" {
-		return false, domain.WrapError(domain.ErrAuthRequired, "OAuth refresh endpoint returned empty access_token")
+		return providerkit.OAuthTokens{}, domain.WrapError(domain.ErrAuthRequired, "OAuth refresh endpoint returned empty access_token")
 	}
-	d.mu.Lock()
-	d.accessToken = parsed.Data.AccessToken
-	if parsed.Data.RefreshToken != "" {
-		d.refreshToken = parsed.Data.RefreshToken
+	var exp time.Time
+	if parsed.Data.ExpiresIn > 0 {
+		exp = d.Now().Add(time.Duration(parsed.Data.ExpiresIn) * time.Second)
 	}
-	d.mu.Unlock()
-	return true, nil
+	return providerkit.OAuthTokens{
+		AccessToken:  parsed.Data.AccessToken,
+		RefreshToken: parsed.Data.RefreshToken,
+		ExpiresAt:    exp,
+	}, nil
 }
 
 func (d *Driver) doJSON(ctx context.Context, method, path string, query url.Values, body any, out any) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var bodyBytes []byte
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -290,14 +203,16 @@ func (d *Driver) doJSON(ctx context.Context, method, path string, query url.Valu
 		bodyBytes = b
 	}
 	for attempt := 0; attempt < 2; attempt++ {
+		tok, err := d.oauth.AccessToken(ctx)
+		if err != nil {
+			return err
+		}
 		q := make(url.Values, len(query)+1)
 		for k, vs := range query {
 			q[k] = append([]string(nil), vs...)
 		}
 		d.mu.RLock()
-		tok := d.accessToken
 		openID := d.openID
-		hasRefresh := d.refreshToken != ""
 		d.mu.RUnlock()
 		if openID != "" && q.Get("open_id") == "" {
 			q.Set("open_id", openID)
@@ -318,17 +233,15 @@ func (d *Driver) doJSON(ctx context.Context, method, path string, query url.Valu
 		if body != nil {
 			req.Header.Set("Content-Type", "application/json")
 		}
-		if tok != "" {
-			req.Header.Set("access-token", tok)
-		}
+		req.Header.Set("access-token", tok)
 		resp, err := d.client.Do(req)
 		if err != nil {
 			return wrapTransportError(method+" "+path, err)
 		}
-		raw, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+		raw, readErr := providerkit.ReadBounded(resp.Body, 4<<20)
 		_ = resp.Body.Close()
-		if err != nil {
-			return wrapTransportError("read "+path, err)
+		if readErr != nil {
+			return readErr
 		}
 		var env struct {
 			Data struct {
@@ -341,19 +254,22 @@ func (d *Driver) doJSON(ctx context.Context, method, path string, query url.Valu
 			} `json:"extra"`
 		}
 		_ = json.Unmarshal(raw, &env)
-		errCode := env.Extra.ErrorCode
-		desc := env.Extra.Description
+		errCode, desc := env.Extra.ErrorCode, env.Extra.Description
 		if errCode == 0 && env.Data.ErrorCode != 0 {
-			errCode = env.Data.ErrorCode
-			desc = env.Data.Description
+			errCode, desc = env.Data.ErrorCode, env.Data.Description
 		}
 		if resp.StatusCode >= 400 || errCode != 0 {
-			if attempt == 0 && hasRefresh && (errCode == 10008 || errCode == 2190008) {
-				if refreshed, rerr := d.refreshAccessToken(ctx, tok); rerr == nil && refreshed {
+			cur := d.oauth.Tokens()
+			if attempt == 0 && cur.RefreshToken != "" && (errCode == 10008 || errCode == 2190008) {
+				if newTok, rerr := d.refreshOAuthTokens(ctx, cur.RefreshToken); rerr == nil {
+					_ = d.oauth.SetTokens(ctx, newTok, map[string]any{
+						"access_token":  newTok.AccessToken,
+						"refresh_token": newTok.RefreshToken,
+					})
 					continue
 				}
 			}
-			return mapOpenAPIError(resp.StatusCode, errCode, desc, resp.Header, d.now())
+			return mapOpenAPIError(resp.StatusCode, errCode, desc, resp.Header, d.Now())
 		}
 		if out != nil && len(bytes.TrimSpace(raw)) > 0 {
 			if err := json.Unmarshal(raw, out); err != nil {

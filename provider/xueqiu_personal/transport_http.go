@@ -302,16 +302,22 @@ func (u xqUser) avatar() string {
 	return dom + "/" + strings.TrimLeft(first, "/")
 }
 
-func (u xqUser) toContact() domain.Contact {
+func (u xqUser) toEntity(self bool) domain.Entity {
 	id := u.idString()
-	return domain.Contact{
-		ContactID: id,
+	subj := domain.UserSubject(id)
+	if self {
+		subj = domain.SelfSubject()
+	}
+	return domain.Entity{
+		Subject:   subj,
 		Platform:  Platform,
 		Name:      u.ScreenName,
 		Handle:    id,
 		AvatarURL: u.avatar(),
 		Bio:       stripHTML(u.Description),
+		Verified:  u.Verified,
 		Extras: domain.Extras{
+			"xueqiu.user_id":         id,
 			"xueqiu.followers_count": u.FollowersCount,
 			"xueqiu.friends_count":   u.FriendsCount,
 			"xueqiu.verified":        u.Verified,
@@ -399,6 +405,7 @@ func (s xqStatus) toPublication(webBaseURL string) domain.Publication {
 		updTime = timeFromMillis(s.EditedAt)
 	}
 	pub := domain.Publication{
+		Subject:       domain.PublicationSubject(id, ""),
 		PublicationID: id,
 		RemoteID:      id,
 		RemoteURL:     remoteURL,
@@ -432,34 +439,34 @@ func (s xqStatus) toPublication(webBaseURL string) domain.Publication {
 	return pub
 }
 
-func (t *HTTPTransport) GetUser(ctx context.Context, userID string) (domain.Contact, error) {
+func (t *HTTPTransport) GetUser(ctx context.Context, userID string) (domain.Entity, error) {
 	id := strings.TrimSpace(userID)
 	if id == "" {
-		return domain.Contact{}, domain.WrapError(domain.ErrInvalidArgument, "user_id is required")
+		return domain.Entity{}, domain.WrapError(domain.ErrInvalidArgument, "user_id is required")
 	}
 	q := url.Values{"user_id": {id}}
 	var resp struct {
 		User xqUser `json:"user"`
 	}
 	if err := t.doJSON(ctx, http.MethodGet, t.apiBaseURL+"/statuses/original/show.json?"+q.Encode(), nil, false, &resp); err != nil {
-		return domain.Contact{}, err
+		return domain.Entity{}, err
 	}
 	if resp.User.idString() == "" {
 		// Some responses return user fields at root.
 		var root xqUser
 		q2 := url.Values{"id": {id}}
 		if err := t.doJSON(ctx, http.MethodGet, t.apiBaseURL+"/users/show.json?"+q2.Encode(), nil, false, &root); err != nil {
-			return domain.Contact{}, err
+			return domain.Entity{}, err
 		}
 		if root.idString() == "" {
-			return domain.Contact{}, domain.WrapError(domain.ErrNotFound, fmt.Sprintf("xueqiu user %q not found", id))
+			return domain.Entity{}, domain.WrapError(domain.ErrNotFound, fmt.Sprintf("xueqiu user %q not found", id))
 		}
-		return root.toContact(), nil
+		return root.toEntity(false), nil
 	}
-	return resp.User.toContact(), nil
+	return resp.User.toEntity(false), nil
 }
 
-func (t *HTTPTransport) SearchUsers(ctx context.Context, query string, page, size int32) ([]domain.Contact, string, error) {
+func (t *HTTPTransport) SearchUsers(ctx context.Context, query string, page, size int32) ([]domain.Entity, string, error) {
 	if page <= 0 {
 		page = 1
 	}
@@ -478,10 +485,10 @@ func (t *HTTPTransport) SearchUsers(ctx context.Context, query string, page, siz
 	if err := t.doJSON(ctx, http.MethodGet, t.apiBaseURL+"/query/v1/search/user.json?"+q.Encode(), nil, false, &resp); err != nil {
 		return nil, "", err
 	}
-	out := make([]domain.Contact, 0, len(resp.List))
+	out := make([]domain.Entity, 0, len(resp.List))
 	for _, u := range resp.List {
 		if u.idString() != "" {
-			out = append(out, u.toContact())
+			out = append(out, u.toEntity(false))
 		}
 	}
 	next := ""
@@ -491,54 +498,47 @@ func (t *HTTPTransport) SearchUsers(ctx context.Context, query string, page, siz
 	return out, next, nil
 }
 
-func (t *HTTPTransport) GetOwnProfile(ctx context.Context) (domain.OwnProfile, error) {
+func (t *HTTPTransport) GetOwnProfile(ctx context.Context) (domain.Entity, error) {
 	uid := t.SelfUserID()
 	if !t.HasLoginSession() {
-		return domain.OwnProfile{}, domain.WrapError(domain.ErrAuthRequired, "xueqiu profile requires login")
+		return domain.Entity{}, domain.WrapError(domain.ErrAuthRequired, "xueqiu profile requires login")
 	}
 	if uid == "" {
-		return domain.OwnProfile{}, domain.WrapError(domain.ErrAuthRequired, "xueqiu cookie is missing user id (u)")
+		return domain.Entity{}, domain.WrapError(domain.ErrAuthRequired, "xueqiu cookie is missing user id (u)")
 	}
-	c, err := t.GetUser(ctx, uid)
+	ent, err := t.GetUser(ctx, uid)
 	if err != nil {
-		return domain.OwnProfile{}, err
+		return domain.Entity{}, err
 	}
-	return domain.OwnProfile{
-		UserID:      c.ContactID,
-		Platform:    Platform,
-		Handle:      c.Handle,
-		DisplayName: c.Name,
-		AvatarURL:   c.AvatarURL,
-		Bio:         c.Bio,
-		SyncedAt:    t.now().UTC(),
-		Extras:      c.Extras,
-	}, nil
+	ent.Subject = domain.SelfSubject()
+	ent.UpdatedAt = t.now().UTC()
+	return ent, nil
 }
 
-func (t *HTTPTransport) UpdateOwnProfile(ctx context.Context, req provider.UpdateOwnProfileRequest) (domain.OwnProfile, error) {
+func (t *HTTPTransport) UpdateOwnProfile(ctx context.Context, displayName, bio *string) (domain.Entity, error) {
 	form := url.Values{}
-	if req.DisplayName != nil {
-		form.Set("screen_name", *req.DisplayName)
+	if displayName != nil {
+		form.Set("screen_name", *displayName)
 	}
-	if req.Bio != nil {
-		form.Set("description", *req.Bio)
+	if bio != nil {
+		form.Set("description", *bio)
 	}
 	if len(form) == 0 {
 		return t.GetOwnProfile(ctx)
 	}
 	if err := t.doJSON(ctx, http.MethodPost, t.webBaseURL+"/account/update_profile.json", form, true, nil); err != nil {
-		return domain.OwnProfile{}, err
+		return domain.Entity{}, err
 	}
 	prof, err := t.GetOwnProfile(ctx)
 	if err != nil {
 		uid := t.SelfUserID()
-		prof = domain.OwnProfile{UserID: uid, Platform: Platform, Handle: uid, SyncedAt: t.now().UTC()}
+		prof = domain.Entity{Subject: domain.SelfSubject(), Platform: Platform, Handle: uid, UpdatedAt: t.now().UTC()}
 	}
-	if req.DisplayName != nil {
-		prof.DisplayName = *req.DisplayName
+	if displayName != nil {
+		prof.Name = *displayName
 	}
-	if req.Bio != nil {
-		prof.Bio = *req.Bio
+	if bio != nil {
+		prof.Bio = *bio
 	}
 	return prof, nil
 }
@@ -818,8 +818,15 @@ func (t *HTTPTransport) PinPost(ctx context.Context, postID string, pinned bool)
 	}
 	pub, err := t.GetPost(ctx, id)
 	if err != nil {
-		pub = domain.Publication{PublicationID: id, RemoteID: id, Platform: Platform, Status: domain.PublishStatusPublished}
+		pub = domain.Publication{
+			Subject:       domain.PublicationSubject(id, ""),
+			PublicationID: id,
+			RemoteID:      id,
+			Platform:      Platform,
+			Status:        domain.PublishStatusPublished,
+		}
 	}
+	pub.Pinned = pinned
 	if pub.Extras == nil {
 		pub.Extras = domain.Extras{}
 	}
@@ -837,6 +844,7 @@ func (t *HTTPTransport) ReadArticle(ctx context.Context, postID string) (domain.
 		title = "雪球长文 " + pub.PublicationID
 	}
 	return domain.ArticleContent{
+		Subject:     domain.PublicationSubject(pub.PublicationID, ""),
 		Title:       title,
 		Author:      pub.AuthorName,
 		SourceName:  "雪球",
@@ -861,7 +869,7 @@ func (t *HTTPTransport) GetAccountMetrics(ctx context.Context) (domain.MetricSna
 		counters["following"] = float64(v)
 	}
 	return domain.MetricSnapshot{
-		SubjectID:  prof.UserID,
+		Subject:    domain.SelfSubject(),
 		Platform:   Platform,
 		CapturedAt: t.now().UTC(),
 		Counters:   counters,
@@ -886,14 +894,14 @@ func (t *HTTPTransport) GetContentMetrics(ctx context.Context, postID string) (d
 		}
 	}
 	return domain.MetricSnapshot{
-		SubjectID:  pub.PublicationID,
+		Subject:    domain.PublicationSubject(pub.PublicationID, ""),
 		Platform:   Platform,
 		CapturedAt: t.now().UTC(),
 		Counters:   counters,
 	}, nil
 }
 
-func (t *HTTPTransport) ListSubscriptions(ctx context.Context, query string) ([]domain.Subscription, error) {
+func (t *HTTPTransport) ListSubscriptions(ctx context.Context, query string) ([]domain.RelationEdge, error) {
 	uid := t.SelfUserID()
 	if uid == "" {
 		return nil, nil
@@ -910,7 +918,7 @@ func (t *HTTPTransport) ListSubscriptions(ctx context.Context, query string) ([]
 		return nil, err
 	}
 	needle := strings.ToLower(strings.TrimSpace(query))
-	out := make([]domain.Subscription, 0, len(resp.Users))
+	out := make([]domain.RelationEdge, 0, len(resp.Users))
 	for _, u := range resp.Users {
 		id := u.idString()
 		if id == "" {
@@ -919,29 +927,38 @@ func (t *HTTPTransport) ListSubscriptions(ctx context.Context, query string) ([]
 		if needle != "" && !strings.Contains(strings.ToLower(u.ScreenName+" "+id), needle) {
 			continue
 		}
-		out = append(out, domain.Subscription{
-			SubscriptionID: id,
-			Platform:       Platform,
-			Name:           u.ScreenName,
-			Handle:         id,
-			Description:    stripHTML(u.Description),
-			AvatarURL:      u.avatar(),
-			Kind:           "user",
-			Verified:       u.Verified,
+		ent := u.toEntity(false)
+		out = append(out, domain.RelationEdge{
+			EdgeID:    id,
+			Platform:  Platform,
+			Target:    domain.UserSubject(id),
+			Kind:      domain.RelationKindFollowing,
+			Direction: "outgoing",
+			State:     "active",
+			Entity:    &ent,
+			UpdatedAt: t.now().UTC(),
 		})
 	}
 	return out, nil
 }
 
-func (t *HTTPTransport) FollowUser(ctx context.Context, userID string) (domain.Subscription, error) {
+func (t *HTTPTransport) FollowUser(ctx context.Context, userID string) (domain.RelationEdge, error) {
 	id := strings.TrimSpace(userID)
 	if id == "" {
-		return domain.Subscription{}, domain.WrapError(domain.ErrInvalidArgument, "user_id is required")
+		return domain.RelationEdge{}, domain.WrapError(domain.ErrInvalidArgument, "user_id is required")
 	}
 	if err := t.doJSON(ctx, http.MethodPost, t.webBaseURL+"/friendships/create/"+url.PathEscape(id)+".json", url.Values{}, true, nil); err != nil {
-		return domain.Subscription{}, err
+		return domain.RelationEdge{}, err
 	}
-	return domain.Subscription{SubscriptionID: id, Platform: Platform, Handle: id, Kind: "user"}, nil
+	return domain.RelationEdge{
+		EdgeID:    id,
+		Platform:  Platform,
+		Target:    domain.UserSubject(id),
+		Kind:      domain.RelationKindFollowing,
+		Direction: "outgoing",
+		State:     "active",
+		UpdatedAt: t.now().UTC(),
+	}, nil
 }
 
 func (t *HTTPTransport) UnfollowUser(ctx context.Context, userID string) error {
@@ -1028,9 +1045,10 @@ func (t *HTTPTransport) ListComments(ctx context.Context, postID string, pageSiz
 	for _, c := range resp.Comments {
 		cid := strings.Trim(strings.TrimSpace(string(c.ID)), `"`)
 		item := domain.Comment{
+			Subject:   domain.CommentSubject(id, cid),
 			CommentID: cid,
 			Platform:  Platform,
-			ContentID: id,
+			Target:    domain.PublicationSubject(id, ""),
 			Text:      stripHTML(c.Text),
 			LikeCount: c.LikeCount,
 			CreatedAt: timeFromMillis(c.CreatedAt),
@@ -1049,13 +1067,13 @@ func (t *HTTPTransport) ListComments(ctx context.Context, postID string, pageSiz
 	return out, next, nil
 }
 
-func (t *HTTPTransport) ReplyComment(ctx context.Context, req provider.ReplyCommentRequest) (domain.Comment, error) {
+func (t *HTTPTransport) ReplyComment(ctx context.Context, postID, parentCommentID, text string) (domain.Comment, error) {
 	form := url.Values{
-		"id":      {strings.TrimSpace(req.ContentID)},
-		"comment": {req.Text},
+		"id":      {strings.TrimSpace(postID)},
+		"comment": {text},
 	}
-	if req.ParentCommentID != "" {
-		form.Set("cid", req.ParentCommentID)
+	if parentCommentID != "" {
+		form.Set("cid", parentCommentID)
 	}
 	var resp struct {
 		ID        json.RawMessage `json:"id"`
@@ -1068,11 +1086,12 @@ func (t *HTTPTransport) ReplyComment(ctx context.Context, req provider.ReplyComm
 	}
 	cid := strings.Trim(strings.TrimSpace(string(resp.ID)), `"`)
 	out := domain.Comment{
+		Subject:         domain.CommentSubject(postID, cid),
 		CommentID:       cid,
 		Platform:        Platform,
-		ContentID:       req.ContentID,
-		ParentCommentID: req.ParentCommentID,
-		Text:            defaultStr(stripHTML(resp.Text), req.Text),
+		Target:          domain.PublicationSubject(postID, ""),
+		ParentCommentID: parentCommentID,
+		Text:            defaultStr(stripHTML(resp.Text), text),
 		CreatedAt:       timeFromMillis(resp.CreatedAt),
 	}
 	if resp.User != nil {
@@ -1128,18 +1147,19 @@ func (t *HTTPTransport) ListFavorites(ctx context.Context, pageSize int32, pageT
 	out := make([]domain.CollectionItem, 0, len(resp.List))
 	for _, st := range resp.List {
 		pub := st.toPublication(t.webBaseURL)
+		src := domain.PublicationSubject(pub.PublicationID, "")
 		out = append(out, domain.CollectionItem{
-			ItemID:     pub.PublicationID,
-			Platform:   Platform,
-			Kind:       "post",
-			Title:      pub.Title,
-			Text:       pub.Body,
-			SourceID:   pub.AuthorID,
-			SourceName: pub.AuthorName,
-			URL:        pub.RemoteURL,
-			Media:      pub.Media,
-			CreatedAt:  pub.PublishedAt,
-			UpdatedAt:  pub.UpdatedAt,
+			Subject:   domain.CollectionSubject(pub.PublicationID),
+			ItemID:    pub.PublicationID,
+			Platform:  Platform,
+			Kind:      "post",
+			Title:     pub.Title,
+			Text:      pub.Body,
+			Source:    &src,
+			URL:       pub.RemoteURL,
+			Media:     pub.Media,
+			CreatedAt: pub.PublishedAt,
+			UpdatedAt: pub.UpdatedAt,
 		})
 	}
 	next := ""
@@ -1154,37 +1174,45 @@ func (t *HTTPTransport) GetFavorite(ctx context.Context, itemID string) (domain.
 	if err != nil {
 		return domain.CollectionItem{}, err
 	}
+	src := domain.PublicationSubject(pub.PublicationID, "")
 	return domain.CollectionItem{
-		ItemID:     pub.PublicationID,
-		Platform:   Platform,
-		Kind:       "post",
-		Title:      pub.Title,
-		Text:       pub.Body,
-		SourceID:   pub.AuthorID,
-		SourceName: pub.AuthorName,
-		URL:        pub.RemoteURL,
-		Media:      pub.Media,
-		CreatedAt:  pub.PublishedAt,
-		UpdatedAt:  pub.UpdatedAt,
+		Subject:   domain.CollectionSubject(pub.PublicationID),
+		ItemID:    pub.PublicationID,
+		Platform:  Platform,
+		Kind:      "post",
+		Title:     pub.Title,
+		Text:      pub.Body,
+		Source:    &src,
+		URL:       pub.RemoteURL,
+		Media:     pub.Media,
+		CreatedAt: pub.PublishedAt,
+		UpdatedAt: pub.UpdatedAt,
 	}, nil
 }
 
 func (t *HTTPTransport) AddFavorite(ctx context.Context, req provider.SaveCollectionRequest) (domain.CollectionItem, error) {
-	id := strings.TrimSpace(req.SourceMessageID)
+	var id string
+	if req.Source != nil {
+		id = strings.TrimSpace(req.Source.ID)
+	}
 	if id == "" {
-		return domain.CollectionItem{}, domain.WrapError(domain.ErrInvalidArgument, "source_message_id (Xueqiu post ID) is required to bookmark")
+		return domain.CollectionItem{}, domain.WrapError(domain.ErrInvalidArgument, "source.id (Xueqiu post ID) is required to bookmark")
 	}
 	if err := t.doJSON(ctx, http.MethodPost, t.webBaseURL+"/favorites/create.json", url.Values{"id": {id}}, true, nil); err != nil {
 		return domain.CollectionItem{}, err
 	}
+	src := domain.PublicationSubject(id, "")
+	now := t.now().UTC()
 	return domain.CollectionItem{
+		Subject:   domain.CollectionSubject(id),
 		ItemID:    id,
 		Platform:  Platform,
 		Kind:      defaultStr(req.Kind, "post"),
 		Title:     req.Title,
 		Text:      req.Text,
-		CreatedAt: t.now().UTC(),
-		UpdatedAt: t.now().UTC(),
+		Source:    &src,
+		CreatedAt: now,
+		UpdatedAt: now,
 	}, nil
 }
 

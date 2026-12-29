@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"sort"
 	"strconv"
@@ -26,35 +25,36 @@ import (
 	"github.com/eslizn/society/provider/wechat_personal/internal/storage/runtime"
 )
 
-// nativeActiveCaps enumerates the exact 25 capabilities backed by the pure-Go
-// native Linux PC WeChat protocol stack. All other StaticCaps() entries are
-// marked false in GetCapabilities with an explicit daemon-mode reason.
+// nativeActiveCaps enumerates the 27 flat capabilities backed by the pure-Go
+// native Linux PC WeChat protocol stack across 8 domain ports.
 var nativeActiveCaps = map[capability.Cap]bool{
 	capability.RuntimeNativeProtocol:  true,
 	capability.AuthQR:                 true,
-	capability.MessagingSend:          true,
-	capability.MessagingRecall:        true,
-	capability.MessagingForward:       true,
-	capability.MessagingHistory:       true,
-	capability.MessagingSearch:        true,
-	capability.DirectoryTargets:       true,
-	capability.DirectoryContacts:      true,
-	capability.DirectoryAlias:         true,
-	capability.DirectorySync:          true,
-	capability.DirectoryContactManage: true,
-	capability.DirectoryLabelsRead:    true,
-	capability.RoomRead:               true,
-	capability.RoomMembers:            true,
-	capability.RoomTopic:              true,
-	capability.RoomAnnounce:           true,
-	capability.RoomFriendship:         true,
-	capability.RoomFriendshipRead:     true,
+	capability.EntityReadSelf:         true,
+	capability.EntityReadUser:         true,
+	capability.EntityReadConversation: true,
+	capability.EntityReadRoom:         true,
+	capability.EntityQRRoom:           true,
+	capability.EntitySync:             true,
+	capability.EntityWriteUser:        true,
+	capability.EntityWriteRoom:        true,
+	capability.RelationReadFriend:     true,
+	capability.RelationActFriend:      true,
+	capability.RoomMembersRead:        true,
 	capability.RoomCreate:             true,
 	capability.RoomLeave:              true,
-	capability.RoomQRCode:             true,
+	capability.RoomMembersAdd:         true,
+	capability.RoomMembersRemove:      true,
+	capability.MessagingHistory:       true,
+	capability.MessagingSearch:        true,
+	capability.MessagingSend:          true,
+	capability.MessagingForward:       true,
+	capability.DeleteMessage:          true,
+	capability.TagRead:                true,
+	capability.TagManage:              true,
+	capability.TagAssign:              true,
 	capability.MediaUpload:            true,
 	capability.MediaDownload:          true,
-	capability.ProfileRead:            true,
 }
 
 type nativeLoginOp struct {
@@ -101,11 +101,6 @@ type NativeTransport struct {
 	friendReqs   *incomingFriendReqStore
 	broker       *eventBroker
 }
-
-var (
-	_ Transport          = (*NativeTransport)(nil)
-	_ lifecycleTransport = (*NativeTransport)(nil)
-)
 
 // NewNativeTransport constructs a NativeTransport without starting network I/O.
 // Call Start before issuing authenticated operations.
@@ -381,7 +376,6 @@ func nativeUnsupported(feature string) error {
 	return domain.WrapError(
 		domain.ErrUnsupportedCapability,
 		feature+" is not supported by the pure-Go native WeChat protocol",
-		domain.WithRemediation("Configure transport_mode=\"daemon\" with config.daemon_url (agent-wechat) to use this capability."),
 	)
 }
 
@@ -401,7 +395,7 @@ func (t *NativeTransport) GetCapabilities(_ context.Context) (AccountCapabilitie
 			features = append(features, key)
 		} else {
 			caps[key] = false
-			disabled[key] = "not supported in pure-Go native mode; configure daemon_url (agent-wechat) to enable"
+			disabled[key] = "not supported in pure-Go native mode"
 		}
 	}
 	sort.Strings(features)
@@ -2047,173 +2041,6 @@ func (t *NativeTransport) UploadMedia(_ context.Context, filename, mimeType stri
 		SizeBytes: int64(len(entry.data)),
 		URL:       "https://wechat-native.local/v1/media/" + entry.id,
 	}, nil
-}
-
-// -----------------------------------------------------------------------------
-// Daemon-only methods (explicitly return ErrUnsupportedCapability)
-// -----------------------------------------------------------------------------
-
-func (t *NativeTransport) UpdateOwnProfile(context.Context, OwnProfilePatchInput) (OwnProfileView, error) {
-	return OwnProfileView{}, nativeUnsupported("profile updates")
-}
-func (t *NativeTransport) UploadProfileAvatar(context.Context, string, []byte) error {
-	return nativeUnsupported("profile avatar upload")
-}
-func (t *NativeTransport) UploadProfileCover(context.Context, string, []byte) error {
-	return nativeUnsupported("profile cover upload")
-}
-func (t *NativeTransport) GetProfileQRCode(context.Context) ([]byte, error) {
-	return nil, nativeUnsupported("own profile QR code")
-}
-func (t *NativeTransport) GetTextStatus(context.Context) (OwnTextStatusView, error) {
-	return OwnTextStatusView{}, nativeUnsupported("text status")
-}
-func (t *NativeTransport) SetTextStatus(context.Context, string, SetOwnTextStatusInput) (OwnTextStatus, error) {
-	return OwnTextStatus{}, nativeUnsupported("text status")
-}
-func (t *NativeTransport) ClearTextStatus(context.Context) (OwnTextStatusClearResult, error) {
-	return OwnTextStatusClearResult{}, nativeUnsupported("text status")
-}
-func (t *NativeTransport) SetTyping(context.Context, string, TypingSendRequest) (TypingUpdate, error) {
-	return TypingUpdate{}, nativeUnsupported("typing indicators")
-}
-func (t *NativeTransport) MarkRead(context.Context, string, ThreadReadStateRequest) error {
-	return nativeUnsupported("mark read")
-}
-func (t *NativeTransport) SetThreadUnreadMark(context.Context, string, ThreadUnreadMarkRequest) (NativeThread, error) {
-	return NativeThread{}, nativeUnsupported("thread unread mark")
-}
-func (t *NativeTransport) SetThreadNotifications(context.Context, string, ThreadNotificationsRequest) (NativeThread, error) {
-	return NativeThread{}, nativeUnsupported("thread notification settings")
-}
-func (t *NativeTransport) SetThreadPin(context.Context, string, ThreadPinRequest) (NativeThread, error) {
-	return NativeThread{}, nativeUnsupported("thread pinning")
-}
-func (t *NativeTransport) SetThreadFold(context.Context, string, ThreadFoldRequest) (NativeThread, error) {
-	return NativeThread{}, nativeUnsupported("thread folding")
-}
-func (t *NativeTransport) TranslateMessage(context.Context, string, MessageTranslationRequest) (MessageTranslation, error) {
-	return MessageTranslation{}, nativeUnsupported("message translation")
-}
-func (t *NativeTransport) ClearMessageTranslation(context.Context, string) error {
-	return nativeUnsupported("message translation")
-}
-func (t *NativeTransport) TranscribeMessage(context.Context, string) (MessageTranscript, error) {
-	return MessageTranscript{}, nativeUnsupported("voice transcription")
-}
-func (t *NativeTransport) GetMessageArticle(context.Context, string, int32) (MessageArticle, error) {
-	return MessageArticle{}, nativeUnsupported("article reading")
-}
-func (t *NativeTransport) DeleteContact(context.Context, string) error {
-	return nativeUnsupported("contact deletion")
-}
-func (t *NativeTransport) RejectContactRequest(context.Context, string, ContactRequestVersionInput) error {
-	return nativeUnsupported("rejecting friend requests")
-}
-func (t *NativeTransport) SetGroupMyName(context.Context, string, GroupMyNameRequest) (NativeGroup, error) {
-	return NativeGroup{}, nativeUnsupported("group display name")
-}
-func (t *NativeTransport) SetGroupJoinApproval(context.Context, string, GroupJoinApprovalRequest) (NativeGroup, error) {
-	return NativeGroup{}, nativeUnsupported("group join approval")
-}
-func (t *NativeTransport) SetGroupAdmin(context.Context, string, string, bool) error {
-	return nativeUnsupported("group admin management")
-}
-func (t *NativeTransport) PinGroupMessage(context.Context, string, string, bool) (bool, error) {
-	return false, nativeUnsupported("group message pinning")
-}
-func (t *NativeTransport) ListMoments(context.Context, string, string, bool, int32, string) (NativePage[Moment], error) {
-	return NativePage[Moment]{}, nativeUnsupported("Moments")
-}
-func (t *NativeTransport) GetMoment(context.Context, string, bool) (Moment, error) {
-	return Moment{}, nativeUnsupported("Moments")
-}
-func (t *NativeTransport) PostMoment(context.Context, string, MomentPostRequest) (Moment, error) {
-	return Moment{}, nativeUnsupported("Moments publishing")
-}
-func (t *NativeTransport) UpdateMoment(context.Context, string, MomentUpdate) (Moment, error) {
-	return Moment{}, nativeUnsupported("Moments pinning")
-}
-func (t *NativeTransport) DeleteMoment(context.Context, string) error {
-	return nativeUnsupported("Moments deletion")
-}
-func (t *NativeTransport) SetMomentLike(context.Context, string, bool) (bool, error) {
-	return false, nativeUnsupported("Moments reactions")
-}
-func (t *NativeTransport) AddMomentComment(context.Context, string, string, MomentCommentBody) (MomentComment, error) {
-	return MomentComment{}, nativeUnsupported("Moments comments")
-}
-func (t *NativeTransport) DeleteMomentComment(context.Context, string, string) error {
-	return nativeUnsupported("Moments comments")
-}
-func (t *NativeTransport) GetMomentArticle(context.Context, string, int32) (MessageArticle, error) {
-	return MessageArticle{}, nativeUnsupported("Moments articles")
-}
-func (t *NativeTransport) ListOfficialAccounts(context.Context, string, bool, int32, string) (NativePage[OfficialAccount], error) {
-	return NativePage[OfficialAccount]{}, nativeUnsupported("Official Account subscriptions")
-}
-func (t *NativeTransport) ListOfficialAccountFeed(context.Context, string, int32, string) (NativePage[OfficialAccountFeedItem], error) {
-	return NativePage[OfficialAccountFeedItem]{}, nativeUnsupported("Official Account feed")
-}
-func (t *NativeTransport) SearchOfficialAccounts(context.Context, OfficialAccountSearchRequest) (NativePage[OfficialAccount], error) {
-	return NativePage[OfficialAccount]{}, nativeUnsupported("Official Account search")
-}
-func (t *NativeTransport) FollowOfficialAccount(context.Context, string, FollowOfficialAccountRequest) (OfficialAccount, error) {
-	return OfficialAccount{}, nativeUnsupported("Official Account subscriptions")
-}
-func (t *NativeTransport) UnfollowOfficialAccount(context.Context, string) error {
-	return nativeUnsupported("Official Account subscriptions")
-}
-func (t *NativeTransport) SetOfficialAccountStar(context.Context, string, OfficialAccountStarRequest) (OfficialAccount, error) {
-	return OfficialAccount{}, nativeUnsupported("Official Account subscriptions")
-}
-func (t *NativeTransport) ClickOfficialAccountMenu(context.Context, string, string, OfficialAccountMenuClickRequest) error {
-	return nativeUnsupported("Official Account menus")
-}
-func (t *NativeTransport) ListFavorites(context.Context, string, string, bool, string, int32, string) (NativePage[Favorite], error) {
-	return NativePage[Favorite]{}, nativeUnsupported("Favorites")
-}
-func (t *NativeTransport) GetFavorite(context.Context, string) (Favorite, error) {
-	return Favorite{}, nativeUnsupported("Favorites")
-}
-func (t *NativeTransport) GetFavoriteArticle(context.Context, string, int32) (MessageArticle, error) {
-	return MessageArticle{}, nativeUnsupported("Favorites articles")
-}
-func (t *NativeTransport) CreateFavorite(context.Context, string, FavoriteCreateRequest) (Favorite, error) {
-	return Favorite{}, nativeUnsupported("Favorites")
-}
-func (t *NativeTransport) PatchFavorite(context.Context, string, FavoritePatchRequest) (Favorite, error) {
-	return Favorite{}, nativeUnsupported("Favorites")
-}
-func (t *NativeTransport) SetFavoriteNote(context.Context, string, FavoriteNoteRequest) (FavoriteNoteChange, error) {
-	return FavoriteNoteChange{}, nativeUnsupported("Favorites")
-}
-func (t *NativeTransport) DeleteFavorite(context.Context, string) error {
-	return nativeUnsupported("Favorites")
-}
-func (t *NativeTransport) ListFavoriteTags(context.Context) ([]FavoriteTag, error) {
-	return nil, nativeUnsupported("Favorites")
-}
-func (t *NativeTransport) CreateDownload(context.Context, DownloadRequest) (MediaJob, error) {
-	return MediaJob{}, nativeUnsupported("async media download jobs")
-}
-func (t *NativeTransport) GetDownloadContent(context.Context, string) (io.ReadCloser, string, string, int64, error) {
-	return nil, "", "", 0, nativeUnsupported("async media download jobs")
-}
-func (t *NativeTransport) ListTransfers(context.Context, string, int32, string) (NativePage[NativeTransfer], error) {
-	return NativePage[NativeTransfer]{}, nativeUnsupported("payments/transfers")
-}
-func (t *NativeTransport) AcceptTransfer(context.Context, string, string) (TransferActionResult, error) {
-	return TransferActionResult{}, nativeUnsupported("payments/transfers")
-}
-func (t *NativeTransport) RefuseTransfer(context.Context, string, string) (TransferActionResult, error) {
-	return TransferActionResult{}, nativeUnsupported("payments/transfers")
-}
-func (t *NativeTransport) GetRedPacket(context.Context, string) (RedPacketView, error) {
-	return RedPacketView{}, nativeUnsupported("red packets")
-}
-func (t *NativeTransport) OpenRedPacket(context.Context, string, string) (RedPacketOpenResult, error) {
-	return RedPacketOpenResult{}, nativeUnsupported("red packets")
 }
 
 func paginateSlice[T any](items []T, limit int32, cursor string) NativePage[T] {

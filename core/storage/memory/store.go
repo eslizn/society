@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/eslizn/society/core/capability"
 	"github.com/eslizn/society/core/domain"
 	"github.com/eslizn/society/core/seam/storage"
 )
@@ -19,8 +20,7 @@ import (
 // Option customizes a memory Store.
 type Option func(*Store)
 
-// WithClock overrides the clock used for default timestamps (e.g. BlobMeta.CreatedAt
-// and IdempotencyRecord TTL calculation).
+// WithClock overrides the clock used for default timestamps and TTL checks.
 func WithClock(now func() time.Time) Option {
 	return func(s *Store) {
 		if now != nil {
@@ -34,10 +34,32 @@ type blobEntry struct {
 	data []byte
 }
 
-type draftKey struct {
+type accountItemKey struct {
 	accountID string
-	draftID   string
+	itemID    string
 }
+
+type lockKey struct {
+	accountID string
+	bucket    capability.CooldownBucket
+}
+
+type mediaCacheKey struct {
+	accountID string
+	purpose   string
+	sha256    string
+}
+
+type mediaCacheEntry struct {
+	ref       domain.MediaRef
+	expiresAt time.Time
+}
+
+type nopSeekCloser struct {
+	*bytes.Reader
+}
+
+func (nopSeekCloser) Close() error { return nil }
 
 // Store is a thread-safe in-memory implementation of core/seam/storage.Store.
 type Store struct {
@@ -45,7 +67,7 @@ type Store struct {
 	closed bool
 	now    func() time.Time
 
-	writing  map[string]bool
+	writing  map[lockKey]bool
 	accounts map[string]domain.Account
 
 	events       []domain.EventEnvelope
@@ -54,7 +76,9 @@ type Store struct {
 
 	blobs       map[string]blobEntry
 	idempotency map[string]domain.IdempotencyRecord
-	drafts      map[draftKey]domain.ContentDraft
+	drafts      map[accountItemKey]domain.ContentDraft
+	watches     map[accountItemKey]domain.WatchRule
+	mediaCache  map[mediaCacheKey]mediaCacheEntry
 }
 
 // Ensure *Store satisfies storage.Store at compile time.
@@ -64,10 +88,13 @@ var _ storage.Store = (*Store)(nil)
 func New(opts ...Option) *Store {
 	s := &Store{
 		now:         time.Now,
+		writing:     make(map[lockKey]bool),
 		accounts:    make(map[string]domain.Account),
 		blobs:       make(map[string]blobEntry),
 		idempotency: make(map[string]domain.IdempotencyRecord),
-		drafts:      make(map[draftKey]domain.ContentDraft),
+		drafts:      make(map[accountItemKey]domain.ContentDraft),
+		watches:     make(map[accountItemKey]domain.WatchRule),
+		mediaCache:  make(map[mediaCacheKey]mediaCacheEntry),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -178,23 +205,31 @@ func (s *Store) MutateAccount(ctx context.Context, id string, change func(*domai
 	return a, nil
 }
 
-func (s *Store) TryLockWrite(ctx context.Context, id string) (func(), error) {
+func (s *Store) TryLockWrite(ctx context.Context, id string, bucket capability.CooldownBucket) (func(), error) {
 	if err := checkCtx(ctx); err != nil {
 		return nil, err
+	}
+	if bucket == "" {
+		bucket = capability.CooldownBucketPublic
+	}
+	if bucket == capability.CooldownBucketNone {
+		return func() {}, nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, ok := s.accounts[id]; !ok {
 		return nil, domain.ErrNotFound
 	}
-	if s.writing[id] {
-		return nil, domain.WrapError(domain.ErrCooldownActive, "another write is in progress", domain.WithRetryable(true, time.Second))
+	key := lockKey{accountID: id, bucket: bucket}
+	if s.writing[key] {
+		return nil, domain.WrapError(domain.ErrCooldownActive, "another "+string(bucket)+" write is in progress", domain.WithRetryable(true, time.Second))
 	}
-	if s.writing == nil {
-		s.writing = make(map[string]bool)
-	}
-	s.writing[id] = true
-	return sync.OnceFunc(func() { s.mu.Lock(); delete(s.writing, id); s.mu.Unlock() }), nil
+	s.writing[key] = true
+	return sync.OnceFunc(func() {
+		s.mu.Lock()
+		delete(s.writing, key)
+		s.mu.Unlock()
+	}), nil
 }
 
 func (s *Store) DeleteAccount(ctx context.Context, accountID string) error {
@@ -207,10 +242,24 @@ func (s *Store) DeleteAccount(ctx context.Context, accountID string) error {
 		return domain.WrapError(domain.ErrNotFound, fmt.Sprintf("account %q not found", accountID))
 	}
 	delete(s.accounts, accountID)
-	delete(s.writing, accountID)
+	for k := range s.writing {
+		if k.accountID == accountID {
+			delete(s.writing, k)
+		}
+	}
 	for k := range s.drafts {
 		if k.accountID == accountID {
 			delete(s.drafts, k)
+		}
+	}
+	for k := range s.watches {
+		if k.accountID == accountID {
+			delete(s.watches, k)
+		}
+	}
+	for k := range s.mediaCache {
+		if k.accountID == accountID {
+			delete(s.mediaCache, k)
 		}
 	}
 	for k, rec := range s.idempotency {
@@ -271,7 +320,6 @@ func (s *Store) ListEventsAfter(ctx context.Context, afterCursor int64, filter s
 	defer s.mu.RUnlock()
 
 	if len(s.events) == 0 {
-		// If events existed previously and were pruned past afterCursor, signal expiry.
 		if afterCursor > 0 && s.prunedBefore > 0 && afterCursor < s.prunedBefore-1 && afterCursor < s.nextCursor {
 			return nil, domain.WrapError(
 				domain.ErrCursorExpired,
@@ -284,9 +332,6 @@ func (s *Store) ListEventsAfter(ctx context.Context, afterCursor int64, filter s
 	}
 
 	earliest := s.events[0].Cursor
-	// A caller passing afterCursor == earliest-1 wants events starting at earliest
-	// (no gap). Anything strictly smaller than earliest-1 (when > 0) has missed
-	// pruned events and must receive domain.ErrCursorExpired.
 	if afterCursor > 0 && afterCursor < earliest-1 {
 		return nil, domain.WrapError(
 			domain.ErrCursorExpired,
@@ -296,7 +341,6 @@ func (s *Store) ListEventsAfter(ctx context.Context, afterCursor int64, filter s
 		)
 	}
 
-	// Binary search for the first event with Cursor > afterCursor.
 	startIdx, _ := slices.BinarySearchFunc(s.events, afterCursor+1, func(e domain.EventEnvelope, target int64) int {
 		if e.Cursor < target {
 			return -1
@@ -377,21 +421,29 @@ func (s *Store) PruneEventsBefore(ctx context.Context, minCursor int64) (int64, 
 }
 
 // -----------------------------------------------------------------------------
-// 3. BlobStore (SHA-256 content-addressed with deduplication)
+// 3. BlobStore (streaming SHA-256 content-addressed with deduplication)
 // -----------------------------------------------------------------------------
 
-func (s *Store) PutBlob(ctx context.Context, meta domain.BlobMeta, data []byte) (domain.BlobMeta, bool, error) {
+func (s *Store) PutBlobStream(ctx context.Context, meta domain.BlobMeta, r io.Reader) (domain.BlobMeta, bool, error) {
 	if err := checkCtx(ctx); err != nil {
 		return domain.BlobMeta{}, false, err
 	}
-	sum := sha256.Sum256(data)
-	digest := hex.EncodeToString(sum[:])
+	if r == nil {
+		return domain.BlobMeta{}, false, domain.WrapError(domain.ErrInvalidArgument, "blob reader must not be nil")
+	}
+	h := sha256.New()
+	var buf bytes.Buffer
+	if _, err := io.Copy(io.MultiWriter(&buf, h), r); err != nil {
+		return domain.BlobMeta{}, false, domain.NormalizeError(err)
+	}
+	digest := hex.EncodeToString(h.Sum(nil))
 	if meta.BlobSHA256 != "" && strings.ToLower(meta.BlobSHA256) != digest {
 		return domain.BlobMeta{}, false, domain.WrapError(
 			domain.ErrInvalidArgument,
 			fmt.Sprintf("blob SHA-256 mismatch: expected %s, got %s", meta.BlobSHA256, digest),
 		)
 	}
+	data := buf.Bytes()
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -413,7 +465,7 @@ func (s *Store) PutBlob(ctx context.Context, meta domain.BlobMeta, data []byte) 
 	return cloneBlobMeta(storedMeta), false, nil
 }
 
-func (s *Store) GetBlob(ctx context.Context, digest string) (io.ReadCloser, domain.BlobMeta, error) {
+func (s *Store) OpenBlob(ctx context.Context, digest string) (domain.ReadSeekCloser, domain.BlobMeta, error) {
 	if err := checkCtx(ctx); err != nil {
 		return nil, domain.BlobMeta{}, err
 	}
@@ -424,7 +476,7 @@ func (s *Store) GetBlob(ctx context.Context, digest string) (io.ReadCloser, doma
 	if !ok {
 		return nil, domain.BlobMeta{}, domain.WrapError(domain.ErrNotFound, fmt.Sprintf("blob %q not found", digest))
 	}
-	return io.NopCloser(bytes.NewReader(entry.data)), cloneBlobMeta(entry.meta), nil
+	return nopSeekCloser{bytes.NewReader(entry.data)}, cloneBlobMeta(entry.meta), nil
 }
 
 func (s *Store) GetBlobMeta(ctx context.Context, digest string) (domain.BlobMeta, error) {
@@ -452,7 +504,6 @@ func (s *Store) DeleteBlob(ctx context.Context, digest string) error {
 	return nil
 }
 
-// -----------------------------------------------------------------------------
 // -----------------------------------------------------------------------------
 // 4. IdempotencyStore (24h TTL + conflict detection)
 // -----------------------------------------------------------------------------
@@ -512,7 +563,6 @@ func (s *Store) PutIdempotency(ctx context.Context, rec domain.IdempotencyRecord
 	if rec.ExpiresAt.IsZero() {
 		rec.ExpiresAt = now.Add(domain.DefaultIdempotencyTTL)
 	}
-
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if existing, ok := s.idempotency[rec.Key]; ok && !existing.IsExpired(now) {
@@ -549,8 +599,7 @@ func (s *Store) PruneExpiredIdempotency(ctx context.Context, now time.Time) (int
 }
 
 // -----------------------------------------------------------------------------
-// -----------------------------------------------------------------------------
-// 5. DraftStore
+// 5. DraftStore (with atomic ClaimDueScheduledDrafts)
 // -----------------------------------------------------------------------------
 
 func (s *Store) SaveDraft(ctx context.Context, draft domain.ContentDraft) error {
@@ -562,7 +611,7 @@ func (s *Store) SaveDraft(ctx context.Context, draft domain.ContentDraft) error 
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.drafts[draftKey{accountID: draft.AccountID, draftID: draft.DraftID}] = cloneDraft(draft)
+	s.drafts[accountItemKey{accountID: draft.AccountID, itemID: draft.DraftID}] = draft.Clone()
 	return nil
 }
 
@@ -572,11 +621,11 @@ func (s *Store) GetDraft(ctx context.Context, accountID, draftID string) (domain
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	draft, ok := s.drafts[draftKey{accountID: accountID, draftID: draftID}]
+	draft, ok := s.drafts[accountItemKey{accountID: accountID, itemID: draftID}]
 	if !ok {
 		return domain.ContentDraft{}, domain.WrapError(domain.ErrNotFound, fmt.Sprintf("draft %s/%s not found", accountID, draftID))
 	}
-	return cloneDraft(draft), nil
+	return draft.Clone(), nil
 }
 
 func (s *Store) DeleteDraft(ctx context.Context, accountID, draftID string) error {
@@ -585,7 +634,7 @@ func (s *Store) DeleteDraft(ctx context.Context, accountID, draftID string) erro
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	delete(s.drafts, draftKey{accountID: accountID, draftID: draftID})
+	delete(s.drafts, accountItemKey{accountID: accountID, itemID: draftID})
 	return nil
 }
 
@@ -600,7 +649,7 @@ func (s *Store) ListDrafts(ctx context.Context, accountID string) ([]domain.Cont
 		if accountID != "" && k.accountID != accountID {
 			continue
 		}
-		out = append(out, cloneDraft(draft))
+		out = append(out, draft.Clone())
 	}
 	slices.SortFunc(out, func(a, b domain.ContentDraft) int {
 		if cmp := strings.Compare(a.AccountID, b.AccountID); cmp != 0 {
@@ -609,6 +658,178 @@ func (s *Store) ListDrafts(ctx context.Context, accountID string) ([]domain.Cont
 		return strings.Compare(a.DraftID, b.DraftID)
 	})
 	return out, nil
+}
+
+func (s *Store) ClaimDueScheduledDrafts(ctx context.Context, accountID string, now time.Time, leaseTTL time.Duration, limit int) ([]domain.ContentDraft, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
+	if now.IsZero() {
+		now = s.now()
+	}
+	if leaseTTL <= 0 {
+		leaseTTL = 2 * time.Minute
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var candidates []accountItemKey
+	for k, d := range s.drafts {
+		if accountID != "" && k.accountID != accountID {
+			continue
+		}
+		due := false
+		switch d.State {
+		case domain.DraftStateScheduled:
+			runAt := d.NextAttemptAt
+			if runAt.IsZero() {
+				runAt = d.ScheduledAt
+			}
+			due = !runAt.IsZero() && !now.Before(runAt)
+		case domain.DraftStatePublishing:
+			due = !d.LeaseUntil.IsZero() && !now.Before(d.LeaseUntil)
+		}
+		if due {
+			candidates = append(candidates, k)
+		}
+	}
+	slices.SortFunc(candidates, func(a, b accountItemKey) int {
+		if cmp := strings.Compare(a.accountID, b.accountID); cmp != 0 {
+			return cmp
+		}
+		return strings.Compare(a.itemID, b.itemID)
+	})
+	if limit > 0 && len(candidates) > limit {
+		candidates = candidates[:limit]
+	}
+	claimed := make([]domain.ContentDraft, 0, len(candidates))
+	for _, k := range candidates {
+		d := s.drafts[k].Clone()
+		d.State = domain.DraftStatePublishing
+		d.LeaseUntil = now.Add(leaseTTL)
+		d.UpdatedAt = now
+		s.drafts[k] = d.Clone()
+		claimed = append(claimed, d)
+	}
+	return claimed, nil
+}
+
+// -----------------------------------------------------------------------------
+// 6. WatchStore
+// -----------------------------------------------------------------------------
+
+func (s *Store) SaveWatch(ctx context.Context, rule domain.WatchRule) error {
+	if err := checkCtx(ctx); err != nil {
+		return err
+	}
+	if rule.AccountID == "" || rule.RuleID == "" {
+		return domain.WrapError(domain.ErrInvalidArgument, "account_id and rule_id must not be empty")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.watches[accountItemKey{accountID: rule.AccountID, itemID: rule.RuleID}] = rule.Clone()
+	return nil
+}
+
+func (s *Store) GetWatch(ctx context.Context, accountID, ruleID string) (domain.WatchRule, error) {
+	if err := checkCtx(ctx); err != nil {
+		return domain.WatchRule{}, err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	r, ok := s.watches[accountItemKey{accountID: accountID, itemID: ruleID}]
+	if !ok {
+		return domain.WatchRule{}, domain.WrapError(domain.ErrNotFound, fmt.Sprintf("watch rule %s/%s not found", accountID, ruleID))
+	}
+	return r.Clone(), nil
+}
+
+func (s *Store) DeleteWatch(ctx context.Context, accountID, ruleID string) error {
+	if err := checkCtx(ctx); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.watches, accountItemKey{accountID: accountID, itemID: ruleID})
+	return nil
+}
+
+func (s *Store) ListWatches(ctx context.Context, accountID string) ([]domain.WatchRule, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var out []domain.WatchRule
+	for k, r := range s.watches {
+		if accountID != "" && k.accountID != accountID {
+			continue
+		}
+		out = append(out, r.Clone())
+	}
+	slices.SortFunc(out, func(a, b domain.WatchRule) int {
+		if cmp := strings.Compare(a.AccountID, b.AccountID); cmp != 0 {
+			return cmp
+		}
+		return strings.Compare(a.RuleID, b.RuleID)
+	})
+	return out, nil
+}
+
+// -----------------------------------------------------------------------------
+// 7. MediaCacheStore
+// -----------------------------------------------------------------------------
+
+func (s *Store) GetCachedMedia(ctx context.Context, accountID, purpose, digest string, now time.Time) (domain.MediaRef, bool, error) {
+	if err := checkCtx(ctx); err != nil {
+		return domain.MediaRef{}, false, err
+	}
+	if now.IsZero() {
+		now = s.now()
+	}
+	key := mediaCacheKey{accountID: accountID, purpose: purpose, sha256: strings.ToLower(digest)}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	entry, ok := s.mediaCache[key]
+	if !ok || (!entry.expiresAt.IsZero() && !now.Before(entry.expiresAt)) {
+		return domain.MediaRef{}, false, nil
+	}
+	return entry.ref.Clone(), true, nil
+}
+
+func (s *Store) PutCachedMedia(ctx context.Context, accountID, purpose, digest string, ref domain.MediaRef, expiresAt time.Time) error {
+	if err := checkCtx(ctx); err != nil {
+		return err
+	}
+	if accountID == "" || digest == "" {
+		return domain.WrapError(domain.ErrInvalidArgument, "account_id and sha256 are required for PutCachedMedia")
+	}
+	key := mediaCacheKey{accountID: accountID, purpose: purpose, sha256: strings.ToLower(digest)}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.mediaCache[key] = mediaCacheEntry{
+		ref:       ref.Clone(),
+		expiresAt: expiresAt,
+	}
+	return nil
+}
+
+func (s *Store) PruneExpiredMediaCache(ctx context.Context, now time.Time) (int64, error) {
+	if err := checkCtx(ctx); err != nil {
+		return 0, err
+	}
+	if now.IsZero() {
+		now = s.now()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var pruned int64
+	for k, entry := range s.mediaCache {
+		if !entry.expiresAt.IsZero() && !now.Before(entry.expiresAt) {
+			delete(s.mediaCache, k)
+			pruned++
+		}
+	}
+	return pruned, nil
 }
 
 // -----------------------------------------------------------------------------
@@ -648,6 +869,14 @@ func clonePublication(in domain.Publication) domain.Publication {
 		cp := in.Cover.Clone()
 		out.Cover = &cp
 	}
+	if in.Container != nil {
+		cp := *in.Container
+		out.Container = &cp
+	}
+	if in.ReplyTo != nil {
+		cp := *in.ReplyTo
+		out.ReplyTo = &cp
+	}
 	out.Tags = slices.Clone(in.Tags)
 	out.Extras = in.Extras.Clone()
 	return out
@@ -655,6 +884,10 @@ func clonePublication(in domain.Publication) domain.Publication {
 
 func cloneEventEnvelope(in domain.EventEnvelope) domain.EventEnvelope {
 	out := in
+	if in.Subject != nil {
+		cp := *in.Subject
+		out.Subject = &cp
+	}
 	if in.Message != nil {
 		cp := cloneMessage(*in.Message)
 		out.Message = &cp
@@ -667,6 +900,26 @@ func cloneEventEnvelope(in domain.EventEnvelope) domain.EventEnvelope {
 		cp := clonePublication(*in.Publication)
 		out.Publication = &cp
 	}
+	if in.Interaction != nil {
+		cp := *in.Interaction
+		cp.Extras = in.Interaction.Extras.Clone()
+		out.Interaction = &cp
+	}
+	if in.Relation != nil {
+		cp := *in.Relation
+		cp.Extras = in.Relation.Extras.Clone()
+		if in.Relation.Edge != nil {
+			e := *in.Relation.Edge
+			e.Extras = in.Relation.Edge.Extras.Clone()
+			cp.Edge = &e
+		}
+		out.Relation = &cp
+	}
+	if in.Mutation != nil {
+		cp := *in.Mutation
+		cp.Extras = in.Mutation.Extras.Clone()
+		out.Mutation = &cp
+	}
 	if in.Account != nil {
 		cp := in.Account.Clone()
 		out.Account = &cp
@@ -677,18 +930,6 @@ func cloneEventEnvelope(in domain.EventEnvelope) domain.EventEnvelope {
 
 func cloneBlobMeta(in domain.BlobMeta) domain.BlobMeta {
 	out := in
-	out.Extras = in.Extras.Clone()
-	return out
-}
-
-func cloneDraft(in domain.ContentDraft) domain.ContentDraft {
-	out := in
-	out.Media = cloneMediaSlice(in.Media)
-	if in.Cover != nil {
-		cp := in.Cover.Clone()
-		out.Cover = &cp
-	}
-	out.Tags = slices.Clone(in.Tags)
 	out.Extras = in.Extras.Clone()
 	return out
 }

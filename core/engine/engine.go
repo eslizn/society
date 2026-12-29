@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/eslizn/society/core/capability"
 	"github.com/eslizn/society/core/domain"
 	"github.com/eslizn/society/core/event"
 	"github.com/eslizn/society/core/i18n"
@@ -29,22 +30,25 @@ const (
 
 // Options configures a new Engine instance. Zero environment variables are read.
 type Options struct {
-	Store                    storage.Store
-	SecretBox                *security.SecretBox
-	MediaSigner              *security.MediaSigner
-	EventBus                 *event.Bus
-	Catalog                  *i18n.Catalog
-	Webhooks                 webhook.Registry
-	BaseURL                  string
-	Now                      func() time.Time
-	Logger                   *slog.Logger
-	DrainTimeout             time.Duration
-	DefaultHeartbeatInterval time.Duration
+	Store                       storage.Store
+	SecretBox                   *security.SecretBox
+	MediaSigner                 *security.MediaSigner
+	EventBus                    *event.Bus
+	Catalog                     *i18n.Catalog
+	Webhooks                    webhook.Registry
+	BaseURL                     string
+	Now                         func() time.Time
+	Logger                      *slog.Logger
+	DrainTimeout                time.Duration
+	DefaultHeartbeatInterval    time.Duration
+	DisableBackgroundSchedulers bool
 }
 
 // ProviderFilter restricts Engine.ListProviders results.
 type ProviderFilter struct {
-	Platform string
+	Platform      string
+	AccessChannel provider.AccessChannel
+	AccountKind   provider.AccountKind
 }
 
 type accountRuntime struct {
@@ -54,8 +58,11 @@ type accountRuntime struct {
 	driver       provider.AccountDriver
 	cancelPump   context.CancelFunc
 	pumpDone     chan struct{}
+	cancelSched  context.CancelFunc
+	schedDone    chan struct{}
 	stopCh       chan struct{}
 	streamsWG    sync.WaitGroup
+	capCache     atomic.Pointer[capability.Report]
 
 	mu             sync.Mutex
 	draining       bool
@@ -68,8 +75,6 @@ type accountTransition struct {
 	done  chan struct{}
 }
 
-// Serialize only lifecycle work for the same account. Never hold the engine
-// mutex across driver calls, storage operations or callbacks.
 func (e *Engine) enterTransition(ctx context.Context, id, phase string) (func(), error) {
 	for {
 		e.mu.Lock()
@@ -104,20 +109,21 @@ type eventSubscriber struct {
 	cancel context.CancelFunc
 }
 
-// Engine is the core Society v2 orchestration runtime.
+// Engine is the core Society orchestration runtime.
 type Engine struct {
-	rootScope                *scope.Scope
-	store                    storage.Store
-	secretBox                *security.SecretBox
-	mediaSigner              *security.MediaSigner
-	eventBus                 *event.Bus
-	catalog                  *i18n.Catalog
-	webhooks                 webhook.Registry
-	baseURL                  string
-	now                      func() time.Time
-	logger                   *slog.Logger
-	drainTimeout             time.Duration
-	defaultHeartbeatInterval time.Duration
+	rootScope                   *scope.Scope
+	store                       storage.Store
+	secretBox                   *security.SecretBox
+	mediaSigner                 *security.MediaSigner
+	eventBus                    *event.Bus
+	catalog                     *i18n.Catalog
+	webhooks                    webhook.Registry
+	baseURL                     string
+	now                         func() time.Time
+	logger                      *slog.Logger
+	drainTimeout                time.Duration
+	defaultHeartbeatInterval    time.Duration
+	disableBackgroundSchedulers bool
 
 	mu          sync.RWMutex
 	draining    bool
@@ -126,9 +132,9 @@ type Engine struct {
 	runtimes    map[string]*accountRuntime
 	transitions map[string]accountTransition
 
-	inflightWG sync.WaitGroup
-
-	nextIdemPrune atomic.Int64
+	inflightWG     sync.WaitGroup
+	nextIdemPrune  atomic.Int64
+	nextCachePrune atomic.Int64
 
 	subMu       sync.RWMutex
 	nextSubID   uint64
@@ -218,23 +224,24 @@ func New(opts Options) (*Engine, error) {
 	scope.Provide(root, i18n.CatalogKey, cat)
 
 	return &Engine{
-		rootScope:                root,
-		store:                    opts.Store,
-		secretBox:                secretBox,
-		mediaSigner:              mediaSigner,
-		eventBus:                 bus,
-		catalog:                  cat,
-		webhooks:                 wh,
-		baseURL:                  strings.TrimRight(strings.TrimSpace(opts.BaseURL), "/"),
-		now:                      nowFn,
-		logger:                   logger,
-		drainTimeout:             drainTimeout,
-		defaultHeartbeatInterval: hbInterval,
-		providers:                make(map[string]provider.ProviderFactory),
-		runtimes:                 make(map[string]*accountRuntime),
-		subscribers:              make(map[uint64]*eventSubscriber),
-		cleanupDone:              make(chan struct{}),
-		shutdownCh:               make(chan struct{}),
+		rootScope:                   root,
+		store:                       opts.Store,
+		secretBox:                   secretBox,
+		mediaSigner:                 mediaSigner,
+		eventBus:                    bus,
+		catalog:                     cat,
+		webhooks:                    wh,
+		baseURL:                     strings.TrimRight(strings.TrimSpace(opts.BaseURL), "/"),
+		now:                         nowFn,
+		logger:                      logger,
+		drainTimeout:                drainTimeout,
+		defaultHeartbeatInterval:    hbInterval,
+		disableBackgroundSchedulers: opts.DisableBackgroundSchedulers,
+		providers:                   make(map[string]provider.ProviderFactory),
+		runtimes:                    make(map[string]*accountRuntime),
+		subscribers:                 make(map[uint64]*eventSubscriber),
+		cleanupDone:                 make(chan struct{}),
+		shutdownCh:                  make(chan struct{}),
 	}, nil
 }
 
@@ -269,8 +276,7 @@ func (e *Engine) IsDraining() bool {
 	return e.draining || e.closed
 }
 
-// RegisterProvider registers a ProviderFactory bound to sc (or RootScope if sc
-// is nil). Disposing sc unregisters the factory.
+// RegisterProvider registers a ProviderFactory bound to sc (or RootScope if nil).
 func (e *Engine) RegisterProvider(sc *scope.Scope, factory provider.ProviderFactory) (scope.DisposeFunc, error) {
 	if factory == nil {
 		return func() {}, domain.WrapError(domain.ErrInvalidArgument, "provider factory must not be nil")
@@ -337,6 +343,12 @@ func (e *Engine) ListProviders(filter ProviderFilter) []provider.ProviderDescrip
 		if filter.Platform != "" && d.Platform != filter.Platform {
 			continue
 		}
+		if filter.AccessChannel != "" && d.AccessChannel != filter.AccessChannel {
+			continue
+		}
+		if filter.AccountKind != "" && d.AccountKind != filter.AccountKind {
+			continue
+		}
 		out = append(out, d)
 	}
 	e.mu.RUnlock()
@@ -351,8 +363,7 @@ func (e *Engine) nextID(prefix string) string {
 	return fmt.Sprintf("%s-%d-%d", prefix, e.Now().UnixNano(), n)
 }
 
-// BeginShutdown marks the engine as draining and immediately closes all
-// long-lived event/auth subscriber streams without blocking on in-flight calls.
+// BeginShutdown marks the engine as draining and closes all live subscriber streams.
 func (e *Engine) BeginShutdown() {
 	e.mu.Lock()
 	if !e.closed {
@@ -395,8 +406,6 @@ func (e *Engine) Shutdown(ctx context.Context) error {
 
 func (e *Engine) cleanup() {
 	defer close(e.cleanupDone)
-	// After BeginShutdown, no new runtime or admitted operation can appear.
-	// Include unfinished starts so their rollback precedes root disposal.
 	e.mu.RLock()
 	ids := make([]string, 0, len(e.runtimes))
 	for id := range e.runtimes {

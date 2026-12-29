@@ -12,20 +12,17 @@ type Credentials struct {
 
 // Config captures explicit settings for xiaohongshu.personal_web (zero env reads).
 type Config struct {
-	Cookie               string
-	A1                   string
-	WebSession           string
-	B1                   string
-	SignFormat           string // "auto" | "xys" | "xyw"
-	UserAgent            string
-	WatchUsers           []string
-	PollInterval         time.Duration
-	APIBaseURL           string
-	CreatorBaseURL       string
-	UploadBaseURL        string
-	DataGatewayURL       string
-	DataGatewayAPIKey    string
-	UseInMemoryTransport bool
+	Cookie            string
+	A1                string
+	WebSession        string
+	B1                string
+	SignFormat        string // "auto" | "xys" | "xyw"
+	UserAgent         string
+	APIBaseURL        string
+	CreatorBaseURL    string
+	UploadBaseURL     string
+	DataGatewayURL    string
+	DataGatewayAPIKey string
 }
 
 const (
@@ -35,25 +32,18 @@ const (
 )
 
 func parseConfig(raw map[string]any) Config {
-	pollSec := configInt(raw, "poll_interval_seconds", 0)
-	if pollSec < 0 {
-		pollSec = 0
-	}
 	cfg := Config{
-		Cookie:               configString(raw, "cookie"),
-		A1:                   configString(raw, "a1"),
-		WebSession:           configString(raw, "web_session"),
-		B1:                   configString(raw, "b1"),
-		SignFormat:           configString(raw, "sign_format"),
-		UserAgent:            configString(raw, "user_agent"),
-		WatchUsers:           configStringSlice(raw, "watch_users"),
-		PollInterval:         time.Duration(pollSec) * time.Second,
-		APIBaseURL:           configString(raw, "api_base_url"),
-		CreatorBaseURL:       configString(raw, "creator_base_url"),
-		UploadBaseURL:        configString(raw, "upload_base_url"),
-		DataGatewayURL:       configString(raw, "data_gateway_url"),
-		DataGatewayAPIKey:    configString(raw, "data_gateway_api_key"),
-		UseInMemoryTransport: configBool(raw, "use_in_memory_transport", false),
+		Cookie:            configString(raw, "cookie"),
+		A1:                configString(raw, "a1"),
+		WebSession:        configString(raw, "web_session"),
+		B1:                configString(raw, "b1"),
+		SignFormat:        configString(raw, "sign_format"),
+		UserAgent:         configString(raw, "user_agent"),
+		APIBaseURL:        configString(raw, "api_base_url"),
+		CreatorBaseURL:    configString(raw, "creator_base_url"),
+		UploadBaseURL:     configString(raw, "upload_base_url"),
+		DataGatewayURL:    configString(raw, "data_gateway_url"),
+		DataGatewayAPIKey: configString(raw, "data_gateway_api_key"),
 	}
 	if cfg.SignFormat == "" {
 		cfg.SignFormat = "auto"

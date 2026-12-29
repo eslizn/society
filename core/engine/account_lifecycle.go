@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"fmt"
+	"io"
 	"maps"
 	"net/http"
 	"time"
@@ -13,8 +14,8 @@ import (
 )
 
 // StartAccount decrypts account secrets, instantiates its AccountDriver inside a
-// child Scope, mounts any WebhookInboundPort under /webhooks/{provider}/{account},
-// starts the driver, and begins pumping inbound events.
+// child Scope, mounts any WebhookInboundPort, starts the driver, pumps events,
+// and activates persisted WatchScheduler and DraftScheduleRunner loops.
 func (e *Engine) StartAccount(ctx context.Context, accountID string) (domain.Account, error) {
 	unlock, err := e.enterTransition(ctx, accountID, "starting")
 	if err != nil {
@@ -53,6 +54,7 @@ func (e *Engine) StartAccount(ctx context.Context, accountID string) (domain.Acc
 	}
 
 	accScope := e.rootScope.Child("account:" + acc.AccountID)
+	var rtRef *accountRuntime
 	host := provider.HostServices{
 		Scope:       accScope,
 		Logger:      e.logger.With("account_id", acc.AccountID, "provider", desc.Type),
@@ -68,38 +70,41 @@ func (e *Engine) StartAccount(ctx context.Context, accountID string) (domain.Acc
 			_, err := e.IngestEvent(evCtx, ev)
 			return err
 		},
-		ResolveBlob: func(bCtx context.Context, sha256 string) ([]byte, domain.BlobMeta, error) {
-			rc, meta, err := e.DownloadBlob(bCtx, sha256)
-			if err != nil {
-				return nil, domain.BlobMeta{}, err
-			}
-			defer rc.Close()
-			data, err := readAllLimit(rc, 64<<20)
-			return data, meta, err
+		OpenMedia: func(mCtx context.Context, ref domain.MediaRef) (domain.ReadSeekCloser, domain.BlobMeta, error) {
+			return e.openMediaRef(mCtx, desc.MediaPolicy, ref)
 		},
-		StoreBlob: func(bCtx context.Context, meta domain.BlobMeta, data []byte) (domain.BlobMeta, error) {
+		StoreBlobStream: func(bCtx context.Context, meta domain.BlobMeta, r io.Reader) (domain.BlobMeta, error) {
 			if meta.AccountID == "" {
 				meta.AccountID = acc.AccountID
 			}
-			stored, _, err := e.UploadBlob(bCtx, meta, data)
+			stored, _, err := e.UploadBlobStream(bCtx, meta, r)
 			return stored, err
 		},
 		CreateSignURL: func(sCtx context.Context, sha256 string, ttl time.Duration) (string, time.Time, error) {
 			return e.CreateSignedMediaURL(sCtx, sha256, ttl)
 		},
+		PersistSessionConfig: func(pCtx context.Context, patch map[string]any, clearKeys []string) error {
+			return e.persistSessionPatch(pCtx, acc.AccountID, desc.ConfigSchema, patch, clearKeys)
+		},
+		NotifyCapabilitiesChanged: func() {
+			if rtRef != nil {
+				rtRef.capCache.Store(nil)
+			}
+		},
 	}
 
 	drvCfg := provider.AccountConfig{
-		AccountID:    acc.AccountID,
-		ProviderType: desc.Type,
-		Platform:     acc.Platform,
-		DisplayName:  acc.DisplayName,
-		Handle:       acc.Handle,
-		WriteEnabled: acc.WriteEnabled,
-		Cooldown:     acc.Cooldown,
-		Labels:       maps.Clone(acc.Labels),
-		Config:       decryptedCfg,
-		Extras:       acc.Extras.Clone(),
+		AccountID:       acc.AccountID,
+		ProviderType:    desc.Type,
+		Platform:        acc.Platform,
+		DisplayName:     acc.DisplayName,
+		Handle:          acc.Handle,
+		WriteEnabled:    acc.WriteEnabled,
+		Cooldown:        acc.Cooldown,
+		BucketCooldowns: maps.Clone(acc.BucketCooldowns),
+		Labels:          maps.Clone(acc.Labels),
+		Config:          decryptedCfg,
+		Extras:          acc.Extras.Clone(),
 	}
 
 	drv, err := factory.NewDriver(ctx, drvCfg, host)
@@ -114,6 +119,7 @@ func (e *Engine) StartAccount(ctx context.Context, accountID string) (domain.Acc
 	}
 
 	pumpCtx, cancelPump := context.WithCancel(context.Background())
+	schedCtx, cancelSched := context.WithCancel(context.Background())
 	rt := &accountRuntime{
 		accountID:    acc.AccountID,
 		providerType: desc.Type,
@@ -121,13 +127,18 @@ func (e *Engine) StartAccount(ctx context.Context, accountID string) (domain.Acc
 		driver:       drv,
 		cancelPump:   cancelPump,
 		pumpDone:     make(chan struct{}),
+		cancelSched:  cancelSched,
+		schedDone:    make(chan struct{}),
 		stopCh:       make(chan struct{}),
 	}
+	rtRef = rt
 
 	e.mu.Lock()
 	if e.draining || e.closed {
 		e.mu.Unlock()
 		close(rt.stopCh)
+		cancelSched()
+		close(rt.schedDone)
 		cancelPump()
 		stopCtx, stopCancel := context.WithTimeout(context.WithoutCancel(ctx), e.drainTimeout)
 		_ = drv.Stop(stopCtx)
@@ -144,6 +155,8 @@ func (e *Engine) StartAccount(ctx context.Context, accountID string) (domain.Acc
 		e.mu.Unlock()
 		close(rt.stopCh)
 		rt.streamsWG.Wait()
+		cancelSched()
+		<-rt.schedDone
 		cancelPump()
 		stopCtx, stopCancel := context.WithTimeout(context.WithoutCancel(ctx), e.drainTimeout)
 		_ = drv.Stop(stopCtx)
@@ -153,8 +166,12 @@ func (e *Engine) StartAccount(ctx context.Context, accountID string) (domain.Acc
 	}
 
 	go e.pumpDriverEvents(pumpCtx, acc.AccountID, acc.Platform, rt)
+	if !e.disableBackgroundSchedulers {
+		go e.runAccountSchedulers(schedCtx, acc.AccountID, rt)
+	} else {
+		close(rt.schedDone)
+	}
 
-	// Mount WebhookInboundPort dynamically bound to accScope after runtime is live.
 	if whPort, ok := provider.As[provider.WebhookInboundPort](drv); ok {
 		mountPath := e.webhooks.Prefix() + "/" + desc.Type + "/" + acc.AccountID
 		adapted := webhook.AdaptProvider(whPort, mountPath)
@@ -180,6 +197,7 @@ func (e *Engine) StartAccount(ctx context.Context, accountID string) (domain.Acc
 	}
 	now := e.Now()
 	acc.Status = status
+	acc.SessionTier = health.SessionTier
 	acc.StatusMessage = health.Message
 	acc.UpdatedAt = now
 	acc.LastSeenAt = now
@@ -189,6 +207,7 @@ func (e *Engine) StartAccount(ctx context.Context, accountID string) (domain.Acc
 		return domain.Account{}, err
 	}
 
+	rt.capCache.Store(nil)
 	presented := e.presentAccount(ctx, acc, desc)
 	if presented.Capabilities != nil {
 		rt.mu.Lock()
@@ -200,9 +219,8 @@ func (e *Engine) StartAccount(ctx context.Context, accountID string) (domain.Acc
 	return presented, nil
 }
 
-// StopAccount gracefully drains in-flight operations on accountID, stops its
-// AccountDriver, closes its Scope (unmounting webhooks/effects in LIFO order),
-// and persists Stopped status.
+// StopAccount gracefully drains in-flight operations, pauses schedulers, stops
+// the driver, closes the account Scope, and persists Stopped status.
 func (e *Engine) StopAccount(ctx context.Context, accountID string) (domain.Account, error) {
 	return e.stopAccountInternal(ctx, accountID)
 }
@@ -220,6 +238,7 @@ func (e *Engine) stopAccountInternal(ctx context.Context, accountID string) (dom
 	}
 	return acc, err
 }
+
 func (e *Engine) stopAccountLocked(ctx context.Context, accountID string) (domain.Account, error) {
 	e.mu.RLock()
 	rt := e.runtimes[accountID]
@@ -245,7 +264,6 @@ func (e *Engine) stopAccountLocked(ctx context.Context, accountID string) (domai
 	rt.draining = true
 	rt.mu.Unlock()
 
-	// A canceled explicit stop must not race an admitted operation.
 	done := make(chan struct{})
 	go func() { rt.inflight.Wait(); close(done) }()
 	select {
@@ -260,6 +278,8 @@ func (e *Engine) stopAccountLocked(ctx context.Context, accountID string) (domai
 	delete(e.runtimes, accountID)
 	e.mu.Unlock()
 
+	rt.cancelSched()
+	<-rt.schedDone
 	close(rt.stopCh)
 	rt.streamsWG.Wait()
 	rt.cancelPump()

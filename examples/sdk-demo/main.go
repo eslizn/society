@@ -70,12 +70,8 @@ func main() {
 		log.Fatalf("acc.Start: %v", err)
 	}
 
-	messaging, ok := acc.Messaging()
-	if !ok {
-		log.Fatal("expected Messaging capability to be active on mock.memory")
-	}
-
-	msg, err := messaging.SendText(ctx, "demo-room", "hello from Society v2 pure Go SDK", "demo-msg-1")
+	messaging := acc.Messaging()
+	msg, err := messaging.SendText(ctx, domain.ConversationSubject("demo-room"), "hello from Society v2 pure Go SDK", "demo-msg-1")
 	if err != nil {
 		log.Fatalf("SendText: %v", err)
 	}
@@ -85,9 +81,10 @@ func main() {
 		AccountID: "demo-mock-1",
 		Platform:  "mock",
 		Message: &domain.Message{
+			Subject:   domain.MessageSubject("demo-room", "demo-in-1"),
 			MessageID: "demo-in-1",
 			AccountID: "demo-mock-1",
-			TargetID:  "demo-room",
+			Target:    domain.ConversationSubject("demo-room"),
 			Kind:      domain.MessageKindText,
 			Text:      "inbound echo event",
 		},

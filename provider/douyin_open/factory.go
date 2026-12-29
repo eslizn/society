@@ -5,10 +5,14 @@ import (
 	"encoding/json"
 	"net/http"
 	"slices"
+	"time"
 
 	"github.com/eslizn/society/core/capability"
+	"github.com/eslizn/society/core/providerkit"
 	"github.com/eslizn/society/core/seam/provider"
 )
+
+const maxOpenAPIMediaBytes = 32 << 20
 
 var openAPIConfigSchema = json.RawMessage(`{
   "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -27,29 +31,23 @@ var openAPIConfigSchema = json.RawMessage(`{
   }
 }`)
 
-// StaticCaps returns the 14 canonical capabilities statically declared by douyin.open_api
-// across runtime.official_api and 6 optional ports.
+// StaticCaps returns the canonical capability set for douyin.open_api.
 func StaticCaps() capability.Set {
 	return capability.NewSet(
 		capability.RuntimeOfficialAPI,
-		// AuthPort (#1)
 		capability.AuthOAuth,
-		// PublishingPort (#5)
+		capability.ContentRead,
 		capability.PublishImage,
 		capability.PublishGallery,
 		capability.PublishVideo,
-		capability.PublishDelete,
-		// EngagementPort (#6)
-		capability.EngageCommentsRead,
-		capability.EngageCommentsReply,
-		capability.EngageCommentsPin,
-		// MediaPort (#7)
+		capability.CommentRead,
+		capability.CommentWrite,
+		capability.PinComment,
+		capability.DeletePublication,
 		capability.MediaUpload,
 		capability.MediaDownload,
-		// AnalyticsPort (#8)
-		capability.AnalyticsAccount,
-		capability.AnalyticsContent,
-		// WebhookInboundPort (#9)
+		capability.InsightMetricsAccount,
+		capability.InsightMetricsContent,
 		capability.WebhookInbound,
 	)
 }
@@ -84,7 +82,7 @@ func NewFactory(opts ...FactoryOption) *Factory {
 	return f
 }
 
-// Descriptor returns static metadata, capabilities, ConfigSchema, and ExtraSchemas.
+// Descriptor returns static metadata, capabilities, MediaPolicy, and ConfigSchema.
 func (f *Factory) Descriptor() provider.ProviderDescriptor {
 	return provider.ProviderDescriptor{
 		Type:          ProviderType,
@@ -93,9 +91,15 @@ func (f *Factory) Descriptor() provider.ProviderDescriptor {
 		AccountKind:   provider.AccountKindOpenAuthorized,
 		DisplayName:   "Douyin Open Platform API",
 		Description:   "Pure-Go Douyin Open Platform adapter supporting OAuth 2.0, video/image publishing, comment moderation, analytics, and SHA-1 verified webhooks",
-		Version:       "1.0.0",
+		Version:       "2.0.0",
 		StaticCaps:    StaticCaps(),
-		ConfigSchema:  slices.Clone(openAPIConfigSchema),
+		MediaPolicy: provider.MediaPolicy{
+			AutoPreUpload:    true,
+			FetchRemoteURL:   true,
+			ReusableMediaTTL: 0,
+			MaxUploadBytes:   maxOpenAPIMediaBytes,
+		},
+		ConfigSchema: slices.Clone(openAPIConfigSchema),
 	}
 }
 
@@ -106,7 +110,7 @@ func (f *Factory) NewDriver(ctx context.Context, cfg provider.AccountConfig, hos
 	}
 	client := f.httpClient
 	if client == nil {
-		client = newDefaultHTTPClient()
+		client = providerkit.NewHTTPClient(30 * time.Second)
 	}
 	return newDriver(f.Descriptor(), cfg, host, client), nil
 }

@@ -8,50 +8,37 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"time"
 )
 
 const (
 	defaultWebBaseURL    = "https://www.dianping.com"
 	defaultMobileBaseURL = "https://m.dianping.com"
 	defaultUserAgent     = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
-	maxMediaBytes        = 32 << 20
+	maxMediaBytes        = 20 << 20
 )
 
 // Config holds normalized settings for a dianping.personal_web driver instance.
 type Config struct {
-	Cookie               string
-	MemberID             string
-	CityID               int
-	WatchUsers           []string
-	WatchShops           []string
-	PollInterval         time.Duration
-	UserAgent            string
-	WebBaseURL           string
-	MobileBaseURL        string
-	DataGatewayURL       string
-	DataGatewayAPIKey    string
-	UseInMemoryTransport bool
+	Cookie            string
+	MemberID          string
+	CityID            int
+	UserAgent         string
+	WebBaseURL        string
+	MobileBaseURL     string
+	DataGatewayURL    string
+	DataGatewayAPIKey string
 }
 
 func parseConfig(raw map[string]any) Config {
-	pollSec := configInt(raw, "poll_interval_seconds", 0)
-	if pollSec < 0 {
-		pollSec = 0
-	}
 	return Config{
-		Cookie:               configString(raw, "cookie"),
-		MemberID:             configString(raw, "member_id"),
-		CityID:               configInt(raw, "city_id", 2),
-		WatchUsers:           configStringSlice(raw, "watch_users"),
-		WatchShops:           configStringSlice(raw, "watch_shops"),
-		PollInterval:         time.Duration(pollSec) * time.Second,
-		UserAgent:            defaultStr(configString(raw, "user_agent"), defaultUserAgent),
-		WebBaseURL:           strings.TrimRight(defaultStr(configString(raw, "web_base_url"), defaultWebBaseURL), "/"),
-		MobileBaseURL:        strings.TrimRight(defaultStr(configString(raw, "mobile_base_url"), defaultMobileBaseURL), "/"),
-		DataGatewayURL:       strings.TrimRight(configString(raw, "data_gateway_url"), "/"),
-		DataGatewayAPIKey:    configString(raw, "data_gateway_api_key"),
-		UseInMemoryTransport: configBool(raw, "use_in_memory_transport", false),
+		Cookie:            configString(raw, "cookie"),
+		MemberID:          configString(raw, "member_id"),
+		CityID:            configInt(raw, "city_id", 2),
+		UserAgent:         defaultStr(configString(raw, "user_agent"), defaultUserAgent),
+		WebBaseURL:        strings.TrimRight(defaultStr(configString(raw, "web_base_url"), defaultWebBaseURL), "/"),
+		MobileBaseURL:     strings.TrimRight(defaultStr(configString(raw, "mobile_base_url"), defaultMobileBaseURL), "/"),
+		DataGatewayURL:    strings.TrimRight(configString(raw, "data_gateway_url"), "/"),
+		DataGatewayAPIKey: configString(raw, "data_gateway_api_key"),
 	}
 }
 

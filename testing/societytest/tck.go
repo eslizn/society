@@ -1,3 +1,6 @@
+// Package societytest provides the reusable Technology Compatibility Kit (TCK)
+// verifying Society AccountDrivers across CoreSuite, CapabilityParitySuite, and
+// all 13 polymorphic domain PortSuites.
 package societytest
 
 import (
@@ -9,41 +12,35 @@ import (
 	"time"
 
 	"github.com/eslizn/society/core/domain"
+	"github.com/eslizn/society/core/providerkit"
 	"github.com/eslizn/society/core/scope"
 	"github.com/eslizn/society/core/seam/provider"
+	"github.com/eslizn/society/core/storage/memory"
 )
 
-// TCKOptions configures RunProviderTCK for any Society v2 ProviderFactory.
+// TCKOptions configures RunProviderTCK for any Society ProviderFactory.
 type TCKOptions struct {
-	// Factory is the required ProviderFactory under test.
-	Factory provider.ProviderFactory
-
-	// AccountConfig supplies decrypted account settings for constructing test
-	// drivers. Missing fields (AccountID, ProviderType, Platform) are defaulted
-	// from Factory.Descriptor().
+	Factory       provider.ProviderFactory
 	AccountConfig provider.AccountConfig
+	Now           func() time.Time
 
-	// Now overrides the clock injected into HostServices and core/engine (defaults to time.Now).
-	Now func() time.Time
+	TargetSubject domain.SubjectRef
+	RoomSubject   domain.SubjectRef
+	UserSubject   domain.SubjectRef
+	ContentSubj   domain.SubjectRef
+	ShopSubject   domain.SubjectRef
+	SymbolSubject domain.SubjectRef
+	MessageID     string
 
-	// Optional fixture IDs for port suites (sensible defaults / auto-discovery apply).
-	TargetID       string
-	SecondTargetID string
-	ContactID      string
-	RoomID         string
-	ContentID      string
+	AuthMethod            string
+	AuthCode              string
+	SkipLogout            bool
+	SkipDeleteRemoteDraft bool
 
-	// Optional AuthSuite overrides.
-	AuthMethod string
-	AuthCode   string
-	SkipLogout bool
-
-	// Optional WebhookInboundSuite overrides.
 	WebhookSecret      string
 	WebhookRequest     *provider.WebhookRequest
 	ExpectWebhookEvent bool
 
-	// SkipPortSuites lists optional suite names to skip (e.g. "AuthSuite").
 	SkipPortSuites []string
 }
 
@@ -78,10 +75,11 @@ func (o TCKOptions) shouldSkipSuite(name string) bool {
 	return slices.Contains(o.SkipPortSuites, name)
 }
 
-func (o TCKOptions) newDriver(t *testing.T, ctx context.Context) (provider.AccountDriver, func()) {
+func (o TCKOptions) newDriver(t *testing.T, _ context.Context) (provider.AccountDriver, func()) {
 	t.Helper()
 	sc := scope.NewRoot("tck:" + o.AccountConfig.AccountID)
-	store := newTCKStore()
+	store := memory.New(memory.WithClock(o.Now))
+	desc := o.Factory.Descriptor()
 	host := provider.HostServices{
 		Scope:  sc,
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -89,22 +87,27 @@ func (o TCKOptions) newDriver(t *testing.T, ctx context.Context) (provider.Accou
 		EmitEvent: func(context.Context, domain.EventEnvelope) error {
 			return nil
 		},
-		ResolveBlob: func(bCtx context.Context, sha256 string) ([]byte, domain.BlobMeta, error) {
-			rc, meta, err := store.GetBlob(bCtx, sha256)
+		OpenMedia: func(mCtx context.Context, ref domain.MediaRef) (domain.ReadSeekCloser, domain.BlobMeta, error) {
+			if ref.State() == domain.MediaRefStateBlob {
+				return store.OpenBlob(mCtx, ref.BlobSHA256)
+			}
+			if ref.State() == domain.MediaRefStateInline {
+				return &memSeekCloser{data: ref.InlineBytes}, domain.BlobMeta{MimeType: ref.MimeType, Filename: ref.Filename, SizeBytes: int64(len(ref.InlineBytes))}, nil
+			}
+			data, meta, err := providerkit.FetchSafeURL(mCtx, nil, ref.RemoteURL, desc.MediaPolicy.MaxUploadBytes)
 			if err != nil {
 				return nil, domain.BlobMeta{}, err
 			}
-			defer rc.Close()
-			data, err := io.ReadAll(rc)
-			return data, meta, err
+			return &memSeekCloser{data: data}, meta, nil
 		},
-		StoreBlob: func(bCtx context.Context, meta domain.BlobMeta, data []byte) (domain.BlobMeta, error) {
-			stored, _, err := store.PutBlob(bCtx, meta, data)
+		StoreBlobStream: func(bCtx context.Context, meta domain.BlobMeta, r io.Reader) (domain.BlobMeta, error) {
+			stored, _, err := store.PutBlobStream(bCtx, meta, r)
 			return stored, err
 		},
+		PersistSessionConfig:      func(context.Context, map[string]any, []string) error { return nil },
+		NotifyCapabilitiesChanged: func() {},
 	}
-
-	drv, err := o.Factory.NewDriver(ctx, o.AccountConfig, host)
+	drv, err := o.Factory.NewDriver(context.Background(), o.AccountConfig, host)
 	if err != nil {
 		sc.Close()
 		t.Fatalf("Factory.NewDriver failed: %v", err)
@@ -118,8 +121,8 @@ func (o TCKOptions) newDriver(t *testing.T, ctx context.Context) (provider.Accou
 	return drv, cleanup
 }
 
-// RunProviderTCK executes the mandatory CoreSuite and automatically discovers
-// and executes every matching optional PortSuite supported by opts.Factory.
+// RunProviderTCK executes CoreSuite, CapabilityParitySuite, and every optional
+// domain PortSuite supported by opts.Factory.
 func RunProviderTCK(t *testing.T, opts TCKOptions) {
 	t.Helper()
 	if opts.Factory == nil {
@@ -127,57 +130,48 @@ func RunProviderTCK(t *testing.T, opts TCKOptions) {
 	}
 	opts = opts.normalized()
 
-	t.Run("CoreSuite", func(t *testing.T) {
-		RunCoreSuite(t, opts)
-	})
+	t.Run("CoreSuite", func(t *testing.T) { RunCoreSuite(t, opts) })
+	t.Run("CapabilityParitySuite", func(t *testing.T) { RunCapabilityParitySuite(t, opts) })
 
-	// Probe driver once to discover which of the 14 optional ports are implemented.
-	probeCtx := context.Background()
-	probe, cleanupProbe := opts.newDriver(t, probeCtx)
+	probe, cleanup := opts.newDriver(t, context.Background())
 	_, hasAuth := provider.As[provider.AuthPort](probe)
+	_, hasEntity := provider.As[provider.EntityPort](probe)
+	_, hasRelation := provider.As[provider.RelationPort](probe)
+	_, hasRoom := provider.As[provider.RoomPort](probe)
 	_, hasMessaging := provider.As[provider.MessagingPort](probe)
-	_, hasDirectory := provider.As[provider.DirectoryPort](probe)
-	_, hasRoomMod := provider.As[provider.RoomModerationPort](probe)
-	_, hasPublishing := provider.As[provider.PublishingPort](probe)
-	_, hasEngagement := provider.As[provider.EngagementPort](probe)
-	_, hasMedia := provider.As[provider.MediaPort](probe)
-	_, hasAnalytics := provider.As[provider.AnalyticsPort](probe)
-	_, hasWebhook := provider.As[provider.WebhookInboundPort](probe)
-	_, hasProfile := provider.As[provider.ProfilePort](probe)
-	_, hasConversation := provider.As[provider.ConversationPort](probe)
-	_, hasFeed := provider.As[provider.FeedPort](probe)
+	_, hasContent := provider.As[provider.ContentPort](probe)
+	_, hasRemoteDraft := provider.As[provider.RemoteDraftPort](probe)
+	_, hasInteraction := provider.As[provider.InteractionPort](probe)
 	_, hasCollection := provider.As[provider.CollectionPort](probe)
-	_, hasPayment := provider.As[provider.PaymentPort](probe)
-	cleanupProbe()
+	_, hasTaxonomy := provider.As[provider.TaxonomyPort](probe)
+	_, hasMedia := provider.As[provider.MediaPort](probe)
+	_, hasInsight := provider.As[provider.InsightPort](probe)
+	_, hasWebhook := provider.As[provider.WebhookInboundPort](probe)
+	cleanup()
 
-	type suiteEntry struct {
+	suites := []struct {
 		name      string
 		supported bool
 		run       func(*testing.T, TCKOptions)
-	}
-	suites := []suiteEntry{
+	}{
 		{"AuthSuite", hasAuth, RunAuthSuite},
+		{"EntitySuite", hasEntity, RunEntitySuite},
+		{"RelationSuite", hasRelation, RunRelationSuite},
+		{"RoomSuite", hasRoom, RunRoomSuite},
 		{"MessagingSuite", hasMessaging, RunMessagingSuite},
-		{"DirectorySuite", hasDirectory, RunDirectorySuite},
-		{"RoomModerationSuite", hasRoomMod, RunRoomModerationSuite},
-		{"PublishingSuite", hasPublishing, RunPublishingSuite},
-		{"EngagementSuite", hasEngagement, RunEngagementSuite},
-		{"MediaSuite", hasMedia, RunMediaSuite},
-		{"AnalyticsSuite", hasAnalytics, RunAnalyticsSuite},
-		{"WebhookInboundSuite", hasWebhook, RunWebhookInboundSuite},
-		{"ProfileSuite", hasProfile, RunProfileSuite},
-		{"ConversationSuite", hasConversation, RunConversationSuite},
-		{"FeedSuite", hasFeed, RunFeedSuite},
+		{"ContentSuite", hasContent, RunContentSuite},
+		{"RemoteDraftSuite", hasRemoteDraft, RunRemoteDraftSuite},
+		{"InteractionSuite", hasInteraction, RunInteractionSuite},
 		{"CollectionSuite", hasCollection, RunCollectionSuite},
-		{"PaymentSuite", hasPayment, RunPaymentSuite},
+		{"TaxonomySuite", hasTaxonomy, RunTaxonomySuite},
+		{"MediaSuite", hasMedia, RunMediaSuite},
+		{"InsightSuite", hasInsight, RunInsightSuite},
+		{"WebhookInboundSuite", hasWebhook, RunWebhookInboundSuite},
 	}
-
 	for _, s := range suites {
 		if !s.supported || opts.shouldSkipSuite(s.name) {
 			continue
 		}
-		t.Run(s.name, func(t *testing.T) {
-			s.run(t, opts)
-		})
+		t.Run(s.name, func(t *testing.T) { s.run(t, opts) })
 	}
 }

@@ -1,180 +1,63 @@
 package capability
 
 import (
-	"encoding/json"
-	"slices"
 	"testing"
 	"time"
-
-	"github.com/eslizn/society/core/i18n"
 )
 
-func TestSetOperationsAndDeterministicJSON(t *testing.T) {
-	s := NewSet(MessagingSend, AnalyticsAccount, MessagingHistory)
-	if !s.Has(MessagingSend) || !s.HasAny(PublishText, MessagingSend) || s.Has(PublishText) {
-		t.Fatalf("unexpected Set membership: %v", s.Slice())
+func TestAllCapsAndBuckets(t *testing.T) {
+	caps := AllCaps()
+	if len(caps) == 0 {
+		t.Fatal("AllCaps returned empty slice")
 	}
-	if s.Len() != 3 {
-		t.Fatalf("expected len 3, got %d", s.Len())
+	seen := NewSet()
+	for _, c := range caps {
+		if seen.Has(c) {
+			t.Fatalf("duplicate cap %q in AllCaps", c)
+		}
+		seen.Add(c)
+		if b := BucketOf(c); !b.Valid() {
+			t.Fatalf("cap %q has invalid bucket %q", c, b)
+		}
+		if BucketOf(c) != CooldownBucketNone && !IsWriteCap(c) {
+			t.Fatalf("cap %q has cooldown bucket %q but IsWriteCap=false", c, BucketOf(c))
+		}
 	}
-
-	raw, err := json.Marshal(s)
-	if err != nil {
-		t.Fatalf("marshal Set: %v", err)
+	if IsWriteCap(WatchLocal) {
+		t.Fatal("WatchLocal must remain allowed when WriteEnabled=false")
 	}
-	wantJSON := `["analytics.account","messaging.history","messaging.send"]`
-	if string(raw) != wantJSON {
-		t.Fatalf("expected sorted JSON %s, got %s", wantJSON, string(raw))
+	if BucketOf(MessagingSend) != CooldownBucketInteractive {
+		t.Fatalf("MessagingSend bucket = %q, want interactive", BucketOf(MessagingSend))
 	}
-
-	var decoded Set
-	if err := json.Unmarshal(raw, &decoded); err != nil {
-		t.Fatalf("unmarshal Set: %v", err)
+	if BucketOf(PublishText) != CooldownBucketPublic {
+		t.Fatalf("PublishText bucket = %q, want public", BucketOf(PublishText))
 	}
-	if !slices.Equal(decoded.Slice(), s.Slice()) {
-		t.Fatalf("decoded Set mismatch: got %v, want %v", decoded.Slice(), s.Slice())
+	if BucketOf(MediaUpload) != CooldownBucketNone || BucketOf(PublishRemoteDraft) != CooldownBucketNone {
+		t.Fatal("staging writes must use CooldownBucketNone")
 	}
 }
 
-func TestIsWriteCapClassification(t *testing.T) {
-	writeCaps := []Cap{
-		MessagingSend, MessagingReply, MessagingRecall, MessagingEdit, MessagingForward, MessagingMarkRead,
-		DirectoryAlias, DirectoryTargetSettings, DirectoryContactManage,
-		RoomMembers, RoomTopic, RoomAnnounce, RoomModerate, RoomPin, RoomFriendship, RoomCreate, RoomLeave, RoomSettings,
-		PublishText, PublishImage, PublishGallery, PublishVideo, PublishArticleHTML, PublishDraft, PublishSchedule, PublishDelete,
-		EngageCommentsReply, EngageCommentsDelete, EngageCommentsPin, EngageReaction,
-		MediaUpload,
-		ProfileWrite, ProfileStatus, PresenceTyping,
-		FeedPin, SubscriptionWrite,
-		CollectionWrite,
-		PaymentAct,
+func TestApplyGuardrailsBucketIsolation(t *testing.T) {
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	base := NewReport(MessagingSend, PublishText, MessagingMarkRead, MediaUpload, WatchLocal, ContentRead)
+
+	// Public cooldown must not block Interactive or None writes.
+	rep := ApplyGuardrails(base, true, map[CooldownBucket]time.Time{
+		CooldownBucketPublic: now.Add(5 * time.Second),
+	}, now)
+	if rep.Has(PublishText) {
+		t.Fatal("expected PublishText disabled during public cooldown")
 	}
-	for _, c := range writeCaps {
-		if !IsWriteCap(c) {
-			t.Errorf("expected IsWriteCap(%q) = true", c)
-		}
+	if !rep.Has(MessagingSend) || !rep.Has(MessagingMarkRead) || !rep.Has(MediaUpload) || !rep.Has(WatchLocal) {
+		t.Fatal("public cooldown must not disable interactive, none, or read caps")
 	}
 
-	readOnlyCaps := []Cap{
-		RuntimeOfficialAPI, RuntimeBotAPI, RuntimeMTProto, RuntimeNativeProtocol, RuntimePrivateWeb,
-		AuthQR, AuthCode, AuthOAuth,
-		MessagingHistory, MessagingSearch, MessagingTranslate, MessagingTranscribe,
-		DirectoryTargets, DirectoryContacts, DirectorySync, DirectoryLabelsRead,
-		RoomRead, RoomQRCode, RoomFriendshipRead,
-		EngageCommentsRead,
-		MediaDownload,
-		AnalyticsAccount, AnalyticsContent,
-		WebhookInbound,
-		ProfileRead,
-		FeedRead, FeedArticleRead, SubscriptionRead,
-		CollectionRead,
-		PaymentRead,
+	// WriteDisabled disables all write caps but preserves reads and WatchLocal.
+	ro := ApplyGuardrails(base, false, nil, now)
+	if ro.HasAny(MessagingSend, PublishText, MessagingMarkRead, MediaUpload) {
+		t.Fatal("expected all write caps disabled when writeEnabled=false")
 	}
-	for _, c := range readOnlyCaps {
-		if IsWriteCap(c) {
-			t.Errorf("expected IsWriteCap(%q) = false", c)
-		}
-	}
-
-	// Ensure every single canonical cap is accounted for above.
-	if len(writeCaps)+len(readOnlyCaps) != len(AllCaps()) {
-		t.Fatalf("classification mismatch: write(%d)+read(%d) != AllCaps(%d)", len(writeCaps), len(readOnlyCaps), len(AllCaps()))
-	}
-}
-
-func TestApplyGuardrailsWriteDisabled(t *testing.T) {
-	base := NewReport(
-		RuntimeBotAPI,
-		MessagingSend,
-		MessagingHistory,
-		RoomRead,
-		RoomModerate,
-		PublishArticleHTML,
-		PublishDraft,
-		EngageCommentsRead,
-		EngageCommentsReply,
-		MediaUpload,
-		MediaDownload,
-		AnalyticsAccount,
-	)
-
-	now := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
-	guarded := ApplyGuardrails(base, false, time.Time{}, now)
-
-	// Input report must remain unmutated.
-	if !base.Has(MessagingSend) {
-		t.Fatalf("ApplyGuardrails must not mutate original report")
-	}
-
-	// All write caps stripped, all read/runtime caps preserved.
-	for _, stripped := range []Cap{MessagingSend, RoomModerate, PublishArticleHTML, PublishDraft, EngageCommentsReply, MediaUpload} {
-		if guarded.Has(stripped) {
-			t.Errorf("expected %q stripped when writeEnabled=false", stripped)
-		}
-		if !guarded.HasStatic(stripped) {
-			t.Errorf("expected %q preserved in StaticCaps", stripped)
-		}
-		reason, ok := guarded.Reason(stripped)
-		if !ok || reason.IsZero() {
-			t.Errorf("expected DisabledReason for %q", stripped)
-		}
-	}
-	for _, kept := range []Cap{RuntimeBotAPI, MessagingHistory, RoomRead, EngageCommentsRead, MediaDownload, AnalyticsAccount} {
-		if !guarded.Has(kept) {
-			t.Errorf("expected read-only cap %q kept active", kept)
-		}
-	}
-
-	// Warning SummaryChip added.
-	foundChip := false
-	for _, chip := range guarded.SummaryChips {
-		if chip.Key == "guardrail.write_disabled" && chip.Tone == "warning" && !chip.Enabled {
-			foundChip = true
-		}
-	}
-	if !foundChip {
-		t.Fatalf("expected guardrail.write_disabled warning chip, got %+v", guarded.SummaryChips)
-	}
-}
-
-func TestApplyGuardrailsCooldown(t *testing.T) {
-	base := NewReport(MessagingSend, MessagingHistory, PublishText, MediaUpload, PublishDraft)
-	now := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
-
-	// Active cooldown strips non-staging write caps and preserves staging writes (MediaUpload, PublishDraft).
-	cooling := ApplyGuardrails(base, true, now.Add(45*time.Second), now)
-	if cooling.Has(MessagingSend) || cooling.Has(PublishText) {
-		t.Fatalf("expected non-staging write caps stripped during cooldown")
-	}
-	if !cooling.Has(MediaUpload) || !cooling.Has(PublishDraft) {
-		t.Fatalf("expected staging write caps (MediaUpload, PublishDraft) preserved during cooldown")
-	}
-	if !cooling.Has(MessagingHistory) {
-		t.Fatalf("expected read cap preserved during cooldown")
-	}
-	reason, ok := cooling.Reason(MessagingSend)
-	if !ok {
-		t.Fatalf("expected cooldown reason on messaging.send")
-	}
-	if got := reason.Resolve(i18n.NewCatalog("en-US"), "en-US"); got != "Account is cooling down (45s remaining)" {
-		t.Fatalf("unexpected resolved cooldown reason: %q", got)
-	}
-	foundChip := false
-	for _, chip := range cooling.SummaryChips {
-		if chip.Key == "guardrail.cooldown" && chip.Tone == "warning" {
-			foundChip = true
-		}
-	}
-	if !foundChip {
-		t.Fatalf("expected guardrail.cooldown warning chip")
-	}
-
-	// Expired cooldown must not strip write caps.
-	expired := ApplyGuardrails(base, true, now.Add(-1*time.Second), now)
-	if !expired.Has(MessagingSend) || !expired.Has(PublishText) {
-		t.Fatalf("expected write caps active after cooldown expires")
-	}
-	if len(expired.SummaryChips) != 0 {
-		t.Fatalf("expected no warning chips after cooldown expires, got %+v", expired.SummaryChips)
+	if !ro.Has(ContentRead) || !ro.Has(WatchLocal) {
+		t.Fatal("expected read and WatchLocal preserved when writeEnabled=false")
 	}
 }

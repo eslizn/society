@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/url"
 	"strings"
 	"sync"
@@ -12,69 +11,42 @@ import (
 
 	"github.com/eslizn/society/core/capability"
 	"github.com/eslizn/society/core/domain"
-	"github.com/eslizn/society/core/i18n"
+	"github.com/eslizn/society/core/providerkit"
 	"github.com/eslizn/society/core/seam/provider"
 )
 
-// Driver implements AccountDriver plus 12 segregated optional capability ports
-// for personal WeChat accounts via the agent-wechat daemon.
+// Driver implements AccountDriver plus the 8 domain ports supported by the
+// pure-Go native Linux PC WeChat protocol stack.
 type Driver struct {
-	cfg        provider.AccountConfig
-	host       provider.HostServices
-	transport  Transport
-	descriptor provider.ProviderDescriptor
-	now        func() time.Time
+	*providerkit.DriverBase
+	transport *NativeTransport
 
 	mu              sync.RWMutex
-	started         bool
-	stopped         bool
-	status          domain.AccountStatus
-	statusMsg       string
-	remoteCaps      *AccountCapabilities
 	lastCursor      string
 	lastAuthSession string
 	pollInterval    time.Duration
 
-	events   chan domain.EventEnvelope
 	pumpStop context.CancelFunc
 	pumpWG   sync.WaitGroup
 }
 
-// Compile-time assertions for AccountDriver and all 12 supported ports.
 var (
-	_ provider.AccountDriver      = (*Driver)(nil)
-	_ provider.AuthPort           = (*Driver)(nil)
-	_ provider.MessagingPort      = (*Driver)(nil)
-	_ provider.DirectoryPort      = (*Driver)(nil)
-	_ provider.RoomModerationPort = (*Driver)(nil)
-	_ provider.PublishingPort     = (*Driver)(nil)
-	_ provider.EngagementPort     = (*Driver)(nil)
-	_ provider.MediaPort          = (*Driver)(nil)
-	_ provider.ProfilePort        = (*Driver)(nil)
-	_ provider.ConversationPort   = (*Driver)(nil)
-	_ provider.FeedPort           = (*Driver)(nil)
-	_ provider.CollectionPort     = (*Driver)(nil)
-	_ provider.PaymentPort        = (*Driver)(nil)
+	_ provider.AccountDriver   = (*Driver)(nil)
+	_ provider.AuthPort        = (*Driver)(nil)
+	_ provider.EntityPort      = (*Driver)(nil)
+	_ provider.RelationPort    = (*Driver)(nil)
+	_ provider.RoomPort        = (*Driver)(nil)
+	_ provider.MessagingPort   = (*Driver)(nil)
+	_ provider.InteractionPort = (*Driver)(nil)
+	_ provider.TaxonomyPort    = (*Driver)(nil)
+	_ provider.MediaPort       = (*Driver)(nil)
 )
 
-func newDriver(cfg provider.AccountConfig, host provider.HostServices, tr Transport, desc provider.ProviderDescriptor, now func() time.Time) *Driver {
+func newDriver(cfg provider.AccountConfig, host provider.HostServices, tr *NativeTransport, desc provider.ProviderDescriptor) *Driver {
 	return &Driver{
-		cfg:        cfg,
-		host:       host,
+		DriverBase: providerkit.NewDriverBase(cfg, host, desc, 128),
 		transport:  tr,
-		descriptor: desc,
-		now:        now,
-		status:     domain.AccountStatusStopped,
-		events:     make(chan domain.EventEnvelope, 128),
 	}
-}
-
-func (d *Driver) Descriptor() provider.ProviderDescriptor {
-	return d.descriptor
-}
-
-func (d *Driver) Events() <-chan domain.EventEnvelope {
-	return d.events
 }
 
 func (d *Driver) authPollInterval() time.Duration {
@@ -84,148 +56,70 @@ func (d *Driver) authPollInterval() time.Duration {
 	if pi > 0 {
 		return pi
 	}
-	if _, ok := d.transport.(*InMemoryTransport); ok {
-		return 100 * time.Millisecond
-	}
 	return 2 * time.Second
 }
 
-func (d *Driver) markOnline(ctx context.Context) {
-	caps, capsErr := d.transport.GetCapabilities(ctx)
-	d.mu.Lock()
-	if !d.started || d.stopped {
-		d.mu.Unlock()
-		return
-	}
-	if capsErr == nil {
-		cp := caps
-		d.remoteCaps = &cp
-	}
-	d.status = domain.AccountStatusOnline
-	d.statusMsg = "connected"
-	shouldStartPump := d.pumpStop == nil
-	var pumpCtx context.Context
-	if shouldStartPump {
-		var cancel context.Context
-		var stop context.CancelFunc
-		cancel, stop = context.WithCancel(context.Background())
-		pumpCtx = cancel
-		d.pumpStop = stop
-		d.pumpWG.Add(1)
-	}
-	d.mu.Unlock()
-	if shouldStartPump {
-		go d.runEventPump(pumpCtx)
-	}
+func (d *Driver) markOnline() {
+	d.SetState(domain.AccountStatusOnline, domain.SessionTierAuthenticated, "connected")
+	d.ensureEventPump()
 }
 
 func (d *Driver) Start(ctx context.Context) error {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
-			return domain.WrapError(domain.ErrUpstreamTemporary, err.Error(), domain.WithRetryable(false, 0))
+			return mapNativeError(err)
 		}
 	}
-	d.mu.Lock()
-	if d.started && !d.stopped {
-		d.mu.Unlock()
+	if _, started := d.MarkStarted(domain.AccountStatusStarting, domain.SessionTierAuthRequired, "starting"); !started {
 		return nil
 	}
-	d.started = true
-	d.stopped = false
-	d.status = domain.AccountStatusStarting
-	d.mu.Unlock()
-
-	lt, hasLT := d.transport.(lifecycleTransport)
-	if hasLT {
-		if err := lt.Start(ctx); err != nil {
-			d.mu.Lock()
-			if !d.stopped {
-				d.status = domain.AccountStatusError
-				d.statusMsg = err.Error()
-			}
-			d.mu.Unlock()
-			return err
-		}
-	}
-
-	caps, capsErr := d.transport.GetCapabilities(ctx)
-	acc, err := d.transport.GetAccount(ctx)
-	if err != nil {
-		d.mu.Lock()
-		if d.stopped || !d.started {
-			d.mu.Unlock()
-			if hasLT {
-				_ = lt.Close()
-			}
-			return nil
-		}
-		if capsErr == nil {
-			cp := caps
-			d.remoteCaps = &cp
-		}
-		if errors.Is(err, domain.ErrAuthRequired) {
-			d.status = domain.AccountStatusAuthRequired
-			d.statusMsg = "authentication required"
-			pumpCtx, cancel := context.WithCancel(context.Background())
-			d.pumpStop = cancel
-			d.pumpWG.Add(1)
-			d.mu.Unlock()
-			go d.runEventPump(pumpCtx)
-			return nil
-		}
-		d.status = domain.AccountStatusError
-		d.statusMsg = err.Error()
-		d.mu.Unlock()
+	if err := d.transport.Start(ctx); err != nil {
+		d.MarkStopped(err.Error())
+		d.SetState(domain.AccountStatusError, domain.SessionTierAuthRequired, err.Error())
 		return err
 	}
-
-	d.mu.Lock()
-	if d.stopped || !d.started {
-		d.mu.Unlock()
-		if hasLT {
-			_ = lt.Close()
+	acc, err := d.transport.GetAccount(ctx)
+	if err != nil {
+		if errors.Is(err, domain.ErrAuthRequired) {
+			d.SetState(domain.AccountStatusAuthRequired, domain.SessionTierAuthRequired, "authentication required")
+			d.ensureEventPump()
+			return nil
 		}
-		return nil
-	}
-	if capsErr == nil {
-		cp := caps
-		d.remoteCaps = &cp
+		d.MarkStopped(err.Error())
+		d.SetState(domain.AccountStatusError, domain.SessionTierAuthRequired, err.Error())
+		return err
 	}
 	if acc.LoggedIn || strings.EqualFold(acc.Status, "online") {
-		d.status = domain.AccountStatusOnline
-		d.statusMsg = "connected"
+		d.SetState(domain.AccountStatusOnline, domain.SessionTierAuthenticated, "connected")
 	} else {
-		d.status = domain.AccountStatusAuthRequired
-		d.statusMsg = acc.StatusError
-		if d.statusMsg == "" {
-			d.statusMsg = "login required"
+		msg := acc.StatusError
+		if msg == "" {
+			msg = "login required"
 		}
+		d.SetState(domain.AccountStatusAuthRequired, domain.SessionTierAuthRequired, msg)
+	}
+	d.ensureEventPump()
+	return nil
+}
+
+func (d *Driver) ensureEventPump() {
+	d.mu.Lock()
+	if d.pumpStop != nil || d.Status() == domain.AccountStatusStopped {
+		d.mu.Unlock()
+		return
 	}
 	pumpCtx, cancel := context.WithCancel(context.Background())
 	d.pumpStop = cancel
 	d.pumpWG.Add(1)
 	d.mu.Unlock()
-
 	go d.runEventPump(pumpCtx)
-	return nil
 }
 
 func (d *Driver) Stop(ctx context.Context) error {
+	d.MarkStopped("stopped")
 	d.mu.Lock()
-	if d.stopped || !d.started {
-		d.stopped = true
-		d.status = domain.AccountStatusStopped
-		d.mu.Unlock()
-		if lt, ok := d.transport.(lifecycleTransport); ok {
-			_ = lt.Close()
-		}
-		return nil
-	}
-	d.stopped = true
 	cancel := d.pumpStop
 	d.pumpStop = nil
-	d.status = domain.AccountStatusStopped
-	d.statusMsg = "stopped"
 	d.mu.Unlock()
 
 	if cancel != nil {
@@ -242,61 +136,16 @@ func (d *Driver) Stop(ctx context.Context) error {
 	select {
 	case <-done:
 	case <-ctx.Done():
-		waitErr = mapAgentWeChatError(ctx.Err())
+		waitErr = mapNativeError(ctx.Err())
 	}
-	if lt, ok := d.transport.(lifecycleTransport); ok {
-		if closeErr := lt.Close(); closeErr != nil && waitErr == nil {
-			waitErr = closeErr
-		}
+	if closeErr := d.transport.Close(); closeErr != nil && waitErr == nil {
+		waitErr = closeErr
 	}
 	return waitErr
 }
 
-func (d *Driver) Health(_ context.Context) provider.HealthReport {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-	return provider.HealthReport{
-		Status:    d.status,
-		Message:   d.statusMsg,
-		CheckedAt: d.now().UTC(),
-	}
-}
-
 func (d *Driver) ResolveCapabilities(_ context.Context) capability.Report {
-	rep := capability.NewReport(d.descriptor.StaticCaps.Slice()...)
-
-	d.mu.RLock()
-	status := d.status
-	remote := d.remoteCaps
-	d.mu.RUnlock()
-
-	if status == domain.AccountStatusStopped {
-		reason := i18n.Text{Key: "wechat.cap.stopped", Literal: "WeChat driver is stopped"}
-		for _, c := range rep.ActiveCaps.Slice() {
-			rep.Disable(c, reason)
-		}
-		return rep
-	}
-	if status == domain.AccountStatusAuthRequired {
-		reason := i18n.Text{Key: "wechat.cap.auth_required", Literal: "WeChat account login required"}
-		for _, c := range rep.ActiveCaps.Slice() {
-			if c != capability.RuntimeNativeProtocol && c != capability.AuthQR {
-				rep.Disable(c, reason)
-			}
-		}
-	}
-	if remote != nil {
-		for rawCap, enabled := range remote.Capabilities {
-			if !enabled {
-				msg := remote.Disabled[rawCap]
-				if msg == "" {
-					msg = "disabled by agent-wechat daemon"
-				}
-				rep.Disable(capability.Cap(rawCap), i18n.Text{Key: "wechat.cap.remote_disabled", Literal: msg})
-			}
-		}
-	}
-	return rep
+	return d.BaseCapabilities(capability.AuthQR)
 }
 
 func (d *Driver) runEventPump(ctx context.Context) {
@@ -370,32 +219,22 @@ func (d *Driver) handleStreamEvent(ev StreamEvent) {
 				}
 			}
 		}
-		var emitStatus bool
-		d.mu.Lock()
-		if d.started && !d.stopped {
-			d.status = domain.AccountStatusAuthRequired
-			d.statusMsg = msg
-			emitStatus = true
-		}
-		d.mu.Unlock()
-		if emitStatus {
-			statusEnv := domain.EventEnvelope{
-				Topic:     "event.account.status",
-				AccountID: d.cfg.AccountID,
+		if d.Status() != domain.AccountStatusStopped {
+			d.SetState(domain.AccountStatusAuthRequired, domain.SessionTierAuthRequired, msg)
+			d.Emit(domain.EventEnvelope{
+				Topic:     domain.EventTopicAccountStatus,
+				AccountID: d.Config().AccountID,
 				Platform:  Platform,
-				Timestamp: parseRFC3339Or(ev.Timestamp, d.now().UTC()),
+				Timestamp: parseRFC3339Or(ev.Timestamp, d.Now()),
 				Account: &domain.Account{
-					AccountID:     d.cfg.AccountID,
+					AccountID:     d.Config().AccountID,
 					ProviderID:    ProviderType,
 					Platform:      Platform,
 					Status:        domain.AccountStatusAuthRequired,
+					SessionTier:   domain.SessionTierAuthRequired,
 					StatusMessage: msg,
 				},
-			}
-			select {
-			case d.events <- statusEnv:
-			default:
-			}
+			})
 		}
 	}
 
@@ -403,37 +242,35 @@ func (d *Driver) handleStreamEvent(ev StreamEvent) {
 	if env.Topic == "" {
 		return
 	}
-	select {
-	case d.events <- env:
-	default:
-		if d.host.Logger != nil {
-			d.host.Logger.Warn("wechat.personal dropped inbound event due to full buffer", "topic", env.Topic, "event_id", env.EventID)
-		}
-	}
+	d.Emit(env)
 }
 
 func (d *Driver) translateStreamEvent(ev StreamEvent) domain.EventEnvelope {
-	ts := parseRFC3339Or(ev.Timestamp, d.now().UTC())
+	ts := parseRFC3339Or(ev.Timestamp, d.Now())
 	env := domain.EventEnvelope{
 		EventID:     ev.ID,
-		AccountID:   d.cfg.AccountID,
+		AccountID:   d.Config().AccountID,
 		Platform:    Platform,
-		TargetID:    ev.ThreadID,
 		Timestamp:   ts,
 		PayloadJSON: string(ev.Data),
 	}
 	if env.EventID == "" {
 		env.EventID = ev.Cursor
 	}
+	if ev.ThreadID != "" {
+		subj := domain.ConversationSubject(ev.ThreadID)
+		env.Subject = &subj
+	}
 	switch ev.Kind {
 	case "message.committed", "message.updated":
-		env.Topic = "event.inbound.message"
+		env.Topic = domain.EventTopicInboundMessage
 		var nm NativeMessage
 		if len(ev.Data) > 0 && json.Unmarshal(ev.Data, &nm) == nil && nm.ID != "" {
 			msg := d.toDomainMessage(nm)
 			env.Message = &msg
-			if env.TargetID == "" {
-				env.TargetID = msg.TargetID
+			if env.Subject == nil {
+				subj := msg.Target
+				env.Subject = &subj
 			}
 		}
 	case "thread.updated":
@@ -444,8 +281,6 @@ func (d *Driver) translateStreamEvent(ev StreamEvent) domain.EventEnvelope {
 		env.Topic = "event.account.operation"
 	case "send.updated":
 		env.Topic = "event.messaging.send_updated"
-	case "sticker-collections.changed":
-		env.Topic = "event.wechat.stickers_changed"
 	default:
 		if ev.Kind == "" {
 			return domain.EventEnvelope{}
@@ -456,23 +291,11 @@ func (d *Driver) translateStreamEvent(ev StreamEvent) domain.EventEnvelope {
 }
 
 func (d *Driver) requireOnline() error {
-	d.mu.RLock()
-	st := d.status
-	d.mu.RUnlock()
-	if st == domain.AccountStatusAuthRequired {
-		return domain.WrapError(domain.ErrAuthRequired, "WeChat account requires authentication")
-	}
-	if st != domain.AccountStatusOnline {
-		return domain.WrapError(domain.ErrAccountNotReady, "WeChat driver status is "+string(st))
-	}
-	return nil
+	return d.RequireAuthenticated()
 }
 
 func (d *Driver) maxMediaReadLimit() int64 {
-	if nt, ok := d.transport.(*NativeTransport); ok {
-		return int64(nt.maxFileSendLimit())
-	}
-	return defaultNativeMaxFileBytes
+	return int64(d.transport.maxFileSendLimit())
 }
 
 func (d *Driver) resolveMediaBytes(ctx context.Context, ref domain.MediaRef) ([]byte, string, string, error) {
@@ -485,12 +308,18 @@ func (d *Driver) resolveMediaBytes(ctx context.Context, ref domain.MediaRef) ([]
 	case domain.MediaRefStateInline:
 		return ref.InlineBytes, filename, mimeType, nil
 	case domain.MediaRefStateBlob:
-		if d.host.ResolveBlob == nil {
-			return nil, "", "", domain.WrapError(domain.ErrUnsupportedCapability, "host ResolveBlob callback not configured")
+		openFn := d.Host().OpenMedia
+		if openFn == nil {
+			return nil, "", "", domain.WrapError(domain.ErrUnsupportedCapability, "host OpenMedia callback not configured")
 		}
-		data, meta, err := d.host.ResolveBlob(ctx, ref.BlobSHA256)
+		rc, meta, err := openFn(ctx, ref)
 		if err != nil {
-			return nil, "", "", domain.NormalizeError(err)
+			return nil, "", "", err
+		}
+		defer func() { _ = rc.Close() }()
+		data, err := readBoundedBody(rc, d.maxMediaReadLimit())
+		if err != nil {
+			return nil, "", "", err
 		}
 		if filename == "" {
 			filename = meta.Filename
@@ -504,14 +333,10 @@ func (d *Driver) resolveMediaBytes(ctx context.Context, ref domain.MediaRef) ([]
 		if err != nil {
 			return nil, "", "", err
 		}
-		defer rc.Close()
-		limit := d.maxMediaReadLimit()
-		data, err := io.ReadAll(io.LimitReader(rc, limit+1))
+		defer func() { _ = rc.Close() }()
+		data, err := readBoundedBody(rc, d.maxMediaReadLimit())
 		if err != nil {
-			return nil, "", "", domain.WrapError(domain.ErrUpstreamTemporary, err.Error(), domain.WithRetryable(true, 0))
-		}
-		if int64(len(data)) > limit {
-			return nil, "", "", domain.WrapError(domain.ErrPayloadTooLarge, "remote media exceeds max_file_bytes limit")
+			return nil, "", "", err
 		}
 		if filename == "" {
 			filename = fn
@@ -521,31 +346,26 @@ func (d *Driver) resolveMediaBytes(ctx context.Context, ref domain.MediaRef) ([]
 		}
 		return data, filename, mimeType, nil
 	default:
-		return nil, "", "", domain.WrapError(domain.ErrInvalidArgument, "media reference is empty")
+		return nil, "", "", domain.WrapError(domain.ErrInvalidArgument, "media reference is empty or provider-id only")
 	}
 }
 
 func (d *Driver) mediaRefForID(id, rawURL, mimeType, filename string, sizeBytes int64) domain.MediaRef {
 	remoteURL := strings.TrimSpace(rawURL)
-	if !strings.HasPrefix(remoteURL, "http://") && !strings.HasPrefix(remoteURL, "https://") {
-		if ht, ok := d.transport.(*HTTPTransport); ok && id != "" {
-			remoteURL = ht.accountPath("/media/" + url.PathEscape(id) + "/content")
-		} else if _, ok := d.transport.(*NativeTransport); ok && id != "" {
-			remoteURL = "https://wechat-native.local/v1/media/" + url.PathEscape(id)
-		} else {
-			remoteURL = "https://agent-wechat.local/v1/media/" + url.PathEscape(id)
-		}
+	if !strings.HasPrefix(remoteURL, "http://") && !strings.HasPrefix(remoteURL, "https://") && id != "" {
+		remoteURL = "https://wechat-native.local/v1/media/" + url.PathEscape(id)
 	}
 	var extras domain.Extras
 	if id != "" {
 		extras = domain.Extras{"wechat.media_id": id}
 	}
 	return domain.MediaRef{
-		RemoteURL: remoteURL,
-		MimeType:  mimeType,
-		Filename:  filename,
-		SizeBytes: sizeBytes,
-		Extras:    extras,
+		ProviderMediaID: id,
+		RemoteURL:       remoteURL,
+		MimeType:        mimeType,
+		Filename:        filename,
+		SizeBytes:       sizeBytes,
+		Extras:          extras,
 	}
 }
 
@@ -594,8 +414,6 @@ func toDomainMessageKind(raw string) domain.MessageKind {
 		return domain.MessageKindMiniProgram
 	case "chat_history", "forward_bundle":
 		return domain.MessageKindChatHistory
-	case "payment", "transfer", "red_packet":
-		return domain.MessageKindPayment
 	default:
 		return domain.MessageKindCustom
 	}
@@ -606,21 +424,6 @@ func toWireMessageKind(k domain.MessageKind) string {
 		return "text"
 	}
 	return string(k)
-}
-
-func toDomainTargetKind(raw string) domain.TargetKind {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "room", "group", "chatroom":
-		return domain.TargetKindRoom
-	case "channel", "official_account":
-		return domain.TargetKindChannel
-	case "thread":
-		return domain.TargetKindThread
-	case "broadcast":
-		return domain.TargetKindBroadcast
-	default:
-		return domain.TargetKindUser
-	}
 }
 
 func wechatTypeToMessageKind(msgType int, appSubtype *int) domain.MessageKind {
@@ -658,8 +461,6 @@ func wechatTypeToMessageKind(msgType int, appSubtype *int) domain.MessageKind {
 				return domain.MessageKindGroupNote
 			case 57:
 				return domain.MessageKindText
-			case 2000, 2001:
-				return domain.MessageKindPayment
 			}
 		}
 		return domain.MessageKindLink
@@ -706,16 +507,16 @@ func (d *Driver) toDomainMessage(nm NativeMessage) domain.Message {
 	if tsRaw == "" && nm.CreatedAt != nil {
 		tsRaw = *nm.CreatedAt
 	}
-	threadKind := nm.ThreadKind
-	if threadKind == "" && strings.HasSuffix(nm.ThreadID, "@chatroom") {
-		threadKind = "room"
+	target := domain.ConversationSubject(nm.ThreadID)
+	if strings.HasSuffix(nm.ThreadID, "@chatroom") || strings.EqualFold(nm.ThreadKind, "room") || strings.EqualFold(nm.ThreadKind, "group") {
+		target = domain.RoomSubject(nm.ThreadID)
 	}
 	msg := domain.Message{
+		Subject:          domain.MessageSubject(nm.ThreadID, nm.ID),
 		MessageID:        nm.ID,
-		AccountID:        d.cfg.AccountID,
+		AccountID:        d.Config().AccountID,
 		Platform:         Platform,
-		TargetID:         nm.ThreadID,
-		TargetKind:       toDomainTargetKind(threadKind),
+		Target:           target,
 		SenderID:         nm.SenderID,
 		SenderName:       nm.SenderName,
 		Kind:             kind,
@@ -724,7 +525,7 @@ func (d *Driver) toDomainMessage(nm NativeMessage) domain.Message {
 		MentionIDs:       mentionIDs,
 		IsOutgoing:       isOutgoing,
 		IsRecalled:       isRecalled,
-		Timestamp:        parseRFC3339Or(tsRaw, d.now().UTC()),
+		Timestamp:        parseRFC3339Or(tsRaw, d.Now()),
 	}
 	if nm.MediaURL != "" || nm.MediaID != "" {
 		msg.Media = []domain.MediaRef{d.mediaRefForID(nm.MediaID, nm.MediaURL, nm.MimeType, nm.Filename, nm.SizeBytes)}
@@ -743,7 +544,35 @@ func (d *Driver) toDomainMessage(nm NativeMessage) domain.Message {
 	return msg
 }
 
-func (d *Driver) toDomainTarget(th NativeThread) domain.Target {
+func (d *Driver) toSelfEntity(v OwnProfileView) domain.Entity {
+	alias := ""
+	if v.Alias != nil {
+		alias = *v.Alias
+	}
+	return domain.Entity{
+		Subject:   domain.SelfSubject(),
+		AccountID: d.Config().AccountID,
+		Platform:  Platform,
+		Handle:    alias,
+		Name:      firstNonEmpty(v.Nickname, v.Username, v.AccountID),
+		Bio:       v.Signature,
+		Profile: &domain.ProfileFacet{
+			Gender:    v.Gender,
+			Country:   v.Region.Country,
+			Province:  v.Region.Province,
+			City:      v.Region.City,
+			PatSuffix: v.PatSuffix,
+		},
+		Extras: domain.Extras{"wechat.wxid": v.Username},
+	}
+}
+
+func (d *Driver) toConversationEntity(th NativeThread) domain.Entity {
+	id := firstNonEmpty(th.ID, th.PeerID)
+	kind := domain.SubjectConversation
+	if strings.HasSuffix(id, "@chatroom") || strings.EqualFold(th.Kind, "room") || strings.EqualFold(th.Kind, "group") {
+		kind = domain.SubjectRoom
+	}
 	extras := domain.Extras{}
 	if th.Folded {
 		extras["wechat.folded"] = true
@@ -754,45 +583,34 @@ func (d *Driver) toDomainTarget(th NativeThread) domain.Target {
 	if th.ReadStateVersion != "" {
 		extras["wechat.read_state_version"] = th.ReadStateVersion
 	}
-	return domain.Target{
-		TargetID:       firstNonEmpty(th.ID, th.PeerID),
-		AccountID:      d.cfg.AccountID,
-		Platform:       Platform,
-		Kind:           toDomainTargetKind(th.Kind),
-		Name:           th.DisplayName,
-		Alias:          th.Remark,
-		AvatarURL:      th.AvatarURL,
-		MemberCount:    th.MemberCount,
-		Muted:          th.Muted,
-		Pinned:         th.Pinned,
-		UnreadCount:    th.UnreadCount,
-		LastActivityAt: parseRFC3339Or(th.LastActivityAt, time.Time{}),
-		Extras:         extras,
+	ent := domain.Entity{
+		Subject:   domain.SubjectRef{Kind: kind, ID: id},
+		AccountID: d.Config().AccountID,
+		Platform:  Platform,
+		Name:      th.DisplayName,
+		Alias:     th.Remark,
+		AvatarURL: th.AvatarURL,
+		Conversation: &domain.ConversationFacet{
+			Muted:          th.Muted,
+			Pinned:         th.Pinned,
+			UnreadCount:    th.UnreadCount,
+			LastActivityAt: parseRFC3339Or(th.LastActivityAt, time.Time{}),
+		},
+		Extras: extras,
 	}
+	if kind == domain.SubjectRoom {
+		ent.Room = &domain.RoomFacet{
+			Topic:       th.DisplayName,
+			MemberCount: th.MemberCount,
+			Muted:       th.Muted,
+		}
+	}
+	return ent
 }
 
-func (d *Driver) toDomainContact(c NativeContact) domain.Contact {
+func (d *Driver) toUserEntity(c NativeContact) domain.Entity {
+	id := firstNonEmpty(c.ID, c.Username)
 	extras := domain.Extras{}
-	if c.Starred {
-		extras["wechat.starred"] = true
-	}
-	chatsOnly := c.ChatsOnly
-	hideMyFeed := c.HideMyFeed
-	hideTheirFeed := c.HideTheirFeed
-	if c.Privacy != nil {
-		chatsOnly = chatsOnly || c.Privacy.ChatsOnly
-		hideMyFeed = hideMyFeed || c.Privacy.HideMyPosts
-		hideTheirFeed = hideTheirFeed || c.Privacy.HideTheirPosts
-	}
-	if chatsOnly {
-		extras["wechat.chats_only"] = true
-	}
-	if hideMyFeed {
-		extras["wechat.hide_my_feed"] = true
-	}
-	if hideTheirFeed {
-		extras["wechat.hide_their_feed"] = true
-	}
 	if c.Description != "" {
 		extras["wechat.description"] = c.Description
 	}
@@ -800,24 +618,28 @@ func (d *Driver) toDomainContact(c NativeContact) domain.Contact {
 		extras["wechat.version"] = ver
 	}
 	isFriend := c.IsFriend || strings.EqualFold(c.Relation, "friend")
-	return domain.Contact{
-		ContactID: firstNonEmpty(c.ID, c.Username),
-		AccountID: d.cfg.AccountID,
+	return domain.Entity{
+		Subject:   domain.UserSubject(id),
+		AccountID: d.Config().AccountID,
 		Platform:  Platform,
+		Handle:    c.Alias,
 		Name:      firstNonEmpty(c.Nickname, c.DisplayName),
 		Alias:     c.Remark,
-		Handle:    c.Alias,
 		AvatarURL: c.AvatarURL,
 		Bio:       c.Signature,
-		IsFriend:  isFriend,
-		IsBlocked: c.Blocked,
 		Tags:      []string(c.Labels),
+		Relation: &domain.RelationFacet{
+			IsFriend:  isFriend,
+			IsBlocked: c.Blocked,
+			IsStarred: c.Starred,
+		},
 		UpdatedAt: parseRFC3339Or(c.UpdatedAt, time.Time{}),
 		Extras:    extras,
 	}
 }
 
-func (d *Driver) toDomainRoom(g NativeGroup) domain.Room {
+func (d *Driver) toRoomEntity(g NativeGroup) domain.Entity {
+	id := firstNonEmpty(g.ID, g.RoomID)
 	extras := domain.Extras{}
 	if g.JoinApproval {
 		extras["wechat.join_approval"] = true
@@ -840,52 +662,19 @@ func (d *Driver) toDomainRoom(g NativeGroup) domain.Room {
 	if g.AnnouncementPublishedAt != "" {
 		extras["wechat.announcement_published_at"] = g.AnnouncementPublishedAt
 	}
-	return domain.Room{
-		RoomID:       firstNonEmpty(g.ID, g.RoomID),
-		AccountID:    d.cfg.AccountID,
-		Platform:     Platform,
-		Topic:        firstNonEmpty(g.Name, g.Topic, g.DisplayName),
-		Announcement: g.Announcement,
-		AvatarURL:    g.AvatarURL,
-		OwnerID:      g.OwnerID,
-		MemberCount:  g.MemberCount,
-		CreatedAt:    parseRFC3339Or(g.CreatedAt, time.Time{}),
-		Extras:       extras,
-	}
-}
-
-func (d *Driver) toDomainPublication(m Moment) domain.Publication {
-	var media []domain.MediaRef
-	for _, item := range m.Media {
-		if item.URL != "" {
-			media = append(media, domain.MediaRef{RemoteURL: item.URL, MimeType: item.MimeType})
-		}
-	}
-	extras := domain.Extras{}
-	if m.Pinned {
-		extras["wechat.pinned"] = true
-	}
-	if m.AuthorID != "" {
-		extras["wechat.author_id"] = m.AuthorID
-	}
-	if m.AuthorName != "" {
-		extras["wechat.author_name"] = m.AuthorName
-	}
-	ts := parseRFC3339Or(m.CreatedAt, d.now().UTC())
-	return domain.Publication{
-		PublicationID: m.ID,
-		AccountID:     d.cfg.AccountID,
-		Platform:      Platform,
-		Kind:          domain.ContentKindMoment,
-		Status:        domain.PublishStatusPublished,
-		RemoteID:      m.ID,
-		RemoteURL:     m.URL,
-		Title:         m.Title,
-		Body:          m.Text,
-		Media:         media,
-		PublishedAt:   ts,
-		CreatedAt:     ts,
-		UpdatedAt:     ts,
-		Extras:        extras,
+	return domain.Entity{
+		Subject:   domain.RoomSubject(id),
+		AccountID: d.Config().AccountID,
+		Platform:  Platform,
+		Name:      firstNonEmpty(g.Name, g.Topic, g.DisplayName),
+		AvatarURL: g.AvatarURL,
+		Room: &domain.RoomFacet{
+			Topic:        firstNonEmpty(g.Name, g.Topic, g.DisplayName),
+			Announcement: g.Announcement,
+			OwnerID:      g.OwnerID,
+			MemberCount:  g.MemberCount,
+		},
+		CreatedAt: parseRFC3339Or(g.CreatedAt, time.Time{}),
+		Extras:    extras,
 	}
 }

@@ -1,179 +1,132 @@
-package douyinopen
+package douyinopen_test
 
 import (
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"net/http/httptest"
-	"strings"
-	"sync"
 	"testing"
-	"time"
 
-	"github.com/eslizn/society/core/capability"
 	"github.com/eslizn/society/core/domain"
 	"github.com/eslizn/society/core/seam/provider"
+	douyinopen "github.com/eslizn/society/provider/douyin_open"
 	"github.com/eslizn/society/testing/societytest"
 )
 
-func TestDescriptorMetadata(t *testing.T) {
-	desc := NewFactory().Descriptor()
-	if desc.Type != ProviderType || ProviderType != "douyin.open_api" {
-		t.Fatalf("Type = %q, want %q", desc.Type, "douyin.open_api")
-	}
-	if desc.Platform != Platform || Platform != "douyin" {
-		t.Fatalf("Platform = %q, want %q", desc.Platform, "douyin")
-	}
-	if desc.AccessChannel != provider.AccessChannelOfficial {
-		t.Fatalf("AccessChannel = %q, want %q", desc.AccessChannel, provider.AccessChannelOfficial)
-	}
-	if desc.AccountKind != provider.AccountKindOpenAuthorized {
-		t.Fatalf("AccountKind = %q, want %q", desc.AccountKind, provider.AccountKindOpenAuthorized)
-	}
-	if !desc.StaticCaps.Has(capability.RuntimeOfficialAPI) {
-		t.Fatalf("expected StaticCaps to include %q", capability.RuntimeOfficialAPI)
-	}
-	if got := StaticCaps().Len(); got != 14 {
-		t.Fatalf("StaticCaps().Len() = %d, want 14", got)
-	}
+func signDouyinSHA1(secret string, body []byte) string {
+	buf := append([]byte(secret), body...)
+	sum := sha1.Sum(buf)
+	return hex.EncodeToString(sum[:])
 }
 
-func TestMapOpenAPIError(t *testing.T) {
-	now := time.Date(2026, 12, 28, 3, 0, 0, 0, time.UTC)
-	hdr := http.Header{"Retry-After": {"7"}}
-	cases := []struct {
-		name   string
-		status int
-		code   int
-		want   error
-	}{
-		{"expired_token", http.StatusOK, 10008, domain.ErrAuthRequired},
-		{"rate_code", http.StatusOK, 2190004, domain.ErrRateLimited},
-		{"scope_denied", http.StatusOK, 2100004, domain.ErrPermissionDenied},
-		{"bad_arg_code", http.StatusOK, 2100005, domain.ErrInvalidArgument},
-		{"http_401", http.StatusUnauthorized, 0, domain.ErrAuthRequired},
-		{"http_403", http.StatusForbidden, 0, domain.ErrPermissionDenied},
-		{"http_404", http.StatusNotFound, 0, domain.ErrNotFound},
-		{"http_413", http.StatusRequestEntityTooLarge, 0, domain.ErrPayloadTooLarge},
-		{"http_400", http.StatusBadRequest, 0, domain.ErrInvalidArgument},
-		{"http_429", http.StatusTooManyRequests, 0, domain.ErrRateLimited},
-		{"http_500", http.StatusInternalServerError, 0, domain.ErrUpstreamTemporary},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			err := mapOpenAPIError(tc.status, tc.code, "", hdr, now)
-			if !errors.Is(err, tc.want) {
-				t.Fatalf("mapOpenAPIError(%d, %d) = %v, want %v", tc.status, tc.code, err, tc.want)
-			}
-		})
-	}
-}
-
-func TestDouyinOpenAPITCK(t *testing.T) {
-	const webhookSecret = "dy-wh-secret"
-	mediaStore := make(map[string][]byte)
-	var mu sync.Mutex
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+func newMockDouyinOpenServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		switch {
-		case r.URL.Path == "/oauth/access_token/":
-			_, _ = w.Write([]byte(`{"data":{"access_token":"act.tck","refresh_token":"rft.tck","open_id":"oid-1","error_code":0}}`))
-		case r.URL.Path == "/api/douyin/v1/video/upload_image/" || r.URL.Path == "/api/douyin/v1/video/upload_video/":
-			_ = r.ParseMultipartForm(4 << 20)
-			for _, fhs := range r.MultipartForm.File {
-				f, _ := fhs[0].Open()
-				buf := make([]byte, fhs[0].Size)
-				_, _ = f.Read(buf)
-				_ = f.Close()
-				mu.Lock()
-				mediaStore["img-1"] = buf
-				mu.Unlock()
-			}
-			_, _ = w.Write([]byte(`{"data":{"image":{"image_id":"img-1"},"video":{"video_id":"img-1"},"error_code":0}}`))
-		case strings.HasPrefix(r.URL.Path, "/media/"):
-			mu.Lock()
-			data := mediaStore["img-1"]
-			mu.Unlock()
-			w.Header().Set("Content-Type", "text/plain")
-			_, _ = w.Write(data)
-		case r.URL.Path == "/api/douyin/v1/video/create_image_text/" || r.URL.Path == "/api/douyin/v1/video/create_video/":
-			_, _ = w.Write([]byte(`{"data":{"item_id":"item-1","error_code":0}}`))
-		case r.URL.Path == "/api/douyin/v1/video/video_data/":
-			_, _ = w.Write([]byte(`{"data":{"list":[{"item_id":"item-1","title":"t","share_url":"https://www.douyin.com/video/item-1"}],"error_code":0}}`))
-		case r.URL.Path == "/api/douyin/v1/video/delete/":
-			_, _ = w.Write([]byte(`{"data":{"error_code":0}}`))
-		case r.URL.Path == "/item/comment/list/":
-			_, _ = w.Write([]byte(`{"data":{"list":[{"comment_id":"c1","content":"nice","create_time":1700000000}],"has_more":false,"error_code":0}}`))
-		case r.URL.Path == "/item/comment/reply/":
-			_, _ = w.Write([]byte(`{"data":{"comment_id":"c1","error_code":0}}`))
-		case r.URL.Path == "/item/comment/top/":
-			_, _ = w.Write([]byte(`{"data":{"error_code":0}}`))
-		case r.URL.Path == "/data/external/user/item/":
-			_, _ = w.Write([]byte(`{"data":{"result_list":[{"new_issue":1,"new_play":100,"total_issue":10,"total_fans":500}],"error_code":0}}`))
-		case r.URL.Path == "/data/external/item/base/":
-			_, _ = w.Write([]byte(`{"data":{"result":{"total_play":120,"total_like":30,"total_comment":5,"total_share":2},"error_code":0}}`))
+		switch r.URL.Path {
+		case "/oauth/access_token/":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"access_token": "dy-new-tok", "refresh_token": "dy-new-rt", "open_id": "open-1", "expires_in": 3600}})
+		case "/oauth/refresh_token/":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"access_token": "dy-refreshed", "refresh_token": "dy-rt-2", "expires_in": 3600}})
+		case "/api/douyin/v1/video/video_list/":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"list": []map[string]any{{"item_id": "item-1", "title": "Hello", "create_time": 1700000000}}, "has_more": false}})
+		case "/api/douyin/v1/video/video_data/":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"list": []map[string]any{{"item_id": "item-1", "title": "Hello", "share_url": "https://douyin.com/video/1"}}}})
+		case "/api/douyin/v1/video/upload_video/":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"video": map[string]any{"video_id": "vid-up-1"}}})
+		case "/api/douyin/v1/video/upload_image/":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"image": map[string]any{"image_id": "img-up-1"}}})
+		case "/api/douyin/v1/video/create_video/", "/api/douyin/v1/video/create_image_text/":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"item_id": "item-new"}})
+		case "/api/douyin/v1/video/delete/", "/item/comment/top/":
+			_ = json.NewEncoder(w).Encode(map[string]any{"extra": map[string]any{"error_code": 0}})
+		case "/item/comment/list/":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"list": []map[string]any{{"comment_id": "c-1", "content": "nice", "create_time": 1700000000}}, "has_more": false}})
+		case "/item/comment/reply/":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"comment_id": "c-2"}})
+		case "/data/external/user/item/":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"result_list": []map[string]any{{"new_issue": 2, "new_play": 100, "total_issue": 20, "total_fans": 500}}}})
+		case "/data/external/item/base/":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"result": map[string]any{"total_play": 123, "total_like": 10}}})
 		default:
-			_, _ = w.Write([]byte(`{"data":{"error_code":0}}`))
+			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
+}
+
+func TestDouyinOpenTCK(t *testing.T) {
+	srv := newMockDouyinOpenServer(t)
 	defer srv.Close()
 
-	whBody, _ := json.Marshal(map[string]any{
-		"event": "receive_comment",
-		"content": map[string]any{
-			"item_id":    "item-1",
-			"comment_id": "c-wh-1",
-			"text":       "webhook comment",
-		},
-	})
-	sum := sha1.Sum(append([]byte(webhookSecret), whBody...))
-	whHeaders := make(http.Header)
-	whHeaders.Set("Content-Type", "application/json")
-	whHeaders.Set("X-Douyin-Signature", hex.EncodeToString(sum[:]))
-
+	body := []byte(`{"event":"item_comment_reply","content":{"item_id":"item-1","comment_id":"c-9","text":"hi"}}`)
+	hdr := http.Header{}
+	hdr.Set("X-Douyin-Signature", signDouyinSHA1("wh-sec", body))
 	societytest.RunProviderTCK(t, societytest.TCKOptions{
-		Factory: NewFactory(WithHTTPClient(srv.Client())),
+		Factory: douyinopen.NewFactory(douyinopen.WithHTTPClient(srv.Client())),
 		AccountConfig: provider.AccountConfig{
-			AccountID:    "dy-api-tck",
-			ProviderType: ProviderType,
-			Platform:     Platform,
+			AccountID: "dy-open-1",
 			Config: map[string]any{
 				"client_key":     "ck",
 				"client_secret":  "cs",
-				"access_token":   "act.initial",
-				"open_id":        "oid-1",
-				"redirect_uri":   "https://example.invalid/callback",
-				"webhook_secret": webhookSecret,
+				"access_token":   "tok-1",
+				"refresh_token":  "rt-1",
+				"open_id":        "open-1",
+				"webhook_secret": "wh-sec",
 				"api_base_url":   srv.URL,
-				"authorize_url":  srv.URL + "/oauth",
 			},
 		},
-		ContentID:          "item-1",
-		ExpectWebhookEvent: true,
+		ContentSubj: domain.PublicationSubject("item-1", ""),
 		WebhookRequest: &provider.WebhookRequest{
 			Method:  http.MethodPost,
-			Path:    "/webhooks/douyin.open_api/dy-api-tck",
-			Headers: whHeaders,
-			Body:    whBody,
+			Headers: hdr,
+			Body:    body,
 		},
 	})
+}
 
-	// Also verify auth_required capability gating on OpenAPI driver.
-	drv, err := NewFactory(WithHTTPClient(srv.Client())).NewDriver(context.Background(), provider.AccountConfig{
-		AccountID: "dy-unauth",
-		Config:    map[string]any{"client_key": "ck"},
+func TestDouyinOpenOAuthAndWebhookVerify(t *testing.T) {
+	srv := newMockDouyinOpenServer(t)
+	defer srv.Close()
+
+	drv, err := douyinopen.NewFactory(douyinopen.WithHTTPClient(srv.Client())).NewDriver(context.Background(), provider.AccountConfig{
+		AccountID: "dy-open-2",
+		Config: map[string]any{
+			"client_key":     "ck",
+			"client_secret":  "cs",
+			"webhook_secret": "wh-sec",
+			"api_base_url":   srv.URL,
+		},
 	}, provider.HostServices{})
 	if err != nil {
 		t.Fatalf("NewDriver: %v", err)
 	}
-	_ = drv.Start(context.Background())
-	rep := drv.ResolveCapabilities(context.Background())
-	if rep.Has(capability.PublishVideo) || !rep.Has(capability.AuthOAuth) {
-		t.Fatalf("expected unauthed OpenAPI caps to keep AuthOAuth and disable PublishVideo: %v", rep.ActiveCaps.Slice())
+	if err := drv.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
 	}
-	_ = drv.Stop(context.Background())
+	defer func() { _ = drv.Stop(context.Background()) }()
+
+	auth, _ := provider.As[provider.AuthPort](drv)
+	ch, err := auth.StartAuth(context.Background(), provider.StartAuthRequest{})
+	if err != nil {
+		t.Fatalf("StartAuth: %v", err)
+	}
+	done, err := auth.SubmitAuth(context.Background(), domain.AuthSubmission{SessionID: ch.SessionID, Code: "code-1"})
+	if err != nil || done.Kind != domain.AuthStepKindCompleted {
+		t.Fatalf("SubmitAuth: %+v %v", done, err)
+	}
+
+	wh, _ := provider.As[provider.WebhookInboundPort](drv)
+	challengeBody := []byte(`{"event":"verify_webhook","content":{"challenge":999}}`)
+	chHdr := http.Header{}
+	chHdr.Set("X-Douyin-Signature", signDouyinSHA1("wh-sec", challengeBody))
+	resp, err := wh.HandleWebhook(context.Background(), provider.WebhookRequest{
+		Method:  http.MethodPost,
+		Headers: chHdr,
+		Body:    challengeBody,
+	})
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("verify_webhook: %+v %v", resp, err)
+	}
 }

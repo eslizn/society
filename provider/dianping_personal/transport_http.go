@@ -281,10 +281,10 @@ func (t *HTTPTransport) postFormJSON(ctx context.Context, fullURL string, form u
 	return t.doDirectFormJSON(ctx, fullURL, form, out)
 }
 
-func (t *HTTPTransport) GetMember(ctx context.Context, memberID string) (domain.Contact, error) {
+func (t *HTTPTransport) GetMember(ctx context.Context, memberID string) (domain.Entity, error) {
 	id := strings.TrimSpace(memberID)
 	if id == "" {
-		return domain.Contact{}, domain.WrapError(domain.ErrInvalidArgument, "member_id is required")
+		return domain.Entity{}, domain.WrapError(domain.ErrInvalidArgument, "member_id is required")
 	}
 	q := url.Values{"memberId": {id}}
 	var resp struct {
@@ -302,24 +302,25 @@ func (t *HTTPTransport) GetMember(ctx context.Context, memberID string) (domain.
 	}
 	gatewayPath := "/dianping/member?" + q.Encode()
 	if err := t.getJSON(ctx, t.mobileBaseURL+"/member/ajax/memberInfo?"+q.Encode(), gatewayPath, &resp); err != nil {
-		return domain.Contact{}, err
+		return domain.Entity{}, err
 	}
 	if resp.Data == nil && t.HasSession() && t.dataGatewayURL != "" {
 		if err := t.doGatewayJSON(ctx, gatewayPath, &resp); err != nil {
-			return domain.Contact{}, err
+			return domain.Entity{}, err
 		}
 	}
 	if resp.Data == nil {
-		return domain.Contact{}, domain.WrapError(domain.ErrAuthRequired, "Dianping memberInfo returned null data",
+		return domain.Entity{}, domain.WrapError(domain.ErrAuthRequired, "Dianping memberInfo returned null data",
 			domain.WithRetryable(false, 0),
 			domain.WithRemediation("provide a fresh logged-in Dianping Cookie (dper) or configure data_gateway_url"))
 	}
 	d := resp.Data
-	return domain.Contact{
-		ContactID: defaultStr(d.MemberID, id),
+	mid := defaultStr(d.MemberID, id)
+	return domain.Entity{
+		Subject:   domain.UserSubject(mid),
 		Platform:  Platform,
 		Name:      d.NickName,
-		Handle:    defaultStr(d.MemberID, id),
+		Handle:    mid,
 		AvatarURL: d.UserFace,
 		Bio:       stripHTML(d.UserDesc),
 		Extras: domain.Extras{
@@ -331,7 +332,7 @@ func (t *HTTPTransport) GetMember(ctx context.Context, memberID string) (domain.
 	}, nil
 }
 
-func (t *HTTPTransport) SearchMembers(ctx context.Context, query string, pageSize int32) ([]domain.Contact, error) {
+func (t *HTTPTransport) SearchMembers(ctx context.Context, query string, pageSize int32) ([]domain.Entity, error) {
 	q := url.Values{
 		"keyword":  {strings.TrimSpace(query)},
 		"pageSize": {strconv.Itoa(int(maxInt32(pageSize, 20)))},
@@ -355,16 +356,16 @@ func (t *HTTPTransport) SearchMembers(ctx context.Context, query string, pageSiz
 		return nil, err
 	}
 	if resp.Data == nil {
-		return []domain.Contact{}, nil
+		return []domain.Entity{}, nil
 	}
-	out := make([]domain.Contact, 0, len(resp.Data.List))
+	out := make([]domain.Entity, 0, len(resp.Data.List))
 	for _, m := range resp.Data.List {
 		id := strings.Trim(strings.TrimSpace(string(m.MemberID)), `"`)
 		if id == "" {
 			continue
 		}
-		out = append(out, domain.Contact{
-			ContactID: id,
+		out = append(out, domain.Entity{
+			Subject:   domain.UserSubject(id),
 			Platform:  Platform,
 			Name:      m.NickName,
 			Handle:    id,
@@ -381,28 +382,21 @@ func (t *HTTPTransport) SearchMembers(ctx context.Context, query string, pageSiz
 	return out, nil
 }
 
-func (t *HTTPTransport) GetOwnProfile(ctx context.Context) (domain.OwnProfile, error) {
+func (t *HTTPTransport) GetOwnProfile(ctx context.Context) (domain.Entity, error) {
 	uid := t.SelfMemberID()
 	if uid == "" {
-		return domain.OwnProfile{}, domain.WrapError(domain.ErrAuthRequired, "member_id is required to fetch Dianping profile")
+		return domain.Entity{}, domain.WrapError(domain.ErrAuthRequired, "member_id is required to fetch Dianping profile")
 	}
-	c, err := t.GetMember(ctx, uid)
+	ent, err := t.GetMember(ctx, uid)
 	if err != nil {
-		return domain.OwnProfile{}, err
+		return domain.Entity{}, err
 	}
-	return domain.OwnProfile{
-		UserID:      c.ContactID,
-		Platform:    Platform,
-		Handle:      c.Handle,
-		DisplayName: c.Name,
-		AvatarURL:   c.AvatarURL,
-		Bio:         c.Bio,
-		SyncedAt:    t.now().UTC(),
-		Extras:      c.Extras,
-	}, nil
+	ent.Subject = domain.SelfSubject()
+	ent.UpdatedAt = t.now().UTC()
+	return ent, nil
 }
 
-func (t *HTTPTransport) UpdateOwnProfile(ctx context.Context, displayName, bio, avatarURL string) (domain.OwnProfile, error) {
+func (t *HTTPTransport) UpdateOwnProfile(ctx context.Context, displayName, bio, avatarURL string) (domain.Entity, error) {
 	form := url.Values{}
 	if displayName != "" {
 		form.Set("nickName", displayName)
@@ -423,7 +417,7 @@ func (t *HTTPTransport) UpdateOwnProfile(ctx context.Context, displayName, bio, 
 		} `json:"data"`
 	}
 	if err := t.postFormJSON(ctx, t.mobileBaseURL+"/member/ajax/updateProfile", form, &resp); err != nil {
-		return domain.OwnProfile{}, err
+		return domain.Entity{}, err
 	}
 	uid := t.SelfMemberID()
 	name, desc, face := displayName, bio, avatarURL
@@ -433,14 +427,14 @@ func (t *HTTPTransport) UpdateOwnProfile(ctx context.Context, displayName, bio, 
 		desc = defaultStr(resp.Data.UserDesc, desc)
 		face = defaultStr(resp.Data.UserFace, face)
 	}
-	return domain.OwnProfile{
-		UserID:      uid,
-		Platform:    Platform,
-		Handle:      uid,
-		DisplayName: name,
-		AvatarURL:   face,
-		Bio:         desc,
-		SyncedAt:    t.now().UTC(),
+	return domain.Entity{
+		Subject:   domain.SelfSubject(),
+		Platform:  Platform,
+		Handle:    uid,
+		Name:      name,
+		AvatarURL: face,
+		Bio:       desc,
+		UpdatedAt: t.now().UTC(),
 	}, nil
 }
 
@@ -511,6 +505,7 @@ func (it nobleFeedItem) toPublication(webBaseURL, fallbackAuthorID string) domai
 		extras["dianping.avg_price"] = it.AvgPrice
 	}
 	return domain.Publication{
+		Subject:         domain.PublicationSubject(id, ""),
 		PublicationID:   id,
 		RemoteID:        id,
 		RemoteURL:       remoteURL,
@@ -627,6 +622,7 @@ func (t *HTTPTransport) ReadArticle(ctx context.Context, itemID string) (domain.
 	title := defaultStr(pub.Title, "Dianping Feed "+pub.PublicationID)
 	md := "# " + title + "\n\n" + pub.Body
 	return domain.ArticleContent{
+		Subject:     domain.PublicationSubject(pub.PublicationID, ""),
 		Title:       title,
 		Author:      pub.AuthorName,
 		SourceName:  "大众点评",
@@ -689,9 +685,10 @@ func (t *HTTPTransport) ReplyReview(ctx context.Context, contentID, parentCommen
 		}
 	}
 	return domain.Comment{
+		Subject:         domain.CommentSubject(cid, commentID),
 		CommentID:       commentID,
 		Platform:        Platform,
-		ContentID:       cid,
+		Target:          domain.PublicationSubject(cid, ""),
 		ParentCommentID: strings.TrimSpace(parentCommentID),
 		AuthorID:        t.SelfMemberID(),
 		Text:            text,
@@ -783,9 +780,10 @@ func (t *HTTPTransport) ListShopReviews(ctx context.Context, shopID string, page
 			extras["dianping.avg_price"] = r.AvgPrice
 		}
 		out = append(out, domain.Comment{
+			Subject:         domain.CommentSubject(id, rid),
 			CommentID:       rid,
 			Platform:        Platform,
-			ContentID:       id,
+			Target:          domain.ShopSubject(id),
 			AuthorID:        strings.Trim(strings.TrimSpace(string(r.AuthorID)), `"`),
 			AuthorName:      r.AuthorName,
 			AuthorAvatarURL: r.AvatarURL,
@@ -841,15 +839,16 @@ func (t *HTTPTransport) ListCollections(ctx context.Context, pageSize int32, pag
 	out := make([]domain.CollectionItem, 0, len(resp.Data.List))
 	for _, s := range resp.Data.List {
 		sid := strings.Trim(strings.TrimSpace(string(s.ShopID)), `"`)
+		src := domain.ShopSubject(sid)
 		out = append(out, domain.CollectionItem{
-			ItemID:     sid,
-			Platform:   Platform,
-			Kind:       "shop",
-			Title:      s.ShopName,
-			Text:       s.Address,
-			SourceID:   sid,
-			SourceName: "大众点评",
-			URL:        fmt.Sprintf("%s/shop/%s", t.webBaseURL, sid),
+			Subject:  domain.CollectionSubject(sid),
+			ItemID:   sid,
+			Platform: Platform,
+			Kind:     "shop",
+			Title:    s.ShopName,
+			Text:     s.Address,
+			Source:   &src,
+			URL:      fmt.Sprintf("%s/shop/%s", t.webBaseURL, sid),
 		})
 	}
 	next := ""
@@ -873,9 +872,12 @@ func (t *HTTPTransport) GetCollection(ctx context.Context, itemID string) (domai
 }
 
 func (t *HTTPTransport) SaveCollection(ctx context.Context, item domain.CollectionItem) (domain.CollectionItem, error) {
-	shopID := strings.TrimSpace(defaultStr(item.SourceID, item.ItemID))
+	shopID := strings.TrimSpace(item.ItemID)
+	if shopID == "" && item.Source != nil {
+		shopID = strings.TrimSpace(item.Source.ID)
+	}
 	if shopID == "" {
-		return domain.CollectionItem{}, domain.WrapError(domain.ErrInvalidArgument, "shop_id (source_message_id) is required to save a Dianping collection")
+		return domain.CollectionItem{}, domain.WrapError(domain.ErrInvalidArgument, "shop_id is required to save a Dianping collection")
 	}
 	form := url.Values{"shopId": {shopID}}
 	if item.Title != "" {
@@ -907,18 +909,19 @@ func (t *HTTPTransport) SaveCollection(ctx context.Context, item domain.Collecti
 		text = defaultStr(resp.Data.Address, text)
 	}
 	now := t.now().UTC()
+	src := domain.ShopSubject(id)
 	return domain.CollectionItem{
-		ItemID:     id,
-		Platform:   Platform,
-		Kind:       defaultStr(item.Kind, "shop"),
-		Title:      title,
-		Text:       text,
-		SourceID:   id,
-		SourceName: "大众点评",
-		Tags:       item.Tags,
-		URL:        fmt.Sprintf("%s/shop/%s", t.webBaseURL, id),
-		CreatedAt:  now,
-		UpdatedAt:  now,
+		Subject:   domain.CollectionSubject(id),
+		ItemID:    id,
+		Platform:  Platform,
+		Kind:      defaultStr(item.Kind, "shop"),
+		Title:     title,
+		Text:      text,
+		Source:    &src,
+		Tags:      item.Tags,
+		URL:       fmt.Sprintf("%s/shop/%s", t.webBaseURL, id),
+		CreatedAt: now,
+		UpdatedAt: now,
 	}, nil
 }
 
@@ -940,15 +943,16 @@ func (t *HTTPTransport) UpdateCollection(ctx context.Context, itemID string, tex
 	if err := t.postFormJSON(ctx, t.mobileBaseURL+"/member/ajax/updateFavorShop", form, nil); err != nil {
 		return domain.CollectionItem{}, err
 	}
+	src := domain.ShopSubject(id)
 	it := domain.CollectionItem{
-		ItemID:     id,
-		Platform:   Platform,
-		Kind:       "shop",
-		SourceID:   id,
-		SourceName: "大众点评",
-		Tags:       addTags,
-		URL:        fmt.Sprintf("%s/shop/%s", t.webBaseURL, id),
-		UpdatedAt:  t.now().UTC(),
+		Subject:   domain.CollectionSubject(id),
+		ItemID:    id,
+		Platform:  Platform,
+		Kind:      "shop",
+		Source:    &src,
+		Tags:      addTags,
+		URL:       fmt.Sprintf("%s/shop/%s", t.webBaseURL, id),
+		UpdatedAt: t.now().UTC(),
 	}
 	if text != nil {
 		it.Text = *text
@@ -965,7 +969,7 @@ func (t *HTTPTransport) DeleteCollection(ctx context.Context, itemID string) err
 	return t.postFormJSON(ctx, t.mobileBaseURL+"/member/ajax/delFavorShop", form, nil)
 }
 
-func (t *HTTPTransport) ListCollectionTags(ctx context.Context) ([]domain.CollectionTag, error) {
+func (t *HTTPTransport) ListCollectionTags(ctx context.Context) ([]domain.Tag, error) {
 	var resp struct {
 		Code int `json:"code"`
 		Data *struct {
@@ -980,15 +984,16 @@ func (t *HTTPTransport) ListCollectionTags(ctx context.Context) ([]domain.Collec
 		return nil, err
 	}
 	if resp.Data == nil {
-		return []domain.CollectionTag{}, nil
+		return []domain.Tag{}, nil
 	}
-	out := make([]domain.CollectionTag, 0, len(resp.Data.List))
+	out := make([]domain.Tag, 0, len(resp.Data.List))
 	for _, tag := range resp.Data.List {
 		name := defaultStr(tag.Name, tag.TagID)
 		if name == "" {
 			continue
 		}
-		out = append(out, domain.CollectionTag{
+		out = append(out, domain.Tag{
+			Scope: domain.TagScopeCollection,
 			TagID: defaultStr(tag.TagID, name),
 			Name:  name,
 			Count: tag.Count,
@@ -1002,18 +1007,18 @@ func (t *HTTPTransport) GetAccountMetrics(ctx context.Context) (domain.MetricSna
 	if uid == "" {
 		return domain.MetricSnapshot{}, domain.WrapError(domain.ErrAuthRequired, "member_id is required for Dianping account metrics")
 	}
-	c, err := t.GetMember(ctx, uid)
+	ent, err := t.GetMember(ctx, uid)
 	if err != nil {
 		return domain.MetricSnapshot{}, err
 	}
 	counters := make(map[string]float64)
 	for _, key := range []string{"vip_level", "review_count", "checkin_count", "followers"} {
-		if v, ok := c.Extras["dianping."+key].(int64); ok {
+		if v, ok := ent.Extras["dianping."+key].(int64); ok {
 			counters[key] = float64(v)
 		}
 	}
 	return domain.MetricSnapshot{
-		SubjectID:  c.ContactID,
+		Subject:    domain.SelfSubject(),
 		Platform:   Platform,
 		CapturedAt: t.now().UTC(),
 		Counters:   counters,
@@ -1046,12 +1051,14 @@ func (t *HTTPTransport) GetShopMetrics(ctx context.Context, shopID string) (doma
 		"env_score":    resp.Environment,
 		"svc_score":    resp.Service,
 	}
-	extras := domain.Extras{}
+	extras := domain.Extras{
+		"dianping.text_obfuscated": containsPUA(resp.ShopName),
+	}
 	if resp.ShopName != "" {
 		extras["dianping.shop_name"] = resp.ShopName
 	}
 	return domain.MetricSnapshot{
-		SubjectID:  id,
+		Subject:    domain.ShopSubject(id),
 		Platform:   Platform,
 		CapturedAt: t.now().UTC(),
 		Counters:   counters,

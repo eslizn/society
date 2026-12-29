@@ -3,42 +3,51 @@ package domain
 import (
 	"encoding/hex"
 	"fmt"
+	"io"
 	"net/url"
 	"slices"
 )
 
 // MaxInlineMediaBytes is the strict upper bound (2 MiB) on MediaRef.InlineBytes.
-// Larger attachments must be uploaded via MediaService to obtain a BlobSHA256.
+// Larger attachments must be stored in BlobStore and referenced by BlobSHA256.
 const MaxInlineMediaBytes = 2 << 20
 
-// MediaRefState identifies which of the 3 mutually exclusive payload states
+// ReadSeekCloser combines io.ReadSeeker and io.Closer for streaming media access.
+type ReadSeekCloser interface {
+	io.ReadSeeker
+	io.Closer
+}
+
+// MediaRefState identifies which of the 4 mutually exclusive payload states
 // a MediaRef carries.
 type MediaRefState string
 
 const (
-	MediaRefStateEmpty     MediaRefState = ""
-	MediaRefStateBlob      MediaRefState = "blob"
-	MediaRefStateRemoteURL MediaRefState = "remote_url"
-	MediaRefStateInline    MediaRefState = "inline"
+	MediaRefStateEmpty      MediaRefState = ""
+	MediaRefStateBlob       MediaRefState = "blob"
+	MediaRefStateRemoteURL  MediaRefState = "remote_url"
+	MediaRefStateInline     MediaRefState = "inline"
+	MediaRefStateProviderID MediaRefState = "provider_id"
 )
 
 // MediaRef points to a media attachment by content-addressed blob digest,
-// remote HTTP(S) URL, or small inline byte slice (<= 2 MiB).
+// remote HTTP(S) URL, small inline byte slice (<= 2 MiB), or platform-issued
+// opaque ProviderMediaID.
 type MediaRef struct {
-	BlobSHA256  string `json:"blob_sha256,omitempty"`
-	RemoteURL   string `json:"remote_url,omitempty"`
-	InlineBytes []byte `json:"inline_bytes,omitempty"`
-	MimeType    string `json:"mime_type,omitempty"`
-	Filename    string `json:"filename,omitempty"`
-	SizeBytes   int64  `json:"size_bytes,omitempty"`
-	Width       int32  `json:"width,omitempty"`
-	Height      int32  `json:"height,omitempty"`
-	DurationMs  int64  `json:"duration_ms,omitempty"`
-	Extras      Extras `json:"extras,omitempty"`
+	BlobSHA256      string `json:"blob_sha256,omitempty"`
+	RemoteURL       string `json:"remote_url,omitempty"`
+	InlineBytes     []byte `json:"inline_bytes,omitempty"`
+	ProviderMediaID string `json:"provider_media_id,omitempty"`
+	MimeType        string `json:"mime_type,omitempty"`
+	Filename        string `json:"filename,omitempty"`
+	SizeBytes       int64  `json:"size_bytes,omitempty"`
+	Width           int32  `json:"width,omitempty"`
+	Height          int32  `json:"height,omitempty"`
+	DurationMs      int64  `json:"duration_ms,omitempty"`
+	Extras          Extras `json:"extras,omitempty"`
 }
 
-// State reports the active MediaRefState (empty if unset; blob > remote_url > inline
-// if misconfigured with multiple fields — use Validate() to enforce exclusivity).
+// State reports the active MediaRefState. Use Validate() to enforce exclusivity.
 func (m MediaRef) State() MediaRefState {
 	switch {
 	case m.BlobSHA256 != "":
@@ -47,14 +56,22 @@ func (m MediaRef) State() MediaRefState {
 		return MediaRefStateRemoteURL
 	case len(m.InlineBytes) > 0:
 		return MediaRefStateInline
+	case m.ProviderMediaID != "":
+		return MediaRefStateProviderID
 	default:
 		return MediaRefStateEmpty
 	}
 }
 
-// Validate checks that m specifies exactly one of BlobSHA256, RemoteURL, or
-// InlineBytes, enforces the 2 MiB inline ceiling, validates SHA-256 / URL syntax,
-// and validates Extras keys.
+// NeedsUpload reports whether m carries local bytes/digest requiring upstream upload.
+func (m MediaRef) NeedsUpload() bool {
+	st := m.State()
+	return st == MediaRefStateBlob || st == MediaRefStateInline
+}
+
+// Validate checks that m specifies exactly one of BlobSHA256, RemoteURL,
+// InlineBytes, or ProviderMediaID, enforces the 2 MiB inline ceiling, validates
+// SHA-256 / URL syntax, and validates Extras keys.
 func (m MediaRef) Validate() error {
 	setCount := 0
 	if m.BlobSHA256 != "" {
@@ -66,11 +83,14 @@ func (m MediaRef) Validate() error {
 	if len(m.InlineBytes) > 0 {
 		setCount++
 	}
+	if m.ProviderMediaID != "" {
+		setCount++
+	}
 	if setCount == 0 {
-		return WrapError(ErrInvalidArgument, "media_ref must specify one of blob_sha256, remote_url, or inline_bytes")
+		return WrapError(ErrInvalidArgument, "media_ref must specify one of blob_sha256, remote_url, inline_bytes, or provider_media_id")
 	}
 	if setCount > 1 {
-		return WrapError(ErrInvalidArgument, "media_ref must specify exactly one of blob_sha256, remote_url, or inline_bytes")
+		return WrapError(ErrInvalidArgument, "media_ref must specify exactly one of blob_sha256, remote_url, inline_bytes, or provider_media_id")
 	}
 
 	if m.BlobSHA256 != "" {
@@ -92,7 +112,7 @@ func (m MediaRef) Validate() error {
 	if len(m.InlineBytes) > MaxInlineMediaBytes {
 		return WrapError(
 			ErrPayloadTooLarge,
-			fmt.Sprintf("inline_bytes size %d exceeds maximum %d bytes (2 MiB); upload via MediaService and reference blob_sha256", len(m.InlineBytes), MaxInlineMediaBytes),
+			fmt.Sprintf("inline_bytes size %d exceeds maximum %d bytes (2 MiB); store in BlobStore and reference blob_sha256", len(m.InlineBytes), MaxInlineMediaBytes),
 			WithDetail("size_bytes", len(m.InlineBytes)),
 			WithDetail("max_bytes", MaxInlineMediaBytes),
 		)

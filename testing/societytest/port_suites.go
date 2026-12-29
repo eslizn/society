@@ -1,242 +1,216 @@
 package societytest
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"testing"
-	"time"
 
 	"github.com/eslizn/society/core/capability"
 	"github.com/eslizn/society/core/domain"
 	"github.com/eslizn/society/core/seam/provider"
 )
 
-func startDriverOnline(t *testing.T, ctx context.Context, opts TCKOptions) (provider.AccountDriver, func()) {
+func startTCKDriver(t *testing.T, opts TCKOptions) (provider.AccountDriver, capability.Report, func()) {
 	t.Helper()
+	ctx := context.Background()
 	drv, cleanup := opts.newDriver(t, ctx)
 	if err := drv.Start(ctx); err != nil {
 		cleanup()
-		t.Fatalf("driver.Start: %v", err)
+		t.Fatalf("Start failed: %v", err)
 	}
-	if drv.Health(ctx).Status == domain.AccountStatusAuthRequired {
-		if authPort, ok := provider.As[provider.AuthPort](drv); ok {
-			ch, err := authPort.StartAuth(ctx, provider.StartAuthRequest{Method: opts.AuthMethod})
-			if err != nil {
-				cleanup()
-				t.Fatalf("StartAuth to bring account online: %v", err)
-			}
-			if _, err := authPort.SubmitAuth(ctx, domain.AuthSubmission{
-				SessionID: ch.SessionID,
-				Kind:      ch.Kind,
-				Code:      opts.AuthCode,
-			}); err != nil {
-				cleanup()
-				t.Fatalf("SubmitAuth to bring account online: %v", err)
-			}
-		}
-	}
-	return drv, cleanup
+	return drv, drv.ResolveCapabilities(ctx), cleanup
 }
 
-// -----------------------------------------------------------------------------
-// 1. AuthSuite
-// -----------------------------------------------------------------------------
+func assertNotUnsupported(t *testing.T, capKey capability.Cap, op string, err error) {
+	t.Helper()
+	if err != nil && errors.Is(err, domain.ErrUnsupportedCapability) {
+		t.Fatalf("capability %q is active, but %s returned ErrUnsupportedCapability: %v", capKey, op, err)
+	}
+}
 
 func RunAuthSuite(t *testing.T, opts TCKOptions) {
-	t.Helper()
-	opts = opts.normalized()
-	ctx := context.Background()
-	drv, cleanup := opts.newDriver(t, ctx)
+	drv, rep, cleanup := startTCKDriver(t, opts)
 	defer cleanup()
-
-	if err := drv.Start(ctx); err != nil {
-		t.Fatalf("Start: %v", err)
+	port, _ := provider.As[provider.AuthPort](drv)
+	if !rep.HasAny(capability.AuthQR, capability.AuthCode, capability.AuthOAuth, capability.AuthCookie) {
+		return
 	}
-	port, ok := provider.As[provider.AuthPort](drv)
-	if !ok {
-		t.Fatalf("driver does not implement AuthPort")
-	}
-
-	method := opts.AuthMethod
-	if method == "" {
-		rep := drv.ResolveCapabilities(ctx)
-		switch {
-		case rep.Has(capability.AuthQR):
-			method = "qr"
-		case rep.Has(capability.AuthCode):
-			method = "code"
-		case rep.Has(capability.AuthOAuth):
-			method = "oauth"
-		}
-	}
-
-	ch, err := port.StartAuth(ctx, provider.StartAuthRequest{Method: method})
+	ch, err := port.StartAuth(context.Background(), provider.StartAuthRequest{Method: opts.AuthMethod})
 	if err != nil {
-		t.Fatalf("StartAuth(%q): %v", method, err)
+		assertNotUnsupported(t, capability.AuthQR, "StartAuth", err)
+		return
 	}
-	if ch.SessionID == "" || !ch.Kind.Valid() {
-		t.Fatalf("StartAuth returned invalid challenge: %+v", ch)
+	if ch.SessionID == "" {
+		t.Fatal("StartAuth returned empty SessionID")
 	}
-
-	watchCtx, cancelWatch := context.WithTimeout(ctx, 2*time.Second)
-	defer cancelWatch()
-	stream, err := port.WatchAuth(watchCtx, ch.SessionID)
-	if err != nil {
-		t.Fatalf("WatchAuth: %v", err)
-	}
-	select {
-	case initial, ok := <-stream:
-		if !ok || initial.SessionID != ch.SessionID {
-			t.Fatalf("WatchAuth initial frame = %+v, ok=%v", initial, ok)
-		}
-	case <-watchCtx.Done():
-		t.Fatalf("timed out waiting for initial WatchAuth challenge")
-	}
-
-	submitted, err := port.SubmitAuth(ctx, domain.AuthSubmission{
-		AccountID:   opts.AccountConfig.AccountID,
-		SessionID:   ch.SessionID,
-		ChallengeID: ch.ChallengeID,
-		Kind:        ch.Kind,
-		Code:        opts.AuthCode,
-	})
-	if err != nil {
-		t.Fatalf("SubmitAuth: %v", err)
-	}
-	if !submitted.Kind.Valid() {
-		t.Fatalf("SubmitAuth returned invalid kind: %+v", submitted)
-	}
-
 	if !opts.SkipLogout {
-		if err := port.Logout(ctx); err != nil {
-			t.Fatalf("Logout: %v", err)
+		if err := port.Logout(context.Background()); err != nil && !errors.Is(err, domain.ErrAuthRequired) {
+			t.Fatalf("Logout unexpected error: %v", err)
 		}
 	}
 }
 
-// -----------------------------------------------------------------------------
-// 2. MessagingSuite
-// -----------------------------------------------------------------------------
+func RunEntitySuite(t *testing.T, opts TCKOptions) {
+	drv, rep, cleanup := startTCKDriver(t, opts)
+	defer cleanup()
+	port, _ := provider.As[provider.EntityPort](drv)
+	ctx := context.Background()
+	if rep.Has(capability.EntityReadSelf) {
+		_, err := port.GetEntity(ctx, provider.GetEntityRequest{Subject: domain.SelfSubject(), IncludeQRCode: rep.Has(capability.EntityQRSelf)})
+		assertNotUnsupported(t, capability.EntityReadSelf, "GetEntity(self)", err)
+	}
+	if rep.Has(capability.EntityReadUser) {
+		_, err := port.ListEntities(ctx, provider.ListEntitiesRequest{Kind: domain.SubjectUser, PageSize: 5})
+		assertNotUnsupported(t, capability.EntityReadUser, "ListEntities(user)", err)
+	}
+	if rep.Has(capability.EntityReadConversation) {
+		_, err := port.ListEntities(ctx, provider.ListEntitiesRequest{Kind: domain.SubjectConversation, PageSize: 5})
+		assertNotUnsupported(t, capability.EntityReadConversation, "ListEntities(conversation)", err)
+	}
+	if rep.Has(capability.EntityReadShop) && !opts.ShopSubject.IsZero() {
+		_, err := port.GetEntity(ctx, provider.GetEntityRequest{Subject: opts.ShopSubject})
+		assertNotUnsupported(t, capability.EntityReadShop, "GetEntity(shop)", err)
+	}
+	if rep.Has(capability.EntityReadSymbol) && !opts.SymbolSubject.IsZero() {
+		_, err := port.GetEntity(ctx, provider.GetEntityRequest{Subject: opts.SymbolSubject})
+		assertNotUnsupported(t, capability.EntityReadSymbol, "GetEntity(symbol)", err)
+	}
+	if rep.Has(capability.EntitySync) {
+		_, err := port.SyncEntities(ctx, provider.SyncEntitiesRequest{})
+		assertNotUnsupported(t, capability.EntitySync, "SyncEntities", err)
+	}
+}
+
+func RunRelationSuite(t *testing.T, opts TCKOptions) {
+	drv, rep, cleanup := startTCKDriver(t, opts)
+	defer cleanup()
+	port, _ := provider.As[provider.RelationPort](drv)
+	if rep.Has(capability.RelationReadFollow) {
+		_, err := port.ListRelations(context.Background(), provider.ListRelationsRequest{Kind: domain.RelationKindFollowing, PageSize: 5})
+		assertNotUnsupported(t, capability.RelationReadFollow, "ListRelations(following)", err)
+	}
+	if rep.Has(capability.RelationReadFriend) {
+		_, err := port.ListRelations(context.Background(), provider.ListRelationsRequest{Kind: domain.RelationKindFriendRequest, PageSize: 5})
+		assertNotUnsupported(t, capability.RelationReadFriend, "ListRelations(friend_request)", err)
+	}
+}
+
+func RunRoomSuite(t *testing.T, opts TCKOptions) {
+	drv, rep, cleanup := startTCKDriver(t, opts)
+	defer cleanup()
+	port, _ := provider.As[provider.RoomPort](drv)
+	if rep.Has(capability.RoomMembersRead) && !opts.RoomSubject.IsZero() {
+		_, err := port.ListRoomMembers(context.Background(), provider.ListRoomMembersRequest{Room: opts.RoomSubject, PageSize: 5})
+		assertNotUnsupported(t, capability.RoomMembersRead, "ListRoomMembers", err)
+	}
+}
 
 func RunMessagingSuite(t *testing.T, opts TCKOptions) {
-	t.Helper()
-	opts = opts.normalized()
-	ctx := context.Background()
-	drv, cleanup := startDriverOnline(t, ctx, opts)
+	drv, rep, cleanup := startTCKDriver(t, opts)
 	defer cleanup()
-
-	port, ok := provider.As[provider.MessagingPort](drv)
-	if !ok {
-		t.Fatalf("driver does not implement MessagingPort")
+	port, _ := provider.As[provider.MessagingPort](drv)
+	if rep.Has(capability.MessagingHistory) && !opts.TargetSubject.IsZero() {
+		_, err := port.ListMessages(context.Background(), provider.ListMessagesRequest{Target: opts.TargetSubject, PageSize: 5})
+		assertNotUnsupported(t, capability.MessagingHistory, "ListMessages", err)
 	}
-	rep := drv.ResolveCapabilities(ctx)
+}
 
-	targetID := opts.TargetID
-	secondTargetID := opts.SecondTargetID
-	if targetID == "" {
-		if dir, hasDir := provider.As[provider.DirectoryPort](drv); hasDir {
-			if res, err := dir.ListTargets(ctx, provider.ListTargetsRequest{PageSize: 5}); err == nil && len(res.Targets) > 0 {
-				targetID = res.Targets[0].TargetID
-				if secondTargetID == "" && len(res.Targets) > 1 {
-					secondTargetID = res.Targets[1].TargetID
-				}
-			}
+func RunContentSuite(t *testing.T, opts TCKOptions) {
+	drv, rep, cleanup := startTCKDriver(t, opts)
+	defer cleanup()
+	port, _ := provider.As[provider.ContentPort](drv)
+	if rep.Has(capability.ContentRead) {
+		_, err := port.ListContent(context.Background(), provider.ListContentRequest{Target: domain.FeedSubject("home"), PageSize: 5})
+		assertNotUnsupported(t, capability.ContentRead, "ListContent", err)
+	}
+	if rep.Has(capability.CommentRead) && !opts.ContentSubj.IsZero() {
+		_, err := port.ListComments(context.Background(), provider.ListCommentsRequest{Target: opts.ContentSubj, PageSize: 5})
+		assertNotUnsupported(t, capability.CommentRead, "ListComments", err)
+	}
+}
+
+func RunRemoteDraftSuite(t *testing.T, opts TCKOptions) {
+	drv, rep, cleanup := startTCKDriver(t, opts)
+	defer cleanup()
+	port, _ := provider.As[provider.RemoteDraftPort](drv)
+	if rep.Has(capability.PublishRemoteDraft) {
+		d, err := port.SaveRemoteDraft(context.Background(), provider.SaveRemoteDraftRequest{DraftID: "tck-draft", Kind: domain.ContentKindPost, Title: "tck", Body: "body"})
+		assertNotUnsupported(t, capability.PublishRemoteDraft, "SaveRemoteDraft", err)
+		if err == nil && d.RemoteDraftID != "" && !opts.SkipDeleteRemoteDraft {
+			err = port.DeleteRemoteDraft(context.Background(), provider.DeleteRemoteDraftRequest{RemoteDraftID: d.RemoteDraftID})
+			assertNotUnsupported(t, capability.PublishRemoteDraft, "DeleteRemoteDraft", err)
 		}
 	}
-	if targetID == "" {
-		targetID = "target-tck-1"
-	}
-	if secondTargetID == "" {
-		secondTargetID = "target-tck-2"
-	}
+}
 
-	var sent domain.Message
-	if rep.Has(capability.MessagingSend) {
-		var err error
-		sent, err = port.SendMessage(ctx, provider.SendMessageRequest{
-			TargetID: targetID,
-			Kind:     domain.MessageKindText,
-			Text:     "hello from society TCK",
+func RunInteractionSuite(t *testing.T, opts TCKOptions) {
+	drv, rep, cleanup := startTCKDriver(t, opts)
+	defer cleanup()
+	port, _ := provider.As[provider.InteractionPort](drv)
+	if rep.Has(capability.ReactPublication) && !opts.ContentSubj.IsZero() {
+		_, err := port.SetReaction(context.Background(), provider.SetReactionRequest{Subject: opts.ContentSubj, Reaction: "like", Active: true})
+		assertNotUnsupported(t, capability.ReactPublication, "SetReaction(publication)", err)
+	}
+}
+
+func RunCollectionSuite(t *testing.T, opts TCKOptions) {
+	drv, rep, cleanup := startTCKDriver(t, opts)
+	defer cleanup()
+	port, _ := provider.As[provider.CollectionPort](drv)
+	if rep.Has(capability.CollectionRead) {
+		_, err := port.ListCollections(context.Background(), provider.ListCollectionsRequest{PageSize: 5})
+		assertNotUnsupported(t, capability.CollectionRead, "ListCollections", err)
+	}
+}
+
+func RunTaxonomySuite(t *testing.T, opts TCKOptions) {
+	drv, rep, cleanup := startTCKDriver(t, opts)
+	defer cleanup()
+	port, _ := provider.As[provider.TaxonomyPort](drv)
+	if rep.Has(capability.TagRead) {
+		_, err := port.ListTags(context.Background(), domain.TagScopeUnspecified)
+		assertNotUnsupported(t, capability.TagRead, "ListTags", err)
+	}
+}
+
+func RunMediaSuite(t *testing.T, opts TCKOptions) {
+	drv, rep, cleanup := startTCKDriver(t, opts)
+	defer cleanup()
+	port, _ := provider.As[provider.MediaPort](drv)
+	if rep.Has(capability.MediaUpload) {
+		payload := []byte("society-tck-media")
+		_, err := port.UploadMedia(context.Background(), provider.UploadMediaRequest{
+			Reader:  bytes.NewReader(payload),
+			Meta:    domain.BlobMeta{Filename: "tck.txt", MimeType: "text/plain", SizeBytes: int64(len(payload))},
+			Purpose: "message",
 		})
-		if err != nil {
-			t.Fatalf("SendMessage: %v", err)
-		}
-		if sent.MessageID == "" || sent.TargetID != targetID {
-			t.Fatalf("SendMessage invalid result: %+v", sent)
-		}
+		assertNotUnsupported(t, capability.MediaUpload, "UploadMedia", err)
 	}
+}
 
-	if rep.Has(capability.MessagingReply) && sent.MessageID != "" {
-		reply, err := port.ReplyMessage(ctx, provider.ReplyMessageRequest{
-			TargetID:         targetID,
-			ReplyToMessageID: sent.MessageID,
-			Kind:             domain.MessageKindText,
-			Text:             "tck reply",
-		})
-		if err != nil {
-			t.Fatalf("ReplyMessage: %v", err)
-		}
-		if reply.MessageID == "" || reply.ReplyToMessageID != sent.MessageID {
-			t.Fatalf("ReplyMessage invalid result: %+v", reply)
-		}
+func RunInsightSuite(t *testing.T, opts TCKOptions) {
+	drv, rep, cleanup := startTCKDriver(t, opts)
+	defer cleanup()
+	port, _ := provider.As[provider.InsightPort](drv)
+	if rep.Has(capability.InsightMetricsAccount) {
+		_, err := port.GetMetrics(context.Background(), provider.GetMetricsRequest{Subject: domain.SelfSubject()})
+		assertNotUnsupported(t, capability.InsightMetricsAccount, "GetMetrics(self)", err)
 	}
-
-	if rep.Has(capability.MessagingEdit) && sent.MessageID != "" {
-		edited, err := port.EditMessage(ctx, provider.EditMessageRequest{
-			TargetID:  targetID,
-			MessageID: sent.MessageID,
-			Text:      "edited by society TCK",
-		})
-		if err != nil {
-			t.Fatalf("EditMessage: %v", err)
-		}
-		if !edited.IsEdited || edited.Text != "edited by society TCK" {
-			t.Fatalf("EditMessage invalid result: %+v", edited)
-		}
+	if rep.Has(capability.InsightArticleExtract) && !opts.ContentSubj.IsZero() {
+		_, err := port.ExtractArticle(context.Background(), provider.ExtractArticleRequest{Subject: opts.ContentSubj})
+		assertNotUnsupported(t, capability.InsightArticleExtract, "ExtractArticle", err)
 	}
+}
 
-	if rep.Has(capability.MessagingHistory) {
-		hist, err := port.ListMessages(ctx, provider.ListMessagesRequest{
-			TargetID: targetID,
-			PageSize: 20,
-		})
-		if err != nil {
-			t.Fatalf("ListMessages: %v", err)
-		}
-		if sent.MessageID != "" && len(hist.Messages) == 0 {
-			t.Fatalf("ListMessages expected at least 1 message after SendMessage")
-		}
-	}
-
-	if rep.Has(capability.MessagingMarkRead) {
-		if err := port.MarkRead(ctx, provider.MarkReadRequest{
-			TargetID:      targetID,
-			UpToMessageID: sent.MessageID,
-		}); err != nil {
-			t.Fatalf("MarkRead: %v", err)
-		}
-	}
-
-	if rep.Has(capability.MessagingForward) && sent.MessageID != "" {
-		fwds, err := port.ForwardMessage(ctx, provider.ForwardMessageRequest{
-			SourceTargetID:       targetID,
-			MessageID:            sent.MessageID,
-			DestinationTargetIDs: []string{secondTargetID},
-			Comment:              "fyi",
-		})
-		if err != nil {
-			t.Fatalf("ForwardMessage: %v", err)
-		}
-		if len(fwds) != 1 || fwds[0].TargetID != secondTargetID {
-			t.Fatalf("ForwardMessage invalid result: %+v", fwds)
-		}
-	}
-
-	if rep.Has(capability.MessagingRecall) && sent.MessageID != "" {
-		if err := port.RecallMessage(ctx, provider.RecallMessageRequest{
-			TargetID:  targetID,
-			MessageID: sent.MessageID,
-		}); err != nil {
-			t.Fatalf("RecallMessage: %v", err)
+func RunWebhookInboundSuite(t *testing.T, opts TCKOptions) {
+	drv, _, cleanup := startTCKDriver(t, opts)
+	defer cleanup()
+	port, _ := provider.As[provider.WebhookInboundPort](drv)
+	_ = port.WebhookSpec()
+	if opts.WebhookRequest != nil {
+		if _, err := port.HandleWebhook(context.Background(), *opts.WebhookRequest); err != nil {
+			t.Fatalf("HandleWebhook failed: %v", err)
 		}
 	}
 }

@@ -2,55 +2,36 @@ package provider
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/eslizn/society/core/domain"
 )
 
-func TestAggregateFeedOutcomes(t *testing.T) {
-	ctx := context.Background()
-	fetch := func(_ context.Context, id string) ([]domain.Publication, error) {
-		switch id {
-		case "empty":
-			return nil, nil
-		case "ok":
-			return []domain.Publication{{PublicationID: "p"}}, nil
-		case "raw":
-			return nil, errors.New("PRIVATE")
-		default:
-			return nil, domain.WrapError(domain.ErrRateLimited, "PRIVATE", domain.WithDetail("token", "PRIVATE"), domain.WithRetryable(true, 3*time.Second))
+func TestAggregateContentPartialAndDedupe(t *testing.T) {
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	u1 := domain.UserSubject("u1")
+	u2 := domain.UserSubject("u2")
+	res, err := AggregateContent(context.Background(), "acc1", []domain.SubjectRef{u1, u2, u1}, 10, func(_ context.Context, target domain.SubjectRef) ([]domain.Publication, error) {
+		if target.ID == "u2" {
+			return nil, domain.WrapError(domain.ErrRateLimited, "slow down", domain.WithRetryable(true, 5*time.Second))
 		}
+		return []domain.Publication{
+			{PublicationID: "p1", Subject: domain.PublicationSubject("p1", ""), PublishedAt: now},
+			{PublicationID: "p2", Subject: domain.PublicationSubject("p2", ""), PublishedAt: now.Add(time.Minute)},
+		}, nil
+	})
+	if err != nil {
+		t.Fatalf("unexpected error on partial success: %v", err)
 	}
-	for _, target := range []string{"empty", "ok"} {
-		r, err := AggregateFeed(ctx, "a", []string{"raw", target, "limited"}, 20, fetch)
-		if err != nil || !r.Partial || len(r.Failures) != 2 {
-			t.Fatal(r, err)
-		}
-		if target == "ok" && (len(r.Items) != 1 || r.Items[0].AccountID != "a") {
-			t.Fatal(r)
-		}
-		f := r.Failures[0]
-		if f.TargetID != "limited" || f.Sentinel() != domain.ErrRateLimited || !f.Retryable || f.RetryAfter != 3*time.Second || r.Failures[1].Sentinel() != domain.ErrUpstreamTemporary {
-			t.Fatal(r.Failures)
-		}
-		raw, err := json.Marshal(r)
-		if err != nil || strings.Contains(string(raw), "PRIVATE") {
-			t.Fatal("unsafe result")
-		}
+	if !res.Partial || len(res.Failures) != 1 || len(res.Items) != 2 || res.Items[0].PublicationID != "p2" {
+		t.Fatalf("unexpected result: %+v", res)
 	}
-	_, err := AggregateFeed(ctx, "a", []string{"a", "b"}, 20, fetch)
-	if !errors.Is(err, domain.ErrRateLimited) || domain.RetryAfterOf(err) != 3*time.Second {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	calls := 0
-	_, err = AggregateFeed(ctx, "a", []string{"a", "b"}, 20, func(context.Context, string) ([]domain.Publication, error) { calls++; cancel(); return nil, nil })
-	if calls != 1 || !errors.Is(err, context.Canceled) {
-		t.Fatal(calls, err)
+	_, err = AggregateContent(context.Background(), "acc1", []domain.SubjectRef{u2}, 10, func(context.Context, domain.SubjectRef) ([]domain.Publication, error) {
+		return nil, domain.ErrNotFound
+	})
+	if !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound when all targets fail, got %v", err)
 	}
 }

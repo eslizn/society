@@ -32,16 +32,16 @@ func (d *Driver) StartAuth(ctx context.Context, req provider.StartAuthRequest) (
 	kind := domain.AuthStepKindQRCode
 	if strings.EqualFold(op.State, "succeeded") {
 		kind = domain.AuthStepKindCompleted
-		d.markOnline(ctx)
+		d.markOnline()
 	}
 	return domain.AuthChallenge{
 		SessionID: op.ID,
-		AccountID: d.cfg.AccountID,
+		AccountID: d.Config().AccountID,
 		Kind:      kind,
 		Prompt:    "Scan QR code with WeChat to log in",
 		QRCodeURL: op.QRURL,
 		QRCodePNG: qrPNG,
-		ExpiresAt: d.now().UTC().Add(2 * time.Minute),
+		ExpiresAt: d.Now().Add(2 * time.Minute),
 	}, nil
 }
 
@@ -52,18 +52,15 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 		sessionID = d.lastAuthSession
 		d.mu.RUnlock()
 	}
-	if mem, ok := d.transport.(*InMemoryTransport); ok && sessionID != "" {
-		mem.CompleteLogin(sessionID)
-	}
 	op, err := d.transport.GetOperation(ctx, sessionID)
 	if err != nil {
 		return domain.AuthChallenge{}, err
 	}
-	ch := domain.AuthChallenge{SessionID: op.ID, AccountID: d.cfg.AccountID}
+	ch := domain.AuthChallenge{SessionID: op.ID, AccountID: d.Config().AccountID}
 	switch strings.ToLower(op.State) {
 	case "succeeded":
 		ch.Kind = domain.AuthStepKindCompleted
-		d.markOnline(ctx)
+		d.markOnline()
 	case "failed", "expired":
 		ch.Kind = domain.AuthStepKindFailed
 		ch.ErrorMessage = op.Message
@@ -73,7 +70,7 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 			ch.Prompt = "Scan QR code with WeChat to log in"
 			ch.QRCodeURL = op.QRURL
 			ch.QRCodePNG, _ = d.transport.GetOperationQR(ctx, op.ID)
-			ch.ExpiresAt = d.now().UTC().Add(2 * time.Minute)
+			ch.ExpiresAt = d.Now().Add(2 * time.Minute)
 		} else {
 			ch.Kind = domain.AuthStepKindConfirmDevice
 			ch.Prompt = "Waiting for confirmation on phone"
@@ -94,23 +91,23 @@ func (d *Driver) WatchAuth(ctx context.Context, sessionID string) (<-chan domain
 			op, err := d.transport.GetOperation(ctx, sessionID)
 			if err != nil {
 				select {
-				case out <- domain.AuthChallenge{SessionID: sessionID, AccountID: d.cfg.AccountID, Kind: domain.AuthStepKindFailed, ErrorMessage: err.Error()}:
+				case out <- domain.AuthChallenge{SessionID: sessionID, AccountID: d.Config().AccountID, Kind: domain.AuthStepKindFailed, ErrorMessage: err.Error()}:
 				case <-ctx.Done():
 				}
 				return false
 			}
 			state := strings.ToLower(op.State)
 			if state == "succeeded" {
-				d.markOnline(ctx)
+				d.markOnline()
 				select {
-				case out <- domain.AuthChallenge{SessionID: sessionID, AccountID: d.cfg.AccountID, Kind: domain.AuthStepKindCompleted}:
+				case out <- domain.AuthChallenge{SessionID: sessionID, AccountID: d.Config().AccountID, Kind: domain.AuthStepKindCompleted}:
 				case <-ctx.Done():
 				}
 				return false
 			}
 			if state == "failed" || state == "expired" {
 				select {
-				case out <- domain.AuthChallenge{SessionID: sessionID, AccountID: d.cfg.AccountID, Kind: domain.AuthStepKindFailed, ErrorMessage: op.Message}:
+				case out <- domain.AuthChallenge{SessionID: sessionID, AccountID: d.Config().AccountID, Kind: domain.AuthStepKindFailed, ErrorMessage: op.Message}:
 				case <-ctx.Done():
 				}
 				return false
@@ -126,12 +123,12 @@ func (d *Driver) WatchAuth(ctx context.Context, sessionID string) (<-chan domain
 					kind = domain.AuthStepKindQRCode
 					prompt = "Scan QR code with WeChat to log in"
 					qrPNG, _ = d.transport.GetOperationQR(ctx, sessionID)
-					expiresAt = d.now().UTC().Add(2 * time.Minute)
+					expiresAt = d.Now().Add(2 * time.Minute)
 				}
 				select {
 				case out <- domain.AuthChallenge{
 					SessionID: sessionID,
-					AccountID: d.cfg.AccountID,
+					AccountID: d.Config().AccountID,
 					Kind:      kind,
 					Prompt:    prompt,
 					QRCodeURL: op.QRURL,
@@ -168,15 +165,399 @@ func (d *Driver) Logout(ctx context.Context) error {
 	if err := d.transport.Logout(ctx, ""); err != nil {
 		return err
 	}
-	d.mu.Lock()
-	d.status = domain.AccountStatusAuthRequired
-	d.statusMsg = "logged out"
-	d.mu.Unlock()
+	d.SetState(domain.AccountStatusAuthRequired, domain.SessionTierAuthRequired, "logged out")
 	return nil
 }
 
+func (d *Driver) SessionState(_ context.Context) (provider.SessionState, error) {
+	return provider.SessionState{}, nil
+}
+
 // -----------------------------------------------------------------------------
-// 2. MessagingPort
+// 2. EntityPort
+// -----------------------------------------------------------------------------
+
+func (d *Driver) GetEntity(ctx context.Context, req provider.GetEntityRequest) (domain.Entity, error) {
+	if err := d.requireOnline(); err != nil {
+		return domain.Entity{}, err
+	}
+	switch req.Subject.Kind {
+	case domain.SubjectSelf:
+		v, err := d.transport.GetOwnProfile(ctx, req.Refresh)
+		if err != nil {
+			return domain.Entity{}, err
+		}
+		return d.toSelfEntity(v), nil
+	case domain.SubjectUser:
+		c, err := d.transport.GetContact(ctx, req.Subject.ID)
+		if err != nil {
+			return domain.Entity{}, err
+		}
+		return d.toUserEntity(c), nil
+	case domain.SubjectRoom:
+		g, err := d.transport.GetGroup(ctx, req.Subject.ID)
+		if err != nil {
+			return domain.Entity{}, err
+		}
+		ent := d.toRoomEntity(g)
+		if req.IncludeQRCode {
+			qr, err := d.transport.GetGroupQRCode(ctx, req.Subject.ID)
+			if err != nil {
+				return domain.Entity{}, err
+			}
+			ent.QRCode = &domain.QRCode{
+				Subject: req.Subject,
+				URL:     qr.URL,
+				PNG:     qr.Image,
+			}
+		}
+		return ent, nil
+	case domain.SubjectConversation:
+		page, err := d.transport.ListThreads(ctx, req.Subject.ID, 50, "")
+		if err != nil {
+			return domain.Entity{}, err
+		}
+		for _, th := range page.Items {
+			if firstNonEmpty(th.ID, th.PeerID) == req.Subject.ID {
+				return d.toConversationEntity(th), nil
+			}
+		}
+		return domain.Entity{}, domain.WrapError(domain.ErrNotFound, "conversation not found: "+req.Subject.ID)
+	default:
+		return domain.Entity{}, domain.WrapError(domain.ErrUnsupportedCapability, "unsupported entity kind: "+string(req.Subject.Kind))
+	}
+}
+
+func (d *Driver) ListEntities(ctx context.Context, req provider.ListEntitiesRequest) (provider.ListEntitiesResult, error) {
+	if err := d.requireOnline(); err != nil {
+		return provider.ListEntitiesResult{}, err
+	}
+	switch req.Kind {
+	case domain.SubjectUser:
+		var (
+			page NativePage[NativeContact]
+			err  error
+		)
+		if req.IncludeRemote {
+			page, err = d.transport.SearchContacts(ctx, ContactSearchRequest{
+				Query: req.Query, Limit: req.PageSize, Cursor: req.PageToken,
+			})
+		} else {
+			page, err = d.transport.ListContacts(ctx, req.Query, req.PageSize, req.PageToken)
+		}
+		if err != nil {
+			return provider.ListEntitiesResult{}, err
+		}
+		entities := make([]domain.Entity, len(page.Items))
+		for i, c := range page.Items {
+			entities[i] = d.toUserEntity(c)
+		}
+		return provider.ListEntitiesResult{Entities: entities, NextPageToken: page.NextCursor}, nil
+	case domain.SubjectConversation, domain.SubjectRoom, domain.SubjectUnspecified:
+		page, err := d.transport.ListThreads(ctx, req.Query, req.PageSize, req.PageToken)
+		if err != nil {
+			return provider.ListEntitiesResult{}, err
+		}
+		entities := make([]domain.Entity, 0, len(page.Items))
+		for _, th := range page.Items {
+			ent := d.toConversationEntity(th)
+			if req.Kind == domain.SubjectRoom && ent.Subject.Kind != domain.SubjectRoom {
+				continue
+			}
+			entities = append(entities, ent)
+		}
+		return provider.ListEntitiesResult{Entities: entities, NextPageToken: page.NextCursor}, nil
+	default:
+		return provider.ListEntitiesResult{}, domain.WrapError(domain.ErrUnsupportedCapability, "unsupported entity kind: "+string(req.Kind))
+	}
+}
+
+func (d *Driver) UpdateEntity(ctx context.Context, req provider.UpdateEntityRequest) (domain.Entity, error) {
+	if err := d.requireOnline(); err != nil {
+		return domain.Entity{}, err
+	}
+	switch req.Subject.Kind {
+	case domain.SubjectUser:
+		patch := ContactPatchRequest{
+			Remark:          req.Alias,
+			ExpectedVersion: req.ExpectedVersion,
+		}
+		var curLabels []int64
+		if cur, err := d.transport.GetContact(ctx, req.Subject.ID); err == nil {
+			if patch.ExpectedVersion == "" {
+				patch.ExpectedVersion = firstNonEmpty(cur.PrivacyVersion, cur.Version)
+			}
+			curLabels = append(curLabels, cur.LabelIDs...)
+		}
+		if req.Extras != nil {
+			changedLabels := false
+			labelSet := make(map[int64]bool, len(curLabels))
+			for _, id := range curLabels {
+				labelSet[id] = true
+			}
+			if names := stringSliceExtra(req.Extras["wechat.label_names"]); len(names) > 0 {
+				autoCreate, _ := req.Extras["wechat.auto_create_labels"].(bool)
+				labels, err := d.resolveLabelIDsByName(ctx, names, autoCreate)
+				if err != nil {
+					return domain.Entity{}, err
+				}
+				for _, id := range labels {
+					labelSet[id] = true
+				}
+				changedLabels = true
+			}
+			if rem := int64SliceExtra(req.Extras["wechat.remove_label_ids"]); len(rem) > 0 {
+				for _, id := range rem {
+					delete(labelSet, id)
+				}
+				changedLabels = true
+			}
+			if changedLabels {
+				merged := make([]int64, 0, len(labelSet))
+				for id := range labelSet {
+					merged = append(merged, id)
+				}
+				patch.LabelIDs = merged
+			}
+		}
+		c, err := d.transport.UpdateContact(ctx, req.Subject.ID, patch)
+		if err != nil {
+			return domain.Entity{}, err
+		}
+		return d.toUserEntity(c), nil
+	case domain.SubjectRoom:
+		var latest NativeGroup
+		var err error
+		updated := false
+		if req.Topic != nil {
+			latest, err = d.transport.UpdateGroup(ctx, req.Subject.ID, UpdateGroupRequest{Name: req.Topic})
+			if err != nil {
+				return domain.Entity{}, err
+			}
+			updated = true
+		}
+		if req.Announcement != nil {
+			latest, err = d.transport.SetGroupAnnouncement(ctx, "", req.Subject.ID, GroupAnnouncementRequest{Text: *req.Announcement})
+			if err != nil {
+				return domain.Entity{}, err
+			}
+			updated = true
+		}
+		if !updated {
+			return domain.Entity{}, domain.WrapError(domain.ErrInvalidArgument, "topic or announcement is required for room update")
+		}
+		return d.toRoomEntity(latest), nil
+	default:
+		return domain.Entity{}, domain.WrapError(domain.ErrUnsupportedCapability, "UpdateEntity unsupported for kind: "+string(req.Subject.Kind))
+	}
+}
+
+func (d *Driver) resolveLabelIDsByName(ctx context.Context, names []string, autoCreate bool) ([]int64, error) {
+	list, err := d.transport.ListContactLabels(ctx)
+	if err != nil {
+		return nil, err
+	}
+	byName := make(map[string]int64, len(list.Items))
+	for _, l := range list.Items {
+		byName[strings.ToLower(strings.TrimSpace(l.Name))] = l.ID
+	}
+	var ids []int64
+	for _, name := range names {
+		key := strings.ToLower(strings.TrimSpace(name))
+		if key == "" {
+			continue
+		}
+		if id, ok := byName[key]; ok {
+			ids = append(ids, id)
+			continue
+		}
+		if !autoCreate {
+			return nil, domain.WrapError(domain.ErrNotFound, "contact label not found: "+name)
+		}
+		created, err := d.transport.CreateContactLabel(ctx, name)
+		if err != nil {
+			return nil, err
+		}
+		byName[key] = created.ID
+		ids = append(ids, created.ID)
+	}
+	return ids, nil
+}
+
+func (d *Driver) SyncEntities(ctx context.Context, _ provider.SyncEntitiesRequest) (provider.SyncEntitiesResult, error) {
+	if err := d.requireOnline(); err != nil {
+		return provider.SyncEntitiesResult{}, err
+	}
+	if _, err := d.transport.Sync(ctx); err != nil {
+		return provider.SyncEntitiesResult{}, err
+	}
+	contacts, _ := d.transport.ListContacts(ctx, "", 0, "")
+	threads, _ := d.transport.ListThreads(ctx, "", 0, "")
+	return provider.SyncEntitiesResult{
+		Counts: map[domain.SubjectKind]int32{
+			domain.SubjectUser:         int32(len(contacts.Items)),
+			domain.SubjectConversation: int32(len(threads.Items)),
+		},
+		SyncedAt: d.Now(),
+	}, nil
+}
+
+// -----------------------------------------------------------------------------
+// 3. RelationPort
+// -----------------------------------------------------------------------------
+
+func (d *Driver) ListRelations(ctx context.Context, req provider.ListRelationsRequest) (provider.ListRelationsResult, error) {
+	if err := d.requireOnline(); err != nil {
+		return provider.ListRelationsResult{}, err
+	}
+	switch req.Kind {
+	case domain.RelationKindFriendRequest, domain.RelationKindUnspecified:
+		page, err := d.transport.ListContactRequests(ctx, req.Direction, req.ActionableOnly, req.Query, req.PageSize, req.PageToken)
+		if err != nil {
+			return provider.ListRelationsResult{}, err
+		}
+		edges := make([]domain.RelationEdge, len(page.Items))
+		for i, r := range page.Items {
+			edges[i] = domain.RelationEdge{
+				EdgeID:    r.ID,
+				AccountID: d.Config().AccountID,
+				Platform:  Platform,
+				Target:    domain.UserSubject(r.PeerID),
+				Kind:      domain.RelationKindFriendRequest,
+				Direction: firstNonEmpty(r.Direction, "incoming"),
+				State:     r.State,
+				Greeting:  r.Greeting,
+				Version:   r.Version,
+				UpdatedAt: parseRFC3339Or(r.UpdatedAt, time.Time{}),
+			}
+		}
+		return provider.ListRelationsResult{Edges: edges, NextPageToken: page.NextCursor}, nil
+	case domain.RelationKindFriend:
+		page, err := d.transport.ListContacts(ctx, req.Query, req.PageSize, req.PageToken)
+		if err != nil {
+			return provider.ListRelationsResult{}, err
+		}
+		edges := make([]domain.RelationEdge, 0, len(page.Items))
+		for _, c := range page.Items {
+			ent := d.toUserEntity(c)
+			edges = append(edges, domain.RelationEdge{
+				EdgeID:    ent.Subject.ID,
+				AccountID: d.Config().AccountID,
+				Platform:  Platform,
+				Target:    ent.Subject,
+				Kind:      domain.RelationKindFriend,
+				State:     "accepted",
+				Entity:    &ent,
+				UpdatedAt: ent.UpdatedAt,
+			})
+		}
+		return provider.ListRelationsResult{Edges: edges, NextPageToken: page.NextCursor}, nil
+	default:
+		return provider.ListRelationsResult{}, domain.WrapError(domain.ErrUnsupportedCapability, "unsupported relation kind: "+string(req.Kind))
+	}
+}
+
+func (d *Driver) ActRelation(ctx context.Context, req provider.ActRelationRequest) (provider.ActRelationResult, error) {
+	if err := d.requireOnline(); err != nil {
+		return provider.ActRelationResult{}, err
+	}
+	expectedVer := ""
+	if v, ok := req.Extras["wechat.expected_version"].(string); ok {
+		expectedVer = v
+	}
+	switch req.Action {
+	case domain.RelationActionRequest:
+		if req.Target.ID == "" {
+			return provider.ActRelationResult{}, domain.WrapError(domain.ErrInvalidArgument, "target id is required for friend request")
+		}
+		_, err := d.transport.CreateContactRequest(ctx, req.IdempotencyKey, CreateContactRequestInput{
+			RecipientRef: req.Target.ID,
+			Message:      req.Greeting,
+		})
+		return provider.ActRelationResult{Handled: err == nil}, err
+	case domain.RelationActionAccept:
+		id := firstNonEmpty(req.RequestID, req.Target.ID)
+		c, err := d.transport.AcceptContactRequest(ctx, req.IdempotencyKey, id, ContactRequestVersionInput{ExpectedVersion: expectedVer})
+		if err != nil {
+			return provider.ActRelationResult{}, err
+		}
+		ent := d.toUserEntity(c)
+		return provider.ActRelationResult{Handled: true, Entity: &ent}, nil
+	default:
+		return provider.ActRelationResult{}, domain.WrapError(domain.ErrUnsupportedCapability, "unsupported relation action in native mode: "+string(req.Action))
+	}
+}
+
+// -----------------------------------------------------------------------------
+// 4. RoomPort
+// -----------------------------------------------------------------------------
+
+func (d *Driver) CreateRoom(ctx context.Context, req provider.CreateRoomRequest) (domain.Entity, error) {
+	if err := d.requireOnline(); err != nil {
+		return domain.Entity{}, err
+	}
+	g, err := d.transport.CreateGroup(ctx, req.IdempotencyKey, CreateGroupRequest{
+		Name:    req.Topic,
+		Members: req.MemberIDs,
+	})
+	if err != nil {
+		return domain.Entity{}, err
+	}
+	return d.toRoomEntity(g), nil
+}
+
+func (d *Driver) LeaveRoom(ctx context.Context, req provider.LeaveRoomRequest) error {
+	if err := d.requireOnline(); err != nil {
+		return err
+	}
+	return d.transport.LeaveGroup(ctx, req.IdempotencyKey, req.Room.ID)
+}
+
+func (d *Driver) ListRoomMembers(ctx context.Context, req provider.ListRoomMembersRequest) (provider.ListRoomMembersResult, error) {
+	if err := d.requireOnline(); err != nil {
+		return provider.ListRoomMembersResult{}, err
+	}
+	page, err := d.transport.ListGroupMembers(ctx, req.Room.ID, req.PageSize, req.PageToken)
+	if err != nil {
+		return provider.ListRoomMembersResult{}, err
+	}
+	members := make([]domain.RoomMember, len(page.Items))
+	for i, m := range page.Items {
+		members[i] = domain.RoomMember{
+			MemberID:  firstNonEmpty(m.ID, m.Username),
+			RoomID:    req.Room.ID,
+			Name:      firstNonEmpty(m.DisplayName, m.Nickname),
+			RoomAlias: firstNonEmpty(m.RoomDisplayName, m.GroupAlias),
+			AvatarURL: m.AvatarURL,
+			Role:      m.Role,
+			JoinedAt:  parseRFC3339Or(m.JoinedAt, time.Time{}),
+		}
+	}
+	return provider.ListRoomMembersResult{Members: members, NextPageToken: page.NextCursor}, nil
+}
+
+func (d *Driver) MutateRoomMembers(ctx context.Context, req provider.MutateRoomMembersRequest) (provider.MutateRoomMembersResult, error) {
+	if err := d.requireOnline(); err != nil {
+		return provider.MutateRoomMembersResult{}, err
+	}
+	switch req.Action {
+	case domain.MemberMutationAdd:
+		okIDs, failIDs, err := d.transport.AddGroupMembers(ctx, req.IdempotencyKey, req.Room.ID, GroupMembersRequest{Members: req.MemberIDs})
+		return provider.MutateRoomMembersResult{SucceededIDs: okIDs, FailedIDs: failIDs}, err
+	case domain.MemberMutationRemove:
+		okIDs, failIDs, err := d.transport.RemoveGroupMembers(ctx, req.IdempotencyKey, req.Room.ID, GroupMembersRequest{Members: req.MemberIDs})
+		return provider.MutateRoomMembersResult{SucceededIDs: okIDs, FailedIDs: failIDs}, err
+	default:
+		return provider.MutateRoomMembersResult{}, domain.WrapError(domain.ErrUnsupportedCapability, "unsupported room member mutation: "+string(req.Action))
+	}
+}
+
+func (d *Driver) RestrictRoomMember(context.Context, provider.RestrictRoomMemberRequest) (provider.RestrictRoomMemberResult, error) {
+	return provider.RestrictRoomMemberResult{}, domain.WrapError(domain.ErrUnsupportedCapability, "WeChat personal groups do not support mute/ban restrictions; use MutateRoomMembers(remove) to kick")
+}
+
+// -----------------------------------------------------------------------------
+// 5. MessagingPort
 // -----------------------------------------------------------------------------
 
 func (d *Driver) buildSendIntent(ctx context.Context, targetID, replyTo string, kind domain.MessageKind, text string, media []domain.MediaRef, mentions []string, extras domain.Extras) (SendIntent, error) {
@@ -266,15 +647,19 @@ func (d *Driver) buildSendIntent(ctx context.Context, targetID, replyTo string, 
 		intent.Title = intent.Text
 	}
 	if len(media) > 0 {
-		data, fn, mt, err := d.resolveMediaBytes(ctx, media[0])
-		if err != nil {
-			return SendIntent{}, err
+		if media[0].ProviderMediaID != "" {
+			intent.SourceID = media[0].ProviderMediaID
+		} else {
+			data, fn, mt, err := d.resolveMediaBytes(ctx, media[0])
+			if err != nil {
+				return SendIntent{}, err
+			}
+			src, err := d.transport.UploadMedia(ctx, fn, mt, data)
+			if err != nil {
+				return SendIntent{}, err
+			}
+			intent.SourceID = src.ID
 		}
-		src, err := d.transport.UploadMedia(ctx, fn, mt, data)
-		if err != nil {
-			return SendIntent{}, err
-		}
-		intent.SourceID = src.ID
 	}
 	return intent, nil
 }
@@ -283,10 +668,10 @@ func (d *Driver) SendMessage(ctx context.Context, req provider.SendMessageReques
 	if err := d.requireOnline(); err != nil {
 		return domain.Message{}, err
 	}
-	if strings.TrimSpace(req.TargetID) == "" {
-		return domain.Message{}, domain.WrapError(domain.ErrInvalidArgument, "target_id is required")
+	if strings.TrimSpace(req.Target.ID) == "" {
+		return domain.Message{}, domain.WrapError(domain.ErrInvalidArgument, "target id is required")
 	}
-	intent, err := d.buildSendIntent(ctx, req.TargetID, "", req.Kind, req.Text, req.Media, req.MentionIDs, req.Extras)
+	intent, err := d.buildSendIntent(ctx, req.Target.ID, req.ReplyToMessageID, req.Kind, req.Text, req.Media, req.MentionIDs, req.Extras)
 	if err != nil {
 		return domain.Message{}, err
 	}
@@ -297,32 +682,30 @@ func (d *Driver) SendMessage(ctx context.Context, req provider.SendMessageReques
 	return d.toDomainMessage(nm), nil
 }
 
-func (d *Driver) ReplyMessage(ctx context.Context, req provider.ReplyMessageRequest) (domain.Message, error) {
+func (d *Driver) ListMessages(ctx context.Context, req provider.ListMessagesRequest) (provider.ListMessagesResult, error) {
 	if err := d.requireOnline(); err != nil {
-		return domain.Message{}, err
+		return provider.ListMessagesResult{}, err
 	}
-	if strings.TrimSpace(req.TargetID) == "" || strings.TrimSpace(req.ReplyToMessageID) == "" {
-		return domain.Message{}, domain.WrapError(domain.ErrInvalidArgument, "target_id and reply_to_message_id are required")
+	var (
+		page NativePage[NativeMessage]
+		err  error
+	)
+	if strings.TrimSpace(req.Query) != "" {
+		page, err = d.transport.SearchMessages(ctx, req.Target.ID, req.Query, req.PageSize, req.PageToken)
+	} else {
+		page, err = d.transport.ListMessages(ctx, req.Target.ID, req.BeforeMessageID, req.AfterMessageID, req.PageSize, req.PageToken)
 	}
-	intent, err := d.buildSendIntent(ctx, req.TargetID, req.ReplyToMessageID, req.Kind, req.Text, req.Media, req.MentionIDs, req.Extras)
 	if err != nil {
-		return domain.Message{}, err
+		return provider.ListMessagesResult{}, err
 	}
-	nm, err := d.transport.SendMessage(ctx, req.IdempotencyKey, intent)
-	if err != nil {
-		return domain.Message{}, err
+	msgs := make([]domain.Message, len(page.Items))
+	for i, nm := range page.Items {
+		msgs[i] = d.toDomainMessage(nm)
 	}
-	return d.toDomainMessage(nm), nil
+	return provider.ListMessagesResult{Messages: msgs, NextPageToken: page.NextCursor}, nil
 }
 
-func (d *Driver) RecallMessage(ctx context.Context, req provider.RecallMessageRequest) error {
-	if err := d.requireOnline(); err != nil {
-		return err
-	}
-	return d.transport.RecallMessage(ctx, "", req.MessageID)
-}
-
-func (d *Driver) EditMessage(_ context.Context, _ provider.EditMessageRequest) (domain.Message, error) {
+func (d *Driver) EditMessage(context.Context, provider.EditMessageRequest) (domain.Message, error) {
 	return domain.Message{}, domain.WrapError(domain.ErrUnsupportedCapability, "WeChat personal protocol does not support editing sent messages")
 }
 
@@ -330,23 +713,23 @@ func (d *Driver) ForwardMessage(ctx context.Context, req provider.ForwardMessage
 	if err := d.requireOnline(); err != nil {
 		return nil, err
 	}
-	if len(req.DestinationTargetIDs) == 0 {
-		return nil, domain.WrapError(domain.ErrInvalidArgument, "destination_target_ids must not be empty")
+	if len(req.Destinations) == 0 {
+		return nil, domain.WrapError(domain.ErrInvalidArgument, "destinations must not be empty")
 	}
 	mode := "separate"
 	if m, ok := req.Extras["wechat.forward_mode"].(string); ok && (m == "separate" || m == "combine") {
 		mode = m
 	}
 	var out []domain.Message
-	for i, dst := range req.DestinationTargetIDs {
+	for i, dst := range req.Destinations {
 		idem := req.IdempotencyKey
-		if idem != "" && len(req.DestinationTargetIDs) > 1 {
+		if idem != "" && len(req.Destinations) > 1 {
 			idem = idem + "-" + strconv.Itoa(i)
 		}
 		nms, err := d.transport.ForwardMessages(ctx, idem, ForwardRequest{
-			Destination:    dst,
-			MessageIDs:     []string{req.MessageID},
-			SourceThreadID: req.SourceTargetID,
+			Destination:    dst.ID,
+			MessageIDs:     []string{req.Message.ID},
+			SourceThreadID: req.Message.ContainerID,
 			Mode:           mode,
 			Note:           req.Comment,
 		})
@@ -360,411 +743,157 @@ func (d *Driver) ForwardMessage(ctx context.Context, req provider.ForwardMessage
 	return out, nil
 }
 
-func (d *Driver) ListMessages(ctx context.Context, req provider.ListMessagesRequest) (provider.ListMessagesResult, error) {
-	if err := d.requireOnline(); err != nil {
-		return provider.ListMessagesResult{}, err
-	}
-	page, err := d.transport.ListMessages(ctx, req.TargetID, req.BeforeMessageID, req.AfterMessageID, req.PageSize, req.PageToken)
-	if err != nil {
-		return provider.ListMessagesResult{}, err
-	}
-	msgs := make([]domain.Message, len(page.Items))
-	for i, nm := range page.Items {
-		msgs[i] = d.toDomainMessage(nm)
-	}
-	return provider.ListMessagesResult{Messages: msgs, NextPageToken: page.NextCursor}, nil
+func (d *Driver) SetConversationState(context.Context, provider.SetConversationStateRequest) error {
+	return domain.WrapError(domain.ErrUnsupportedCapability, "typing indicators and read receipts are not supported in pure-Go native mode")
 }
 
-func (d *Driver) MarkRead(ctx context.Context, req provider.MarkReadRequest) error {
+// -----------------------------------------------------------------------------
+// 6. InteractionPort
+// -----------------------------------------------------------------------------
+
+func (d *Driver) SetReaction(context.Context, provider.SetReactionRequest) (bool, error) {
+	return false, domain.WrapError(domain.ErrUnsupportedCapability, "reactions are not supported in pure-Go native mode")
+}
+
+func (d *Driver) SetPinned(context.Context, provider.SetPinnedRequest) (bool, error) {
+	return false, domain.WrapError(domain.ErrUnsupportedCapability, "pinning is not supported in pure-Go native mode")
+}
+
+func (d *Driver) DeleteSubject(ctx context.Context, req provider.DeleteSubjectRequest) error {
 	if err := d.requireOnline(); err != nil {
 		return err
 	}
-	expected := ""
-	if v, ok := req.Extras["wechat.expected_version"].(string); ok {
-		expected = v
+	if req.Subject.Kind != domain.SubjectMessage {
+		return domain.WrapError(domain.ErrUnsupportedCapability, "only message recall is supported in pure-Go native mode")
 	}
-	return d.transport.MarkRead(ctx, req.TargetID, ThreadReadStateRequest{
-		ExpectedVersion: expected,
-		UpToMessageID:   req.UpToMessageID,
-	})
+	return d.transport.RecallMessage(ctx, "", req.Subject.ID)
 }
 
 // -----------------------------------------------------------------------------
-// 3. DirectoryPort
+// 7. TaxonomyPort (Contact Labels)
 // -----------------------------------------------------------------------------
 
-func (d *Driver) ListTargets(ctx context.Context, req provider.ListTargetsRequest) (provider.ListTargetsResult, error) {
+func (d *Driver) ListTags(ctx context.Context, scope domain.TagScope) ([]domain.Tag, error) {
 	if err := d.requireOnline(); err != nil {
-		return provider.ListTargetsResult{}, err
+		return nil, err
 	}
-	page, err := d.transport.ListThreads(ctx, req.Query, req.PageSize, req.PageToken)
+	if scope != domain.TagScopeContact && scope != domain.TagScopeUnspecified {
+		return nil, domain.WrapError(domain.ErrUnsupportedCapability, "only contact labels are supported in pure-Go native mode")
+	}
+	res, err := d.transport.ListContactLabels(ctx)
 	if err != nil {
-		return provider.ListTargetsResult{}, err
+		return nil, err
 	}
-	targets := make([]domain.Target, 0, len(page.Items))
-	for _, th := range page.Items {
-		dt := d.toDomainTarget(th)
-		if req.Kind != domain.TargetKindUnspecified && dt.Kind != req.Kind {
-			continue
+	tags := make([]domain.Tag, len(res.Items))
+	for i, l := range res.Items {
+		tags[i] = domain.Tag{
+			Scope: domain.TagScopeContact,
+			TagID: strconv.FormatInt(l.ID, 10),
+			Name:  l.Name,
 		}
-		targets = append(targets, dt)
 	}
-	return provider.ListTargetsResult{Targets: targets, NextPageToken: page.NextCursor}, nil
+	return tags, nil
 }
 
-func (d *Driver) GetContact(ctx context.Context, contactID string) (domain.Contact, error) {
+func (d *Driver) CreateTag(ctx context.Context, req provider.CreateTagRequest) (domain.Tag, error) {
 	if err := d.requireOnline(); err != nil {
-		return domain.Contact{}, err
+		return domain.Tag{}, err
 	}
-	c, err := d.transport.GetContact(ctx, contactID)
+	if req.Scope != domain.TagScopeContact && req.Scope != domain.TagScopeUnspecified {
+		return domain.Tag{}, domain.WrapError(domain.ErrUnsupportedCapability, "only contact labels are supported in pure-Go native mode")
+	}
+	l, err := d.transport.CreateContactLabel(ctx, req.Name)
 	if err != nil {
-		return domain.Contact{}, err
+		return domain.Tag{}, err
 	}
-	return d.toDomainContact(c), nil
+	return domain.Tag{Scope: domain.TagScopeContact, TagID: strconv.FormatInt(l.ID, 10), Name: l.Name}, nil
 }
 
-func (d *Driver) SearchContacts(ctx context.Context, req provider.SearchContactsRequest) (provider.SearchContactsResult, error) {
+func (d *Driver) DeleteTag(ctx context.Context, req provider.DeleteTagRequest) error {
 	if err := d.requireOnline(); err != nil {
-		return provider.SearchContactsResult{}, err
+		return err
 	}
-	var page NativePage[NativeContact]
-	var err error
-	if req.IncludeRemote {
-		page, err = d.transport.SearchContacts(ctx, ContactSearchRequest{
-			Query: req.Query, Limit: req.PageSize, Cursor: req.PageToken,
-		})
-	} else {
-		page, err = d.transport.ListContacts(ctx, req.Query, req.PageSize, req.PageToken)
+	if req.Scope != domain.TagScopeContact && req.Scope != domain.TagScopeUnspecified {
+		return domain.WrapError(domain.ErrUnsupportedCapability, "only contact labels are supported in pure-Go native mode")
 	}
+	id, err := strconv.ParseInt(strings.TrimSpace(req.TagID), 10, 64)
 	if err != nil {
-		return provider.SearchContactsResult{}, err
+		return domain.WrapError(domain.ErrInvalidArgument, "invalid numeric contact label id: "+req.TagID)
 	}
-	contacts := make([]domain.Contact, len(page.Items))
-	for i, c := range page.Items {
-		contacts[i] = d.toDomainContact(c)
-	}
-	return provider.SearchContactsResult{Contacts: contacts, NextPageToken: page.NextCursor}, nil
+	return d.transport.DeleteContactLabel(ctx, id)
 }
 
-func (d *Driver) SetContactAlias(ctx context.Context, contactID, alias string) (domain.Contact, error) {
+func (d *Driver) AssignTags(ctx context.Context, req provider.AssignTagsRequest) error {
 	if err := d.requireOnline(); err != nil {
-		return domain.Contact{}, err
+		return err
 	}
-	expectedVer := ""
-	if cur, err := d.transport.GetContact(ctx, contactID); err == nil {
-		expectedVer = firstNonEmpty(cur.PrivacyVersion, cur.Version)
+	if req.Scope != domain.TagScopeContact && req.Scope != domain.TagScopeUnspecified {
+		return domain.WrapError(domain.ErrUnsupportedCapability, "only contact labels are supported in pure-Go native mode")
 	}
-	c, err := d.transport.UpdateContact(ctx, contactID, ContactPatchRequest{
-		Remark:          &alias,
-		ExpectedVersion: expectedVer,
-	})
-	if err != nil {
-		return domain.Contact{}, err
+	if req.Subject.Kind != domain.SubjectUser {
+		return domain.WrapError(domain.ErrInvalidArgument, "contact label assignment requires a user subject")
 	}
-	return d.toDomainContact(c), nil
-}
-
-func (d *Driver) SyncDirectory(ctx context.Context, _ provider.SyncDirectoryRequest) (provider.SyncDirectoryResult, error) {
-	if err := d.requireOnline(); err != nil {
-		return provider.SyncDirectoryResult{}, err
-	}
-	if _, err := d.transport.Sync(ctx); err != nil {
-		return provider.SyncDirectoryResult{}, err
-	}
-	contacts, _ := d.transport.ListContacts(ctx, "", 0, "")
-	threads, _ := d.transport.ListThreads(ctx, "", 0, "")
-	return provider.SyncDirectoryResult{
-		ContactsSynced: int32(len(contacts.Items)),
-		TargetsSynced:  int32(len(threads.Items)),
-		SyncedAt:       d.now().UTC(),
-	}, nil
-}
-
-func (d *Driver) HandleFriendship(ctx context.Context, req provider.HandleFriendshipRequest) (provider.HandleFriendshipResult, error) {
-	if err := d.requireOnline(); err != nil {
-		return provider.HandleFriendshipResult{}, err
-	}
-	expectedVer := ""
-	if v, ok := req.Extras["wechat.expected_version"].(string); ok {
-		expectedVer = v
-	}
-	switch req.Action {
-	case domain.FriendshipActionRequest:
-		if req.ContactID == "" {
-			return provider.HandleFriendshipResult{}, domain.WrapError(domain.ErrInvalidArgument, "contact_id is required for friendship request")
-		}
-		_, err := d.transport.CreateContactRequest(ctx, "", CreateContactRequestInput{RecipientRef: req.ContactID, Message: req.Greeting})
-		return provider.HandleFriendshipResult{Handled: err == nil}, err
-	case domain.FriendshipActionAccept:
-		id := req.RequestID
-		if id == "" {
-			id = req.ContactID
-		}
-		c, err := d.transport.AcceptContactRequest(ctx, "", id, ContactRequestVersionInput{ExpectedVersion: expectedVer})
+	var ids []int64
+	for _, raw := range req.TagIDs {
+		id, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
 		if err != nil {
-			return provider.HandleFriendshipResult{}, err
+			return domain.WrapError(domain.ErrInvalidArgument, "invalid numeric contact label id: "+raw)
 		}
-		dc := d.toDomainContact(c)
-		return provider.HandleFriendshipResult{Handled: true, Contact: &dc}, nil
-	case domain.FriendshipActionReject:
-		id := req.RequestID
-		if id == "" {
-			id = req.ContactID
-		}
-		err := d.transport.RejectContactRequest(ctx, id, ContactRequestVersionInput{ExpectedVersion: expectedVer})
-		return provider.HandleFriendshipResult{Handled: err == nil}, err
-	case domain.FriendshipActionRemove:
-		err := d.transport.DeleteContact(ctx, req.ContactID)
-		return provider.HandleFriendshipResult{Handled: err == nil}, err
-	default:
-		return provider.HandleFriendshipResult{}, domain.WrapError(domain.ErrInvalidArgument, "unsupported friendship action")
+		ids = append(ids, id)
 	}
-}
-
-// -----------------------------------------------------------------------------
-// 4. RoomModerationPort
-// -----------------------------------------------------------------------------
-
-func (d *Driver) GetRoom(ctx context.Context, roomID string) (domain.Room, error) {
-	if err := d.requireOnline(); err != nil {
-		return domain.Room{}, err
-	}
-	g, err := d.transport.GetGroup(ctx, roomID)
+	cur, err := d.transport.GetContact(ctx, req.Subject.ID)
 	if err != nil {
-		return domain.Room{}, err
-	}
-	return d.toDomainRoom(g), nil
-}
-
-func (d *Driver) ListRoomMembers(ctx context.Context, req provider.ListRoomMembersRequest) (provider.ListRoomMembersResult, error) {
-	if err := d.requireOnline(); err != nil {
-		return provider.ListRoomMembersResult{}, err
-	}
-	page, err := d.transport.ListGroupMembers(ctx, req.RoomID, req.PageSize, req.PageToken)
-	if err != nil {
-		return provider.ListRoomMembersResult{}, err
-	}
-	members := make([]domain.RoomMember, len(page.Items))
-	for i, m := range page.Items {
-		members[i] = domain.RoomMember{
-			MemberID:  firstNonEmpty(m.ID, m.Username),
-			RoomID:    req.RoomID,
-			Name:      firstNonEmpty(m.DisplayName, m.Nickname),
-			RoomAlias: firstNonEmpty(m.RoomDisplayName, m.GroupAlias),
-			AvatarURL: m.AvatarURL,
-			Role:      m.Role,
-			JoinedAt:  parseRFC3339Or(m.JoinedAt, time.Time{}),
-		}
-	}
-	return provider.ListRoomMembersResult{Members: members, NextPageToken: page.NextCursor}, nil
-}
-
-func (d *Driver) AddRoomMembers(ctx context.Context, req provider.AddRoomMembersRequest) (provider.RoomMembersMutationResult, error) {
-	if err := d.requireOnline(); err != nil {
-		return provider.RoomMembersMutationResult{}, err
-	}
-	okIDs, failIDs, err := d.transport.AddGroupMembers(ctx, "", req.RoomID, GroupMembersRequest{
-		Members: req.MemberIDs,
-	})
-	return provider.RoomMembersMutationResult{SucceededIDs: okIDs, FailedIDs: failIDs}, err
-}
-
-func (d *Driver) RemoveRoomMembers(ctx context.Context, req provider.RemoveRoomMembersRequest) (provider.RoomMembersMutationResult, error) {
-	if err := d.requireOnline(); err != nil {
-		return provider.RoomMembersMutationResult{}, err
-	}
-	okIDs, failIDs, err := d.transport.RemoveGroupMembers(ctx, "", req.RoomID, GroupMembersRequest{Members: req.MemberIDs})
-	return provider.RoomMembersMutationResult{SucceededIDs: okIDs, FailedIDs: failIDs}, err
-}
-
-func (d *Driver) SetRoomTopic(ctx context.Context, roomID, topic string) (domain.Room, error) {
-	if err := d.requireOnline(); err != nil {
-		return domain.Room{}, err
-	}
-	g, err := d.transport.UpdateGroup(ctx, roomID, UpdateGroupRequest{Name: &topic})
-	if err != nil {
-		return domain.Room{}, err
-	}
-	return d.toDomainRoom(g), nil
-}
-
-func (d *Driver) SetRoomAnnounce(ctx context.Context, roomID, announcement string) (domain.Room, error) {
-	if err := d.requireOnline(); err != nil {
-		return domain.Room{}, err
-	}
-	g, err := d.transport.SetGroupAnnouncement(ctx, "", roomID, GroupAnnouncementRequest{Text: announcement})
-	if err != nil {
-		return domain.Room{}, err
-	}
-	return d.toDomainRoom(g), nil
-}
-
-func (d *Driver) RestrictMember(_ context.Context, _ provider.RestrictMemberRequest) (provider.RestrictMemberResult, error) {
-	return provider.RestrictMemberResult{}, domain.WrapError(domain.ErrUnsupportedCapability, "WeChat personal groups do not support member mute/ban restrictions; use RemoveRoomMembers to kick")
-}
-
-func (d *Driver) PinMessage(ctx context.Context, req provider.PinMessageRequest) (bool, error) {
-	if err := d.requireOnline(); err != nil {
-		return false, err
-	}
-	return d.transport.PinGroupMessage(ctx, req.TargetID, req.MessageID, req.Pinned)
-}
-
-// -----------------------------------------------------------------------------
-// 5. PublishingPort (Moments)
-// -----------------------------------------------------------------------------
-
-func (d *Driver) PublishContent(ctx context.Context, req provider.PublishContentRequest) (domain.Publication, error) {
-	if err := d.requireOnline(); err != nil {
-		return domain.Publication{}, err
-	}
-	content := MomentContent{Kind: "text", Text: req.Body}
-	if len(req.Media) > 0 {
-		if strings.HasPrefix(req.Media[0].MimeType, "video/") || req.Kind == domain.ContentKindVideo || req.Kind == domain.ContentKindShortVideo {
-			data, fn, mt, err := d.resolveMediaBytes(ctx, req.Media[0])
-			if err != nil {
-				return domain.Publication{}, err
-			}
-			src, err := d.transport.UploadMedia(ctx, fn, mt, data)
-			if err != nil {
-				return domain.Publication{}, err
-			}
-			content = MomentContent{Kind: "video", Text: req.Body, Source: src.ID}
-		} else {
-			sources := make([]string, 0, len(req.Media))
-			for _, ref := range req.Media {
-				data, fn, mt, err := d.resolveMediaBytes(ctx, ref)
-				if err != nil {
-					return domain.Publication{}, err
-				}
-				src, err := d.transport.UploadMedia(ctx, fn, mt, data)
-				if err != nil {
-					return domain.Publication{}, err
-				}
-				sources = append(sources, src.ID)
-			}
-			content = MomentContent{Kind: "images", Text: req.Body, Sources: sources}
-		}
-	}
-	m, err := d.transport.PostMoment(ctx, req.IdempotencyKey, MomentPostRequest{
-		Content:    content,
-		Visibility: req.Visibility,
-	})
-	if err != nil {
-		return domain.Publication{}, err
-	}
-	return d.toDomainPublication(m), nil
-}
-
-func (d *Driver) SaveDraft(_ context.Context, _ provider.SaveDraftRequest) (domain.ContentDraft, error) {
-	return domain.ContentDraft{}, domain.WrapError(domain.ErrUnsupportedCapability, "WeChat Moments do not support remote drafts")
-}
-
-func (d *Driver) SchedulePublish(_ context.Context, _ provider.SchedulePublishRequest) (domain.Publication, error) {
-	return domain.Publication{}, domain.WrapError(domain.ErrUnsupportedCapability, "WeChat Moments do not support native scheduling")
-}
-
-func (d *Driver) GetPublishStatus(ctx context.Context, publicationID string) (domain.Publication, error) {
-	if err := d.requireOnline(); err != nil {
-		return domain.Publication{}, err
-	}
-	m, err := d.transport.GetMoment(ctx, publicationID, false)
-	if err != nil {
-		return domain.Publication{}, err
-	}
-	return d.toDomainPublication(m), nil
-}
-
-func (d *Driver) DeletePublication(ctx context.Context, req provider.DeletePublicationRequest) error {
-	if err := d.requireOnline(); err != nil {
 		return err
 	}
-	id := req.RemoteID
-	if id == "" {
-		id = req.PublicationID
-	}
-	return d.transport.DeleteMoment(ctx, id)
-}
-
-// -----------------------------------------------------------------------------
-// 6. EngagementPort (Moments)
-// -----------------------------------------------------------------------------
-
-func (d *Driver) ListComments(ctx context.Context, req provider.ListCommentsRequest) (provider.ListCommentsResult, error) {
-	if err := d.requireOnline(); err != nil {
-		return provider.ListCommentsResult{}, err
-	}
-	m, err := d.transport.GetMoment(ctx, req.ContentID, false)
-	if err != nil {
-		return provider.ListCommentsResult{}, err
-	}
-	comments := make([]domain.Comment, len(m.Comments))
-	for i, c := range m.Comments {
-		comments[i] = domain.Comment{
-			CommentID:       c.ID,
-			AccountID:       d.cfg.AccountID,
-			Platform:        Platform,
-			ContentID:       req.ContentID,
-			ParentCommentID: c.ParentCommentID,
-			AuthorID:        c.AuthorID,
-			AuthorName:      c.AuthorName,
-			Text:            c.Text,
-			CreatedAt:       parseRFC3339Or(c.CreatedAt, time.Time{}),
+	merged := ids
+	if !req.Replace {
+		seen := make(map[int64]bool, len(cur.LabelIDs)+len(ids))
+		merged = make([]int64, 0, len(cur.LabelIDs)+len(ids))
+		for _, id := range cur.LabelIDs {
+			if !seen[id] {
+				seen[id] = true
+				merged = append(merged, id)
+			}
+		}
+		for _, id := range ids {
+			if !seen[id] {
+				seen[id] = true
+				merged = append(merged, id)
+			}
 		}
 	}
-	return provider.ListCommentsResult{Comments: comments}, nil
-}
-
-func (d *Driver) ReplyComment(ctx context.Context, req provider.ReplyCommentRequest) (domain.Comment, error) {
-	if err := d.requireOnline(); err != nil {
-		return domain.Comment{}, err
+	if merged == nil {
+		merged = []int64{}
 	}
-	c, err := d.transport.AddMomentComment(ctx, req.IdempotencyKey, req.ContentID, MomentCommentBody{
-		Text: req.Text, ReplyTo: req.ParentCommentID,
-	})
-	if err != nil {
-		return domain.Comment{}, err
+	patch := ContactPatchRequest{
+		LabelIDs:        merged,
+		ExpectedVersion: firstNonEmpty(cur.PrivacyVersion, cur.Version),
 	}
-	return domain.Comment{
-		CommentID:       c.ID,
-		AccountID:       d.cfg.AccountID,
-		Platform:        Platform,
-		ContentID:       req.ContentID,
-		ParentCommentID: c.ParentCommentID,
-		AuthorID:        c.AuthorID,
-		AuthorName:      c.AuthorName,
-		Text:            c.Text,
-		CreatedAt:       parseRFC3339Or(c.CreatedAt, d.now().UTC()),
-	}, nil
-}
-
-func (d *Driver) DeleteComment(ctx context.Context, req provider.DeleteCommentRequest) error {
-	if err := d.requireOnline(); err != nil {
-		return err
-	}
-	return d.transport.DeleteMomentComment(ctx, req.ContentID, req.CommentID)
-}
-
-func (d *Driver) PinComment(_ context.Context, _ provider.PinCommentRequest) (domain.Comment, error) {
-	return domain.Comment{}, domain.WrapError(domain.ErrUnsupportedCapability, "WeChat Moments do not support pinning comments")
-}
-
-func (d *Driver) SetReaction(ctx context.Context, req provider.SetReactionRequest) (bool, error) {
-	if err := d.requireOnline(); err != nil {
-		return false, err
-	}
-	return d.transport.SetMomentLike(ctx, req.SubjectID, req.Active)
+	_, err = d.transport.UpdateContact(ctx, req.Subject.ID, patch)
+	return err
 }
 
 // -----------------------------------------------------------------------------
-// 7. MediaPort
+// 8. MediaPort
 // -----------------------------------------------------------------------------
 
 func (d *Driver) UploadMedia(ctx context.Context, req provider.UploadMediaRequest) (domain.MediaRef, error) {
 	if err := d.requireOnline(); err != nil {
 		return domain.MediaRef{}, err
 	}
-	data, fn, mt, err := d.resolveMediaBytes(ctx, req.Ref)
+	var (
+		data []byte
+		fn   string
+		mt   string
+		err  error
+	)
+	if req.Reader != nil {
+		data, err = readBoundedBody(req.Reader, d.maxMediaReadLimit())
+		fn = firstNonEmpty(req.Meta.Filename, req.Ref.Filename)
+		mt = firstNonEmpty(req.Meta.MimeType, req.Ref.MimeType)
+	} else {
+		data, fn, mt, err = d.resolveMediaBytes(ctx, req.Ref)
+	}
 	if err != nil {
 		return domain.MediaRef{}, err
 	}
@@ -777,15 +906,18 @@ func (d *Driver) UploadMedia(ctx context.Context, req provider.UploadMediaReques
 
 func extractWeChatMediaID(ref domain.MediaRef) string {
 	var id string
-	if raw, ok := ref.Extras["wechat.media_id"].(string); ok && strings.TrimSpace(raw) != "" {
-		id = strings.TrimSpace(raw)
+	if ref.ProviderMediaID != "" {
+		id = strings.TrimSpace(ref.ProviderMediaID)
+	}
+	if id == "" {
+		if raw, ok := ref.Extras["wechat.media_id"].(string); ok && strings.TrimSpace(raw) != "" {
+			id = strings.TrimSpace(raw)
+		}
 	}
 	u := strings.TrimSpace(ref.RemoteURL)
 	if id == "" {
 		if after, ok := strings.CutPrefix(u, "wechat://avatar/"); ok && after != "" {
 			id = "native_avatar_" + after
-		} else if after, ok := strings.CutPrefix(u, "https://agent-wechat.local/v1/media/"); ok {
-			id = after
 		} else if _, after, ok := strings.Cut(u, "/media/"); ok {
 			seg, _, _ := strings.Cut(after, "/content")
 			seg, _, _ = strings.Cut(seg, "?")
@@ -802,6 +934,44 @@ func extractWeChatMediaID(ref domain.MediaRef) string {
 		}
 	}
 	return id
+}
+
+func (d *Driver) DownloadMedia(ctx context.Context, ref domain.MediaRef) (io.ReadCloser, domain.BlobMeta, error) {
+	if err := d.requireOnline(); err != nil {
+		return nil, domain.BlobMeta{}, err
+	}
+	mediaID := extractWeChatMediaID(ref)
+	if mediaID == "" {
+		return nil, domain.BlobMeta{}, domain.WrapError(domain.ErrInvalidArgument, "media URL/ID is required for DownloadMedia")
+	}
+	rc, mt, fn, sz, err := d.transport.DownloadMedia(ctx, mediaID)
+	if err != nil {
+		return nil, domain.BlobMeta{}, err
+	}
+	if mt == "" {
+		mt = ref.MimeType
+	}
+	if fn == "" {
+		fn = ref.Filename
+	}
+	if sz < 0 {
+		sz = ref.SizeBytes
+	}
+	return rc, domain.BlobMeta{
+		MimeType:  mt,
+		Filename:  fn,
+		SizeBytes: sz,
+		AccountID: d.Config().AccountID,
+		CreatedAt: d.Now(),
+		Extras:    domain.Extras{"wechat.media_id": mediaID},
+	}, nil
+}
+
+func (d *Driver) ResolveMediaRef(_ context.Context, ref domain.MediaRef) (domain.MediaRef, error) {
+	if err := ref.Validate(); err != nil {
+		return domain.MediaRef{}, err
+	}
+	return ref, nil
 }
 
 func extractFloat64Extra(v any) (float64, bool) {
@@ -843,45 +1013,54 @@ func extractInt64Extra(v any) (int64, bool) {
 		return int64(n), true
 	case float64:
 		return int64(n), true
+	case string:
+		if parsed, err := strconv.ParseInt(strings.TrimSpace(n), 10, 64); err == nil {
+			return parsed, true
+		}
+		return 0, false
 	default:
 		return 0, false
 	}
 }
 
-func (d *Driver) DownloadMedia(ctx context.Context, ref domain.MediaRef) (io.ReadCloser, domain.BlobMeta, error) {
-	if err := d.requireOnline(); err != nil {
-		return nil, domain.BlobMeta{}, err
+func stringSliceExtra(v any) []string {
+	switch list := v.(type) {
+	case []string:
+		return list
+	case []any:
+		out := make([]string, 0, len(list))
+		for _, item := range list {
+			if s, ok := item.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	default:
+		return nil
 	}
-	mediaID := extractWeChatMediaID(ref)
-	if mediaID == "" {
-		return nil, domain.BlobMeta{}, domain.WrapError(domain.ErrInvalidArgument, "media URL/ID is required for DownloadMedia")
-	}
-	rc, mt, fn, sz, err := d.transport.DownloadMedia(ctx, mediaID)
-	if err != nil {
-		return nil, domain.BlobMeta{}, err
-	}
-	if mt == "" {
-		mt = ref.MimeType
-	}
-	if fn == "" {
-		fn = ref.Filename
-	}
-	if sz < 0 {
-		sz = ref.SizeBytes
-	}
-	return rc, domain.BlobMeta{
-		MimeType:  mt,
-		Filename:  fn,
-		SizeBytes: sz,
-		AccountID: d.cfg.AccountID,
-		CreatedAt: d.now().UTC(),
-		Extras:    domain.Extras{"wechat.media_id": mediaID},
-	}, nil
 }
 
-func (d *Driver) ResolveMediaRef(_ context.Context, ref domain.MediaRef) (domain.MediaRef, error) {
-	if err := ref.Validate(); err != nil {
-		return domain.MediaRef{}, err
+func int64SliceExtra(v any) []int64 {
+	switch list := v.(type) {
+	case []int64:
+		return list
+	case []string:
+		out := make([]int64, 0, len(list))
+		for _, item := range list {
+			if n, ok := extractInt64Extra(item); ok {
+				out = append(out, n)
+			}
+		}
+		return out
+	case []any:
+		out := make([]int64, 0, len(list))
+		for _, item := range list {
+			if n, ok := extractInt64Extra(item); ok {
+				out = append(out, n)
+			}
+		}
+		return out
+	default:
+		return nil
 	}
-	return ref, nil
 }

@@ -12,7 +12,8 @@ import (
 	"github.com/eslizn/society/core/seam/storage"
 )
 
-// Backend is the execution interface behind *sdk.Client.
+// Backend is the execution interface behind *sdk.Client covering all 13 domain
+// ports, streaming blobs, local/remote drafts & schedules, and persistent watches.
 type Backend interface {
 	// Providers
 	ListProviders(ctx context.Context, filter engine.ProviderFilter) ([]provider.ProviderDescriptor, error)
@@ -27,113 +28,87 @@ type Backend interface {
 	StartAccount(ctx context.Context, accountID string) (domain.Account, error)
 	StopAccount(ctx context.Context, accountID string) (domain.Account, error)
 	SetWriteEnabled(ctx context.Context, accountID string, enabled bool, reason string) (domain.Account, error)
-	SetCooldown(ctx context.Context, accountID string, cooldown time.Duration) (domain.Account, error)
+	SetCooldown(ctx context.Context, accountID string, defaultCooldown time.Duration, bucketOverrides map[capability.CooldownBucket]time.Duration) (domain.Account, error)
 	GetCapabilities(ctx context.Context, accountID string) (capability.Report, error)
 	StartAuth(ctx context.Context, accountID string, req provider.StartAuthRequest) (domain.AuthChallenge, error)
 	SubmitAuth(ctx context.Context, accountID string, sub domain.AuthSubmission) (domain.AuthChallenge, error)
 	WatchAuth(ctx context.Context, accountID, sessionID string) (<-chan domain.AuthChallenge, error)
 	LogoutAccount(ctx context.Context, accountID string) (domain.Account, error)
 
+	// Entities
+	GetEntity(ctx context.Context, accountID string, req provider.GetEntityRequest) (domain.Entity, error)
+	ListEntities(ctx context.Context, accountID string, req provider.ListEntitiesRequest) (provider.ListEntitiesResult, error)
+	UpdateEntity(ctx context.Context, accountID string, req provider.UpdateEntityRequest) (domain.Entity, error)
+	SyncEntities(ctx context.Context, accountID string, req provider.SyncEntitiesRequest) (provider.SyncEntitiesResult, error)
+
+	// Relations
+	ListRelations(ctx context.Context, accountID string, req provider.ListRelationsRequest) (provider.ListRelationsResult, error)
+	ActRelation(ctx context.Context, accountID string, req provider.ActRelationRequest) (provider.ActRelationResult, error)
+
+	// Rooms
+	CreateRoom(ctx context.Context, accountID string, req provider.CreateRoomRequest) (domain.Entity, error)
+	LeaveRoom(ctx context.Context, accountID string, req provider.LeaveRoomRequest) error
+	ListRoomMembers(ctx context.Context, accountID string, req provider.ListRoomMembersRequest) (provider.ListRoomMembersResult, error)
+	MutateRoomMembers(ctx context.Context, accountID string, req provider.MutateRoomMembersRequest) (provider.MutateRoomMembersResult, error)
+	RestrictRoomMember(ctx context.Context, accountID string, req provider.RestrictRoomMemberRequest) (provider.RestrictRoomMemberResult, error)
+
 	// Messaging
 	SendMessage(ctx context.Context, accountID string, req provider.SendMessageRequest) (domain.Message, error)
-	ReplyMessage(ctx context.Context, accountID string, req provider.ReplyMessageRequest) (domain.Message, error)
-	RecallMessage(ctx context.Context, accountID string, req provider.RecallMessageRequest) error
+	ListMessages(ctx context.Context, accountID string, req provider.ListMessagesRequest) (provider.ListMessagesResult, error)
 	EditMessage(ctx context.Context, accountID string, req provider.EditMessageRequest) (domain.Message, error)
 	ForwardMessage(ctx context.Context, accountID string, req provider.ForwardMessageRequest) ([]domain.Message, error)
-	ListMessages(ctx context.Context, accountID string, req provider.ListMessagesRequest) (provider.ListMessagesResult, error)
-	MarkRead(ctx context.Context, accountID string, req provider.MarkReadRequest) error
+	SetConversationState(ctx context.Context, accountID string, req provider.SetConversationStateRequest) error
 
-	// Directory
-	ListTargets(ctx context.Context, accountID string, req provider.ListTargetsRequest) (provider.ListTargetsResult, error)
-	GetContact(ctx context.Context, accountID, contactID string) (domain.Contact, error)
-	SearchContacts(ctx context.Context, accountID string, req provider.SearchContactsRequest) (provider.SearchContactsResult, error)
-	SetContactAlias(ctx context.Context, accountID, contactID, alias string) (domain.Contact, error)
-	SyncDirectory(ctx context.Context, accountID string, req provider.SyncDirectoryRequest) (provider.SyncDirectoryResult, error)
-	HandleFriendship(ctx context.Context, accountID string, req provider.HandleFriendshipRequest) (provider.HandleFriendshipResult, error)
-
-	// Room Moderation
-	GetRoom(ctx context.Context, accountID, roomID string) (domain.Room, error)
-	ListRoomMembers(ctx context.Context, accountID string, req provider.ListRoomMembersRequest) (provider.ListRoomMembersResult, error)
-	AddRoomMembers(ctx context.Context, accountID string, req provider.AddRoomMembersRequest) (provider.RoomMembersMutationResult, error)
-	RemoveRoomMembers(ctx context.Context, accountID string, req provider.RemoveRoomMembersRequest) (provider.RoomMembersMutationResult, error)
-	SetRoomTopic(ctx context.Context, accountID, roomID, topic string) (domain.Room, error)
-	SetRoomAnnounce(ctx context.Context, accountID, roomID, announcement string) (domain.Room, error)
-	RestrictMember(ctx context.Context, accountID string, req provider.RestrictMemberRequest) (provider.RestrictMemberResult, error)
-	PinMessage(ctx context.Context, accountID string, req provider.PinMessageRequest) (bool, error)
-
-	// Publishing
+	// Content, Comments & Drafts
+	GetContent(ctx context.Context, accountID string, req provider.GetContentRequest) (domain.Publication, error)
+	ListContent(ctx context.Context, accountID string, req provider.ListContentRequest) (provider.ListContentResult, error)
 	PublishContent(ctx context.Context, accountID string, req provider.PublishContentRequest) (domain.Publication, error)
-	SaveDraft(ctx context.Context, accountID string, req provider.SaveDraftRequest) (domain.ContentDraft, error)
-	SchedulePublish(ctx context.Context, accountID string, req provider.SchedulePublishRequest) (domain.Publication, error)
-	GetPublishStatus(ctx context.Context, accountID, publicationID string) (domain.Publication, error)
-	DeletePublication(ctx context.Context, accountID string, req provider.DeletePublicationRequest) error
-
-	// Engagement & Analytics
 	ListComments(ctx context.Context, accountID string, req provider.ListCommentsRequest) (provider.ListCommentsResult, error)
-	ReplyComment(ctx context.Context, accountID string, req provider.ReplyCommentRequest) (domain.Comment, error)
-	DeleteComment(ctx context.Context, accountID string, req provider.DeleteCommentRequest) error
-	PinComment(ctx context.Context, accountID string, req provider.PinCommentRequest) (domain.Comment, error)
+	PostComment(ctx context.Context, accountID string, req provider.PostCommentRequest) (domain.Comment, error)
+	SaveDraft(ctx context.Context, accountID string, req engine.SaveDraftRequest) (domain.ContentDraft, error)
+	GetDraft(ctx context.Context, accountID, draftID string) (domain.ContentDraft, error)
+	ListDrafts(ctx context.Context, accountID string) ([]domain.ContentDraft, error)
+	DeleteDraft(ctx context.Context, accountID, draftID string) error
+	RunDueSchedules(ctx context.Context, accountID string) (int, error)
+
+	// Interactions
 	SetReaction(ctx context.Context, accountID string, req provider.SetReactionRequest) (bool, error)
-	GetAccountMetrics(ctx context.Context, accountID string, req provider.GetAccountMetricsRequest) (domain.MetricSnapshot, error)
-	GetContentMetrics(ctx context.Context, accountID string, req provider.GetContentMetricsRequest) (domain.MetricSnapshot, error)
-
-	// Media & Blobs
-	UploadMedia(ctx context.Context, accountID string, req provider.UploadMediaRequest) (domain.MediaRef, error)
-	DownloadMedia(ctx context.Context, accountID string, ref domain.MediaRef) (io.ReadCloser, domain.BlobMeta, error)
-	ResolveMediaRef(ctx context.Context, accountID string, ref domain.MediaRef) (domain.MediaRef, error)
-	UploadBlob(ctx context.Context, meta domain.BlobMeta, r io.Reader) (domain.BlobMeta, bool, error)
-	DownloadBlob(ctx context.Context, sha256 string) (io.ReadCloser, domain.BlobMeta, error)
-	GetBlobMeta(ctx context.Context, sha256 string) (domain.BlobMeta, error)
-	CreateSignedURL(ctx context.Context, sha256 string, ttl time.Duration) (string, time.Time, error)
-
-	// Events
-	SubscribeEvents(ctx context.Context, opts engine.SubscribeOptions) (<-chan engine.EventFrame, error)
-
-	// Profile & Presence
-	GetOwnProfile(ctx context.Context, accountID string, req provider.GetOwnProfileRequest) (domain.OwnProfile, error)
-	UpdateOwnProfile(ctx context.Context, accountID string, req provider.UpdateOwnProfileRequest) (domain.OwnProfile, error)
-	GetTextStatus(ctx context.Context, accountID string) (domain.TextStatus, error)
-	SetTextStatus(ctx context.Context, accountID string, req provider.SetTextStatusRequest) (domain.TextStatus, error)
-	ClearTextStatus(ctx context.Context, accountID string) error
-	SetTyping(ctx context.Context, accountID string, req provider.SetTypingRequest) (provider.SetTypingResult, error)
-
-	// Conversation Extensions
-	SearchMessages(ctx context.Context, accountID string, req provider.SearchMessagesRequest) (provider.ListMessagesResult, error)
-	TranslateMessage(ctx context.Context, accountID string, req provider.TranslateMessageRequest) (domain.MessageTranslation, error)
-	TranscribeMessage(ctx context.Context, accountID string, req provider.TranscribeMessageRequest) (domain.MessageTranscript, error)
-	SetTargetSettings(ctx context.Context, accountID string, req provider.SetTargetSettingsRequest) (domain.Target, error)
-	CreateRoom(ctx context.Context, accountID string, req provider.CreateRoomRequest) (domain.Room, error)
-	LeaveRoom(ctx context.Context, accountID string, req provider.LeaveRoomRequest) error
-	UpdateRoomSettings(ctx context.Context, accountID string, req provider.UpdateRoomSettingsRequest) (domain.Room, error)
-	GetRoomQRCode(ctx context.Context, accountID, roomID string) (domain.RoomQRCode, error)
-	UpdateContact(ctx context.Context, accountID string, req provider.UpdateContactRequest) (domain.Contact, error)
-	ListContactLabels(ctx context.Context, accountID string) ([]domain.ContactLabel, error)
-	CreateContactLabel(ctx context.Context, accountID string, req provider.CreateContactLabelRequest) (domain.ContactLabel, error)
-	DeleteContactLabel(ctx context.Context, accountID string, req provider.DeleteContactLabelRequest) error
-	ListFriendRequests(ctx context.Context, accountID string, req provider.ListFriendRequestsRequest) (provider.ListFriendRequestsResult, error)
-
-	// Feed, Articles & Subscriptions
-	ListFeed(ctx context.Context, accountID string, req provider.ListFeedRequest) (provider.ListFeedResult, error)
-	GetFeedItem(ctx context.Context, accountID string, req provider.GetFeedItemRequest) (domain.Publication, error)
-	PinFeedItem(ctx context.Context, accountID string, req provider.PinFeedItemRequest) (domain.Publication, error)
-	ReadArticle(ctx context.Context, accountID string, req provider.ReadArticleRequest) (domain.ArticleContent, error)
-	ListSubscriptions(ctx context.Context, accountID string, req provider.ListSubscriptionsRequest) (provider.ListSubscriptionsResult, error)
-	HandleSubscription(ctx context.Context, accountID string, req provider.HandleSubscriptionRequest) (provider.HandleSubscriptionResult, error)
+	SetPinned(ctx context.Context, accountID string, req provider.SetPinnedRequest) (bool, error)
+	DeleteSubject(ctx context.Context, accountID string, req provider.DeleteSubjectRequest) error
 
 	// Collections
 	ListCollections(ctx context.Context, accountID string, req provider.ListCollectionsRequest) (provider.ListCollectionsResult, error)
-	GetCollection(ctx context.Context, accountID, itemID string) (domain.CollectionItem, error)
+	GetCollection(ctx context.Context, accountID string, subject domain.SubjectRef) (domain.CollectionItem, error)
 	SaveCollection(ctx context.Context, accountID string, req provider.SaveCollectionRequest) (domain.CollectionItem, error)
 	UpdateCollection(ctx context.Context, accountID string, req provider.UpdateCollectionRequest) (domain.CollectionItem, error)
-	DeleteCollection(ctx context.Context, accountID, itemID string) error
-	ListCollectionTags(ctx context.Context, accountID string) ([]domain.CollectionTag, error)
 
-	// Payments
-	ListPayments(ctx context.Context, accountID string, req provider.ListPaymentsRequest) (provider.ListPaymentsResult, error)
-	GetPayment(ctx context.Context, accountID string, req provider.GetPaymentRequest) (domain.PaymentItem, error)
-	HandlePayment(ctx context.Context, accountID string, req provider.HandlePaymentRequest) (domain.PaymentActionResult, error)
+	// Taxonomy
+	ListTags(ctx context.Context, accountID string, scope domain.TagScope) ([]domain.Tag, error)
+	CreateTag(ctx context.Context, accountID string, req provider.CreateTagRequest) (domain.Tag, error)
+	DeleteTag(ctx context.Context, accountID string, req provider.DeleteTagRequest) error
+	AssignTags(ctx context.Context, accountID string, req provider.AssignTagsRequest) error
 
-	// Lifecycle
+	// Watches
+	AddWatch(ctx context.Context, accountID string, req engine.AddWatchRequest) (domain.WatchRule, error)
+	ListWatches(ctx context.Context, accountID string) ([]domain.WatchRule, error)
+	RemoveWatch(ctx context.Context, accountID, ruleID string) error
+	PollWatchesNow(ctx context.Context, accountID string) (int, error)
+
+	// Media & Streaming Blobs
+	UploadMedia(ctx context.Context, accountID string, req provider.UploadMediaRequest) (domain.MediaRef, error)
+	DownloadMedia(ctx context.Context, accountID string, ref domain.MediaRef) (io.ReadCloser, domain.BlobMeta, error)
+	ResolveMediaRef(ctx context.Context, accountID string, ref domain.MediaRef) (domain.MediaRef, error)
+	UploadBlobStream(ctx context.Context, meta domain.BlobMeta, r io.Reader) (domain.BlobMeta, bool, error)
+	OpenBlob(ctx context.Context, sha256 string) (domain.ReadSeekCloser, domain.BlobMeta, error)
+	GetBlobMeta(ctx context.Context, sha256 string) (domain.BlobMeta, error)
+	CreateSignedURL(ctx context.Context, sha256 string, ttl time.Duration) (string, time.Time, error)
+
+	// Insights
+	GetMetrics(ctx context.Context, accountID string, req provider.GetMetricsRequest) (domain.MetricSnapshot, error)
+	ExtractArticle(ctx context.Context, accountID string, req provider.ExtractArticleRequest) (domain.ArticleContent, error)
+
+	// Events & Lifecycle
+	SubscribeEvents(ctx context.Context, opts engine.SubscribeOptions) (<-chan engine.EventFrame, error)
 	Close(ctx context.Context) error
 }
 

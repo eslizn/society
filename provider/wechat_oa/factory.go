@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"net/http"
 	"slices"
+	"time"
 
 	"github.com/eslizn/society/core/capability"
 	"github.com/eslizn/society/core/i18n"
+	"github.com/eslizn/society/core/providerkit"
 	"github.com/eslizn/society/core/seam/provider"
 )
 
@@ -50,107 +52,74 @@ var configSchema = json.RawMessage(`{
 
 var extraSchemas = []provider.ExtraSchema{
 	{
-		Key:   "wechat.thumb_media_id",
-		Scope: "publication",
-		Type:  "string",
-		Title: i18n.Text{
-			Key:     "wechat.extra.thumb_media_id.title",
-			Literal: "Cover Thumb Media ID",
-		},
-		Description: i18n.Text{
-			Key:     "wechat.extra.thumb_media_id.desc",
-			Literal: "Permanent image material media_id used as the article cover thumbnail",
-		},
+		Key:         "wechat.thumb_media_id",
+		Scope:       "publication",
+		Type:        "string",
+		Title:       i18n.Text{Key: "wechat.extra.thumb_media_id.title", Literal: "Cover Thumb Media ID"},
+		Description: i18n.Text{Key: "wechat.extra.thumb_media_id.desc", Literal: "Permanent image material media_id used as the article cover thumbnail"},
 	},
 	{
-		Key:   "wechat.author",
-		Scope: "publication",
-		Type:  "string",
-		Title: i18n.Text{
-			Key:     "wechat.extra.author.title",
-			Literal: "Article Author",
-		},
-		Description: i18n.Text{
-			Key:     "wechat.extra.author.desc",
-			Literal: "Author name displayed in the WeChat Official Account article header",
-		},
+		Key:         "wechat.author",
+		Scope:       "publication",
+		Type:        "string",
+		Title:       i18n.Text{Key: "wechat.extra.author.title", Literal: "Article Author"},
+		Description: i18n.Text{Key: "wechat.extra.author.desc", Literal: "Author name displayed in the WeChat Official Account article header"},
 	},
 	{
-		Key:   "wechat.digest",
-		Scope: "publication",
-		Type:  "string",
-		Title: i18n.Text{
-			Key:     "wechat.extra.digest.title",
-			Literal: "Article Digest",
-		},
-		Description: i18n.Text{
-			Key:     "wechat.extra.digest.desc",
-			Literal: "Summary snippet displayed on WeChat article share cards",
-		},
+		Key:         "wechat.digest",
+		Scope:       "publication",
+		Type:        "string",
+		Title:       i18n.Text{Key: "wechat.extra.digest.title", Literal: "Article Digest"},
+		Description: i18n.Text{Key: "wechat.extra.digest.desc", Literal: "Summary snippet displayed on WeChat article share cards"},
 	},
 	{
-		Key:   "wechat.content_source_url",
-		Scope: "publication",
-		Type:  "string",
-		Title: i18n.Text{
-			Key:     "wechat.extra.content_source_url.title",
-			Literal: "Original Source URL",
-		},
-		Description: i18n.Text{
-			Key:     "wechat.extra.content_source_url.desc",
-			Literal: "Read-original link at the bottom of the WeChat article",
-		},
+		Key:         "wechat.content_source_url",
+		Scope:       "publication",
+		Type:        "string",
+		Title:       i18n.Text{Key: "wechat.extra.content_source_url.title", Literal: "Original Source URL"},
+		Description: i18n.Text{Key: "wechat.extra.content_source_url.desc", Literal: "Read-original link at the bottom of the WeChat article"},
 	},
 	{
-		Key:     "wechat.need_open_comment",
-		Scope:   "publication",
-		Type:    "boolean",
-		Default: true,
-		Title: i18n.Text{
-			Key:     "wechat.extra.need_open_comment.title",
-			Literal: "Enable Comments",
-		},
-		Description: i18n.Text{
-			Key:     "wechat.extra.need_open_comment.desc",
-			Literal: "Whether reader comments are enabled for the published article",
-		},
+		Key:         "wechat.need_open_comment",
+		Scope:       "publication",
+		Type:        "boolean",
+		Default:     true,
+		Title:       i18n.Text{Key: "wechat.extra.need_open_comment.title", Literal: "Enable Comments"},
+		Description: i18n.Text{Key: "wechat.extra.need_open_comment.desc", Literal: "Whether reader comments are enabled for the published article"},
 	},
 	{
-		Key:     "wechat.article_index",
-		Scope:   "comment",
-		Type:    "integer",
-		Default: 0,
-		Title: i18n.Text{
-			Key:     "wechat.extra.article_index.title",
-			Literal: "Article Index",
-		},
-		Description: i18n.Text{
-			Key:     "wechat.extra.article_index.desc",
-			Literal: "Zero-based index of the article in a multi-article broadcast",
-		},
+		Key:         "wechat.article_index",
+		Scope:       "comment",
+		Type:        "integer",
+		Default:     0,
+		Title:       i18n.Text{Key: "wechat.extra.article_index.title", Literal: "Article Index"},
+		Description: i18n.Text{Key: "wechat.extra.article_index.desc", Literal: "Zero-based index of the article in a multi-article broadcast"},
 	},
 }
 
-func staticCaps() capability.Set {
+// StaticCaps returns the canonical capability set for wechat.oa.
+func StaticCaps() capability.Set {
 	return capability.NewSet(
 		capability.RuntimeOfficialAPI,
+		capability.EntityReadUser,
+		capability.EntityWriteUser,
+		capability.EntitySync,
 		capability.MessagingSend,
-		capability.MessagingReply,
-		capability.DirectoryTargets,
-		capability.DirectoryContacts,
-		capability.DirectoryAlias,
-		capability.DirectorySync,
+		capability.ContentRead,
 		capability.PublishArticleHTML,
-		capability.PublishDraft,
-		capability.PublishDelete,
-		capability.EngageCommentsRead,
-		capability.EngageCommentsReply,
-		capability.EngageCommentsDelete,
-		capability.EngageCommentsPin,
+		capability.PublishRemoteDraft,
+		capability.CommentRead,
+		capability.CommentWrite,
+		capability.PinComment,
+		capability.DeletePublication,
+		capability.DeleteComment,
+		capability.TagRead,
+		capability.TagManage,
+		capability.TagAssign,
 		capability.MediaUpload,
 		capability.MediaDownload,
-		capability.AnalyticsAccount,
-		capability.AnalyticsContent,
+		capability.InsightMetricsAccount,
+		capability.InsightMetricsContent,
 		capability.WebhookInbound,
 	)
 }
@@ -185,7 +154,7 @@ func NewFactory(opts ...FactoryOption) *Factory {
 	return f
 }
 
-// Descriptor publishes static metadata, capabilities, ConfigSchema, and ExtraSchemas.
+// Descriptor publishes static metadata, capabilities, MediaPolicy, ConfigSchema, and ExtraSchemas.
 func (f *Factory) Descriptor() provider.ProviderDescriptor {
 	return provider.ProviderDescriptor{
 		Type:          ProviderType,
@@ -193,22 +162,28 @@ func (f *Factory) Descriptor() provider.ProviderDescriptor {
 		AccessChannel: provider.AccessChannelOfficial,
 		AccountKind:   provider.AccountKindOfficialAccount,
 		DisplayName:   "WeChat Official Account",
-		Description:   "Pure-Go WeChat Official Account (Official & Service Account) API adapter supporting customer service messaging, drafts, publishing, comments, media, datacube analytics, and XML webhooks",
-		Version:       "1.0.0",
-		StaticCaps:    staticCaps(),
-		ConfigSchema:  slices.Clone(configSchema),
-		ExtraSchemas:  slices.Clone(extraSchemas),
+		Description:   "Pure-Go WeChat Official Account API adapter supporting customer service messaging, drafts, publishing, comments, subscriber tags, media, datacube metrics, and XML webhooks",
+		Version:       "2.0.0",
+		StaticCaps:    StaticCaps(),
+		MediaPolicy: provider.MediaPolicy{
+			AutoPreUpload:    true,
+			FetchRemoteURL:   true,
+			ReusableMediaTTL: 24 * time.Hour,
+			MaxUploadBytes:   20 << 20,
+		},
+		ConfigSchema: slices.Clone(configSchema),
+		ExtraSchemas: slices.Clone(extraSchemas),
 	}
 }
 
 // NewDriver creates a wechat.oa Driver for cfg and host services.
 func (f *Factory) NewDriver(ctx context.Context, cfg provider.AccountConfig, host provider.HostServices) (provider.AccountDriver, error) {
 	if ctx != nil && ctx.Err() != nil {
-		return nil, wrapTransportError("new driver", ctx.Err())
+		return nil, providerkit.MapTransportError(ctx.Err())
 	}
 	client := f.httpClient
 	if client == nil {
-		client = newDefaultHTTPClient()
+		client = providerkit.NewHTTPClient(30 * time.Second)
 	}
 	return newDriver(f.Descriptor(), cfg, host, client), nil
 }

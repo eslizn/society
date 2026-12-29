@@ -25,15 +25,12 @@ type WebConfig struct {
 	BDTicketGuardClientData   string
 	BDTicketGuardREEPublicKey string
 	SessionDTrait             string
-	WatchUsers                []string
-	PollInterval              time.Duration
 	APIBaseURL                string
 	CreatorBaseURL            string
 	PassportBaseURL           string
 	IMBaseURL                 string
 	ImageXBaseURL             string
 	VODBaseURL                string
-	UseInMemoryTransport      bool
 }
 
 const (
@@ -46,10 +43,6 @@ const (
 )
 
 func parseWebConfig(raw map[string]any) WebConfig {
-	pollSec := configInt(raw, "poll_interval_seconds", 0)
-	if pollSec < 0 {
-		pollSec = 0
-	}
 	cfg := WebConfig{
 		Cookie:                    configString(raw, "cookie"),
 		MSToken:                   configString(raw, "ms_token"),
@@ -60,15 +53,12 @@ func parseWebConfig(raw map[string]any) WebConfig {
 		BDTicketGuardClientData:   configString(raw, "bd_ticket_guard_client_data"),
 		BDTicketGuardREEPublicKey: configString(raw, "bd_ticket_guard_ree_public_key"),
 		SessionDTrait:             configString(raw, "session_dtrait"),
-		WatchUsers:                configStringSlice(raw, "watch_users"),
-		PollInterval:              time.Duration(pollSec) * time.Second,
 		APIBaseURL:                configString(raw, "api_base_url"),
 		CreatorBaseURL:            configString(raw, "creator_base_url"),
 		PassportBaseURL:           configString(raw, "passport_base_url"),
 		IMBaseURL:                 configString(raw, "im_base_url"),
 		ImageXBaseURL:             configString(raw, "imagex_base_url"),
 		VODBaseURL:                configString(raw, "vod_base_url"),
-		UseInMemoryTransport:      configBool(raw, "use_in_memory_transport", false),
 	}
 	if cfg.UserAgent == "" {
 		cfg.UserAgent = abogusDefaultChromeUA

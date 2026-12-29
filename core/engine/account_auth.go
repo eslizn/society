@@ -23,7 +23,7 @@ func (e *Engine) StartAuth(ctx context.Context, accountID string, req provider.S
 		return domain.AuthChallenge{}, err
 	}
 	defer release()
-	port, err := requirePort[provider.AuthPort](ctx, rt.driver, "AuthPort", "")
+	port, err := requirePort[provider.AuthPort](rt, "AuthPort")
 	if err != nil {
 		return domain.AuthChallenge{}, err
 	}
@@ -48,7 +48,7 @@ func (e *Engine) SubmitAuth(ctx context.Context, accountID string, sub domain.Au
 		return domain.AuthChallenge{}, err
 	}
 	defer release()
-	port, err := requirePort[provider.AuthPort](ctx, rt.driver, "AuthPort", "")
+	port, err := requirePort[provider.AuthPort](rt, "AuthPort")
 	if err != nil {
 		return domain.AuthChallenge{}, err
 	}
@@ -60,6 +60,7 @@ func (e *Engine) SubmitAuth(ctx context.Context, accountID string, sub domain.Au
 	if ch.AccountID == "" {
 		ch.AccountID = accountID
 	}
+	rt.capCache.Store(nil)
 	if ch.Kind == domain.AuthStepKindCompleted || rt.driver.Health(ctx).Status == domain.AccountStatusOnline {
 		e.persistDriverSession(ctx, accountID, rt)
 	}
@@ -81,7 +82,7 @@ func (e *Engine) WatchAuth(ctx context.Context, accountID, sessionID string) (<-
 		return nil, err
 	}
 	defer release()
-	port, err := requirePort[provider.AuthPort](ctx, rt.driver, "AuthPort", "")
+	port, err := requirePort[provider.AuthPort](rt, "AuthPort")
 	if err != nil {
 		return nil, err
 	}
@@ -129,6 +130,7 @@ func (e *Engine) WatchAuth(ctx context.Context, accountID, sessionID string) (<-
 					return
 				default:
 				}
+				rt.capCache.Store(nil)
 				if ch.Kind == domain.AuthStepKindCompleted {
 					e.persistDriverSession(watchCtx, accountID, rt)
 				}
@@ -149,38 +151,38 @@ func (e *Engine) WatchAuth(ctx context.Context, accountID, sessionID string) (<-
 	return out, nil
 }
 
-// LogoutAccount logs out the remote platform session via AuthPort, clears any
-// persisted session config keys declared by SessionPersistenceHook, and persists
-// the post-logout runtime status (LoggedOut, AuthRequired, or degraded read-only Online).
+// LogoutAccount logs out via AuthPort, clears session config keys reported by
+// AuthPort.SessionState, invalidates cached capabilities, and persists status.
 func (e *Engine) LogoutAccount(ctx context.Context, accountID string) (domain.Account, error) {
 	release, rt, err := e.admitRuntime(ctx, accountID)
 	if err != nil {
 		return domain.Account{}, err
 	}
 	defer release()
-	port, err := requirePort[provider.AuthPort](ctx, rt.driver, "AuthPort", "")
+	port, err := requirePort[provider.AuthPort](rt, "AuthPort")
 	if err != nil {
 		return domain.Account{}, err
+	}
+	var clearKeys []string
+	if st, stErr := port.SessionState(ctx); stErr == nil {
+		clearKeys = st.ClearKeys
 	}
 	if err := port.Logout(ctx); err != nil {
 		return domain.Account{}, domain.NormalizeError(err)
 	}
-	var clearKeys []string
-	if hook, ok := provider.As[provider.SessionPersistenceHook](rt.driver); ok {
-		clearKeys = hook.ClearSessionConfigKeys()
-	}
+	rt.capCache.Store(nil)
 	acc, err := e.store.GetAccount(ctx, accountID)
 	if err != nil {
 		return domain.Account{}, domain.NormalizeError(err)
 	}
 	h := rt.driver.Health(ctx)
 	status := domain.AccountStatusLoggedOut
-	msg := h.Message
 	if h.Status != domain.AccountStatusUnspecified {
 		status = h.Status
 	}
 	acc.Status = status
-	acc.StatusMessage = msg
+	acc.SessionTier = h.SessionTier
+	acc.StatusMessage = h.Message
 	acc.UpdatedAt = e.Now()
 	acc, err = e.persistStatusAndClearConfig(ctx, acc, clearKeys)
 	if err != nil {
@@ -197,23 +199,13 @@ func (e *Engine) LogoutAccount(ctx context.Context, accountID string) (domain.Ac
 	return presented, nil
 }
 
-func (e *Engine) persistDriverSession(ctx context.Context, accountID string, rt *accountRuntime) {
-	hook, ok := provider.As[provider.SessionPersistenceHook](rt.driver)
-	if !ok {
-		return
+func (e *Engine) persistSessionPatch(ctx context.Context, accountID string, schema json.RawMessage, patch map[string]any, clearKeys []string) error {
+	if len(patch) == 0 && len(clearKeys) == 0 {
+		return nil
 	}
-	patch, err := hook.GetSessionConfigPatch(ctx)
-	if err != nil || len(patch) == 0 {
-		return
-	}
-	acc, err := e.store.GetAccount(ctx, accountID)
-	if err != nil {
-		return
-	}
-	desc, _ := e.GetProvider(acc.ProviderID)
-	_, _ = e.store.MutateAccount(ctx, accountID, func(current *domain.Account) error {
+	_, err := e.store.MutateAccount(ctx, accountID, func(current *domain.Account) error {
 		cloned := maps.Clone(current.Config)
-		enc, encErr := e.encryptConfig(accountID, desc.ConfigSchema, cloned, patch, nil)
+		enc, encErr := e.encryptConfig(accountID, schema, cloned, patch, clearKeys)
 		if encErr != nil {
 			return encErr
 		}
@@ -221,6 +213,19 @@ func (e *Engine) persistDriverSession(ctx context.Context, accountID string, rt 
 		current.UpdatedAt = e.Now()
 		return nil
 	})
+	return domain.NormalizeError(err)
+}
+
+func (e *Engine) persistDriverSession(ctx context.Context, accountID string, rt *accountRuntime) {
+	port, ok := provider.As[provider.AuthPort](rt.driver)
+	if !ok {
+		return
+	}
+	st, err := port.SessionState(ctx)
+	if err != nil || len(st.Patch) == 0 {
+		return
+	}
+	_ = e.persistSessionPatch(ctx, accountID, rt.driver.Descriptor().ConfigSchema, st.Patch, nil)
 }
 
 func (e *Engine) syncRuntimeAccountStatus(ctx context.Context, accountID string, rt *accountRuntime) {
@@ -242,8 +247,10 @@ func (e *Engine) syncRuntimeAccountStatus(ctx context.Context, accountID string,
 	desc, _ := e.GetProvider(acc.ProviderID)
 	nextAcc := acc
 	nextAcc.Status = h.Status
+	nextAcc.SessionTier = h.SessionTier
 	nextAcc.StatusMessage = h.Message
-	rep := e.resolveCapabilities(ctx, nextAcc, desc)
+	rt.capCache.Store(nil)
+	rep := e.resolveCapabilitiesForRuntime(ctx, nextAcc, desc, rt)
 	nextCaps := rep.ActiveCaps.Strings()
 
 	rt.mu.Lock()
@@ -253,11 +260,12 @@ func (e *Engine) syncRuntimeAccountStatus(ctx context.Context, accountID string,
 	}
 	rt.mu.Unlock()
 
-	if acc.Status == h.Status && acc.StatusMessage == h.Message && !capsChanged {
+	if acc.Status == h.Status && acc.SessionTier == h.SessionTier && acc.StatusMessage == h.Message && !capsChanged {
 		return
 	}
 	now := e.Now()
 	acc.Status = h.Status
+	acc.SessionTier = h.SessionTier
 	acc.StatusMessage = h.Message
 	acc.UpdatedAt = now
 	acc.LastSeenAt = now
@@ -276,6 +284,9 @@ func (e *Engine) persistStatus(ctx context.Context, snapshot domain.Account) (do
 func (e *Engine) persistStatusAndClearConfig(ctx context.Context, snapshot domain.Account, clearKeys []string) (domain.Account, error) {
 	return checked(e.store.MutateAccount(ctx, snapshot.AccountID, func(current *domain.Account) error {
 		current.Status = snapshot.Status
+		if snapshot.SessionTier != domain.SessionTierUnspecified || snapshot.Status == domain.AccountStatusStopped {
+			current.SessionTier = snapshot.SessionTier
+		}
 		current.StatusMessage = snapshot.StatusMessage
 		current.UpdatedAt = e.Now()
 		if snapshot.LastSeenAt.After(current.LastSeenAt) {
@@ -301,6 +312,9 @@ func (e *Engine) presentAccount(ctx context.Context, acc domain.Account, desc pr
 		h := rt.driver.Health(ctx)
 		if h.Status != domain.AccountStatusUnspecified {
 			out.Status = h.Status
+		}
+		if h.SessionTier != domain.SessionTierUnspecified {
+			out.SessionTier = h.SessionTier
 		}
 		if h.Message != "" {
 			out.StatusMessage = h.Message

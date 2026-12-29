@@ -230,17 +230,17 @@ func checkModuleDependencies(root string) doctorCheck {
 				}
 			case "github.com/eslizn/society/tools/dev":
 				violations = append(violations, fmt.Sprintf("%s: tools/dev must have zero dependencies, found %q", modDir, dep))
-			case "github.com/eslizn/society/provider/dianping_personal",
-				"github.com/eslizn/society/provider/douyin_open",
-				"github.com/eslizn/society/provider/douyin_personal",
-				"github.com/eslizn/society/provider/mock",
-				"github.com/eslizn/society/provider/tiktok",
-				"github.com/eslizn/society/provider/x_guest",
-				"github.com/eslizn/society/provider/x_personal",
-				"github.com/eslizn/society/provider/xiaohongshu_personal",
-				"github.com/eslizn/society/provider/xueqiu_personal":
+			case "github.com/eslizn/society/provider":
 				if dep != "github.com/eslizn/society/core" && dep != "github.com/eslizn/society/testing/societytest" {
 					violations = append(violations, fmt.Sprintf("%s: %s forbids external dependency %q", modDir, parsed.Module, dep))
+				}
+			case "github.com/eslizn/society/provider/wechat_personal":
+				switch dep {
+				case "github.com/eslizn/society",
+					"github.com/eslizn/society/sdk",
+					"github.com/eslizn/society/provider",
+					"github.com/eslizn/society/tools/dev":
+					violations = append(violations, fmt.Sprintf("%s: isolated %s forbids dependency %q", modDir, parsed.Module, dep))
 				}
 			}
 		}

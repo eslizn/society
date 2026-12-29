@@ -1,15 +1,14 @@
 package xueqiupersonal
 
 import (
-	"bytes"
 	"context"
-	"errors"
 	"io"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/eslizn/society/core/domain"
+	"github.com/eslizn/society/core/providerkit"
 	"github.com/eslizn/society/core/seam/provider"
 )
 
@@ -17,385 +16,546 @@ import (
 // 1. AuthPort
 // -----------------------------------------------------------------------------
 
-func (d *Driver) StartAuth(_ context.Context, req provider.StartAuthRequest) (domain.AuthChallenge, error) {
-	if err := d.requireStarted(); err != nil {
+func (d *Driver) StartAuth(_ context.Context, _ provider.StartAuthRequest) (domain.AuthChallenge, error) {
+	if err := d.RequireStarted(); err != nil {
 		return domain.AuthChallenge{}, err
 	}
 	ch := domain.AuthChallenge{
-		SessionID: "xueqiu-cookie-" + strconv.FormatInt(d.now().UnixNano(), 10),
-		AccountID: d.cfg.AccountID,
+		SessionID: "xq-cookie-" + strconv.FormatInt(d.Now().UnixNano(), 10),
+		AccountID: d.Config().AccountID,
 		Kind:      domain.AuthStepKindCookie,
-		Prompt:    "Submit a logged-in Xueqiu browser Cookie header (containing xq_a_token, xq_id_token, and u)",
-		ExpiresAt: d.now().Add(10 * time.Minute),
+		Prompt:    "Submit a logged-in Xueqiu Cookie header containing xq_a_token and xq_is_login=1 (or xq_id_token)",
+		ExpiresAt: d.Now().Add(10 * time.Minute),
 	}
-	if req.Method != "" && req.Method != "code" && req.Method != "cookie" {
-		ch.Prompt = "Submit a logged-in Xueqiu browser Cookie header"
-	}
-	d.mu.Lock()
-	d.activeAuth = ch
-	d.notifyAuthWatchersLocked(ch)
-	d.mu.Unlock()
+	d.authHub.Publish(ch)
 	return ch, nil
 }
 
 func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (domain.AuthChallenge, error) {
-	if err := d.requireStarted(); err != nil {
+	if err := d.RequireStarted(); err != nil {
 		return domain.AuthChallenge{}, err
 	}
 	cookie := strings.TrimSpace(sub.Secret)
-	if cookie == "" {
-		cookie = strings.TrimSpace(sub.Code)
-	}
 	if cookie == "" && sub.Fields != nil {
 		cookie = strings.TrimSpace(sub.Fields["cookie"])
 	}
 	if cookie == "" {
-		return domain.AuthChallenge{}, domain.WrapError(domain.ErrInvalidArgument, "cookie value is required in SubmitAuth secret, code, or fields[cookie]")
+		return domain.AuthChallenge{}, domain.WrapError(domain.ErrInvalidArgument, "cookie secret is required")
 	}
 	if err := d.transport.SetCookie(ctx, cookie); err != nil {
 		return domain.AuthChallenge{}, err
 	}
 	d.mu.Lock()
-	d.xqCfg.Cookie = cookie
-	d.authed = d.transport.HasLoginSession() || hasLoginCookie(cookie)
-	d.lastErr = ""
-	d.lastCheck = d.now()
+	d.cfg.Cookie = cookie
+	if uid := extractCookieValue(cookie, "u"); uid != "" {
+		d.cfg.UserID = uid
+	}
+	d.mu.Unlock()
+	if !d.transport.HasLoginSession() {
+		d.refreshTier("cookie accepted without login flags; remaining in read-only mode")
+		return domain.AuthChallenge{}, domain.WrapError(domain.ErrAuthRequired, "cookie is missing login markers (xq_a_token + xq_is_login=1 or xq_id_token)")
+	}
+	d.refreshTier("authenticated")
+	if ss, err := d.SessionState(ctx); err == nil && len(ss.Patch) > 0 {
+		d.persistSession(ctx, ss.Patch, nil)
+	}
 	ch := domain.AuthChallenge{
 		SessionID: sub.SessionID,
-		AccountID: d.cfg.AccountID,
+		AccountID: d.Config().AccountID,
 		Kind:      domain.AuthStepKindCompleted,
 		Prompt:    "Xueqiu session cookie accepted",
 	}
-	if !d.authed {
-		if !d.xqCfg.AllowAnonymousFallback {
-			ch.Kind = domain.AuthStepKindFailed
-			ch.Prompt = ""
-			ch.ErrorMessage = "cookie lacks logged-in Xueqiu session tokens"
-		} else {
-			ch.Prompt = "Anonymous Xueqiu cookie accepted; read-only mode remains active"
-		}
-	}
-	d.activeAuth = ch
-	d.ensurePollerLocked()
-	d.notifyAuthWatchersLocked(ch)
-	d.mu.Unlock()
+	d.authHub.Publish(ch)
 	return ch, nil
 }
 
 func (d *Driver) WatchAuth(ctx context.Context, sessionID string) (<-chan domain.AuthChallenge, error) {
-	if err := d.requireStarted(); err != nil {
+	if err := d.RequireStarted(); err != nil {
 		return nil, err
 	}
-	w := &xqAuthWatcher{ch: make(chan domain.AuthChallenge, 4)}
-	d.mu.Lock()
-	active := d.activeAuth
-	if active.SessionID == "" {
-		active = domain.AuthChallenge{
-			SessionID: sessionID,
-			AccountID: d.cfg.AccountID,
-			Kind:      domain.AuthStepKindCookie,
-			Prompt:    "Submit a logged-in Xueqiu browser Cookie header",
-		}
-	} else if sessionID != "" {
-		active.SessionID = sessionID
-	}
-	w.ch <- active
-	terminal := active.Kind == domain.AuthStepKindCompleted || active.Kind == domain.AuthStepKindFailed
-	if terminal {
-		w.closed = true
-		close(w.ch)
-	} else {
-		d.authWatchers[w] = struct{}{}
-	}
-	d.mu.Unlock()
-	if !terminal && ctx != nil {
-		go func() {
-			<-ctx.Done()
-			d.mu.Lock()
-			if !w.closed {
-				w.closed = true
-				close(w.ch)
-			}
-			delete(d.authWatchers, w)
-			d.mu.Unlock()
-		}()
-	}
-	return w.ch, nil
+	return d.authHub.Watch(ctx, sessionID, d.Config().AccountID)
 }
 
 func (d *Driver) Logout(ctx context.Context) error {
-	if err := d.requireStarted(); err != nil {
+	if err := d.RequireStarted(); err != nil {
 		return err
 	}
 	if err := d.transport.ClearCookie(ctx); err != nil {
 		return err
 	}
 	d.mu.Lock()
-	d.xqCfg.Cookie = ""
-	d.authed = false
-	d.lastErr = ""
-	d.lastCheck = d.now()
-	var cancel context.CancelFunc
-	var done chan struct{}
-	if !d.xqCfg.AllowAnonymousFallback {
-		cancel = d.pollCancel
-		done = d.pollDone
-		d.pollCancel = nil
-		d.pollDone = nil
-	}
+	d.cfg.Cookie = ""
+	d.cfg.UserID = ""
 	d.mu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-	if done != nil {
-		<-done
-	}
+	d.persistSession(ctx, nil, []string{"cookie", "user_id"})
+	d.refreshTier("")
 	return nil
 }
 
-// GetSessionConfigPatch returns cookie and user_id for encrypted persistence when logged in.
-func (d *Driver) GetSessionConfigPatch(_ context.Context) (map[string]any, error) {
+func (d *Driver) SessionState(_ context.Context) (provider.SessionState, error) {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
-	if !d.authed || d.xqCfg.Cookie == "" {
-		return nil, nil
-	}
-	patch := map[string]any{"cookie": d.xqCfg.Cookie}
-	if uid := extractCookieValue(d.xqCfg.Cookie, "u"); uid != "" && uid != "0" {
-		patch["user_id"] = uid
-	} else if d.xqCfg.UserID != "" {
-		patch["user_id"] = d.xqCfg.UserID
-	}
-	return patch, nil
-}
-
-// ClearSessionConfigKeys returns Xueqiu session config keys to remove on Logout.
-func (d *Driver) ClearSessionConfigKeys() []string {
-	return []string{"cookie", "user_id"}
-}
-
-// -----------------------------------------------------------------------------
-// 3. DirectoryPort
-// -----------------------------------------------------------------------------
-
-func (d *Driver) ListTargets(_ context.Context, req provider.ListTargetsRequest) (provider.ListTargetsResult, error) {
-	if err := d.requireReadable(); err != nil {
-		return provider.ListTargetsResult{}, err
-	}
-	d.mu.RLock()
-	authed := d.authed
-	d.mu.RUnlock()
-	q := strings.ToLower(strings.TrimSpace(req.Query))
-	var targets []domain.Target
-	if uid := d.transport.SelfUserID(); authed && uid != "" {
-		selfName := "Self (" + uid + ")"
-		if (req.Kind == "" || req.Kind == domain.TargetKindUser) &&
-			(q == "" || strings.Contains(strings.ToLower(uid+" "+selfName), q)) {
-			targets = append(targets, domain.Target{
-				TargetID:  uid,
-				AccountID: d.cfg.AccountID,
-				Platform:  Platform,
-				Kind:      domain.TargetKindUser,
-				Name:      selfName,
-			})
+	patch := make(map[string]any)
+	if d.transport.HasLoginSession() && d.cfg.Cookie != "" {
+		patch["cookie"] = d.cfg.Cookie
+		if d.cfg.UserID != "" {
+			patch["user_id"] = d.cfg.UserID
 		}
 	}
-	for _, wt := range d.watchTargets() {
-		kind := domain.TargetKindUser
-		name := "User " + wt.ref
-		if wt.kind == "symbol" {
-			kind = domain.TargetKindChannel
-			name = "Stock " + wt.ref
-		}
-		if req.Kind != "" && req.Kind != kind {
-			continue
-		}
-		if q != "" && !strings.Contains(strings.ToLower(wt.ref+" "+name), q) {
-			continue
-		}
-		targets = append(targets, domain.Target{
-			TargetID:  wt.ref,
-			AccountID: d.cfg.AccountID,
-			Platform:  Platform,
-			Kind:      kind,
-			Name:      name,
-		})
-	}
-	return provider.ListTargetsResult{Targets: targets}, nil
-}
-
-func (d *Driver) GetContact(ctx context.Context, contactID string) (domain.Contact, error) {
-	if err := d.requireReadable(); err != nil {
-		return domain.Contact{}, err
-	}
-	c, err := d.transport.GetUser(ctx, contactID)
-	if err != nil {
-		return domain.Contact{}, err
-	}
-	c.AccountID = d.cfg.AccountID
-	return c, nil
-}
-
-func (d *Driver) SearchContacts(ctx context.Context, req provider.SearchContactsRequest) (provider.SearchContactsResult, error) {
-	if err := d.requireReadable(); err != nil {
-		return provider.SearchContactsResult{}, err
-	}
-	page, _ := strconv.Atoi(req.PageToken)
-	if page <= 0 {
-		page = 1
-	}
-	size := maxInt32(req.PageSize, 20)
-	contacts, next, err := d.transport.SearchUsers(ctx, req.Query, int32(page), size)
-	if err != nil {
-		return provider.SearchContactsResult{}, err
-	}
-	for i := range contacts {
-		contacts[i].AccountID = d.cfg.AccountID
-	}
-	return provider.SearchContactsResult{Contacts: contacts, NextPageToken: next}, nil
-}
-
-func (d *Driver) SetContactAlias(_ context.Context, _, _ string) (domain.Contact, error) {
-	return domain.Contact{}, domain.WrapError(domain.ErrUnsupportedCapability, "xueqiu.personal_web does not support SetContactAlias")
-}
-
-func (d *Driver) SyncDirectory(ctx context.Context, req provider.SyncDirectoryRequest) (provider.SyncDirectoryResult, error) {
-	if err := d.requireReadable(); err != nil {
-		return provider.SyncDirectoryResult{}, err
-	}
-	d.mu.RLock()
-	authed := d.authed
-	d.mu.RUnlock()
-	var contactsSynced int32
-	if req.IncludeContacts && authed {
-		subs, err := d.transport.ListSubscriptions(ctx, "")
-		if err != nil {
-			return provider.SyncDirectoryResult{}, err
-		}
-		contactsSynced = int32(len(subs))
-	}
-	targetsSynced := int32(len(d.watchTargets()))
-	return provider.SyncDirectoryResult{
-		ContactsSynced: contactsSynced,
-		TargetsSynced:  targetsSynced,
-		SyncedAt:       d.now(),
+	return provider.SessionState{
+		Patch:     patch,
+		ClearKeys: []string{"cookie", "user_id"},
 	}, nil
 }
 
-func (d *Driver) HandleFriendship(_ context.Context, _ provider.HandleFriendshipRequest) (provider.HandleFriendshipResult, error) {
-	return provider.HandleFriendshipResult{}, domain.WrapError(domain.ErrUnsupportedCapability, "xueqiu.personal_web does not support HandleFriendship; use FeedPort.HandleSubscription")
+// -----------------------------------------------------------------------------
+// 2. EntityPort (self, user, symbol)
+// -----------------------------------------------------------------------------
+
+func inferSymbolFacet(sym string) *domain.SymbolFacet {
+	u := strings.ToUpper(strings.TrimSpace(sym))
+	facet := &domain.SymbolFacet{}
+	switch {
+	case strings.HasPrefix(u, "SH"):
+		facet.Market = "CN"
+		facet.Exchange = "SSE"
+		facet.Currency = "CNY"
+	case strings.HasPrefix(u, "SZ"):
+		facet.Market = "CN"
+		facet.Exchange = "SZSE"
+		facet.Currency = "CNY"
+	case strings.HasPrefix(u, "BJ"):
+		facet.Market = "CN"
+		facet.Exchange = "BSE"
+		facet.Currency = "CNY"
+	case strings.HasPrefix(u, "HK"):
+		facet.Market = "HK"
+		facet.Exchange = "HKEX"
+		facet.Currency = "HKD"
+	default:
+		facet.Market = "US"
+		facet.Currency = "USD"
+	}
+	return facet
+}
+
+func (d *Driver) stampEntity(ent domain.Entity) domain.Entity {
+	ent.AccountID = d.Config().AccountID
+	if ent.Platform == "" {
+		ent.Platform = Platform
+	}
+	if ent.UpdatedAt.IsZero() {
+		ent.UpdatedAt = d.Now()
+	}
+	return ent
+}
+
+func (d *Driver) GetEntity(ctx context.Context, req provider.GetEntityRequest) (domain.Entity, error) {
+	switch req.Subject.Kind {
+	case domain.SubjectSelf, domain.SubjectUnspecified:
+		if err := d.RequireAuthenticated(); err != nil {
+			return domain.Entity{}, err
+		}
+		ent, err := d.transport.GetOwnProfile(ctx)
+		if err != nil {
+			return domain.Entity{}, err
+		}
+		return d.stampEntity(ent), nil
+	case domain.SubjectUser:
+		if err := d.requireReadable(); err != nil {
+			return domain.Entity{}, err
+		}
+		ent, err := d.transport.GetUser(ctx, req.Subject.ID)
+		if err != nil {
+			return domain.Entity{}, err
+		}
+		return d.stampEntity(ent), nil
+	case domain.SubjectSymbol:
+		if err := d.requireReadable(); err != nil {
+			return domain.Entity{}, err
+		}
+		sym := strings.ToUpper(strings.TrimSpace(req.Subject.ID))
+		if sym == "" {
+			return domain.Entity{}, domain.WrapError(domain.ErrInvalidArgument, "symbol id is required")
+		}
+		_, _, err := d.transport.ListStockTimeline(ctx, sym, 1, "")
+		if err != nil {
+			return domain.Entity{}, err
+		}
+		return d.stampEntity(domain.Entity{
+			Subject: domain.SymbolSubject(sym),
+			Handle:  sym,
+			Name:    sym,
+			Symbol:  inferSymbolFacet(sym),
+		}), nil
+	default:
+		return domain.Entity{}, domain.WrapError(domain.ErrUnsupportedCapability, "xueqiu.personal_web does not support entity kind "+string(req.Subject.Kind))
+	}
+}
+
+func (d *Driver) ListEntities(ctx context.Context, req provider.ListEntitiesRequest) (provider.ListEntitiesResult, error) {
+	if err := d.requireReadable(); err != nil {
+		return provider.ListEntitiesResult{}, err
+	}
+	if req.Kind != domain.SubjectUser && req.Kind != domain.SubjectUnspecified {
+		return provider.ListEntitiesResult{}, domain.WrapError(domain.ErrUnsupportedCapability, "xueqiu.personal_web only lists user entities")
+	}
+	if strings.TrimSpace(req.Query) == "" {
+		if err := d.RequireAuthenticated(); err != nil {
+			return provider.ListEntitiesResult{}, err
+		}
+		edges, err := d.transport.ListSubscriptions(ctx, "")
+		if err != nil {
+			return provider.ListEntitiesResult{}, err
+		}
+		out := make([]domain.Entity, 0, len(edges))
+		for _, e := range edges {
+			if e.Entity != nil {
+				out = append(out, d.stampEntity(*e.Entity))
+			}
+		}
+		return provider.ListEntitiesResult{Entities: out}, nil
+	}
+	page, _ := strconv.Atoi(req.PageToken)
+	ents, next, err := d.transport.SearchUsers(ctx, req.Query, int32(page), req.PageSize)
+	if err != nil {
+		return provider.ListEntitiesResult{}, err
+	}
+	out := make([]domain.Entity, 0, len(ents))
+	for _, ent := range ents {
+		out = append(out, d.stampEntity(ent))
+	}
+	return provider.ListEntitiesResult{Entities: out, NextPageToken: next}, nil
+}
+
+func (d *Driver) UpdateEntity(ctx context.Context, req provider.UpdateEntityRequest) (domain.Entity, error) {
+	if err := d.RequireAuthenticated(); err != nil {
+		return domain.Entity{}, err
+	}
+	if req.Subject.Kind != domain.SubjectSelf && req.Subject.Kind != domain.SubjectUnspecified {
+		return domain.Entity{}, domain.WrapError(domain.ErrUnsupportedCapability, "xueqiu.personal_web only supports updating self entity")
+	}
+	ent, err := d.transport.UpdateOwnProfile(ctx, req.DisplayName, req.Bio)
+	if err != nil {
+		return domain.Entity{}, err
+	}
+	return d.stampEntity(ent), nil
+}
+
+func (d *Driver) SyncEntities(ctx context.Context, _ provider.SyncEntitiesRequest) (provider.SyncEntitiesResult, error) {
+	if err := d.RequireAuthenticated(); err != nil {
+		return provider.SyncEntitiesResult{}, err
+	}
+	edges, err := d.transport.ListSubscriptions(ctx, "")
+	if err != nil {
+		return provider.SyncEntitiesResult{}, err
+	}
+	return provider.SyncEntitiesResult{
+		Counts:   map[domain.SubjectKind]int32{domain.SubjectUser: int32(len(edges))},
+		SyncedAt: d.Now(),
+	}, nil
 }
 
 // -----------------------------------------------------------------------------
-// 5. PublishingPort
+// 3. RelationPort
 // -----------------------------------------------------------------------------
 
-func (d *Driver) PublishContent(ctx context.Context, req provider.PublishContentRequest) (domain.Publication, error) {
-	if err := d.requireLogin(); err != nil {
+func (d *Driver) ListRelations(ctx context.Context, req provider.ListRelationsRequest) (provider.ListRelationsResult, error) {
+	if err := d.RequireAuthenticated(); err != nil {
+		return provider.ListRelationsResult{}, err
+	}
+	if req.Kind != domain.RelationKindFollowing && req.Kind != domain.RelationKindUnspecified {
+		return provider.ListRelationsResult{}, domain.WrapError(domain.ErrUnsupportedCapability, "xueqiu.personal_web only supports following relations")
+	}
+	edges, err := d.transport.ListSubscriptions(ctx, req.Query)
+	if err != nil {
+		return provider.ListRelationsResult{}, err
+	}
+	for i := range edges {
+		edges[i].AccountID = d.Config().AccountID
+		if edges[i].Entity != nil {
+			ent := d.stampEntity(*edges[i].Entity)
+			edges[i].Entity = &ent
+		}
+	}
+	return provider.ListRelationsResult{Edges: edges}, nil
+}
+
+func (d *Driver) ActRelation(ctx context.Context, req provider.ActRelationRequest) (provider.ActRelationResult, error) {
+	if err := d.RequireAuthenticated(); err != nil {
+		return provider.ActRelationResult{}, err
+	}
+	if req.Target.Kind != domain.SubjectUser && req.Target.Kind != domain.SubjectUnspecified {
+		return provider.ActRelationResult{}, domain.WrapError(domain.ErrUnsupportedCapability, "xueqiu.personal_web only supports following user subjects")
+	}
+	if strings.TrimSpace(req.Target.ID) == "" {
+		return provider.ActRelationResult{}, domain.WrapError(domain.ErrInvalidArgument, "target.id is required")
+	}
+	switch req.Action {
+	case domain.RelationActionFollow:
+		edge, err := d.transport.FollowUser(ctx, req.Target.ID)
+		if err != nil {
+			return provider.ActRelationResult{}, err
+		}
+		edge.AccountID = d.Config().AccountID
+		return provider.ActRelationResult{Handled: true, Edge: &edge}, nil
+	case domain.RelationActionUnfollow:
+		if err := d.transport.UnfollowUser(ctx, req.Target.ID); err != nil {
+			return provider.ActRelationResult{}, err
+		}
+		edge := domain.RelationEdge{
+			EdgeID:    req.Target.ID,
+			AccountID: d.Config().AccountID,
+			Platform:  Platform,
+			Target:    domain.UserSubject(req.Target.ID),
+			Kind:      domain.RelationKindFollowing,
+			Direction: "outgoing",
+			State:     "removed",
+			UpdatedAt: d.Now(),
+		}
+		return provider.ActRelationResult{Handled: true, Edge: &edge}, nil
+	default:
+		return provider.ActRelationResult{}, domain.WrapError(domain.ErrUnsupportedCapability, "unsupported relation action: "+string(req.Action))
+	}
+}
+
+// -----------------------------------------------------------------------------
+// 4. ContentPort
+// -----------------------------------------------------------------------------
+
+func (d *Driver) stampPub(p domain.Publication) domain.Publication {
+	p.AccountID = d.Config().AccountID
+	if p.Subject.IsZero() && p.PublicationID != "" {
+		p.Subject = domain.PublicationSubject(p.PublicationID, "")
+	}
+	return p
+}
+
+func (d *Driver) stampComment(c domain.Comment) domain.Comment {
+	c.AccountID = d.Config().AccountID
+	if c.Subject.IsZero() && c.CommentID != "" {
+		c.Subject = domain.CommentSubject(c.Target.ID, c.CommentID)
+	}
+	return c
+}
+
+func (d *Driver) GetContent(ctx context.Context, req provider.GetContentRequest) (domain.Publication, error) {
+	if err := d.requireReadable(); err != nil {
 		return domain.Publication{}, err
 	}
-	if strings.TrimSpace(req.Body) == "" && len(req.Media) == 0 {
-		return domain.Publication{}, domain.WrapError(domain.ErrInvalidArgument, "body or media is required to publish on Xueqiu")
+	pub, err := d.transport.GetPost(ctx, req.Subject.ID)
+	if err != nil {
+		return domain.Publication{}, err
+	}
+	return d.stampPub(pub), nil
+}
+
+func (d *Driver) ListContent(ctx context.Context, req provider.ListContentRequest) (provider.ListContentResult, error) {
+	if err := d.requireReadable(); err != nil {
+		return provider.ListContentResult{}, err
+	}
+	var (
+		pubs []domain.Publication
+		next string
+		err  error
+	)
+	sym, _ := req.Extras.GetString("xueqiu.symbol")
+	switch {
+	case req.Query != "":
+		pubs, next, err = d.transport.SearchPosts(ctx, req.Query, sym, req.PageSize, req.PageToken)
+	case req.Target.Kind == domain.SubjectSymbol:
+		pubs, next, err = d.transport.ListStockTimeline(ctx, req.Target.ID, req.PageSize, req.PageToken)
+	case req.Target.Kind == domain.SubjectUser:
+		pubs, next, err = d.transport.ListUserTimeline(ctx, req.Target.ID, req.FeedKind, req.PageSize, req.PageToken)
+	case strings.EqualFold(req.FeedKind, "home") || strings.EqualFold(req.FeedKind, "following"):
+		pubs, next, err = d.transport.ListHomeTimeline(ctx, req.PageSize, req.PageToken)
+	default:
+		pubs, next, err = d.transport.ListHotFeed(ctx, req.PageSize, req.PageToken)
+	}
+	if err != nil {
+		return provider.ListContentResult{}, err
+	}
+	for i := range pubs {
+		pubs[i] = d.stampPub(pubs[i])
+	}
+	return provider.ListContentResult{Items: pubs, NextPageToken: next}, nil
+}
+
+func (d *Driver) resolveMediaBytes(ctx context.Context, ref domain.MediaRef) ([]byte, string, string, error) {
+	filename := ref.Filename
+	mimeType := ref.MimeType
+	switch ref.State() {
+	case domain.MediaRefStateInline:
+		return ref.InlineBytes, filename, mimeType, nil
+	case domain.MediaRefStateBlob:
+		rc, meta, err := d.Host().OpenMedia(ctx, ref)
+		if err != nil {
+			return nil, "", "", domain.NormalizeError(err)
+		}
+		defer func() { _ = rc.Close() }()
+		data, err := providerkit.ReadBounded(rc, maxMediaBytes)
+		if err != nil {
+			return nil, "", "", err
+		}
+		if filename == "" {
+			filename = meta.Filename
+		}
+		if mimeType == "" {
+			mimeType = meta.MimeType
+		}
+		return data, filename, mimeType, nil
+	case domain.MediaRefStateRemoteURL:
+		data, meta, err := providerkit.FetchSafeURL(ctx, nil, ref.RemoteURL, maxMediaBytes)
+		if err != nil {
+			return nil, "", "", err
+		}
+		if mimeType == "" {
+			mimeType = meta.MimeType
+		}
+		return data, filename, mimeType, nil
+	default:
+		return nil, filename, mimeType, nil
+	}
+}
+
+func (d *Driver) PublishContent(ctx context.Context, req provider.PublishContentRequest) (domain.Publication, error) {
+	if err := d.RequireAuthenticated(); err != nil {
+		return domain.Publication{}, err
 	}
 	if len(req.Media) > 0 {
-		media := make([]domain.MediaRef, len(req.Media))
-		copy(media, req.Media)
-		for i, m := range media {
-			if m.RemoteURL == "" && (len(m.InlineBytes) > 0 || m.BlobSHA256 != "") {
-				up, err := d.UploadMedia(ctx, provider.UploadMediaRequest{Ref: m, Purpose: "post"})
+		resolved := make([]domain.MediaRef, 0, len(req.Media))
+		for _, m := range req.Media {
+			if m.RemoteURL != "" && m.State() == domain.MediaRefStateRemoteURL {
+				resolved = append(resolved, m)
+				continue
+			}
+			data, fn, mt, err := d.resolveMediaBytes(ctx, m)
+			if err != nil {
+				return domain.Publication{}, err
+			}
+			if len(data) > 0 {
+				up, err := d.transport.UploadPhoto(ctx, fn, mt, data)
 				if err != nil {
 					return domain.Publication{}, err
 				}
-				media[i] = up
+				resolved = append(resolved, up)
 			}
 		}
-		req.Media = media
+		req.Media = resolved
 	}
 	pub, err := d.transport.PublishPost(ctx, req)
 	if err != nil {
 		return domain.Publication{}, err
 	}
-	pub.AccountID = d.cfg.AccountID
-	return pub, nil
+	return d.stampPub(pub), nil
 }
-
-func (d *Driver) SaveDraft(_ context.Context, _ provider.SaveDraftRequest) (domain.ContentDraft, error) {
-	return domain.ContentDraft{}, domain.WrapError(domain.ErrUnsupportedCapability, "xueqiu.personal_web does not support SaveDraft")
-}
-
-func (d *Driver) SchedulePublish(_ context.Context, _ provider.SchedulePublishRequest) (domain.Publication, error) {
-	return domain.Publication{}, domain.WrapError(domain.ErrUnsupportedCapability, "xueqiu.personal_web does not support SchedulePublish")
-}
-
-func (d *Driver) GetPublishStatus(ctx context.Context, publicationID string) (domain.Publication, error) {
-	if err := d.requireLogin(); err != nil {
-		return domain.Publication{}, err
-	}
-	pub, err := d.transport.GetPostStatus(ctx, publicationID)
-	if err != nil {
-		return domain.Publication{}, err
-	}
-	pub.AccountID = d.cfg.AccountID
-	return pub, nil
-}
-
-func (d *Driver) DeletePublication(ctx context.Context, req provider.DeletePublicationRequest) error {
-	if err := d.requireLogin(); err != nil {
-		return err
-	}
-	id := defaultStr(req.PublicationID, req.RemoteID)
-	return d.transport.DeletePost(ctx, id)
-}
-
-// -----------------------------------------------------------------------------
-// 6. EngagementPort
-// -----------------------------------------------------------------------------
 
 func (d *Driver) ListComments(ctx context.Context, req provider.ListCommentsRequest) (provider.ListCommentsResult, error) {
 	if err := d.requireReadable(); err != nil {
 		return provider.ListCommentsResult{}, err
 	}
-	comments, next, err := d.transport.ListComments(ctx, req.ContentID, maxInt32(req.PageSize, 20), req.PageToken)
+	list, next, err := d.transport.ListComments(ctx, req.Target.ID, req.PageSize, req.PageToken)
 	if err != nil {
 		return provider.ListCommentsResult{}, err
 	}
-	for i := range comments {
-		comments[i].AccountID = d.cfg.AccountID
+	for i := range list {
+		list[i] = d.stampComment(list[i])
 	}
-	return provider.ListCommentsResult{Comments: comments, NextPageToken: next}, nil
+	return provider.ListCommentsResult{Comments: list, NextPageToken: next}, nil
 }
 
-func (d *Driver) ReplyComment(ctx context.Context, req provider.ReplyCommentRequest) (domain.Comment, error) {
-	if err := d.requireLogin(); err != nil {
+func (d *Driver) PostComment(ctx context.Context, req provider.PostCommentRequest) (domain.Comment, error) {
+	if err := d.RequireAuthenticated(); err != nil {
 		return domain.Comment{}, err
 	}
-	c, err := d.transport.ReplyComment(ctx, req)
+	c, err := d.transport.ReplyComment(ctx, req.Target.ID, req.ParentCommentID, req.Text)
 	if err != nil {
 		return domain.Comment{}, err
 	}
-	c.AccountID = d.cfg.AccountID
-	return c, nil
+	return d.stampComment(c), nil
 }
 
-func (d *Driver) DeleteComment(ctx context.Context, req provider.DeleteCommentRequest) error {
-	if err := d.requireLogin(); err != nil {
-		return err
-	}
-	return d.transport.DeleteComment(ctx, req.CommentID)
-}
-
-func (d *Driver) PinComment(_ context.Context, _ provider.PinCommentRequest) (domain.Comment, error) {
-	return domain.Comment{}, domain.WrapError(domain.ErrUnsupportedCapability, "xueqiu.personal_web does not support PinComment")
-}
+// -----------------------------------------------------------------------------
+// 5. InteractionPort
+// -----------------------------------------------------------------------------
 
 func (d *Driver) SetReaction(ctx context.Context, req provider.SetReactionRequest) (bool, error) {
-	if err := d.requireLogin(); err != nil {
+	if err := d.RequireAuthenticated(); err != nil {
 		return false, err
 	}
-	if req.Reaction != "" && !strings.EqualFold(req.Reaction, "like") {
-		return false, domain.WrapError(domain.ErrUnsupportedCapability, "xueqiu.personal_web only supports like reaction")
+	if req.Subject.Kind != domain.SubjectPublication && req.Subject.Kind != domain.SubjectUnspecified {
+		return false, domain.WrapError(domain.ErrUnsupportedCapability, "xueqiu.personal_web only supports reactions on publications")
 	}
-	return d.transport.SetLike(ctx, req.SubjectID, req.Active)
+	return d.transport.SetLike(ctx, req.Subject.ID, req.Active)
+}
+
+func (d *Driver) SetPinned(ctx context.Context, req provider.SetPinnedRequest) (bool, error) {
+	if err := d.RequireAuthenticated(); err != nil {
+		return false, err
+	}
+	if req.Subject.Kind != domain.SubjectPublication && req.Subject.Kind != domain.SubjectUnspecified {
+		return false, domain.WrapError(domain.ErrUnsupportedCapability, "xueqiu.personal_web only supports pinning publications")
+	}
+	_, err := d.transport.PinPost(ctx, req.Subject.ID, req.Pinned)
+	return req.Pinned, err
+}
+
+func (d *Driver) DeleteSubject(ctx context.Context, req provider.DeleteSubjectRequest) error {
+	if err := d.RequireAuthenticated(); err != nil {
+		return err
+	}
+	switch req.Subject.Kind {
+	case domain.SubjectPublication:
+		return d.transport.DeletePost(ctx, req.Subject.ID)
+	case domain.SubjectComment:
+		return d.transport.DeleteComment(ctx, req.Subject.ID)
+	case domain.SubjectCollection:
+		return d.transport.DeleteFavorite(ctx, req.Subject.ID)
+	default:
+		return domain.WrapError(domain.ErrUnsupportedCapability, "unsupported delete subject kind: "+string(req.Subject.Kind))
+	}
+}
+
+// -----------------------------------------------------------------------------
+// 6. CollectionPort
+// -----------------------------------------------------------------------------
+
+func (d *Driver) ListCollections(ctx context.Context, req provider.ListCollectionsRequest) (provider.ListCollectionsResult, error) {
+	if err := d.RequireAuthenticated(); err != nil {
+		return provider.ListCollectionsResult{}, err
+	}
+	items, next, err := d.transport.ListFavorites(ctx, req.PageSize, req.PageToken)
+	if err != nil {
+		return provider.ListCollectionsResult{}, err
+	}
+	for i := range items {
+		items[i].AccountID = d.Config().AccountID
+	}
+	return provider.ListCollectionsResult{Items: items, NextPageToken: next}, nil
+}
+
+func (d *Driver) GetCollection(ctx context.Context, subject domain.SubjectRef) (domain.CollectionItem, error) {
+	if err := d.RequireAuthenticated(); err != nil {
+		return domain.CollectionItem{}, err
+	}
+	it, err := d.transport.GetFavorite(ctx, subject.ID)
+	if err != nil {
+		return domain.CollectionItem{}, err
+	}
+	it.AccountID = d.Config().AccountID
+	return it, nil
+}
+
+func (d *Driver) SaveCollection(ctx context.Context, req provider.SaveCollectionRequest) (domain.CollectionItem, error) {
+	if err := d.RequireAuthenticated(); err != nil {
+		return domain.CollectionItem{}, err
+	}
+	it, err := d.transport.AddFavorite(ctx, req)
+	if err != nil {
+		return domain.CollectionItem{}, err
+	}
+	it.AccountID = d.Config().AccountID
+	return it, nil
 }
 
 // -----------------------------------------------------------------------------
@@ -403,59 +563,39 @@ func (d *Driver) SetReaction(ctx context.Context, req provider.SetReactionReques
 // -----------------------------------------------------------------------------
 
 func (d *Driver) UploadMedia(ctx context.Context, req provider.UploadMediaRequest) (domain.MediaRef, error) {
-	if err := d.requireLogin(); err != nil {
+	if err := d.RequireAuthenticated(); err != nil {
 		return domain.MediaRef{}, err
 	}
-	data := req.Ref.InlineBytes
-	mime := req.Ref.MimeType
-	filename := req.Ref.Filename
-	if len(data) == 0 && req.Ref.BlobSHA256 != "" && d.host.ResolveBlob != nil {
-		resolved, meta, err := d.host.ResolveBlob(ctx, req.Ref.BlobSHA256)
-		if err != nil {
-			return domain.MediaRef{}, domain.NormalizeError(err)
-		}
-		data = resolved
-		if mime == "" {
-			mime = meta.MimeType
-		}
-		if filename == "" {
-			filename = meta.Filename
-		}
+	var (
+		data     []byte
+		filename string
+		mimeType string
+		err      error
+	)
+	if req.Reader != nil {
+		data, err = providerkit.ReadBounded(req.Reader, maxMediaBytes)
+		filename = req.Meta.Filename
+		mimeType = req.Meta.MimeType
+	} else {
+		data, filename, mimeType, err = d.resolveMediaBytes(ctx, req.Ref)
+	}
+	if err != nil {
+		return domain.MediaRef{}, err
 	}
 	if len(data) == 0 {
-		return domain.MediaRef{}, domain.WrapError(domain.ErrInvalidArgument, "inline_bytes or blob_sha256 is required for UploadMedia")
+		return domain.MediaRef{}, domain.WrapError(domain.ErrInvalidArgument, "non-empty media content is required for UploadMedia")
 	}
-	return d.transport.UploadPhoto(ctx, filename, mime, data)
+	return d.transport.UploadPhoto(ctx, filename, mimeType, data)
 }
 
 func (d *Driver) DownloadMedia(ctx context.Context, ref domain.MediaRef) (io.ReadCloser, domain.BlobMeta, error) {
 	if err := d.requireReadable(); err != nil {
 		return nil, domain.BlobMeta{}, err
 	}
-	if len(ref.InlineBytes) > 0 {
-		return io.NopCloser(bytes.NewReader(ref.InlineBytes)), domain.BlobMeta{
-			BlobSHA256: sha256Hex(ref.InlineBytes),
-			MimeType:   defaultStr(ref.MimeType, "application/octet-stream"),
-			Filename:   ref.Filename,
-			SizeBytes:  int64(len(ref.InlineBytes)),
-			AccountID:  d.cfg.AccountID,
-			CreatedAt:  d.now(),
-		}, nil
+	if ref.State() == domain.MediaRefStateBlob {
+		return d.Host().OpenMedia(ctx, ref)
 	}
-	if ref.BlobSHA256 != "" && d.host.ResolveBlob != nil {
-		data, meta, err := d.host.ResolveBlob(ctx, ref.BlobSHA256)
-		if err != nil {
-			return nil, domain.BlobMeta{}, domain.NormalizeError(err)
-		}
-		meta.AccountID = d.cfg.AccountID
-		return io.NopCloser(bytes.NewReader(data)), meta, nil
-	}
-	rc, meta, err := d.transport.DownloadMedia(ctx, ref)
-	if err != nil {
-		return nil, domain.BlobMeta{}, err
-	}
-	meta.AccountID = d.cfg.AccountID
-	return rc, meta, nil
+	return d.transport.DownloadMedia(ctx, ref)
 }
 
 func (d *Driver) ResolveMediaRef(ctx context.Context, ref domain.MediaRef) (domain.MediaRef, error) {
@@ -466,423 +606,47 @@ func (d *Driver) ResolveMediaRef(ctx context.Context, ref domain.MediaRef) (doma
 }
 
 // -----------------------------------------------------------------------------
-// 8. AnalyticsPort
+// 8. InsightPort
 // -----------------------------------------------------------------------------
 
-func (d *Driver) GetAccountMetrics(ctx context.Context, _ provider.GetAccountMetricsRequest) (domain.MetricSnapshot, error) {
-	if err := d.requireLogin(); err != nil {
-		return domain.MetricSnapshot{}, err
-	}
-	snap, err := d.transport.GetAccountMetrics(ctx)
-	if err != nil {
-		return domain.MetricSnapshot{}, err
-	}
-	snap.AccountID = d.cfg.AccountID
-	return snap, nil
-}
-
-func (d *Driver) GetContentMetrics(ctx context.Context, req provider.GetContentMetricsRequest) (domain.MetricSnapshot, error) {
-	if err := d.requireReadable(); err != nil {
-		return domain.MetricSnapshot{}, err
-	}
-	snap, err := d.transport.GetContentMetrics(ctx, req.ContentID)
-	if err != nil {
-		return domain.MetricSnapshot{}, err
-	}
-	snap.AccountID = d.cfg.AccountID
-	return snap, nil
-}
-
-// -----------------------------------------------------------------------------
-// 10. ProfilePort
-// -----------------------------------------------------------------------------
-
-func (d *Driver) GetOwnProfile(ctx context.Context, _ provider.GetOwnProfileRequest) (domain.OwnProfile, error) {
-	if err := d.requireLogin(); err != nil {
-		return domain.OwnProfile{}, err
-	}
-	prof, err := d.transport.GetOwnProfile(ctx)
-	if err != nil {
-		return domain.OwnProfile{}, err
-	}
-	prof.AccountID = d.cfg.AccountID
-	return prof, nil
-}
-
-func (d *Driver) UpdateOwnProfile(ctx context.Context, req provider.UpdateOwnProfileRequest) (domain.OwnProfile, error) {
-	if err := d.requireLogin(); err != nil {
-		return domain.OwnProfile{}, err
-	}
-	prof, err := d.transport.UpdateOwnProfile(ctx, req)
-	if err != nil {
-		return domain.OwnProfile{}, err
-	}
-	prof.AccountID = d.cfg.AccountID
-	return prof, nil
-}
-
-func (d *Driver) GetTextStatus(_ context.Context) (domain.TextStatus, error) {
-	return domain.TextStatus{}, domain.WrapError(domain.ErrUnsupportedCapability, "xueqiu.personal_web does not support GetTextStatus")
-}
-
-func (d *Driver) SetTextStatus(_ context.Context, _ provider.SetTextStatusRequest) (domain.TextStatus, error) {
-	return domain.TextStatus{}, domain.WrapError(domain.ErrUnsupportedCapability, "xueqiu.personal_web does not support SetTextStatus")
-}
-
-func (d *Driver) ClearTextStatus(_ context.Context) error {
-	return domain.WrapError(domain.ErrUnsupportedCapability, "xueqiu.personal_web does not support ClearTextStatus")
-}
-
-func (d *Driver) SetTyping(_ context.Context, _ provider.SetTypingRequest) (provider.SetTypingResult, error) {
-	return provider.SetTypingResult{}, domain.WrapError(domain.ErrUnsupportedCapability, "xueqiu.personal_web does not support SetTyping")
-}
-
-// -----------------------------------------------------------------------------
-// 12. FeedPort
-// -----------------------------------------------------------------------------
-
-func (d *Driver) ListFeed(ctx context.Context, req provider.ListFeedRequest) (provider.ListFeedResult, error) {
-	if err := d.requireReadable(); err != nil {
-		return provider.ListFeedResult{}, err
-	}
-	size := maxInt32(req.PageSize, 20)
-	symbol := extraString(req.Extras, "xueqiu.symbol")
-	feedKind := strings.ToLower(strings.TrimSpace(req.FeedKind))
-
-	var (
-		items []domain.Publication
-		next  string
-		err   error
-	)
-	switch {
-	case strings.TrimSpace(req.Query) != "":
-		items, next, err = d.transport.SearchPosts(ctx, req.Query, symbol, size, req.PageToken)
-	case symbol != "":
-		items, next, err = d.transport.ListStockTimeline(ctx, symbol, size, req.PageToken)
-	case feedKind == "watch" || feedKind == "subscriptions":
-		targets := d.watchTargets()
-		handles := make([]string, 0, len(targets))
-		byRef := make(map[string][]watchTarget, len(targets))
-		for _, wt := range targets {
-			if _, seen := byRef[wt.ref]; !seen {
-				handles = append(handles, wt.ref)
-			}
-			byRef[wt.ref] = append(byRef[wt.ref], wt)
+func (d *Driver) GetMetrics(ctx context.Context, req provider.GetMetricsRequest) (domain.MetricSnapshot, error) {
+	switch req.Subject.Kind {
+	case domain.SubjectSelf, domain.SubjectUnspecified:
+		if err := d.RequireAuthenticated(); err != nil {
+			return domain.MetricSnapshot{}, err
 		}
-		return provider.AggregateFeed(ctx, d.cfg.AccountID, handles, size, func(ctx context.Context, ref string) ([]domain.Publication, error) {
-			var combined []domain.Publication
-			var firstErr error
-			for _, wt := range byRef[ref] {
-				res, wErr := d.fetchWatched(ctx, wt)
-				if wErr != nil {
-					if firstErr == nil {
-						firstErr = wErr
-					}
-					continue
-				}
-				combined = append(combined, res...)
-			}
-			if len(combined) == 0 && firstErr != nil {
-				return nil, firstErr
-			}
-			return combined, nil
-		})
-	case feedKind == "following" || feedKind == "home":
-		if err := d.requireLogin(); err != nil {
-			return provider.ListFeedResult{}, err
+		m, err := d.transport.GetAccountMetrics(ctx)
+		if err != nil {
+			return domain.MetricSnapshot{}, err
 		}
-		items, next, err = d.transport.ListHomeTimeline(ctx, size, req.PageToken)
-	case strings.TrimSpace(req.AuthorID) != "":
-		items, next, err = d.transport.ListUserTimeline(ctx, req.AuthorID, req.FeedKind, size, req.PageToken)
+		m.AccountID = d.Config().AccountID
+		return m, nil
+	case domain.SubjectPublication:
+		if err := d.requireReadable(); err != nil {
+			return domain.MetricSnapshot{}, err
+		}
+		m, err := d.transport.GetContentMetrics(ctx, req.Subject.ID)
+		if err != nil {
+			return domain.MetricSnapshot{}, err
+		}
+		m.AccountID = d.Config().AccountID
+		return m, nil
 	default:
-		items, next, err = d.transport.ListHotFeed(ctx, size, req.PageToken)
+		return domain.MetricSnapshot{}, domain.WrapError(domain.ErrUnsupportedCapability, "unsupported metrics subject kind: "+string(req.Subject.Kind))
 	}
-	if err != nil {
-		return provider.ListFeedResult{}, err
-	}
-	for i := range items {
-		items[i].AccountID = d.cfg.AccountID
-	}
-	return provider.ListFeedResult{Items: items, NextPageToken: next}, nil
 }
 
-func (d *Driver) GetFeedItem(ctx context.Context, req provider.GetFeedItemRequest) (domain.Publication, error) {
-	if err := d.requireReadable(); err != nil {
-		return domain.Publication{}, err
-	}
-	pub, err := d.transport.GetPost(ctx, req.ItemID)
-	if err != nil {
-		return domain.Publication{}, err
-	}
-	pub.AccountID = d.cfg.AccountID
-	return pub, nil
-}
-
-func (d *Driver) PinFeedItem(ctx context.Context, req provider.PinFeedItemRequest) (domain.Publication, error) {
-	if err := d.requireLogin(); err != nil {
-		return domain.Publication{}, err
-	}
-	pub, err := d.transport.PinPost(ctx, req.ItemID, req.Pinned)
-	if err != nil {
-		return domain.Publication{}, err
-	}
-	pub.AccountID = d.cfg.AccountID
-	return pub, nil
-}
-
-func (d *Driver) ReadArticle(ctx context.Context, req provider.ReadArticleRequest) (domain.ArticleContent, error) {
+func (d *Driver) ExtractArticle(ctx context.Context, req provider.ExtractArticleRequest) (domain.ArticleContent, error) {
 	if err := d.requireReadable(); err != nil {
 		return domain.ArticleContent{}, err
 	}
-	return d.transport.ReadArticle(ctx, req.SourceID)
-}
-
-func (d *Driver) ListSubscriptions(ctx context.Context, req provider.ListSubscriptionsRequest) (provider.ListSubscriptionsResult, error) {
-	if err := d.requireReadable(); err != nil {
-		return provider.ListSubscriptionsResult{}, err
+	postID := strings.TrimSpace(req.Subject.ID)
+	if postID == "" && req.URL != "" {
+		parts := strings.Split(strings.TrimRight(req.URL, "/"), "/")
+		postID = parts[len(parts)-1]
 	}
-	seen := make(map[string]struct{})
-	var out []domain.Subscription
-	needle := strings.ToLower(strings.TrimSpace(req.Query))
-
-	// Always include declarative watch targets so read-only / anonymous callers can inspect them.
-	for _, wt := range d.watchTargets() {
-		if req.Kind != "" && req.Kind != wt.kind {
-			continue
-		}
-		if needle != "" && !strings.Contains(strings.ToLower(wt.ref), needle) {
-			continue
-		}
-		if _, ok := seen[wt.ref]; ok {
-			continue
-		}
-		seen[wt.ref] = struct{}{}
-		out = append(out, domain.Subscription{
-			SubscriptionID: wt.ref,
-			AccountID:      d.cfg.AccountID,
-			Platform:       Platform,
-			Name:           wt.ref,
-			Handle:         wt.ref,
-			Kind:           wt.kind,
-		})
+	if postID == "" {
+		return domain.ArticleContent{}, domain.WrapError(domain.ErrInvalidArgument, "subject.id or url is required for ExtractArticle")
 	}
-
-	d.mu.RLock()
-	authed := d.authed
-	d.mu.RUnlock()
-	if authed {
-		subs, err := d.transport.ListSubscriptions(ctx, req.Query)
-		if err != nil && !errors.Is(err, domain.ErrAuthRequired) {
-			return provider.ListSubscriptionsResult{}, err
-		}
-		for _, s := range subs {
-			if req.Kind != "" && req.Kind != s.Kind {
-				continue
-			}
-			if _, ok := seen[s.SubscriptionID]; ok {
-				continue
-			}
-			seen[s.SubscriptionID] = struct{}{}
-			s.AccountID = d.cfg.AccountID
-			out = append(out, s)
-		}
-	}
-	return provider.ListSubscriptionsResult{Subscriptions: out}, nil
-}
-
-func parseSubscriptionTarget(raw string, watchedSymbols []string) (kind, clean string) {
-	s := strings.TrimSpace(raw)
-	low := strings.ToLower(s)
-	if strings.HasPrefix(low, "symbol:") {
-		return "symbol", strings.ToUpper(strings.TrimSpace(s[7:]))
-	}
-	if strings.HasPrefix(low, "user:") {
-		return "user", strings.TrimSpace(s[5:])
-	}
-	for _, sym := range watchedSymbols {
-		if strings.EqualFold(strings.TrimSpace(sym), s) {
-			return "symbol", strings.ToUpper(s)
-		}
-	}
-	return "user", s
-}
-
-func appendUniqueFold(list []string, val string) []string {
-	for _, existing := range list {
-		if strings.EqualFold(existing, val) {
-			return list
-		}
-	}
-	return append(list, val)
-}
-
-func removeFold(list []string, val string) []string {
-	out := list[:0]
-	for _, existing := range list {
-		if strings.EqualFold(existing, val) {
-			continue
-		}
-		out = append(out, existing)
-	}
-	return out
-}
-
-func (d *Driver) HandleSubscription(ctx context.Context, req provider.HandleSubscriptionRequest) (provider.HandleSubscriptionResult, error) {
-	if err := d.requireReadable(); err != nil {
-		return provider.HandleSubscriptionResult{}, err
-	}
-	targetID := defaultStr(req.SubscriptionID, req.TargetRef)
-	if strings.TrimSpace(targetID) == "" {
-		return provider.HandleSubscriptionResult{}, domain.WrapError(domain.ErrInvalidArgument, "subscription_id or target_ref is required")
-	}
-	d.mu.RLock()
-	watchedSyms := append([]string(nil), d.xqCfg.WatchSymbols...)
-	authed := d.authed
-	d.mu.RUnlock()
-	kind, clean := parseSubscriptionTarget(targetID, watchedSyms)
-	if clean == "" {
-		return provider.HandleSubscriptionResult{}, domain.WrapError(domain.ErrInvalidArgument, "subscription_id or target_ref is required")
-	}
-	switch req.Action {
-	case domain.SubscriptionActionFollow:
-		if kind == "symbol" || !authed {
-			sub := domain.Subscription{
-				SubscriptionID: clean,
-				AccountID:      d.cfg.AccountID,
-				Platform:       Platform,
-				Name:           clean,
-				Handle:         clean,
-				Kind:           kind,
-			}
-			d.mu.Lock()
-			if kind == "symbol" {
-				d.xqCfg.WatchSymbols = appendUniqueFold(d.xqCfg.WatchSymbols, clean)
-			} else {
-				d.xqCfg.WatchUsers = appendUniqueFold(d.xqCfg.WatchUsers, clean)
-			}
-			d.ensurePollerLocked()
-			d.mu.Unlock()
-			return provider.HandleSubscriptionResult{Handled: true, Subscription: &sub}, nil
-		}
-		sub, err := d.transport.FollowUser(ctx, clean)
-		if err != nil {
-			return provider.HandleSubscriptionResult{}, err
-		}
-		sub.AccountID = d.cfg.AccountID
-		d.mu.Lock()
-		d.xqCfg.WatchUsers = appendUniqueFold(d.xqCfg.WatchUsers, clean)
-		d.ensurePollerLocked()
-		d.mu.Unlock()
-		return provider.HandleSubscriptionResult{Handled: true, Subscription: &sub}, nil
-	case domain.SubscriptionActionUnfollow:
-		if kind == "symbol" || !authed {
-			d.mu.Lock()
-			if kind == "symbol" {
-				d.xqCfg.WatchSymbols = removeFold(d.xqCfg.WatchSymbols, clean)
-			} else {
-				d.xqCfg.WatchUsers = removeFold(d.xqCfg.WatchUsers, clean)
-			}
-			d.mu.Unlock()
-			if d.poller != nil {
-				d.poller.forget(kind + ":" + clean)
-			}
-			return provider.HandleSubscriptionResult{Handled: true}, nil
-		}
-		if err := d.transport.UnfollowUser(ctx, clean); err != nil {
-			return provider.HandleSubscriptionResult{}, err
-		}
-		d.mu.Lock()
-		d.xqCfg.WatchUsers = removeFold(d.xqCfg.WatchUsers, clean)
-		d.mu.Unlock()
-		if d.poller != nil {
-			d.poller.forget(kind + ":" + clean)
-		}
-		return provider.HandleSubscriptionResult{Handled: true}, nil
-	default:
-		return provider.HandleSubscriptionResult{}, domain.WrapError(domain.ErrUnsupportedCapability, "xueqiu.personal_web only supports follow/unfollow subscription actions")
-	}
-}
-
-// -----------------------------------------------------------------------------
-// 13. CollectionPort
-// -----------------------------------------------------------------------------
-
-func (d *Driver) ListCollections(ctx context.Context, req provider.ListCollectionsRequest) (provider.ListCollectionsResult, error) {
-	if err := d.requireLogin(); err != nil {
-		return provider.ListCollectionsResult{}, err
-	}
-	items, next, err := d.transport.ListFavorites(ctx, maxInt32(req.PageSize, 20), req.PageToken)
-	if err != nil {
-		return provider.ListCollectionsResult{}, err
-	}
-	for i := range items {
-		items[i].AccountID = d.cfg.AccountID
-	}
-	return provider.ListCollectionsResult{Items: items, NextPageToken: next}, nil
-}
-
-func (d *Driver) GetCollection(ctx context.Context, itemID string) (domain.CollectionItem, error) {
-	if err := d.requireLogin(); err != nil {
-		return domain.CollectionItem{}, err
-	}
-	it, err := d.transport.GetFavorite(ctx, itemID)
-	if err != nil {
-		return domain.CollectionItem{}, err
-	}
-	it.AccountID = d.cfg.AccountID
-	return it, nil
-}
-
-func (d *Driver) SaveCollection(ctx context.Context, req provider.SaveCollectionRequest) (domain.CollectionItem, error) {
-	if err := d.requireLogin(); err != nil {
-		return domain.CollectionItem{}, err
-	}
-	it, err := d.transport.AddFavorite(ctx, req)
-	if err != nil {
-		return domain.CollectionItem{}, err
-	}
-	it.AccountID = d.cfg.AccountID
-	return it, nil
-}
-
-func (d *Driver) UpdateCollection(ctx context.Context, req provider.UpdateCollectionRequest) (domain.CollectionItem, error) {
-	if err := d.requireLogin(); err != nil {
-		return domain.CollectionItem{}, err
-	}
-	if mem, ok := d.transport.(*MemoryTransport); ok {
-		it, err := mem.updateFavorite(req, d.now())
-		if err != nil {
-			return domain.CollectionItem{}, err
-		}
-		it.AccountID = d.cfg.AccountID
-		return it, nil
-	}
-	return domain.CollectionItem{}, domain.WrapError(
-		domain.ErrUnsupportedCapability,
-		"xueqiu.personal_web favorites do not support updating remote metadata or tags; use CreateCollection or DeleteCollection",
-	)
-}
-
-func (d *Driver) DeleteCollection(ctx context.Context, itemID string) error {
-	if err := d.requireLogin(); err != nil {
-		return err
-	}
-	return d.transport.DeleteFavorite(ctx, itemID)
-}
-
-func (d *Driver) ListCollectionTags(_ context.Context) ([]domain.CollectionTag, error) {
-	if err := d.requireLogin(); err != nil {
-		return nil, err
-	}
-	return []domain.CollectionTag{}, nil
-}
-
-func extraString(extras domain.Extras, key string) string {
-	if len(extras) == 0 {
-		return ""
-	}
-	if v, ok := extras[key].(string); ok {
-		return strings.TrimSpace(v)
-	}
-	return ""
+	return d.transport.ReadArticle(ctx, postID)
 }

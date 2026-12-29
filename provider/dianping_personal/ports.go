@@ -1,10 +1,9 @@
 package dianpingpersonal
 
 import (
-	"bytes"
 	"context"
+	"fmt"
 	"io"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -18,676 +17,527 @@ import (
 // -----------------------------------------------------------------------------
 
 func (d *Driver) StartAuth(_ context.Context, _ provider.StartAuthRequest) (domain.AuthChallenge, error) {
-	if err := d.requireStarted(); err != nil {
+	if err := d.RequireStarted(); err != nil {
 		return domain.AuthChallenge{}, err
 	}
 	ch := domain.AuthChallenge{
-		SessionID: "dianping-cookie-" + strconv.FormatInt(d.now().UnixNano(), 10),
-		AccountID: d.cfg.AccountID,
+		SessionID: "dp-cookie-" + strconv.FormatInt(d.Now().UnixNano(), 10),
+		AccountID: d.Config().AccountID,
 		Kind:      domain.AuthStepKindCookie,
-		Prompt:    "Submit a logged-in Dianping browser Cookie header (containing dper)",
-		ExpiresAt: d.now().Add(10 * time.Minute),
+		Prompt:    "Submit a Dianping Cookie header (dper, ll, uamo, ctu)",
+		ExpiresAt: d.Now().Add(10 * time.Minute),
 	}
-	d.mu.Lock()
-	d.activeAuth = ch
-	d.notifyAuthWatchersLocked(ch)
-	d.mu.Unlock()
+	d.authHub.Publish(ch)
 	return ch, nil
 }
 
 func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (domain.AuthChallenge, error) {
-	if err := d.requireStarted(); err != nil {
+	if err := d.RequireStarted(); err != nil {
 		return domain.AuthChallenge{}, err
 	}
 	cookie := strings.TrimSpace(sub.Secret)
-	if cookie == "" {
-		cookie = strings.TrimSpace(sub.Code)
-	}
 	if cookie == "" && sub.Fields != nil {
 		cookie = strings.TrimSpace(sub.Fields["cookie"])
 	}
 	if cookie == "" {
-		return domain.AuthChallenge{}, domain.WrapError(domain.ErrInvalidArgument, "cookie value is required in SubmitAuth secret, code, or fields[cookie]")
-	}
-	if !hasSessionCookie(cookie) {
-		return domain.AuthChallenge{}, domain.WrapError(domain.ErrInvalidArgument, "cookie must include a Dianping session field (dper, ll, uamo, or ctu)")
+		return domain.AuthChallenge{}, domain.WrapError(domain.ErrInvalidArgument, "cookie secret is required")
 	}
 	if err := d.transport.SetCookie(ctx, cookie); err != nil {
 		return domain.AuthChallenge{}, err
 	}
 	d.mu.Lock()
-	d.dpCfg.Cookie = cookie
-	d.cookieAuthed = d.transport.HasSession() || hasSessionCookie(cookie)
-	d.lastErr = ""
-	d.lastCheck = d.now()
+	d.cfg.Cookie = cookie
+	if sub.Fields != nil && strings.TrimSpace(sub.Fields["member_id"]) != "" {
+		d.cfg.MemberID = strings.TrimSpace(sub.Fields["member_id"])
+	}
+	d.mu.Unlock()
+	if !d.transport.HasSession() {
+		d.refreshTier("cookie accepted without session marker; remaining in fallback mode")
+		return domain.AuthChallenge{}, domain.WrapError(domain.ErrAuthRequired, "cookie is missing Dianping session marker (dper/ll/uamo/ctu)")
+	}
+	d.refreshTier("authenticated")
+	if ss, err := d.SessionState(ctx); err == nil && len(ss.Patch) > 0 {
+		d.persistSession(ctx, ss.Patch, nil)
+	}
 	ch := domain.AuthChallenge{
 		SessionID: sub.SessionID,
-		AccountID: d.cfg.AccountID,
+		AccountID: d.Config().AccountID,
 		Kind:      domain.AuthStepKindCompleted,
 		Prompt:    "Dianping session cookie accepted",
 	}
-	d.activeAuth = ch
-	d.ensurePollerLocked()
-	d.notifyAuthWatchersLocked(ch)
-	d.mu.Unlock()
+	d.authHub.Publish(ch)
 	return ch, nil
 }
 
 func (d *Driver) WatchAuth(ctx context.Context, sessionID string) (<-chan domain.AuthChallenge, error) {
-	if err := d.requireStarted(); err != nil {
+	if err := d.RequireStarted(); err != nil {
 		return nil, err
 	}
-	w := &dpAuthWatcher{ch: make(chan domain.AuthChallenge, 4)}
-	d.mu.Lock()
-	active := d.activeAuth
-	if active.SessionID == "" {
-		active = domain.AuthChallenge{
-			SessionID: sessionID,
-			AccountID: d.cfg.AccountID,
-			Kind:      domain.AuthStepKindCookie,
-			Prompt:    "Submit a logged-in Dianping browser Cookie header",
-		}
-	} else if sessionID != "" {
-		active.SessionID = sessionID
-	}
-	w.ch <- active
-	terminal := active.Kind == domain.AuthStepKindCompleted || active.Kind == domain.AuthStepKindFailed
-	if terminal {
-		w.closed = true
-		close(w.ch)
-	} else {
-		d.authWatchers[w] = struct{}{}
-	}
-	d.mu.Unlock()
-	if !terminal && ctx != nil {
-		go func() {
-			<-ctx.Done()
-			d.mu.Lock()
-			if !w.closed {
-				w.closed = true
-				close(w.ch)
-			}
-			delete(d.authWatchers, w)
-			d.mu.Unlock()
-		}()
-	}
-	return w.ch, nil
+	return d.authHub.Watch(ctx, sessionID, d.Config().AccountID)
 }
 
 func (d *Driver) Logout(ctx context.Context) error {
-	if err := d.requireStarted(); err != nil {
+	if err := d.RequireStarted(); err != nil {
 		return err
 	}
 	if err := d.transport.ClearCookie(ctx); err != nil {
 		return err
 	}
 	d.mu.Lock()
-	d.dpCfg.Cookie = ""
-	d.cookieAuthed = false
-	d.lastCheck = d.now()
-	var cancel context.CancelFunc
-	var done chan struct{}
-	if !d.gatewayReady {
-		cancel = d.pollCancel
-		done = d.pollDone
-		d.pollCancel = nil
-		d.pollDone = nil
-	}
+	d.cfg.Cookie = ""
 	d.mu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-	if done != nil {
-		<-done
-	}
+	d.persistSession(ctx, nil, []string{"cookie"})
+	d.refreshTier("")
 	return nil
 }
 
-// GetSessionConfigPatch returns cookie (and member_id if known) when cookie-authenticated.
-func (d *Driver) GetSessionConfigPatch(_ context.Context) (map[string]any, error) {
+func (d *Driver) SessionState(_ context.Context) (provider.SessionState, error) {
 	d.mu.RLock()
-	cookie := d.dpCfg.Cookie
-	authed := d.cookieAuthed
-	d.mu.RUnlock()
-	if !authed || cookie == "" {
-		return nil, nil
+	defer d.mu.RUnlock()
+	patch := make(map[string]any)
+	if d.transport.HasSession() && d.cfg.Cookie != "" {
+		patch["cookie"] = d.cfg.Cookie
 	}
-	patch := map[string]any{"cookie": cookie}
-	if mid := strings.TrimSpace(d.transport.SelfMemberID()); mid != "" {
-		patch["member_id"] = mid
-	}
-	return patch, nil
-}
-
-// ClearSessionConfigKeys removes only the cookie on Logout, keeping member_id for gateway read-only mode.
-func (d *Driver) ClearSessionConfigKeys() []string {
-	return []string{"cookie"}
-}
-
-// -----------------------------------------------------------------------------
-// 3. DirectoryPort
-// -----------------------------------------------------------------------------
-
-func (d *Driver) ListTargets(_ context.Context, req provider.ListTargetsRequest) (provider.ListTargetsResult, error) {
-	if err := d.requireOnline(); err != nil {
-		return provider.ListTargetsResult{}, err
-	}
-	q := strings.ToLower(strings.TrimSpace(req.Query))
-	d.mu.RLock()
-	var targets []domain.Target
-	for _, s := range d.watchMap {
-		kind := domain.TargetKindUser
-		if s.Kind == "shop" {
-			kind = domain.TargetKindChannel
-		}
-		if req.Kind != "" && req.Kind != kind {
-			continue
-		}
-		if q != "" && !strings.Contains(strings.ToLower(s.SubscriptionID+" "+s.Name), q) {
-			continue
-		}
-		targets = append(targets, domain.Target{
-			TargetID:  s.SubscriptionID,
-			AccountID: d.cfg.AccountID,
-			Platform:  Platform,
-			Kind:      kind,
-			Name:      s.Name,
-		})
-	}
-	d.mu.RUnlock()
-	slices.SortFunc(targets, func(a, b domain.Target) int {
-		return strings.Compare(a.TargetID, b.TargetID)
-	})
-	return provider.ListTargetsResult{Targets: targets}, nil
-}
-
-func (d *Driver) GetContact(ctx context.Context, contactID string) (domain.Contact, error) {
-	if err := d.requireOnline(); err != nil {
-		return domain.Contact{}, err
-	}
-	c, err := d.transport.GetMember(ctx, contactID)
-	if err != nil {
-		return domain.Contact{}, err
-	}
-	c.AccountID = d.cfg.AccountID
-	return c, nil
-}
-
-func (d *Driver) SearchContacts(ctx context.Context, req provider.SearchContactsRequest) (provider.SearchContactsResult, error) {
-	if err := d.requireOnline(); err != nil {
-		return provider.SearchContactsResult{}, err
-	}
-	contacts, err := d.transport.SearchMembers(ctx, req.Query, maxInt32(req.PageSize, 20))
-	if err != nil {
-		return provider.SearchContactsResult{}, err
-	}
-	for i := range contacts {
-		contacts[i].AccountID = d.cfg.AccountID
-	}
-	return provider.SearchContactsResult{Contacts: contacts}, nil
-}
-
-func (d *Driver) SetContactAlias(_ context.Context, _, _ string) (domain.Contact, error) {
-	return domain.Contact{}, domain.WrapError(domain.ErrUnsupportedCapability, "dianping.personal_web does not support SetContactAlias")
-}
-
-func (d *Driver) SyncDirectory(_ context.Context, _ provider.SyncDirectoryRequest) (provider.SyncDirectoryResult, error) {
-	if err := d.requireOnline(); err != nil {
-		return provider.SyncDirectoryResult{}, err
-	}
-	d.mu.RLock()
-	n := int32(len(d.watchMap))
-	d.mu.RUnlock()
-	return provider.SyncDirectoryResult{
-		ContactsSynced: n,
-		TargetsSynced:  n,
-		SyncedAt:       d.now(),
+	return provider.SessionState{
+		Patch:     patch,
+		ClearKeys: []string{"cookie"},
 	}, nil
 }
 
-func (d *Driver) HandleFriendship(_ context.Context, _ provider.HandleFriendshipRequest) (provider.HandleFriendshipResult, error) {
-	return provider.HandleFriendshipResult{}, domain.WrapError(domain.ErrUnsupportedCapability, "dianping.personal_web does not support HandleFriendship")
+// -----------------------------------------------------------------------------
+// 2. EntityPort (self, user, shop)
+// -----------------------------------------------------------------------------
+
+func (d *Driver) stampEntity(ent domain.Entity) domain.Entity {
+	ent.AccountID = d.Config().AccountID
+	if ent.Platform == "" {
+		ent.Platform = Platform
+	}
+	if ent.UpdatedAt.IsZero() {
+		ent.UpdatedAt = d.Now()
+	}
+	return ent
+}
+
+func (d *Driver) GetEntity(ctx context.Context, req provider.GetEntityRequest) (domain.Entity, error) {
+	switch req.Subject.Kind {
+	case domain.SubjectSelf, domain.SubjectUnspecified:
+		if err := d.requireReadable(); err != nil {
+			return domain.Entity{}, err
+		}
+		ent, err := d.transport.GetOwnProfile(ctx)
+		if err != nil {
+			return domain.Entity{}, err
+		}
+		return d.stampEntity(ent), nil
+	case domain.SubjectUser:
+		if err := d.requireReadable(); err != nil {
+			return domain.Entity{}, err
+		}
+		ent, err := d.transport.GetMember(ctx, req.Subject.ID)
+		if err != nil {
+			return domain.Entity{}, err
+		}
+		return d.stampEntity(ent), nil
+	case domain.SubjectShop:
+		if err := d.requireReadable(); err != nil {
+			return domain.Entity{}, err
+		}
+		snap, err := d.transport.GetShopMetrics(ctx, req.Subject.ID)
+		if err != nil {
+			return domain.Entity{}, err
+		}
+		shopName, _ := snap.Extras.GetString("dianping.shop_name")
+		obf, _ := snap.Extras.GetBool("dianping.text_obfuscated")
+		var priceText string
+		if p := snap.Counters["avg_price"]; p > 0 {
+			priceText = fmt.Sprintf("%.0f", p)
+		}
+		return d.stampEntity(domain.Entity{
+			Subject: domain.ShopSubject(req.Subject.ID),
+			Handle:  req.Subject.ID,
+			Name:    defaultStr(shopName, req.Subject.ID),
+			Shop: &domain.ShopFacet{
+				Rating:      snap.Counters["star"],
+				ReviewCount: int64(snap.Counters["review_count"]),
+				PriceText:   priceText,
+				Obfuscated:  obf || containsPUA(shopName),
+			},
+			Extras: snap.Extras,
+		}), nil
+	default:
+		return domain.Entity{}, domain.WrapError(domain.ErrUnsupportedCapability, "dianping.personal_web does not support entity kind "+string(req.Subject.Kind))
+	}
+}
+
+func (d *Driver) ListEntities(ctx context.Context, req provider.ListEntitiesRequest) (provider.ListEntitiesResult, error) {
+	if err := d.requireReadable(); err != nil {
+		return provider.ListEntitiesResult{}, err
+	}
+	if req.Kind != domain.SubjectUser && req.Kind != domain.SubjectUnspecified {
+		return provider.ListEntitiesResult{}, domain.WrapError(domain.ErrUnsupportedCapability, "dianping.personal_web only lists user entities")
+	}
+	ents, err := d.transport.SearchMembers(ctx, req.Query, req.PageSize)
+	if err != nil {
+		return provider.ListEntitiesResult{}, err
+	}
+	for i := range ents {
+		ents[i] = d.stampEntity(ents[i])
+	}
+	return provider.ListEntitiesResult{Entities: ents}, nil
+}
+
+func (d *Driver) UpdateEntity(ctx context.Context, req provider.UpdateEntityRequest) (domain.Entity, error) {
+	if err := d.RequireAuthenticated(); err != nil {
+		return domain.Entity{}, err
+	}
+	if req.Subject.Kind != domain.SubjectSelf && req.Subject.Kind != domain.SubjectUnspecified {
+		return domain.Entity{}, domain.WrapError(domain.ErrUnsupportedCapability, "dianping.personal_web only supports updating self entity")
+	}
+	var dn, bio, avatar string
+	if req.DisplayName != nil {
+		dn = *req.DisplayName
+	}
+	if req.Bio != nil {
+		bio = *req.Bio
+	}
+	if req.Avatar != nil {
+		avatar = req.Avatar.RemoteURL
+	}
+	ent, err := d.transport.UpdateOwnProfile(ctx, dn, bio, avatar)
+	if err != nil {
+		return domain.Entity{}, err
+	}
+	return d.stampEntity(ent), nil
+}
+
+func (d *Driver) SyncEntities(_ context.Context, _ provider.SyncEntitiesRequest) (provider.SyncEntitiesResult, error) {
+	return provider.SyncEntitiesResult{}, domain.WrapError(domain.ErrUnsupportedCapability, "dianping.personal_web does not support SyncEntities")
 }
 
 // -----------------------------------------------------------------------------
-// 6. EngagementPort
+// 3. RelationPort (ActRelation only: user & shop)
 // -----------------------------------------------------------------------------
+
+func (d *Driver) ActRelation(ctx context.Context, req provider.ActRelationRequest) (provider.ActRelationResult, error) {
+	if err := d.RequireAuthenticated(); err != nil {
+		return provider.ActRelationResult{}, err
+	}
+	kind := "user"
+	switch req.Target.Kind {
+	case domain.SubjectUser, domain.SubjectUnspecified:
+		kind = "user"
+	case domain.SubjectShop:
+		kind = "shop"
+	default:
+		return provider.ActRelationResult{}, domain.WrapError(domain.ErrUnsupportedCapability, "dianping.personal_web only follows users and shops")
+	}
+	var follow bool
+	switch req.Action {
+	case domain.RelationActionFollow:
+		follow = true
+	case domain.RelationActionUnfollow:
+		follow = false
+	default:
+		return provider.ActRelationResult{}, domain.WrapError(domain.ErrUnsupportedCapability, "unsupported relation action: "+string(req.Action))
+	}
+	if err := d.transport.FollowMember(ctx, req.Target.ID, kind, follow); err != nil {
+		return provider.ActRelationResult{}, err
+	}
+	state := "removed"
+	if follow {
+		state = "active"
+	}
+	edge := domain.RelationEdge{
+		EdgeID:    req.Target.ID,
+		AccountID: d.Config().AccountID,
+		Platform:  Platform,
+		Target:    req.Target,
+		Kind:      domain.RelationKindFollowing,
+		Direction: "outgoing",
+		State:     state,
+		UpdatedAt: d.Now(),
+	}
+	return provider.ActRelationResult{Handled: true, Edge: &edge}, nil
+}
+
+// -----------------------------------------------------------------------------
+// 4. ContentPort (GetContent, ListContent, ListComments, PostComment)
+// -----------------------------------------------------------------------------
+
+func (d *Driver) stampPub(p domain.Publication) domain.Publication {
+	p.AccountID = d.Config().AccountID
+	if p.Subject.IsZero() && p.PublicationID != "" {
+		p.Subject = domain.PublicationSubject(p.PublicationID, "")
+	}
+	return p
+}
+
+func (d *Driver) stampComment(c domain.Comment) domain.Comment {
+	c.AccountID = d.Config().AccountID
+	if c.Subject.IsZero() && c.CommentID != "" {
+		c.Subject = domain.CommentSubject(c.Target.ID, c.CommentID)
+	}
+	return c
+}
+
+func (d *Driver) GetContent(ctx context.Context, req provider.GetContentRequest) (domain.Publication, error) {
+	if err := d.requireReadable(); err != nil {
+		return domain.Publication{}, err
+	}
+	pub, err := d.transport.GetFeedItem(ctx, req.Subject.ID)
+	if err != nil {
+		return domain.Publication{}, err
+	}
+	return d.stampPub(pub), nil
+}
+
+func (d *Driver) ListContent(ctx context.Context, req provider.ListContentRequest) (provider.ListContentResult, error) {
+	if err := d.requireReadable(); err != nil {
+		return provider.ListContentResult{}, err
+	}
+	if req.Target.Kind == domain.SubjectShop {
+		reviews, next, err := d.transport.ListShopReviews(ctx, req.Target.ID, req.PageSize, req.PageToken)
+		if err != nil {
+			return provider.ListContentResult{}, err
+		}
+		items := make([]domain.Publication, 0, len(reviews))
+		for _, r := range reviews {
+			container := req.Target
+			items = append(items, domain.Publication{
+				Subject:         domain.PublicationSubject(r.CommentID, ""),
+				PublicationID:   r.CommentID,
+				AccountID:       d.Config().AccountID,
+				Platform:        Platform,
+				Container:       &container,
+				Kind:            domain.ContentKindReview,
+				Status:          domain.PublishStatusPublished,
+				RemoteID:        r.CommentID,
+				AuthorID:        r.AuthorID,
+				AuthorName:      r.AuthorName,
+				AuthorAvatarURL: r.AuthorAvatarURL,
+				Body:            r.Text,
+				PublishedAt:     r.CreatedAt,
+				CreatedAt:       r.CreatedAt,
+				UpdatedAt:       r.CreatedAt,
+				Extras:          r.Extras,
+			})
+		}
+		return provider.ListContentResult{Items: items, NextPageToken: next}, nil
+	}
+	memberID := ""
+	if req.Target.Kind == domain.SubjectUser {
+		memberID = req.Target.ID
+	}
+	if memberID == "" {
+		memberID = d.transport.SelfMemberID()
+	}
+	pubs, next, err := d.transport.ListUserFeeds(ctx, memberID, req.FeedKind, req.PageSize, req.PageToken)
+	if err != nil {
+		return provider.ListContentResult{}, err
+	}
+	for i := range pubs {
+		pubs[i] = d.stampPub(pubs[i])
+	}
+	return provider.ListContentResult{Items: pubs, NextPageToken: next}, nil
+}
 
 func (d *Driver) ListComments(ctx context.Context, req provider.ListCommentsRequest) (provider.ListCommentsResult, error) {
-	if err := d.requireOnline(); err != nil {
+	if err := d.requireReadable(); err != nil {
 		return provider.ListCommentsResult{}, err
 	}
-	comments, next, err := d.transport.ListShopReviews(ctx, req.ContentID, maxInt32(req.PageSize, 20), req.PageToken)
+	list, next, err := d.transport.ListShopReviews(ctx, req.Target.ID, req.PageSize, req.PageToken)
 	if err != nil {
 		return provider.ListCommentsResult{}, err
 	}
-	for i := range comments {
-		comments[i].AccountID = d.cfg.AccountID
+	for i := range list {
+		list[i] = d.stampComment(list[i])
 	}
-	return provider.ListCommentsResult{Comments: comments, NextPageToken: next}, nil
+	return provider.ListCommentsResult{Comments: list, NextPageToken: next}, nil
 }
 
-func (d *Driver) ReplyComment(ctx context.Context, req provider.ReplyCommentRequest) (domain.Comment, error) {
-	if err := d.requireCookieSession(); err != nil {
+func (d *Driver) PostComment(ctx context.Context, req provider.PostCommentRequest) (domain.Comment, error) {
+	if err := d.RequireAuthenticated(); err != nil {
 		return domain.Comment{}, err
 	}
-	cmt, err := d.transport.ReplyReview(ctx, req.ContentID, req.ParentCommentID, req.Text)
+	c, err := d.transport.ReplyReview(ctx, req.Target.ID, req.ParentCommentID, req.Text)
 	if err != nil {
 		return domain.Comment{}, err
 	}
-	cmt.AccountID = d.cfg.AccountID
-	return cmt, nil
+	return d.stampComment(c), nil
 }
 
-func (d *Driver) DeleteComment(ctx context.Context, req provider.DeleteCommentRequest) error {
-	if err := d.requireCookieSession(); err != nil {
-		return err
-	}
-	return d.transport.DeleteReviewComment(ctx, req.ContentID, req.CommentID)
-}
-
-func (d *Driver) PinComment(_ context.Context, _ provider.PinCommentRequest) (domain.Comment, error) {
-	return domain.Comment{}, domain.WrapError(domain.ErrUnsupportedCapability, "dianping.personal_web does not support PinComment")
-}
+// -----------------------------------------------------------------------------
+// 5. InteractionPort (SetReaction, DeleteSubject)
+// -----------------------------------------------------------------------------
 
 func (d *Driver) SetReaction(ctx context.Context, req provider.SetReactionRequest) (bool, error) {
-	if err := d.requireCookieSession(); err != nil {
+	if err := d.RequireAuthenticated(); err != nil {
 		return false, err
 	}
-	if req.Reaction != "" && !strings.EqualFold(req.Reaction, "like") {
-		return false, domain.WrapError(domain.ErrUnsupportedCapability, "dianping.personal_web only supports like/flower reaction")
+	switch req.Subject.Kind {
+	case domain.SubjectComment:
+		return d.transport.SetReaction(ctx, req.Subject.ContainerID, req.Subject.ID, req.Reaction, req.Active)
+	case domain.SubjectPublication, domain.SubjectUnspecified:
+		return d.transport.SetReaction(ctx, req.Subject.ID, "", req.Reaction, req.Active)
+	default:
+		return false, domain.WrapError(domain.ErrUnsupportedCapability, "unsupported reaction subject kind: "+string(req.Subject.Kind))
 	}
-	contentID, commentID := req.TargetID, req.SubjectID
-	if strings.EqualFold(req.SubjectKind, "content") || strings.EqualFold(req.SubjectKind, "message") {
-		contentID, commentID = req.SubjectID, ""
+}
+
+func (d *Driver) DeleteSubject(ctx context.Context, req provider.DeleteSubjectRequest) error {
+	if err := d.RequireAuthenticated(); err != nil {
+		return err
 	}
-	return d.transport.SetReaction(ctx, contentID, commentID, req.Reaction, req.Active)
+	switch req.Subject.Kind {
+	case domain.SubjectComment:
+		return d.transport.DeleteReviewComment(ctx, req.Subject.ContainerID, req.Subject.ID)
+	case domain.SubjectCollection:
+		return d.transport.DeleteCollection(ctx, req.Subject.ID)
+	default:
+		return domain.WrapError(domain.ErrUnsupportedCapability, "unsupported delete subject kind: "+string(req.Subject.Kind))
+	}
 }
 
 // -----------------------------------------------------------------------------
-// 7. MediaPort (download-only)
+// 6. CollectionPort & 7. TaxonomyPort
 // -----------------------------------------------------------------------------
 
-func (d *Driver) UploadMedia(_ context.Context, _ provider.UploadMediaRequest) (domain.MediaRef, error) {
-	return domain.MediaRef{}, domain.WrapError(domain.ErrUnsupportedCapability, "dianping.personal_web does not support UploadMedia")
+func (d *Driver) ListCollections(ctx context.Context, req provider.ListCollectionsRequest) (provider.ListCollectionsResult, error) {
+	if err := d.requireReadable(); err != nil {
+		return provider.ListCollectionsResult{}, err
+	}
+	items, next, err := d.transport.ListCollections(ctx, req.PageSize, req.PageToken)
+	if err != nil {
+		return provider.ListCollectionsResult{}, err
+	}
+	for i := range items {
+		items[i].AccountID = d.Config().AccountID
+	}
+	return provider.ListCollectionsResult{Items: items, NextPageToken: next}, nil
 }
+
+func (d *Driver) GetCollection(ctx context.Context, subject domain.SubjectRef) (domain.CollectionItem, error) {
+	if err := d.requireReadable(); err != nil {
+		return domain.CollectionItem{}, err
+	}
+	it, err := d.transport.GetCollection(ctx, subject.ID)
+	if err != nil {
+		return domain.CollectionItem{}, err
+	}
+	it.AccountID = d.Config().AccountID
+	return it, nil
+}
+
+func (d *Driver) SaveCollection(ctx context.Context, req provider.SaveCollectionRequest) (domain.CollectionItem, error) {
+	if err := d.RequireAuthenticated(); err != nil {
+		return domain.CollectionItem{}, err
+	}
+	var shopID string
+	if req.Source != nil {
+		shopID = req.Source.ID
+	}
+	src := domain.ShopSubject(shopID)
+	it, err := d.transport.SaveCollection(ctx, domain.CollectionItem{
+		ItemID: shopID,
+		Kind:   defaultStr(req.Kind, "shop"),
+		Title:  req.Title,
+		Text:   req.Text,
+		Source: &src,
+		Tags:   req.Tags,
+	})
+	if err != nil {
+		return domain.CollectionItem{}, err
+	}
+	it.AccountID = d.Config().AccountID
+	return it, nil
+}
+
+func (d *Driver) UpdateCollection(ctx context.Context, req provider.UpdateCollectionRequest) (domain.CollectionItem, error) {
+	if err := d.RequireAuthenticated(); err != nil {
+		return domain.CollectionItem{}, err
+	}
+	it, err := d.transport.UpdateCollection(ctx, req.Subject.ID, req.Text, req.Tags, nil)
+	if err != nil {
+		return domain.CollectionItem{}, err
+	}
+	it.AccountID = d.Config().AccountID
+	return it, nil
+}
+
+func (d *Driver) ListTags(ctx context.Context, scope domain.TagScope) ([]domain.Tag, error) {
+	if err := d.requireReadable(); err != nil {
+		return nil, err
+	}
+	if scope != domain.TagScopeCollection && scope != domain.TagScopeUnspecified {
+		return nil, domain.WrapError(domain.ErrUnsupportedCapability, "dianping.personal_web only supports collection tags")
+	}
+	return d.transport.ListCollectionTags(ctx)
+}
+
+// -----------------------------------------------------------------------------
+// 8. MediaPort (DownloadMedia, ResolveMediaRef)
+// -----------------------------------------------------------------------------
 
 func (d *Driver) DownloadMedia(ctx context.Context, ref domain.MediaRef) (io.ReadCloser, domain.BlobMeta, error) {
-	if err := d.requireOnline(); err != nil {
+	if err := d.requireReadable(); err != nil {
 		return nil, domain.BlobMeta{}, err
 	}
-	if len(ref.InlineBytes) > 0 {
-		return io.NopCloser(bytes.NewReader(ref.InlineBytes)), domain.BlobMeta{
-			BlobSHA256: sha256Hex(ref.InlineBytes),
-			MimeType:   defaultStr(ref.MimeType, "application/octet-stream"),
-			Filename:   ref.Filename,
-			SizeBytes:  int64(len(ref.InlineBytes)),
-			AccountID:  d.cfg.AccountID,
-			CreatedAt:  d.now(),
-		}, nil
+	if ref.State() == domain.MediaRefStateBlob {
+		return d.Host().OpenMedia(ctx, ref)
 	}
-	if ref.BlobSHA256 != "" && d.host.ResolveBlob != nil {
-		data, meta, err := d.host.ResolveBlob(ctx, ref.BlobSHA256)
-		if err != nil {
-			return nil, domain.BlobMeta{}, domain.NormalizeError(err)
-		}
-		meta.AccountID = d.cfg.AccountID
-		return io.NopCloser(bytes.NewReader(data)), meta, nil
-	}
-	rc, meta, err := d.transport.DownloadMedia(ctx, ref)
-	if err != nil {
-		return nil, domain.BlobMeta{}, err
-	}
-	meta.AccountID = d.cfg.AccountID
-	return rc, meta, nil
+	return d.transport.DownloadMedia(ctx, ref)
 }
 
 func (d *Driver) ResolveMediaRef(ctx context.Context, ref domain.MediaRef) (domain.MediaRef, error) {
-	if err := d.requireOnline(); err != nil {
+	if err := d.requireReadable(); err != nil {
 		return domain.MediaRef{}, err
 	}
 	return d.transport.ResolveMediaRef(ctx, ref)
 }
 
 // -----------------------------------------------------------------------------
-// 8. AnalyticsPort
+// 9. InsightPort
 // -----------------------------------------------------------------------------
 
-func (d *Driver) GetAccountMetrics(ctx context.Context, _ provider.GetAccountMetricsRequest) (domain.MetricSnapshot, error) {
-	if err := d.requireOnline(); err != nil {
-		return domain.MetricSnapshot{}, err
-	}
-	snap, err := d.transport.GetAccountMetrics(ctx)
-	if err != nil {
-		return domain.MetricSnapshot{}, err
-	}
-	snap.AccountID = d.cfg.AccountID
-	return snap, nil
-}
-
-func (d *Driver) GetContentMetrics(ctx context.Context, req provider.GetContentMetricsRequest) (domain.MetricSnapshot, error) {
-	if err := d.requireOnline(); err != nil {
-		return domain.MetricSnapshot{}, err
-	}
-	snap, err := d.transport.GetShopMetrics(ctx, req.ContentID)
-	if err != nil {
-		return domain.MetricSnapshot{}, err
-	}
-	snap.AccountID = d.cfg.AccountID
-	return snap, nil
-}
-
-// -----------------------------------------------------------------------------
-// 10. ProfilePort
-// -----------------------------------------------------------------------------
-
-func (d *Driver) GetOwnProfile(ctx context.Context, _ provider.GetOwnProfileRequest) (domain.OwnProfile, error) {
-	if err := d.requireOnline(); err != nil {
-		return domain.OwnProfile{}, err
-	}
-	prof, err := d.transport.GetOwnProfile(ctx)
-	if err != nil {
-		return domain.OwnProfile{}, err
-	}
-	prof.AccountID = d.cfg.AccountID
-	return prof, nil
-}
-
-func (d *Driver) UpdateOwnProfile(ctx context.Context, req provider.UpdateOwnProfileRequest) (domain.OwnProfile, error) {
-	if err := d.requireCookieSession(); err != nil {
-		return domain.OwnProfile{}, err
-	}
-	var displayName, bio, avatarURL string
-	if req.DisplayName != nil {
-		displayName = *req.DisplayName
-	}
-	if req.Bio != nil {
-		bio = *req.Bio
-	}
-	if req.Avatar != nil {
-		avatarURL = req.Avatar.RemoteURL
-	}
-	prof, err := d.transport.UpdateOwnProfile(ctx, displayName, bio, avatarURL)
-	if err != nil {
-		return domain.OwnProfile{}, err
-	}
-	prof.AccountID = d.cfg.AccountID
-	return prof, nil
-}
-
-func (d *Driver) GetTextStatus(_ context.Context) (domain.TextStatus, error) {
-	return domain.TextStatus{}, domain.WrapError(domain.ErrUnsupportedCapability, "dianping.personal_web does not support GetTextStatus")
-}
-
-func (d *Driver) SetTextStatus(_ context.Context, _ provider.SetTextStatusRequest) (domain.TextStatus, error) {
-	return domain.TextStatus{}, domain.WrapError(domain.ErrUnsupportedCapability, "dianping.personal_web does not support SetTextStatus")
-}
-
-func (d *Driver) ClearTextStatus(_ context.Context) error {
-	return domain.WrapError(domain.ErrUnsupportedCapability, "dianping.personal_web does not support ClearTextStatus")
-}
-
-func (d *Driver) SetTyping(_ context.Context, _ provider.SetTypingRequest) (provider.SetTypingResult, error) {
-	return provider.SetTypingResult{}, domain.WrapError(domain.ErrUnsupportedCapability, "dianping.personal_web does not support SetTyping")
-}
-
-// -----------------------------------------------------------------------------
-// 12. FeedPort
-// -----------------------------------------------------------------------------
-
-func (d *Driver) ListFeed(ctx context.Context, req provider.ListFeedRequest) (provider.ListFeedResult, error) {
-	if err := d.requireOnline(); err != nil {
-		return provider.ListFeedResult{}, err
-	}
-	size := maxInt32(req.PageSize, 20)
-	feedKind := strings.ToLower(strings.TrimSpace(req.FeedKind))
-	if strings.TrimSpace(req.AuthorID) == "" && (feedKind == "watch" || feedKind == "subscriptions" || d.transport.SelfMemberID() == "") {
-		targets := d.watchTargets()
-		handles := make([]string, 0, len(targets))
-		targetsByRef := make(map[string][]watchTarget, len(targets))
-		for _, wt := range targets {
-			if _, seen := targetsByRef[wt.ref]; !seen {
-				handles = append(handles, wt.ref)
-			}
-			targetsByRef[wt.ref] = append(targetsByRef[wt.ref], wt)
+func (d *Driver) GetMetrics(ctx context.Context, req provider.GetMetricsRequest) (domain.MetricSnapshot, error) {
+	switch req.Subject.Kind {
+	case domain.SubjectSelf, domain.SubjectUnspecified:
+		if err := d.requireReadable(); err != nil {
+			return domain.MetricSnapshot{}, err
 		}
-		return provider.AggregateFeed(ctx, d.cfg.AccountID, handles, size, func(ctx context.Context, target string) ([]domain.Publication, error) {
-			wTargets := targetsByRef[target]
-			if len(wTargets) == 1 && wTargets[0].kind != "shop" {
-				items, _, err := d.transport.ListUserFeeds(ctx, target, req.FeedKind, size, "")
-				return items, err
-			}
-			var combined []domain.Publication
-			var firstErr error
-			for _, wt := range wTargets {
-				var (
-					items []domain.Publication
-					err   error
-				)
-				if wt.kind == "shop" {
-					items, err = d.fetchWatched(ctx, wt)
-				} else {
-					items, _, err = d.transport.ListUserFeeds(ctx, wt.ref, req.FeedKind, size, "")
-				}
-				if err != nil {
-					if firstErr == nil {
-						firstErr = err
-					}
-					continue
-				}
-				combined = append(combined, items...)
-			}
-			if len(combined) == 0 && firstErr != nil {
-				return nil, firstErr
-			}
-			return combined, nil
-		})
+		m, err := d.transport.GetAccountMetrics(ctx)
+		if err != nil {
+			return domain.MetricSnapshot{}, err
+		}
+		m.AccountID = d.Config().AccountID
+		return m, nil
+	case domain.SubjectShop:
+		if err := d.requireReadable(); err != nil {
+			return domain.MetricSnapshot{}, err
+		}
+		m, err := d.transport.GetShopMetrics(ctx, req.Subject.ID)
+		if err != nil {
+			return domain.MetricSnapshot{}, err
+		}
+		m.AccountID = d.Config().AccountID
+		return m, nil
+	default:
+		return domain.MetricSnapshot{}, domain.WrapError(domain.ErrUnsupportedCapability, "unsupported metrics subject kind: "+string(req.Subject.Kind))
 	}
-	items, next, err := d.transport.ListUserFeeds(ctx, req.AuthorID, req.FeedKind, size, req.PageToken)
-	if err != nil {
-		return provider.ListFeedResult{}, err
-	}
-	for i := range items {
-		items[i].AccountID = d.cfg.AccountID
-	}
-	return provider.ListFeedResult{Items: items, NextPageToken: next}, nil
 }
 
-func (d *Driver) GetFeedItem(ctx context.Context, req provider.GetFeedItemRequest) (domain.Publication, error) {
-	if err := d.requireOnline(); err != nil {
-		return domain.Publication{}, err
-	}
-	pub, err := d.transport.GetFeedItem(ctx, req.ItemID)
-	if err != nil {
-		return domain.Publication{}, err
-	}
-	pub.AccountID = d.cfg.AccountID
-	return pub, nil
-}
-
-func (d *Driver) PinFeedItem(_ context.Context, _ provider.PinFeedItemRequest) (domain.Publication, error) {
-	return domain.Publication{}, domain.WrapError(domain.ErrUnsupportedCapability, "dianping.personal_web does not support PinFeedItem")
-}
-
-func (d *Driver) ReadArticle(ctx context.Context, req provider.ReadArticleRequest) (domain.ArticleContent, error) {
-	if err := d.requireOnline(); err != nil {
+func (d *Driver) ExtractArticle(ctx context.Context, req provider.ExtractArticleRequest) (domain.ArticleContent, error) {
+	if err := d.requireReadable(); err != nil {
 		return domain.ArticleContent{}, err
 	}
-	return d.transport.ReadArticle(ctx, req.SourceID)
-}
-
-func (d *Driver) ListSubscriptions(_ context.Context, req provider.ListSubscriptionsRequest) (provider.ListSubscriptionsResult, error) {
-	if err := d.requireOnline(); err != nil {
-		return provider.ListSubscriptionsResult{}, err
+	id := strings.TrimSpace(req.Subject.ID)
+	if id == "" && req.URL != "" {
+		parts := strings.Split(strings.TrimRight(req.URL, "/"), "/")
+		id = parts[len(parts)-1]
 	}
-	q := strings.ToLower(strings.TrimSpace(req.Query))
-	d.mu.RLock()
-	out := make([]domain.Subscription, 0, len(d.watchMap))
-	for _, s := range d.watchMap {
-		if req.Kind != "" && req.Kind != s.Kind {
-			continue
-		}
-		if q != "" && !strings.Contains(strings.ToLower(s.SubscriptionID+" "+s.Name), q) {
-			continue
-		}
-		out = append(out, s)
+	if id == "" {
+		return domain.ArticleContent{}, domain.WrapError(domain.ErrInvalidArgument, "subject.id or url is required for ExtractArticle")
 	}
-	d.mu.RUnlock()
-	slices.SortFunc(out, func(a, b domain.Subscription) int {
-		if c := strings.Compare(a.Kind, b.Kind); c != 0 {
-			return c
-		}
-		return strings.Compare(a.SubscriptionID, b.SubscriptionID)
-	})
-	return provider.ListSubscriptionsResult{Subscriptions: out}, nil
-}
-
-func (d *Driver) HandleSubscription(ctx context.Context, req provider.HandleSubscriptionRequest) (provider.HandleSubscriptionResult, error) {
-	if err := d.requireOnline(); err != nil {
-		return provider.HandleSubscriptionResult{}, err
-	}
-	rawID := defaultStr(req.SubscriptionID, req.TargetRef)
-	if strings.TrimSpace(rawID) == "" {
-		return provider.HandleSubscriptionResult{}, domain.WrapError(domain.ErrInvalidArgument, "subscription_id or target_ref is required")
-	}
-	kind, clean, explicit := parseWatchRef(rawID, "user")
-	if clean == "" {
-		return provider.HandleSubscriptionResult{}, domain.WrapError(domain.ErrInvalidArgument, "subscription_id or target_ref is required")
-	}
-	if !explicit && strings.HasPrefix(strings.ToUpper(clean), "G") {
-		kind = "shop"
-	}
-	d.mu.RLock()
-	cookieAuthed := d.cookieAuthed
-	d.mu.RUnlock()
-	switch req.Action {
-	case domain.SubscriptionActionFollow:
-		if cookieAuthed {
-			if err := d.transport.FollowMember(ctx, clean, kind, true); err != nil {
-				return provider.HandleSubscriptionResult{}, err
-			}
-		}
-		sub := domain.Subscription{
-			SubscriptionID: clean,
-			AccountID:      d.cfg.AccountID,
-			Platform:       Platform,
-			Name:           clean,
-			Handle:         clean,
-			Kind:           kind,
-		}
-		key := kind + ":" + clean
-		d.mu.Lock()
-		if existing, ok := d.watchMap[key]; ok {
-			sub = existing
-		} else {
-			d.watchMap[key] = sub
-		}
-		d.ensurePollerLocked()
-		d.mu.Unlock()
-		return provider.HandleSubscriptionResult{Handled: true, Subscription: &sub}, nil
-	case domain.SubscriptionActionUnfollow:
-		if !explicit && kind == "user" {
-			d.mu.RLock()
-			_, hasShop := d.watchMap["shop:"+clean]
-			_, hasUser := d.watchMap["user:"+clean]
-			d.mu.RUnlock()
-			if hasShop && !hasUser {
-				kind = "shop"
-			}
-		}
-		if cookieAuthed {
-			if err := d.transport.FollowMember(ctx, clean, kind, false); err != nil {
-				return provider.HandleSubscriptionResult{}, err
-			}
-		}
-		key := kind + ":" + clean
-		d.mu.Lock()
-		delete(d.watchMap, key)
-		d.mu.Unlock()
-		if d.poller != nil {
-			d.poller.forget(key)
-		}
-		return provider.HandleSubscriptionResult{Handled: true}, nil
-	default:
-		return provider.HandleSubscriptionResult{}, domain.WrapError(domain.ErrUnsupportedCapability, "dianping.personal_web only supports follow/unfollow subscription actions")
-	}
-}
-
-// -----------------------------------------------------------------------------
-// 13. CollectionPort
-// -----------------------------------------------------------------------------
-
-func (d *Driver) ListCollections(ctx context.Context, req provider.ListCollectionsRequest) (provider.ListCollectionsResult, error) {
-	if err := d.requireOnline(); err != nil {
-		return provider.ListCollectionsResult{}, err
-	}
-	items, next, err := d.transport.ListCollections(ctx, maxInt32(req.PageSize, 20), req.PageToken)
-	if err != nil {
-		return provider.ListCollectionsResult{}, err
-	}
-	for i := range items {
-		items[i].AccountID = d.cfg.AccountID
-	}
-	return provider.ListCollectionsResult{Items: items, NextPageToken: next}, nil
-}
-
-func (d *Driver) GetCollection(ctx context.Context, itemID string) (domain.CollectionItem, error) {
-	if err := d.requireOnline(); err != nil {
-		return domain.CollectionItem{}, err
-	}
-	it, err := d.transport.GetCollection(ctx, itemID)
-	if err != nil {
-		return domain.CollectionItem{}, err
-	}
-	it.AccountID = d.cfg.AccountID
-	return it, nil
-}
-
-func (d *Driver) SaveCollection(ctx context.Context, req provider.SaveCollectionRequest) (domain.CollectionItem, error) {
-	if err := d.requireCookieSession(); err != nil {
-		return domain.CollectionItem{}, err
-	}
-	it, err := d.transport.SaveCollection(ctx, domain.CollectionItem{
-		ItemID:    req.SourceMessageID,
-		AccountID: d.cfg.AccountID,
-		Platform:  Platform,
-		Kind:      defaultStr(req.Kind, "shop"),
-		Title:     req.Title,
-		Text:      req.Text,
-		SourceID:  req.SourceMessageID,
-		Tags:      req.Tags,
-		Media:     req.Media,
-		Extras:    req.Extras,
-	})
-	if err != nil {
-		return domain.CollectionItem{}, err
-	}
-	it.AccountID = d.cfg.AccountID
-	return it, nil
-}
-
-func (d *Driver) UpdateCollection(ctx context.Context, req provider.UpdateCollectionRequest) (domain.CollectionItem, error) {
-	if err := d.requireCookieSession(); err != nil {
-		return domain.CollectionItem{}, err
-	}
-	it, err := d.transport.UpdateCollection(ctx, req.ItemID, req.Text, req.AddTags, req.RemoveTags)
-	if err != nil {
-		return domain.CollectionItem{}, err
-	}
-	it.AccountID = d.cfg.AccountID
-	return it, nil
-}
-
-func (d *Driver) DeleteCollection(ctx context.Context, itemID string) error {
-	if err := d.requireCookieSession(); err != nil {
-		return err
-	}
-	return d.transport.DeleteCollection(ctx, itemID)
-}
-
-func (d *Driver) ListCollectionTags(ctx context.Context) ([]domain.CollectionTag, error) {
-	if err := d.requireOnline(); err != nil {
-		return nil, err
-	}
-	return d.transport.ListCollectionTags(ctx)
+	return d.transport.ReadArticle(ctx, id)
 }

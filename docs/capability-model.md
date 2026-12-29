@@ -1,25 +1,19 @@
-# Capability Model & 14 Segregated Ports
+# Capability Model & 13 Optional Domain Ports
 
-Society v2 integrates cross-platform instant messaging (IM) and social/content platform protocols (both **official open APIs and private protocols**). Its core goal is to unify authentication, messaging, group moderation, publishing, engagement, media, analytics, subscriptions, collections, and payments under one consistent contract. Through a **minimal core driver + 14 orthogonal optional segregated ports + dual-layer capability resolution + namespaced `Extras`**, host applications depend only on abstract ports while each platform (Telegram, WeChat Personal / Official Account, X Official API / Personal Web / zero-account Guest feed subscription, TikTok, Douyin, Xiaohongshu, Xueqiu, Dianping, and custom platforms) plugs in as an independent `Provider` module.
+Society v2 integrates cross-platform instant messaging (IM) and social/content platform protocols (official APIs, native protocols, and private web/guest adapters) through **minimal `AccountDriver` lifecycles + 13 orthogonal optional ports (46 methods) + 83 target-dimensional flat capabilities + dual-layer runtime resolution**.
 
 ---
 
-## 1. Minimal Core Contract: `ProviderFactory` & `AccountDriver`
+## 1. Core Contracts: `ProviderFactory` & `AccountDriver`
 
-Every platform adapter implements two minimal interfaces defined in `core/seam/provider`:
+Every provider directory exposes one `NewFactory()` constructor implementing `core/seam/provider.ProviderFactory`:
 
 ```go
-// ProviderFactory describes provider metadata and credential schema, and constructs account drivers.
 type ProviderFactory interface {
-    // Descriptor returns static metadata including Type ("<platform>.<runtime>"),
-    // StaticCaps, ConfigSchema, and ExtraSchemas.
     Descriptor() ProviderDescriptor
-
-    // NewDriver constructs an AccountDriver using decrypted account config and host runtime services.
     NewDriver(ctx context.Context, cfg AccountConfig, host HostServices) (AccountDriver, error)
 }
 
-// AccountDriver is the minimal lifecycle interface for one account instance, containing no write business methods.
 type AccountDriver interface {
     Descriptor() ProviderDescriptor
     Start(ctx context.Context) error
@@ -30,157 +24,66 @@ type AccountDriver interface {
 }
 ```
 
-### Core Design Constraints
-
-1. **No overloaded getters/setters**: All methods follow explicit symmetrical verb conventions (`Get*` / `Set*` / `List*` / `Send*` / `Reply*` / `Add*` / `Remove*` / `Publish*` / `Delete*`). Methods overloaded by argument count (read with zero args, write with one arg) are forbidden.
-2. **Composable optional ports**: An `AccountDriver` implements any subset of the 14 optional port interfaces below. Before dispatching a call, `core/engine` checks both interface implementation and runtime capability activation, returning `domain.ErrUnsupportedCapability` when unavailable.
-3. **Provider naming & structured metadata**: Provider types follow `<platform>.<runtime>`, or `<platform>.<account>_<channel>` when distinguishing access channels and account kinds (for example `mock.memory`, `telegram.bot`, `telegram.mtproto`, `wechat.oa`, `wechat.personal`, `x.api_v2`, `x.personal_web`, `x.guest_web`, `tiktok.api`, `douyin.open_api`, `douyin.personal_web`, `xiaohongshu.personal_web`, `xueqiu.personal_web`, `dianping.personal_web`). Every `ProviderDescriptor` explicitly sets typed `AccessChannel` (`official` / `private` / `mock`) and `AccountKind` (`personal` / `creator` / `official_account` / `bot` / `enterprise` / `merchant` / `open_authorized` / `guest` / `mock`) so callers can filter without parsing strings.
-4. **Runtime tier capabilities**: 5 canonical runtime tier keys exist: `runtime.official_api` (`RuntimeOfficialAPI`), `runtime.bot_api` (`RuntimeBotAPI`), `runtime.mtproto` (`RuntimeMTProto`), `runtime.native_protocol` (`RuntimeNativeProtocol`), and `runtime.private_web` (`RuntimePrivateWeb`).
-
----
-
-## 2. The 14 Optional Segregated Ports
-
-| # | Port Interface | Canonical Capabilities (`core/capability`) | Core Methods (Symmetrical Verbs) |
-|---|---|---|---|
-| 1 | `AuthPort` | `auth.qr`, `auth.code`, `auth.oauth` | `StartAuth`, `SubmitAuth`, `WatchAuth`, `Logout` |
-| 2 | `MessagingPort` | `messaging.send`, `messaging.reply`, `messaging.recall`, `messaging.edit`, `messaging.forward`, `messaging.history`, `messaging.mark_read` | `SendMessage`, `ReplyMessage`, `RecallMessage`, `EditMessage`, `ForwardMessage`, `ListMessages`, `MarkRead` |
-| 3 | `DirectoryPort` | `directory.targets`, `directory.contacts`, `directory.alias`, `directory.sync`, `room.friendship` | `ListTargets`, `GetContact`, `SearchContacts`, `SetContactAlias`, `SyncDirectory`, `HandleFriendship` |
-| 4 | `RoomModerationPort` | `room.read`, `room.members`, `room.topic`, `room.announce`, `room.moderate`, `room.pin` | `GetRoom`, `ListRoomMembers`, `AddRoomMembers`, `RemoveRoomMembers`, `SetRoomTopic`, `SetRoomAnnounce`, `RestrictMember`, `PinMessage` |
-| 5 | `PublishingPort` | `publish.text`, `publish.image`, `publish.gallery`, `publish.video`, `publish.article_html`, `publish.draft`, `publish.schedule`, `publish.delete` | `PublishContent`, `SaveDraft`, `SchedulePublish`, `GetPublishStatus`, `DeletePublication` |
-| 6 | `EngagementPort` | `engage.comments_read`, `engage.comments_reply`, `engage.comments_delete`, `engage.comments_pin`, `engage.reaction` | `ListComments`, `ReplyComment`, `DeleteComment`, `PinComment`, `SetReaction` |
-| 7 | `MediaPort` | `media.upload`, `media.download` | `UploadMedia`, `DownloadMedia`, `ResolveMediaRef` |
-| 8 | `AnalyticsPort` | `analytics.account`, `analytics.content` | `GetAccountMetrics`, `GetContentMetrics` |
-| 9 | `WebhookInboundPort` | `webhook.inbound` | `WebhookSpec`, `HandleWebhook` (dynamically mounted by `core/engine` via `core/scope` under `/webhooks/{provider}/{account}`) |
-| 10 | `ProfilePort` | `profile.read`, `profile.write`, `profile.status`, `presence.typing` | `GetOwnProfile`, `UpdateOwnProfile`, `GetTextStatus`, `SetTextStatus`, `ClearTextStatus`, `SetTyping` (6 methods) |
-| 11 | `ConversationPort` | `messaging.search`, `messaging.translate`, `messaging.transcribe`, `directory.target_settings`, `directory.contact_manage`, `directory.labels_read`, `room.create`, `room.leave`, `room.settings`, `room.qr_code`, `room.friendship_read` | `SearchMessages`, `TranslateMessage`, `TranscribeMessage`, `SetTargetSettings`, `CreateRoom`, `LeaveRoom`, `UpdateRoomSettings`, `GetRoomQRCode`, `UpdateContact`, `ListContactLabels`, `CreateContactLabel`, `DeleteContactLabel`, `ListFriendRequests` (13 methods) |
-| 12 | `FeedPort` | `feed.read`, `feed.pin`, `feed.article_read`, `subscription.read`, `subscription.write` | `ListFeed`, `GetFeedItem`, `PinFeedItem`, `ReadArticle`, `ListSubscriptions`, `HandleSubscription` (6 methods) |
-| 13 | `CollectionPort` | `collection.read`, `collection.write` | `ListCollections`, `GetCollection`, `SaveCollection`, `UpdateCollection`, `DeleteCollection`, `ListCollectionTags` (6 methods) |
-| 14 | `PaymentPort` | `payment.read`, `payment.act` | `ListPayments`, `GetPayment`, `HandlePayment` (3 methods; requires `Confirm: true`, guarded by write toggle, cooldown, and idempotency) |
-
-### Aggregate feed failures
-
-`ListFeedResult.Failures` reports the target ID, stable domain code, canonical message, retryability and retry delay. Use `Failure.Sentinel()` to map codes to domain errors. A successful empty page counts as success. If every target fails, the error carries sanitized failures in its details; mixed categories use `ErrUpstreamTemporary`. Results use deterministic target order for deduplication and newest-first publication order.
-
-### Engine Guardrail Pipeline for Port Dispatch
-
-Every write operation dispatched through `core/engine` (such as `SendMessage`, `PublishContent`, `ReplyComment`, or `RemoveRoomMembers`) passes through a uniform guardrail pipeline:
-
-1. **Capability check**: Verifies the `AccountDriver` implements the target port and that the capability is currently `Active` in `ResolveCapabilities()`.
-2. **Write toggle check**: Verifies `WriteEnabled` is `true` on the account (otherwise returns `domain.ErrWriteDisabled`).
-3. **Idempotency check**: When `idempotency_key` is provided, replays the cached result within the 24-hour window or returns `domain.ErrIdempotencyConflict` on payload mismatch.
-4. **Cooldown check**: Enforces per-account `Cooldown` on non-staging write operations (`IsCooldownWriteCap`) to prevent burst risk-control triggers (returns `domain.ErrCooldownActive` with `RetryAfter`). Staging writes (`UploadMedia` and `SaveDraft`) still require `WriteEnabled=true` but are exempt from cooldown enforcement.
-5. **Waterfall interception**: Runs synchronous `core/event` Waterfall hooks so host middleware can inspect, mutate, or reject the operation. Modified media, extras and publication capabilities are validated again before dispatch.
-6. **Execution & event logging**: Invokes the driver method and appends the ordered `EventEnvelope`.
-
-### 2.1 Extended Ports (Ports #10–#14): Capabilities, Domain Models & SDK Sub-Clients
-
-`core/capability` defines **68 canonical capability keys** (5 runtime tiers including `RuntimePrivateWeb` + 63 port capabilities; 38 write capabilities gated by `IsWriteCap` and 30 read/runtime capabilities). Ports #10–#14 introduced `RuntimeNativeProtocol` and **24 capability keys** (12 write + 12 read):
-
-- **Write capabilities (12)**: `profile.write`, `profile.status`, `presence.typing`, `directory.target_settings`, `directory.contact_manage`, `room.create`, `room.leave`, `room.settings`, `feed.pin`, `subscription.write`, `collection.write`, `payment.act`
-- **Read capabilities (12)**: `profile.read`, `messaging.search`, `messaging.translate`, `messaging.transcribe`, `directory.labels_read`, `room.qr_code`, `room.friendship_read`, `feed.read`, `feed.article_read`, `subscription.read`, `collection.read`, `payment.read`
-
-**Added domain types (`core/domain`)**:
-
-- **5 `MessageKind` values**: `MessageKindPat` (`"pat"`), `MessageKindGroupNote` (`"group_note"`), `MessageKindMiniProgram` (`"mini_program"`), `MessageKindChatHistory` (`"chat_history"`), `MessageKindPayment` (`"payment"`)
-- **3 enums**:
-  - `TypingMode`: `TypingModeTyping` (`"typing"`), `TypingModeRecording` (`"recording"`)
-  - `SubscriptionAction`: `SubscriptionActionFollow` (`"follow"`), `SubscriptionActionUnfollow` (`"unfollow"`), `SubscriptionActionStar` (`"star"`), `SubscriptionActionUnstar` (`"unstar"`), `SubscriptionActionMenuClick` (`"menu_click"`)
-  - `PaymentAction`: `PaymentActionAcceptTransfer` (`"accept_transfer"`), `PaymentActionRefuseTransfer` (`"refuse_transfer"`), `PaymentActionOpenRedPacket` (`"open_red_packet"`)
-- **13 models**: `OwnProfile`, `TextStatus`, `RoomQRCode`, `ContactLabel`, `FriendRequest`, `MessageTranslation`, `MessageTranscript`, `ArticleContent`, `Subscription`, `CollectionItem`, `CollectionTag`, `PaymentItem`, `PaymentActionResult`
-
-**Typed SDK sub-clients (`sdk/social.go`, 34 methods total)**:
-
-| `AccountHandle` Accessor | Returned Sub-Client | Port | Gating Capabilities | Methods |
-|---|---|---|---|---|
-| `Profile()` | `*ProfileClient` | `ProfilePort` | `profile.read`, `profile.write`, `profile.status`, `presence.typing` | 6 |
-| `Conversation()` | `*ConversationClient` | `ConversationPort` | `messaging.search`, `messaging.translate`, `messaging.transcribe`, `directory.target_settings`, `directory.contact_manage`, `directory.labels_read`, `room.create`, `room.leave`, `room.settings`, `room.qr_code`, `room.friendship_read` | 13 |
-| `Feed()` | `*FeedClient` | `FeedPort` | `feed.read`, `feed.pin`, `feed.article_read`, `subscription.read`, `subscription.write` | 6 |
-| `Collections()` | `*CollectionClient` | `CollectionPort` | `collection.read`, `collection.write` | 6 |
-| `Payments()` | `*PaymentClient` | `PaymentPort` | `payment.read`, `payment.act` | 3 |
-
-> **Notes**:
-> - `PaymentPort.HandlePayment` double-checks `Confirm: true` in both `core/engine` and `provider/wechat_personal`, and is guarded by `WriteEnabled`, `Cooldown`, and 24-hour `idempotency_key`.
-> - To unify public feeds and user subscriptions across platforms, `core/domain.Publication` includes optional author metadata (`AuthorID`, `AuthorName`, `AuthorHandle`, `AuthorAvatarURL`), and the canonical inbound topic `domain.EventTopicInboundPublication` (`"event.inbound.publication"`, matching `engine.TopicInboundPublication` and `sdk.Client.OnPublication`) is strictly isolated from outbound `PublishingPort` events (`event.publication`).
+Every `ProviderDescriptor` declares:
+- `Type`: `<platform>.<runtime>` or `<platform>.<account>_<channel>` (13 providers).
+- `AccessChannel`: `official` | `private` | `mock`.
+- `AccountKind`: `personal` | `creator` | `official_account` | `bot` | `enterprise` | `merchant` | `open_authorized` | `guest` | `mock`.
+- `StaticCaps`: Theoretical flat capability set backed by real protocol endpoints.
+- `MediaPolicy`: `AutoPreUpload`, `FetchRemoteURL`, `ReusableMediaTTL`, `MaxUploadBytes`.
+- `ConfigSchema` and `ExtraSchemas` using canonical scopes: `account`, `entity`, `relation`, `room`, `message`, `publication`, `draft`, `comment`, `interaction`, `collection`, `tag`, `media`, `event`.
 
 ---
 
-## 3. Dual-Layer Capability Resolution (Static + Runtime)
+## 2. The 13 Optional Segregated Ports (46 Methods)
 
-What a platform theoretically supports and what a specific account can execute right now are often different. Society v2 models both via `capability.Report`:
+| # | Port Interface | Methods | Canonical Capabilities |
+|---:|---|---|---|
+| 1 | `AuthPort` | `StartAuth`, `SubmitAuth`, `WatchAuth`, `Logout`, `SessionState` (5) | `auth.qr`, `auth.code`, `auth.oauth`, `auth.cookie` |
+| 2 | `EntityPort` | `GetEntity`, `ListEntities`, `UpdateEntity`, `SyncEntities` (4) | `entity.read.{self,user,conversation,room,official_account,shop,symbol}`, `entity.qr.{self,room}`, `entity.sync`, `entity.write.{self,user,conversation,room}` |
+| 3 | `RelationPort` | `ListRelations`, `ActRelation` (2) | `relation.read.{follow,friend,block}`, `relation.act.{user,official_account,shop,symbol,friend}` |
+| 4 | `RoomPort` | `CreateRoom`, `LeaveRoom`, `ListRoomMembers`, `MutateRoomMembers`, `RestrictRoomMember` (5) | `room.{members_read,create,leave,members_add,members_remove,moderate}` |
+| 5 | `MessagingPort` | `SendMessage`, `ListMessages`, `EditMessage`, `ForwardMessage`, `SetConversationState` (5) | `messaging.{history,search,mark_read,typing,send,edit,forward}` |
+| 6 | `ContentPort` | `GetContent`, `ListContent`, `PublishContent`, `ListComments`, `PostComment` (5) | `content.{read,search}`, `comment.{read,write}`, `publish.{text,image,gallery,video,article_html,review_shop,remote_schedule}` |
+| 7 | `RemoteDraftPort` | `SaveRemoteDraft`, `DeleteRemoteDraft` (2) | `publish.remote_draft` |
+| 8 | `InteractionPort` | `SetReaction`, `SetPinned`, `DeleteSubject` (3) | `react.{message,publication,comment}`, `pin.{conversation,message,publication,comment}`, `delete.{message,publication,comment,collection}` |
+| 9 | `CollectionPort` | `ListCollections`, `GetCollection`, `SaveCollection`, `UpdateCollection` (4) | `collection.{read,bookmark,note}` |
+| 10 | `TaxonomyPort` | `ListTags`, `CreateTag`, `DeleteTag`, `AssignTags` (4) | `tag.{read,manage,assign}` |
+| 11 | `MediaPort` | `UploadMedia`, `DownloadMedia`, `ResolveMediaRef` (3) | `media.{upload,download}` |
+| 12 | `InsightPort` | `GetMetrics`, `ExtractArticle` (2) | `insight.metrics.{account,content,entity}`, `insight.article_extract` |
+| 13 | `WebhookInboundPort` | `WebhookSpec`, `HandleWebhook` (2) | `webhook.inbound` |
 
-```go
-type Report struct {
-    // StaticCaps is the theoretical capability set declared by ProviderDescriptor.
-    StaticCaps Set
+Engine-derived local capabilities (3): `draft.local`, `schedule.local`, `watch.local` (`watch.local` is read-only under `IsWriteCap`).
+Runtime tier capabilities (5): `runtime.official_api`, `runtime.bot_api`, `runtime.mtproto`, `runtime.native_protocol`, `runtime.private_web`.
 
-    // ActiveCaps is the live usable capability set after runtime and policy checks.
-    ActiveCaps Set
-
-    // DisabledReasons explains why each disabled static capability is unavailable (structured i18n text).
-    DisabledReasons map[Cap]i18n.Text
-
-    // Notes carries supplementary hints (quota windows, 48h messaging limits, etc.).
-    Notes []i18n.Text
-
-    // SummaryChips provides compact capability and guardrail badges for introspection.
-    SummaryChips []SummaryChip
-}
-```
-
-### Resolution Flow
-
-```mermaid
-flowchart LR
-    S["1. Provider StaticCaps<br/>(ProviderDescriptor)"] --> M["Dual-Layer Merger<br/>(core/capability)"]
-    D["2. Driver Runtime Check<br/>(auth state / tier / API quota)"] --> M
-    E["3. Engine Policy Overlay<br/>(WriteEnabled=false / Cooldown / Draining)"] --> M
-    M --> R["CapabilityReport<br/>ActiveCaps + DisabledReasons + SummaryChips"]
-    R --> SDK["sdk.AccountHandle gates<br/>typed sub-clients"]
-```
+Total canonical constants in `core/capability.AllCaps()`: **83**.
 
 ---
 
-## 4. Namespaced `Extras` & `ExtraSchemas`
+## 3. Dual-Layer Capability Resolution & Bucketed Guardrails
 
-To keep platform-specific fields out of core domain structs, Society v2 provides **`Extras`** maps and declarative **`ExtraSchemas`** on `Message`, `ContentDraft`, `Publication`, `Account`, `EventEnvelope`, and related types:
+`capability.Report` merges:
+1. Provider `StaticCaps` declared in `ProviderDescriptor`.
+2. Live driver runtime state (`AccountStatus` and `SessionTier`: `authenticated`, `guest_readonly`, `auth_required`).
+3. Engine policy overlays (`WriteEnabled=false`, cooldown buckets `interactive` / `public` / `none`, and shutdown draining).
 
-- **Naming rule**: Every extension key must use a `<platform>.<field>` prefix (e.g., `telegram.parse_mode`, `wechat.need_open_comment`, `x.reply_settings`, `x.rest_id`, `tiktok.privacy_level`, `douyin.visibility`, `xiaohongshu.xsec_token`, `xueqiu.symbol`, `xueqiu.is_long_article`, `dianping.feed_type`, `dianping.text_obfuscated`). Unnamespaced keys are rejected during validation.
-- **Self-describing schemas**: Each `ProviderDescriptor` declares accepted and emitted field types, enum values, defaults, and multilingual descriptions via `ExtraSchemas`.
+All 12 live single-value SDK sub-clients on `*sdk.AccountHandle` (`Auth()`, `Entities()`, `Relations()`, `Rooms()`, `Messaging()`, `Content()`, `Interactions()`, `Collections()`, `Tags()`, `Watches()`, `Media()`, `Insights()`) enforce these checks uniformly in `core/engine`.
 
 ---
 
-## 5. Built-in Native Go Provider Capability Matrix
+## 4. Provider Implementation Details (13 Providers)
 
-Legend: `●` Full native support | `◐` Partial support or subject to platform permissions/tier/risk controls | `○` Not supported
-
-| Platform & Provider Type | Channel / Account Kind | Module & Deps | Auth | Messaging | Directory | RoomMod | Publishing | Engagement | Media | Analytics | Webhook | Notable `Extras` & Runtime Constraints |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| **Mock** (`mock.memory`) | `mock` / `mock` | `provider/mock` (0 external deps) | `●` | `●` | `●` | `●` | `●` | `●` | `●` | `●` | `●` | Full 14-port TCK reference driver with fault/latency injection |
-| **WeChat Personal** (`wechat.personal`) | `private` / `personal` | `provider/wechat_personal` (isolated `go.mod`) | `◐` (QR) | `◐` (no edit) | `●` | `◐` (no mute/ban) | `◐` (Moments, daemon) | `◐` (no pin, daemon) | `●` | `○` | `○` | `runtime.native_protocol`; pure-Go native Linux PC protocol default (25 caps, no daemon or CGO required, encrypted state recovery, QR auto-refresh, SILK/`VoiceTranscoder`, link/contact/location cards, room QR, label CRUD; under `RoomFriendship`, add/accept work natively while delete/reject require daemon mode; under `DirectoryContactManage`, remark/labels work natively while privacy/star/block require daemon mode) + optional `agent-wechat` HTTP+SSE daemon mode (53 caps, `Proxy: nil`) + `use_in_memory_transport`; `needs_review` never auto-retries |
-| **WeChat Official Account** (`wechat.oa`) | `official` / `official_account` | `provider/wechat_oa` (isolated `go.mod`) | `○` (static config) | `◐` (48h CS window) | `◐` (OpenID/tags) | `○` | `◐` (articles/drafts) | `◐` (featured/reply) | `●` (temp/perm) | `●` | `●` (XML/AES) | `wechat.author`, `wechat.digest`, `wechat.need_open_comment`; unverified subscription accounts disable select caps at runtime |
-| **Telegram Bot** (`telegram.bot`) | `official` / `bot` | `provider/telegram` (isolated `go.mod`) | `○` (static token) | `◐` (no history/read) | `◐` (known chats) | `◐` (remove members only; no add) | `◐` (channels) | `◐` (reactions) | `●` (<=50MB; `ResolveMediaRef` omits token URL) | `○` | `●` (Secret Header) | `telegram.parse_mode`, `telegram.reply_markup`; `RoomMembers` exposes `RemoveRoomMembers` (`banChatMember`); moderation requires admin privileges |
-| **Telegram User** (`telegram.mtproto`) | `official` / `personal` | `provider/telegram` (isolated `go.mod`) | `◐` (Phone/2FA) | `●` | `◐` (no friendship) | `●` | `◐` (channels) | `◐` (reply/delete/react) | `●` (large files) | `●` | `○` | Full history and contacts sync; protected by dynamic FloodWait cooldown |
-| **X (Twitter)** (`x.api_v2`) | `official` / `open_authorized` | `provider/x` (isolated `go.mod`) | `◐` (OAuth2 PKCE) | `◐` (DM send/history; no quote reply) | `◐` | `○` | `◐` (Tweet/Thread) | `◐` (reply/like/RT) | `●` (chunked upload) | `●` (tier-based) | `○` | `x.reply_settings`, `x.poll_options`; `MessagingReply` omitted (`ReplyMessage` returns `ErrUnsupportedCapability`); Free/Basic/Pro tiers trim `ActiveCaps` dynamically |
-| **X Personal Web** (`x.personal_web`) | `private` / `personal` | `provider/x_personal` (0 external deps) | `◐` (Cookie/Ticket) | `◐` (DM send/reply/history/read) | `◐` | `○` | `◐` (text/image/gallery/video/schedule/delete) | `◐` (no pin) | `●` | `●` | `○` | `runtime.private_web`; `auth_token`+`ct0` (or `cookie`) with optional `twid`, `query_ids` overrides, opt-in `query_id_manifest_url`, pluggable `TransactionIDGenerator`; **32 static caps**, degrades cleanly to **11 guest read-only caps** when unauthenticated; authenticated `ListFeed` defaults to home feed (`FeedKind="watch"` aggregates `watch_users`); HTTP `UpdateCollection` returns `ErrUnsupportedCapability` |
-| **X Guest Feed** (`x.guest_web`) | `private` / `guest` | `provider/x_guest` (0 external deps) | `○` (no login) | `○` | `◐` (targets & user lookup) | `○` | `○` | `◐` (read replies) | `◐` (download only) | `◐` (post metrics) | `○` | `runtime.private_web`; zero account/cookie/API key; **10 static caps across 5 ports** (no `AuthPort`); `query_ids` override, `GetUserByRestID`, `ListReplies`, `ReadArticle`, `ListTargets`; `feed_mode`: `originals` / `all` / `highlights` |
-| **TikTok Official** (`tiktok.api`) | `official` / `creator` | `provider/tiktok` (0 external deps) | `◐` (OAuth2) | `○` | `○` | `○` | `◐` (video/drafts) | `○` | `●` | `●` | `●` (HMAC; 401 + `ErrPermissionDenied`) | `tiktok.privacy_level`, `tiktok.disable_duet`; unaudited apps restricted to drafts/private |
-| **Douyin Open Platform** (`douyin.open_api`) | `official` / `open_authorized` | `provider/douyin_open` (0 external deps) | `◐` (OAuth2) | `○` | `○` | `○` | `◐` (image/video/delete) | `◐` (list/reply/pin) | `●` | `●` | `●` (SHA-1) | `runtime.official_api`; 14 static caps, `X-Douyin-Signature` verification, zero private protocol code |
-| **Douyin Personal Web** (`douyin.personal_web`) | `private` / `personal` | `provider/douyin_personal` (0 external deps) | `◐` (QR/Cookie) | `◐` | `◐` | `○` | `◐` (image/video/draft/schedule/delete) | `●` | `●` | `●` | `○` | `runtime.private_web`; pure-Go `SM3`/`a_bogus`/`X-Bogus`/Volcengine `ImageX`/`VOD` SigV4; **33 static caps**, cookie/ticket hot-auth (`AuthCode`), `SaveDraft`, `PinComment`, `PinFeedItem`, `UpdateOwnProfile`, `FeedKind="watch"` & `watch_users` polling |
-| **Xiaohongshu Personal Web** (`xiaohongshu.personal_web`) | `private` / `personal` | `provider/xiaohongshu_personal` (0 external deps) | `◐` (QR/Code/Cookie) | `○` | `◐` | `○` | `◐` (image/video/draft/schedule/delete) | `●` | `●` | `●` | `○` | `runtime.private_web`; pure-Go `xhshow` signing + `rnote.dev` gateway fallback across profile/user notes/note detail/comments/search; **29 static caps**, degrades to **10 gateway read-only caps** when logged out with `data_gateway_url`; `SaveDraft` stores self-only private notes (`xiaohongshu.draft_mode="private_note"`); unpin uses `/note/untop` & `/comment/untop`; HTTP `UpdateCollection` returns `ErrUnsupportedCapability` |
-| **Xueqiu Personal Web** (`xueqiu.personal_web`) | `private` / `personal` | `provider/xueqiu_personal` (0 external deps) | `◐` (Cookie) | `○` | `◐` | `○` | `◐` (text/image/article/delete) | `◐` (no pin) | `●` | `●` | `○` | `runtime.private_web`; default `api_base_url=https://xueqiu.com`; login detection requires `xq_a_token` plus `xq_is_login=1` or `xq_id_token`; **27 static caps**, degrades to **12 anonymous read-only caps**; article publish (`type=1`), `PinPost`, `UpdateOwnProfile`, `FeedKind="watch"`/`"home"`, HTTP `UpdateCollection` returns `ErrUnsupportedCapability` |
-| **Dianping Personal Web** (`dianping.personal_web`) | `private` / `personal` | `provider/dianping_personal` (0 external deps) | `◐` (Cookie) | `○` | `◐` | `○` | `○` | `◐` (no pin) | `◐` (download only) | `●` | `○` | `runtime.private_web`; `dianping.feed_type`, `dianping.shop_id`, `dianping.star`, `dianping.text_obfuscated`; **20 static caps**, degrades to **12-15 gateway read-only caps** without cookie (`ProfileRead`, `AnalyticsAccount`, and `CollectionRead` require `member_id`); `SearchMembers`, review reply/delete/flower, `UpdateOwnProfile`, `ReadArticle`, collection CRUD, `FeedKind="watch"`, `watch_users` + `watch_shops` polling |
-
-### Extended Port Capability Matrix (Ports #10–#14)
-
-| Platform & Provider Type | Profile (#10) | Conversation (#11) | Feed (#12) | Collection (#13) | Payment (#14) | Notes |
-|---|---|---|---|---|---|---|
-| **Mock** (`mock.memory`) | `●` | `●` | `●` | `●` | `●` | Full-port reference implementation passing all `testing/societytest` suites |
-| **WeChat Personal** (`wechat.personal`) | `●` | `●` | `●` | `●` | `●` | Implements 12 optional ports (excluding `AnalyticsPort` and `WebhookInboundPort`): **25 active caps in pure-Go native mode** (default), **53 static caps in daemon mode** (`agent-wechat`); `HandlePayment` requires `Confirm: true` |
-| **Douyin Personal Web** (`douyin.personal_web`) | `◐` | `○` | `◐` | `●` | `○` | 10 optional ports, **33 static caps**: `ProfileRead`/`ProfileWrite`, `FeedRead`/`FeedPin`/`Subscription*`, `CollectionRead`/`CollectionWrite`; `watch_users` polling |
-| **Xiaohongshu Personal Web** (`xiaohongshu.personal_web`) | `◐` | `○` | `◐` | `●` | `○` | 9 optional ports, **29 static caps** (**10 gateway read-only caps**): `ProfileRead`/`ProfileWrite`, `FeedRead`/`FeedPin`/`Subscription*`, `CollectionRead`/`CollectionWrite`; `watch_users` polling |
-| **Xueqiu Personal Web** (`xueqiu.personal_web`) | `◐` | `○` | `●` | `●` | `○` | 9 optional ports, **27 static caps** (**12 anonymous read-only caps**); hot-upgrades via `SubmitAuth` and polls `watch_users`/`watch_symbols` |
-| **Dianping Personal Web** (`dianping.personal_web`) | `◐` | `○` | `◐` | `●` | `○` | 8 optional ports, **20 static caps** (**12-15 gateway read-only caps** depending on `member_id`); `ProfileRead`/`ProfileWrite`, `FeedRead`/`FeedArticleRead`/`Subscription*`, `CollectionRead`/`CollectionWrite`; polls `watch_users` & `watch_shops` |
-| **X Personal Web** (`x.personal_web`) | `◐` | `○` | `●` | `●` | `○` | 10 optional ports, **32 static caps** (**11 guest read-only caps**); `ProfileRead`/`ProfileWrite`, `FeedRead`/`FeedPin`/`FeedArticleRead`/`Subscription*`, `CollectionRead`/`CollectionWrite`; hot-upgrades via `SubmitAuth` and polls `watch_users` |
-| **X Guest Feed** (`x.guest_web`) | `○` | `○` | `◐` | `○` | `○` | 5 optional ports (no `AuthPort`), **10 static caps**; `FeedRead`/`FeedArticleRead`/`SubscriptionRead`/`SubscriptionWrite` drive `watch_users` incremental polling (works with `WriteEnabled: false`) |
-| Other built-in providers (`wechat.oa`, `telegram.*`, `x.api_v2`, `tiktok.api`, `douyin.open_api`) | `○` | `○` | `○` | `○` | `○` | Extensible as needed |
+| Provider ID | Module | Static Caps | Ports | Runtime Notes & Fallback Behavior |
+|---|---|---:|---:|---|
+| `mock.memory` | `provider/mock` | 83 | 13 | Full in-memory TCK reference provider (all 83 canonical caps). |
+| `wechat.personal` | `provider/wechat_personal` | 27 | 8 | Pure-Go native Linux PC WeChat MMTLS protocol only (no daemon, no CGO). Supports QR login, encrypted session recovery, text/media/forward/delete, room lifecycle & QR, contact labels, friend requests. |
+| `wechat.oa` | `provider/wechat_oa` | 21 | 8 | Official API with `ListContent` via `freepublish/batchget`, HTML articles, remote drafts, subscriber tags, CS messaging, metrics, XML/AES webhooks. |
+| `telegram.mtproto` | `provider/telegram_mtproto` | 30 | 8 | Personal MTProto client via `bridge_url` with full history, room moderation, channel publishing, comments, media, and metrics. |
+| `telegram.bot` | `provider/telegram_bot` | 21 | 7 | Bot API with token auth, room member removal/moderation, messaging, channel publishing, reactions/pins/deletes, media, and Secret Header webhooks. |
+| `douyin.personal_web` | `provider/douyin_personal` | 36 | 11 | Pure-Go `SM3`/`a_bogus`/`X-Bogus`/Volcengine SigV4; QR & Cookie auth, IM, publishing, `RemoteDraftPort` (`SaveDraft`/`DeleteAweme`), `TaxonomyPort` (`ListCollectionFolders`), comments, collections, media, metrics. |
+| `douyin.open_api` | `provider/douyin_open` | 15 | 6 | Official OAuth2 API with image/gallery/video publish, comments & pin, media, metrics, and `X-Douyin-Signature` webhooks. |
+| `xiaohongshu.personal_web` | `provider/xiaohongshu_personal` | 32 | 9 | Pure-Go `xhshow` signing (`XYS_`, `XYW_`, `x-s-common`, `x-rap-param`); `xsec_token` round-trips via `SubjectRef.Token` & `Extras`; `RemoteDraftPort` stores private notes (`draft_mode="private_note"`); optional `data_gateway_url` fallback exposes 10 read-only caps under `SessionTierGuestReadOnly`. |
+| `xueqiu.personal_web` | `provider/xueqiu_personal` | 29 | 8 | First-class `SubjectSymbol` entity & stock timeline reads; HTML article publish & `ExtractArticle`; anonymous fallback (`allow_anonymous_fallback: true`) exposes 10 read-only caps under `SessionTierGuestReadOnly` with live cookie upgrade. |
+| `dianping.personal_web` | `provider/dianping_personal` | 23 | 9 | First-class `SubjectShop` entity, shop reviews, `RelationActUser` & `RelationActShop`, `CollectionNote`, `TagRead` (`TagScopeCollection`), `ExtractArticle`, PUA obfuscation flag (`ShopFacet.Obfuscated`, `dianping.text_obfuscated`); `data_gateway_url` fallback exposes 10 caps (13 when `member_id` is configured). |
+| `x.api_v2` | `provider/x_api` | 27 | 9 | Official X API v2 with OAuth2, `plan_tier` gating, DMs, search, threads, media chunked upload, bookmarks, and metrics. |
+| `x.web` | `provider/x_web` | 33 | 10 | Unified X Web GraphQL/REST adapter merging former `x_guest` + `x_personal`: `guest_only: true` lock-down, `allow_guest_fallback: true` default (`SessionTierGuestReadOnly`), live `SubmitAuth` hot-upgrade, bookmark folders (`TaxonomyPort`), scheduled posts, chunked media upload, and `ExtractArticle`. |
+| `tiktok.api` | `provider/tiktok_api` | 9 | 6 | Official Content Posting API v2 with OAuth2, video publishing, remote drafts (`SkipDeleteRemoteDraft`), metrics, and HMAC webhooks. |
