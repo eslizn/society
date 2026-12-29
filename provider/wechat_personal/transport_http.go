@@ -61,10 +61,18 @@ func NewHTTPTransport(cfg HTTPTransportConfig) (*HTTPTransport, error) {
 	client := cfg.HTTPClient
 	if client == nil {
 		client = newDefaultHTTPClient(defaultHTTPTimeout)
+	} else if client.Transport == nil {
+		cp := *client
+		cp.Transport = newDefaultHTTPClient(defaultHTTPTimeout).Transport
+		client = &cp
 	}
 	streamClient := cfg.StreamClient
 	if streamClient == nil {
 		streamClient = newStreamHTTPClient()
+	} else if streamClient.Transport == nil {
+		cp := *streamClient
+		cp.Transport = newStreamHTTPClient().Transport
+		streamClient = &cp
 	}
 	poll := cfg.PollInterval
 	if poll <= 0 {

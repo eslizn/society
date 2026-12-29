@@ -4,6 +4,7 @@
 package webhook
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -193,15 +194,19 @@ func AdaptProvider(port provider.WebhookInboundPort, mountPath string) http.Hand
 			return
 		}
 
-		limited := io.LimitReader(r.Body, maxBody+1)
-		body, err := io.ReadAll(limited)
-		if err != nil {
-			http.Error(w, "failed to read webhook body", http.StatusBadRequest)
-			return
-		}
-		if int64(len(body)) > maxBody {
-			http.Error(w, "webhook payload too large", http.StatusRequestEntityTooLarge)
-			return
+		var body []byte
+		if r.Body != nil {
+			limited := io.LimitReader(r.Body, maxBody+1)
+			var err error
+			body, err = io.ReadAll(limited)
+			if err != nil {
+				http.Error(w, "failed to read webhook body", http.StatusBadRequest)
+				return
+			}
+			if int64(len(body)) > maxBody {
+				http.Error(w, "webhook payload too large", http.StatusRequestEntityTooLarge)
+				return
+			}
 		}
 
 		resp, err := port.HandleWebhook(r.Context(), provider.WebhookRequest{
@@ -214,7 +219,8 @@ func AdaptProvider(port provider.WebhookInboundPort, mountPath string) http.Hand
 			RemoteAddr: r.RemoteAddr,
 		})
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadGateway)
+			status, msg := mapWebhookError(resp.StatusCode, err)
+			http.Error(w, msg, status)
 			return
 		}
 		for k, vals := range resp.Headers {
@@ -234,4 +240,30 @@ func AdaptProvider(port provider.WebhookInboundPort, mountPath string) http.Hand
 			_, _ = w.Write(resp.Body)
 		}
 	})
+}
+
+func mapWebhookError(explicitStatus int, err error) (int, string) {
+	norm := domain.NormalizeError(err)
+	status := explicitStatus
+	if status < 400 || status > 599 {
+		switch {
+		case errors.Is(norm, domain.ErrInvalidArgument):
+			status = http.StatusBadRequest
+		case errors.Is(norm, domain.ErrAuthRequired):
+			status = http.StatusUnauthorized
+		case errors.Is(norm, domain.ErrPermissionDenied):
+			status = http.StatusForbidden
+		case errors.Is(norm, domain.ErrNotFound):
+			status = http.StatusNotFound
+		case errors.Is(norm, domain.ErrPayloadTooLarge):
+			status = http.StatusRequestEntityTooLarge
+		case errors.Is(norm, domain.ErrRateLimited):
+			status = http.StatusTooManyRequests
+		case errors.Is(norm, domain.ErrAccountNotReady):
+			status = http.StatusServiceUnavailable
+		default:
+			status = http.StatusBadGateway
+		}
+	}
+	return status, strings.ToLower(http.StatusText(status))
 }

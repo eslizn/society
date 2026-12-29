@@ -189,7 +189,7 @@ func RunConversationSuite(t *testing.T, opts TCKOptions) {
 				t.Fatalf("UpdateRoomSettings: %v", err)
 			}
 		}
-		if caps.Has(capability.RoomRead) {
+		if caps.Has(capability.RoomQRCode) {
 			qr, err := port.GetRoomQRCode(ctx, rm.RoomID)
 			if err != nil {
 				t.Fatalf("GetRoomQRCode: %v", err)
@@ -203,7 +203,7 @@ func RunConversationSuite(t *testing.T, opts TCKOptions) {
 				t.Fatalf("LeaveRoom: %v", err)
 			}
 		}
-	} else if caps.Has(capability.RoomRead) {
+	} else if caps.Has(capability.RoomQRCode) {
 		qrRoomID := opts.RoomID
 		if qrRoomID == "" {
 			qrRoomID = "room-1"
@@ -235,10 +235,12 @@ func RunConversationSuite(t *testing.T, opts TCKOptions) {
 			}
 		}
 	}
-	if caps.Has(capability.DirectoryContacts) {
+	if caps.Has(capability.DirectoryLabelsRead) {
 		if _, err := port.ListContactLabels(ctx); err != nil {
 			t.Fatalf("ListContactLabels: %v", err)
 		}
+	}
+	if caps.Has(capability.RoomFriendshipRead) {
 		if _, err := port.ListFriendRequests(ctx, provider.ListFriendRequestsRequest{PageSize: 10}); err != nil {
 			t.Fatalf("ListFriendRequests: %v", err)
 		}

@@ -209,14 +209,25 @@ func (m *MemoryTransport) GetSelfInfo(_ context.Context) (UserProfile, error) {
 	return m.self, nil
 }
 
-func (m *MemoryTransport) UpdateSelfProfile(_ context.Context, displayName, bio, avatarURL string) (UserProfile, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+func (m *MemoryTransport) UpdateSelfProfile(ctx context.Context, displayName, bio, avatarURL string) (UserProfile, error) {
+	var dnPtr, bioPtr *string
 	if displayName != "" {
-		m.self.Nickname = displayName
+		dnPtr = &displayName
 	}
 	if bio != "" {
-		m.self.Desc = bio
+		bioPtr = &bio
+	}
+	return m.updateSelfProfileFields(ctx, dnPtr, bioPtr, avatarURL)
+}
+
+func (m *MemoryTransport) updateSelfProfileFields(_ context.Context, displayName, bio *string, avatarURL string) (UserProfile, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if displayName != nil {
+		m.self.Nickname = *displayName
+	}
+	if bio != nil {
+		m.self.Desc = *bio
 	}
 	if avatarURL != "" {
 		m.self.AvatarURL = avatarURL
@@ -557,6 +568,31 @@ func (m *MemoryTransport) SetCollectNote(_ context.Context, noteID string, colle
 		m.noteOrder = append(m.noteOrder, noteID)
 	}
 	n.Collected = collect
+	m.notes[noteID] = n
+	return n, nil
+}
+
+func (m *MemoryTransport) findCommentNoteID(commentID string) string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for noteID, list := range m.comments {
+		for _, c := range list {
+			if c.CommentID == commentID {
+				return noteID
+			}
+		}
+	}
+	return ""
+}
+
+func (m *MemoryTransport) updateNoteTags(noteID string, addTags, removeTags []string) (Note, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n, ok := m.notes[noteID]
+	if !ok || n.Status == "deleted" {
+		return Note{}, domain.WrapError(domain.ErrNotFound, "xiaohongshu note not found")
+	}
+	n.Tags = mergeAndRemoveTags(n.Tags, addTags, removeTags)
 	m.notes[noteID] = n
 	return n, nil
 }

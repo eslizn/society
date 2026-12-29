@@ -97,7 +97,8 @@ type SendOptions struct {
 	// Source is optional native app-message source XML for SendText. It stays
 	// empty for plain text and carries the atuserlist for mentions. SendApp
 	// ignores it.
-	Source string
+	Source      string
+	PlaySeconds uint32
 }
 
 // SendReceipt is one verified text-send result.

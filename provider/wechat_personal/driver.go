@@ -93,13 +93,17 @@ func (d *Driver) authPollInterval() time.Duration {
 func (d *Driver) markOnline(ctx context.Context) {
 	caps, capsErr := d.transport.GetCapabilities(ctx)
 	d.mu.Lock()
+	if !d.started || d.stopped {
+		d.mu.Unlock()
+		return
+	}
 	if capsErr == nil {
 		cp := caps
 		d.remoteCaps = &cp
 	}
 	d.status = domain.AccountStatusOnline
 	d.statusMsg = "connected"
-	shouldStartPump := d.started && !d.stopped && d.pumpStop == nil
+	shouldStartPump := d.pumpStop == nil
 	var pumpCtx context.Context
 	if shouldStartPump {
 		var cancel context.Context
@@ -116,8 +120,10 @@ func (d *Driver) markOnline(ctx context.Context) {
 }
 
 func (d *Driver) Start(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return domain.WrapError(domain.ErrUpstreamTemporary, err.Error(), domain.WithRetryable(false, 0))
+		}
 	}
 	d.mu.Lock()
 	if d.started && !d.stopped {
@@ -129,11 +135,14 @@ func (d *Driver) Start(ctx context.Context) error {
 	d.status = domain.AccountStatusStarting
 	d.mu.Unlock()
 
-	if lt, ok := d.transport.(lifecycleTransport); ok {
+	lt, hasLT := d.transport.(lifecycleTransport)
+	if hasLT {
 		if err := lt.Start(ctx); err != nil {
 			d.mu.Lock()
-			d.status = domain.AccountStatusError
-			d.statusMsg = err.Error()
+			if !d.stopped {
+				d.status = domain.AccountStatusError
+				d.statusMsg = err.Error()
+			}
 			d.mu.Unlock()
 			return err
 		}
@@ -143,6 +152,13 @@ func (d *Driver) Start(ctx context.Context) error {
 	acc, err := d.transport.GetAccount(ctx)
 	if err != nil {
 		d.mu.Lock()
+		if d.stopped || !d.started {
+			d.mu.Unlock()
+			if hasLT {
+				_ = lt.Close()
+			}
+			return nil
+		}
 		if capsErr == nil {
 			cp := caps
 			d.remoteCaps = &cp
@@ -164,6 +180,13 @@ func (d *Driver) Start(ctx context.Context) error {
 	}
 
 	d.mu.Lock()
+	if d.stopped || !d.started {
+		d.mu.Unlock()
+		if hasLT {
+			_ = lt.Close()
+		}
+		return nil
+	}
 	if capsErr == nil {
 		cp := caps
 		d.remoteCaps = &cp
@@ -219,7 +242,7 @@ func (d *Driver) Stop(ctx context.Context) error {
 	select {
 	case <-done:
 	case <-ctx.Done():
-		waitErr = ctx.Err()
+		waitErr = mapAgentWeChatError(ctx.Err())
 	}
 	if lt, ok := d.transport.(lifecycleTransport); ok {
 		if closeErr := lt.Close(); closeErr != nil && waitErr == nil {
@@ -337,6 +360,44 @@ func (d *Driver) handleStreamEvent(ev StreamEvent) {
 		d.lastCursor = ev.Cursor
 		d.mu.Unlock()
 	}
+	if ev.Kind == "session_error" {
+		msg := "session expired or rejected; re-authentication required"
+		if len(ev.Data) > 0 {
+			var payload map[string]any
+			if json.Unmarshal(ev.Data, &payload) == nil {
+				if errText, _ := payload["error"].(string); strings.TrimSpace(errText) != "" {
+					msg = errText
+				}
+			}
+		}
+		var emitStatus bool
+		d.mu.Lock()
+		if d.started && !d.stopped {
+			d.status = domain.AccountStatusAuthRequired
+			d.statusMsg = msg
+			emitStatus = true
+		}
+		d.mu.Unlock()
+		if emitStatus {
+			statusEnv := domain.EventEnvelope{
+				Topic:     "event.account.status",
+				AccountID: d.cfg.AccountID,
+				Platform:  Platform,
+				Timestamp: parseRFC3339Or(ev.Timestamp, d.now().UTC()),
+				Account: &domain.Account{
+					AccountID:     d.cfg.AccountID,
+					ProviderID:    ProviderType,
+					Platform:      Platform,
+					Status:        domain.AccountStatusAuthRequired,
+					StatusMessage: msg,
+				},
+			}
+			select {
+			case d.events <- statusEnv:
+			default:
+			}
+		}
+	}
 
 	env := d.translateStreamEvent(ev)
 	if env.Topic == "" {
@@ -407,6 +468,13 @@ func (d *Driver) requireOnline() error {
 	return nil
 }
 
+func (d *Driver) maxMediaReadLimit() int64 {
+	if nt, ok := d.transport.(*NativeTransport); ok {
+		return int64(nt.maxFileSendLimit())
+	}
+	return defaultNativeMaxFileBytes
+}
+
 func (d *Driver) resolveMediaBytes(ctx context.Context, ref domain.MediaRef) ([]byte, string, string, error) {
 	if err := ref.Validate(); err != nil {
 		return nil, "", "", err
@@ -422,7 +490,7 @@ func (d *Driver) resolveMediaBytes(ctx context.Context, ref domain.MediaRef) ([]
 		}
 		data, meta, err := d.host.ResolveBlob(ctx, ref.BlobSHA256)
 		if err != nil {
-			return nil, "", "", err
+			return nil, "", "", domain.NormalizeError(err)
 		}
 		if filename == "" {
 			filename = meta.Filename
@@ -437,9 +505,13 @@ func (d *Driver) resolveMediaBytes(ctx context.Context, ref domain.MediaRef) ([]
 			return nil, "", "", err
 		}
 		defer rc.Close()
-		data, err := io.ReadAll(io.LimitReader(rc, 64*1024*1024))
+		limit := d.maxMediaReadLimit()
+		data, err := io.ReadAll(io.LimitReader(rc, limit+1))
 		if err != nil {
-			return nil, "", "", err
+			return nil, "", "", domain.WrapError(domain.ErrUpstreamTemporary, err.Error(), domain.WithRetryable(true, 0))
+		}
+		if int64(len(data)) > limit {
+			return nil, "", "", domain.WrapError(domain.ErrPayloadTooLarge, "remote media exceeds max_file_bytes limit")
 		}
 		if filename == "" {
 			filename = fn

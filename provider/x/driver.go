@@ -56,7 +56,8 @@ type xUser struct {
 
 // Driver implements AccountDriver and 7 optional ports for x.api_v2.
 type Driver struct {
-	mu sync.RWMutex
+	mu      sync.RWMutex
+	tokenMu sync.Mutex
 
 	desc             provider.ProviderDescriptor
 	cfg              provider.AccountConfig
@@ -79,6 +80,7 @@ type Driver struct {
 	tokenExpiry  time.Time
 	me           *xUser
 
+	lifeGen      uint64
 	started      bool
 	status       domain.AccountStatus
 	statusMsg    string
@@ -106,6 +108,13 @@ func newDriver(desc provider.ProviderDescriptor, cfg provider.AccountConfig, hos
 	nowFn := host.Now
 	if nowFn == nil {
 		nowFn = time.Now
+	}
+	if client == nil {
+		client = newDefaultHTTPClient()
+	} else if client.Transport == nil {
+		cloned := *client
+		cloned.Transport = newDefaultHTTPClient().Transport
+		client = &cloned
 	}
 	if cfg.AccountID == "" {
 		cfg.AccountID = "x-account"
@@ -174,7 +183,7 @@ func (d *Driver) Start(ctx context.Context) error {
 		ctx = context.Background()
 	}
 	if ctx.Err() != nil {
-		return domain.WrapError(domain.ErrUpstreamTemporary, ctx.Err().Error(), domain.WithRetryable(true, 0))
+		return wrapTransportError("context", ctx.Err())
 	}
 
 	d.mu.Lock()
@@ -182,6 +191,8 @@ func (d *Driver) Start(ctx context.Context) error {
 		d.mu.Unlock()
 		return nil
 	}
+	d.lifeGen++
+	gen := d.lifeGen
 	tok := d.accessToken
 	d.mu.Unlock()
 
@@ -191,6 +202,10 @@ func (d *Driver) Start(ctx context.Context) error {
 			return err
 		}
 		d.mu.Lock()
+		if d.lifeGen != gen {
+			d.mu.Unlock()
+			return domain.WrapError(domain.ErrAccountNotReady, "x.api_v2 driver stopped during start")
+		}
 		if d.eventsClosed || d.events == nil {
 			d.events = make(chan domain.EventEnvelope, 128)
 			d.eventsClosed = false
@@ -205,6 +220,9 @@ func (d *Driver) Start(ctx context.Context) error {
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.lifeGen != gen {
+		return domain.WrapError(domain.ErrAccountNotReady, "x.api_v2 driver stopped during start")
+	}
 	if d.eventsClosed || d.events == nil {
 		d.events = make(chan domain.EventEnvelope, 128)
 		d.eventsClosed = false
@@ -218,10 +236,11 @@ func (d *Driver) Start(ctx context.Context) error {
 // Stop gracefully shuts down the driver and closes watchers and event stream.
 func (d *Driver) Stop(ctx context.Context) error {
 	if ctx != nil && ctx.Err() != nil {
-		return domain.WrapError(domain.ErrUpstreamTemporary, ctx.Err().Error(), domain.WithRetryable(true, 0))
+		return wrapTransportError("context", ctx.Err())
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.lifeGen++
 	if !d.started {
 		d.status = domain.AccountStatusStopped
 		d.statusMsg = "stopped"
@@ -287,7 +306,6 @@ func (d *Driver) ResolveCapabilities(ctx context.Context) capability.Report {
 			}
 			for _, c := range []capability.Cap{
 				capability.MessagingSend,
-				capability.MessagingReply,
 				capability.MessagingHistory,
 				capability.EngageCommentsRead,
 				capability.AnalyticsAccount,
@@ -363,6 +381,38 @@ func (d *Driver) ExportSession(ctx context.Context) (string, error) {
 	return string(b), nil
 }
 
+// GetSessionConfigPatch returns non-empty OAuth tokens for encrypted persistence.
+func (d *Driver) GetSessionConfigPatch(_ context.Context) (map[string]any, error) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	patch := make(map[string]any)
+	if d.accessToken != "" {
+		patch["access_token"] = d.accessToken
+	}
+	if d.refreshToken != "" {
+		patch["refresh_token"] = d.refreshToken
+	}
+	if len(patch) == 0 {
+		return nil, nil
+	}
+	return patch, nil
+}
+
+// ClearSessionConfigKeys returns OAuth token config keys to strip on Logout.
+func (d *Driver) ClearSessionConfigKeys() []string {
+	return []string{"access_token", "refresh_token"}
+}
+
+func (d *Driver) requireStarted() error {
+	d.mu.RLock()
+	started, status := d.started, d.status
+	d.mu.RUnlock()
+	if !started || status == domain.AccountStatusStopped || status == domain.AccountStatusError {
+		return domain.WrapError(domain.ErrAccountNotReady, fmt.Sprintf("x.api_v2 account %q is not running (status=%s)", d.cfg.AccountID, status))
+	}
+	return nil
+}
+
 func (d *Driver) requireOnline() error {
 	d.mu.RLock()
 	started, status := d.started, d.status
@@ -414,7 +464,7 @@ func (d *Driver) currentToken(ctx context.Context) (string, error) {
 		return "", domain.WrapError(domain.ErrAuthRequired, "x.api_v2 access_token is not configured")
 	}
 	if !expiry.IsZero() && !d.now().Before(expiry) && refresh != "" {
-		if err := d.refreshAccessToken(ctx, refresh); err != nil {
+		if err := d.refreshAccessToken(ctx, tok); err != nil {
 			return "", err
 		}
 		d.mu.RLock()
@@ -424,7 +474,20 @@ func (d *Driver) currentToken(ctx context.Context) (string, error) {
 	return tok, nil
 }
 
-func (d *Driver) refreshAccessToken(ctx context.Context, refreshTok string) error {
+func (d *Driver) refreshAccessToken(ctx context.Context, staleToken string) error {
+	d.tokenMu.Lock()
+	defer d.tokenMu.Unlock()
+
+	d.mu.RLock()
+	curTok := d.accessToken
+	refreshTok := d.refreshToken
+	d.mu.RUnlock()
+	if refreshTok == "" {
+		return domain.WrapError(domain.ErrAuthRequired, "x.api_v2 refresh_token is not configured")
+	}
+	if curTok != "" && curTok != staleToken {
+		return nil
+	}
 	form := url.Values{
 		"grant_type":    {"refresh_token"},
 		"refresh_token": {refreshTok},
@@ -469,13 +532,13 @@ func (d *Driver) exchangeTokenForm(ctx context.Context, form url.Values) (xToken
 	}
 	resp, err := d.httpClient.Do(req)
 	if err != nil {
-		return xTokenResponse{}, domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("oauth2 token transport error: %v", err), domain.WithRetryable(true, 0))
+		return xTokenResponse{}, wrapTransportError("oauth2 token", err)
 	}
 	defer resp.Body.Close()
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
-		return xTokenResponse{}, domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("read oauth2 token response: %v", err), domain.WithRetryable(true, 0))
+		return xTokenResponse{}, wrapTransportError("read oauth2 token", err)
 	}
 	if resp.StatusCode >= 400 {
 		return xTokenResponse{}, mapXError(resp.StatusCode, resp.Header, raw, d.now())
@@ -494,51 +557,66 @@ func (d *Driver) callAPI(ctx context.Context, method, apiPath string, query url.
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	tok, err := d.currentToken(ctx)
-	if err != nil {
-		return err
+	var payloadBytes []byte
+	if payload != nil {
+		b, err := json.Marshal(payload)
+		if err != nil {
+			return domain.WrapError(domain.ErrInvalidArgument, fmt.Sprintf("marshal x %s request: %v", apiPath, err))
+		}
+		payloadBytes = b
 	}
 	fullURL := d.apiBaseURL + apiPath
 	if len(query) > 0 {
 		fullURL += "?" + query.Encode()
 	}
 
-	var bodyReader io.Reader
-	if payload != nil {
-		b, err := json.Marshal(payload)
+	for attempt := 0; attempt < 2; attempt++ {
+		tok, err := d.currentToken(ctx)
 		if err != nil {
-			return domain.WrapError(domain.ErrInvalidArgument, fmt.Sprintf("marshal x %s request: %v", apiPath, err))
+			return err
 		}
-		bodyReader = bytes.NewReader(b)
-	}
-	req, err := http.NewRequestWithContext(ctx, method, fullURL, bodyReader)
-	if err != nil {
-		return domain.WrapError(domain.ErrInvalidArgument, fmt.Sprintf("build x %s request: %v", apiPath, err))
-	}
-	req.Header.Set("Authorization", "Bearer "+tok)
-	if payload != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-
-	resp, err := d.httpClient.Do(req)
-	if err != nil {
-		return domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("x %s transport error: %v", apiPath, err), domain.WithRetryable(true, 0))
-	}
-	defer resp.Body.Close()
-
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
-	if err != nil {
-		return domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("read x %s response: %v", apiPath, err), domain.WithRetryable(true, 0))
-	}
-	if resp.StatusCode >= 400 {
-		return mapXError(resp.StatusCode, resp.Header, raw, d.now())
-	}
-	if out != nil && len(raw) > 0 {
-		if err := json.Unmarshal(raw, out); err != nil {
-			return domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("decode x %s response: %v", apiPath, err), domain.WithRetryable(true, 0))
+		var bodyReader io.Reader
+		if payload != nil {
+			bodyReader = bytes.NewReader(payloadBytes)
 		}
+		req, err := http.NewRequestWithContext(ctx, method, fullURL, bodyReader)
+		if err != nil {
+			return domain.WrapError(domain.ErrInvalidArgument, fmt.Sprintf("build x %s request: %v", apiPath, err))
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		if payload != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+
+		resp, err := d.httpClient.Do(req)
+		if err != nil {
+			return wrapTransportError("x "+apiPath, err)
+		}
+
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+		resp.Body.Close()
+		if err != nil {
+			return wrapTransportError("read x "+apiPath, err)
+		}
+		if resp.StatusCode == http.StatusUnauthorized && attempt == 0 {
+			d.mu.RLock()
+			hasRefresh := d.refreshToken != ""
+			d.mu.RUnlock()
+			if hasRefresh && d.refreshAccessToken(ctx, tok) == nil {
+				continue
+			}
+		}
+		if resp.StatusCode >= 400 {
+			return mapXError(resp.StatusCode, resp.Header, raw, d.now())
+		}
+		if out != nil && len(raw) > 0 {
+			if err := json.Unmarshal(raw, out); err != nil {
+				return domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("decode x %s response: %v", apiPath, err), domain.WithRetryable(true, 0))
+			}
+		}
+		return nil
 	}
-	return nil
+	return domain.WrapError(domain.ErrAuthRequired, "x.api_v2 OAuth token refresh retry exhausted")
 }
 
 func (d *Driver) fetchMe(ctx context.Context) (xUser, error) {

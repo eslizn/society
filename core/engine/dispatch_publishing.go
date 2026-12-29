@@ -48,20 +48,20 @@ func (e *Engine) PublishContent(ctx context.Context, accountID string, req provi
 			Request:   req,
 		})
 		if err != nil {
-			return domain.Publication{}, err
+			return domain.Publication{}, preDispatchError{err: err}
 		}
 		if err := validateMediaRefs(hooked.Request.Media, hooked.Request.Cover); err != nil {
-			return domain.Publication{}, err
+			return domain.Publication{}, preDispatchError{err: err}
 		}
 		if err := validateExtrasForScope(hooked.Request.Extras, rt.driver.Descriptor().ExtraSchemas, "publication"); err != nil {
-			return domain.Publication{}, err
+			return domain.Publication{}, preDispatchError{err: err}
 		}
 		finalCap, err := resolvePublishCap(ctx, rt.driver, hooked.Request.Kind, len(hooked.Request.Media))
 		if err != nil {
-			return domain.Publication{}, err
+			return domain.Publication{}, preDispatchError{err: err}
 		}
 		if _, err := requirePort[provider.PublishingPort](ctx, rt.driver, "PublishingPort", finalCap); err != nil {
-			return domain.Publication{}, err
+			return domain.Publication{}, preDispatchError{err: err}
 		}
 		pub, err := port.PublishContent(ctx, hooked.Request)
 		if err != nil {
@@ -87,7 +87,7 @@ func (e *Engine) SaveDraft(ctx context.Context, accountID string, req provider.S
 		return domain.ContentDraft{}, err
 	}
 
-	release, _, rt, err := e.beginOp(ctx, accountID, true)
+	release, _, rt, err := e.beginStagingWrite(ctx, accountID)
 	if err != nil {
 		return domain.ContentDraft{}, err
 	}
@@ -104,7 +104,6 @@ func (e *Engine) SaveDraft(ctx context.Context, accountID string, req provider.S
 	if err != nil {
 		return domain.ContentDraft{}, domain.NormalizeError(err)
 	}
-	e.recordWriteCooldown(ctx, accountID)
 	if err := e.store.SaveDraft(ctx, draft); err != nil {
 		return draft, domain.NormalizeError(err)
 	}
@@ -176,6 +175,9 @@ func (e *Engine) GetPublishStatus(ctx context.Context, accountID, publicationID 
 
 // DeletePublication deletes a scheduled or published content item.
 func (e *Engine) DeletePublication(ctx context.Context, accountID string, req provider.DeletePublicationRequest) error {
+	if err := req.Extras.Validate(); err != nil {
+		return err
+	}
 	release, _, rt, err := e.beginOp(ctx, accountID, true)
 	if err != nil {
 		return err
@@ -184,6 +186,9 @@ func (e *Engine) DeletePublication(ctx context.Context, accountID string, req pr
 
 	port, err := requirePort[provider.PublishingPort](ctx, rt.driver, "PublishingPort", capability.PublishDelete)
 	if err != nil {
+		return err
+	}
+	if err := validateExtrasForScope(req.Extras, rt.driver.Descriptor().ExtraSchemas, "publication"); err != nil {
 		return err
 	}
 	if err := port.DeletePublication(ctx, req); err != nil {
@@ -276,13 +281,13 @@ func (e *Engine) ReplyComment(ctx context.Context, accountID string, req provide
 			Request:   req,
 		})
 		if err != nil {
-			return domain.Comment{}, err
+			return domain.Comment{}, preDispatchError{err: err}
 		}
 		if err := validateMediaRefs(hooked.Request.Media, nil); err != nil {
-			return domain.Comment{}, err
+			return domain.Comment{}, preDispatchError{err: err}
 		}
 		if err := validateExtrasForScope(hooked.Request.Extras, rt.driver.Descriptor().ExtraSchemas, "comment"); err != nil {
-			return domain.Comment{}, err
+			return domain.Comment{}, preDispatchError{err: err}
 		}
 		comment, err := port.ReplyComment(ctx, hooked.Request)
 		if err != nil {
@@ -301,6 +306,9 @@ func (e *Engine) ReplyComment(ctx context.Context, accountID string, req provide
 
 // DeleteComment removes a comment.
 func (e *Engine) DeleteComment(ctx context.Context, accountID string, req provider.DeleteCommentRequest) error {
+	if err := req.Extras.Validate(); err != nil {
+		return err
+	}
 	release, _, rt, err := e.beginOp(ctx, accountID, true)
 	if err != nil {
 		return err
@@ -309,6 +317,9 @@ func (e *Engine) DeleteComment(ctx context.Context, accountID string, req provid
 
 	port, err := requirePort[provider.EngagementPort](ctx, rt.driver, "EngagementPort", capability.EngageCommentsDelete)
 	if err != nil {
+		return err
+	}
+	if err := validateExtrasForScope(req.Extras, rt.driver.Descriptor().ExtraSchemas, "comment"); err != nil {
 		return err
 	}
 	if err := port.DeleteComment(ctx, req); err != nil {
@@ -320,6 +331,9 @@ func (e *Engine) DeleteComment(ctx context.Context, accountID string, req provid
 
 // PinComment pins or unpins a comment.
 func (e *Engine) PinComment(ctx context.Context, accountID string, req provider.PinCommentRequest) (domain.Comment, error) {
+	if err := req.Extras.Validate(); err != nil {
+		return domain.Comment{}, err
+	}
 	release, _, rt, err := e.beginOp(ctx, accountID, true)
 	if err != nil {
 		return domain.Comment{}, err
@@ -328,6 +342,9 @@ func (e *Engine) PinComment(ctx context.Context, accountID string, req provider.
 
 	port, err := requirePort[provider.EngagementPort](ctx, rt.driver, "EngagementPort", capability.EngageCommentsPin)
 	if err != nil {
+		return domain.Comment{}, err
+	}
+	if err := validateExtrasForScope(req.Extras, rt.driver.Descriptor().ExtraSchemas, "comment"); err != nil {
 		return domain.Comment{}, err
 	}
 	c, err := port.PinComment(ctx, req)

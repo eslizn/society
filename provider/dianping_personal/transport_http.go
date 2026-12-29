@@ -36,10 +36,14 @@ type HTTPTransport struct {
 }
 
 // NewHTTPTransport creates a live HTTP Dianping transport using Proxy: nil when
-// client is nil.
+// client or client.Transport is nil.
 func NewHTTPTransport(cfg Config, client *http.Client, now func() time.Time) *HTTPTransport {
 	if client == nil {
 		client = newDefaultHTTPClient()
+	} else if client.Transport == nil {
+		cloned := *client
+		cloned.Transport = newDefaultHTTPClient().Transport
+		client = &cloned
 	}
 	if now == nil {
 		now = time.Now
@@ -83,7 +87,54 @@ func (t *HTTPTransport) SelfMemberID() string {
 	return t.selfID
 }
 
+func checkDianpingAPICode(body []byte) error {
+	var env struct {
+		Code    *int   `json:"code"`
+		Msg     string `json:"msg"`
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(body, &env); err != nil || env.Code == nil {
+		return nil
+	}
+	code := *env.Code
+	if code == 0 || code == 200 {
+		return nil
+	}
+	msg := strings.TrimSpace(defaultStr(env.Msg, env.Message))
+	if msg == "" {
+		msg = fmt.Sprintf("dianping API error code %d", code)
+	}
+	low := strings.ToLower(msg)
+	switch {
+	case code == http.StatusUnauthorized || code == 10001 || strings.Contains(low, "login") || strings.Contains(msg, "登录"):
+		return domain.WrapError(domain.ErrAuthRequired, msg,
+			domain.WithRetryable(false, 0),
+			domain.WithDetail("api_code", code))
+	case code == http.StatusForbidden || strings.Contains(low, "verify") || strings.Contains(low, "captcha"):
+		return domain.WrapError(domain.ErrPermissionDenied, msg,
+			domain.WithRetryable(false, 0),
+			domain.WithDetail("api_code", code))
+	case code == http.StatusNotFound:
+		return domain.WrapError(domain.ErrNotFound, msg,
+			domain.WithDetail("api_code", code))
+	case code == http.StatusTooManyRequests:
+		return domain.WrapError(domain.ErrRateLimited, msg,
+			domain.WithRetryable(true, 0),
+			domain.WithDetail("api_code", code))
+	case code == http.StatusBadRequest:
+		return domain.WrapError(domain.ErrInvalidArgument, msg,
+			domain.WithDetail("api_code", code))
+	default:
+		return domain.WrapError(domain.ErrUpstreamTemporary, msg,
+			domain.WithRetryable(true, 0),
+			domain.WithDetail("api_code", code))
+	}
+}
+
 func (t *HTTPTransport) getJSON(ctx context.Context, fullURL string, gatewayPath string, out any) error {
+	if !t.HasSession() && t.dataGatewayURL != "" && gatewayPath != "" {
+		return t.doGatewayJSON(ctx, gatewayPath, out)
+	}
 	err := t.doDirectJSON(ctx, fullURL, out)
 	if err == nil {
 		return nil
@@ -126,6 +177,9 @@ func (t *HTTPTransport) doDirectJSON(ctx context.Context, fullURL string, out an
 	if err := classifyRedirectOrBody(finalURL, resp.StatusCode, resp.Header.Get("Content-Type"), body, resp.Header, t.now().UTC()); err != nil {
 		return err
 	}
+	if err := checkDianpingAPICode(body); err != nil {
+		return err
+	}
 	if out == nil {
 		return nil
 	}
@@ -156,8 +210,15 @@ func (t *HTTPTransport) doGatewayJSON(ctx context.Context, gatewayPath string, o
 	if readErr != nil {
 		return wrapTransportError("read dianping gateway response", readErr)
 	}
-	if resp.StatusCode >= 400 {
-		return classifyRedirectOrBody(fullURL, resp.StatusCode, resp.Header.Get("Content-Type"), body, resp.Header, t.now().UTC())
+	finalURL := fullURL
+	if resp.Request != nil && resp.Request.URL != nil {
+		finalURL = resp.Request.URL.String()
+	}
+	if err := classifyRedirectOrBody(finalURL, resp.StatusCode, resp.Header.Get("Content-Type"), body, resp.Header, t.now().UTC()); err != nil {
+		return err
+	}
+	if err := checkDianpingAPICode(body); err != nil {
+		return err
 	}
 	if out == nil {
 		return nil
@@ -181,6 +242,7 @@ func (t *HTTPTransport) doDirectFormJSON(ctx context.Context, fullURL string, fo
 	req.Header.Set("Accept", "application/json, text/plain, */*")
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
 	req.Header.Set("Referer", t.mobileBaseURL+"/")
+	req.Header.Set("Origin", t.mobileBaseURL)
 	if cookie != "" {
 		req.Header.Set("Cookie", cookie)
 	}
@@ -200,6 +262,9 @@ func (t *HTTPTransport) doDirectFormJSON(ctx context.Context, fullURL string, fo
 		finalURL = resp.Request.URL.String()
 	}
 	if err := classifyRedirectOrBody(finalURL, resp.StatusCode, resp.Header.Get("Content-Type"), body, resp.Header, t.now().UTC()); err != nil {
+		return err
+	}
+	if err := checkDianpingAPICode(body); err != nil {
 		return err
 	}
 	if out == nil {
@@ -235,8 +300,14 @@ func (t *HTTPTransport) GetMember(ctx context.Context, memberID string) (domain.
 			Followers    int64  `json:"fansCount"`
 		} `json:"data"`
 	}
-	if err := t.getJSON(ctx, t.mobileBaseURL+"/member/ajax/memberInfo?"+q.Encode(), "/dianping/member?"+q.Encode(), &resp); err != nil {
+	gatewayPath := "/dianping/member?" + q.Encode()
+	if err := t.getJSON(ctx, t.mobileBaseURL+"/member/ajax/memberInfo?"+q.Encode(), gatewayPath, &resp); err != nil {
 		return domain.Contact{}, err
+	}
+	if resp.Data == nil && t.HasSession() && t.dataGatewayURL != "" {
+		if err := t.doGatewayJSON(ctx, gatewayPath, &resp); err != nil {
+			return domain.Contact{}, err
+		}
 	}
 	if resp.Data == nil {
 		return domain.Contact{}, domain.WrapError(domain.ErrAuthRequired, "Dianping memberInfo returned null data",
@@ -487,8 +558,14 @@ func (t *HTTPTransport) ListUserFeeds(ctx context.Context, memberID string, feed
 			HasMore bool            `json:"hasMore"`
 		} `json:"data"`
 	}
-	if err := t.getJSON(ctx, t.mobileBaseURL+"/member/ajax/NobleUserFeeds?"+q.Encode(), "/dianping/user_feeds?"+q.Encode(), &resp); err != nil {
+	gatewayPath := "/dianping/user_feeds?" + q.Encode()
+	if err := t.getJSON(ctx, t.mobileBaseURL+"/member/ajax/NobleUserFeeds?"+q.Encode(), gatewayPath, &resp); err != nil {
 		return nil, "", err
+	}
+	if resp.Data == nil && t.HasSession() && t.dataGatewayURL != "" {
+		if err := t.doGatewayJSON(ctx, gatewayPath, &resp); err != nil {
+			return nil, "", err
+		}
 	}
 	if resp.Data == nil {
 		return nil, "", domain.WrapError(domain.ErrAuthRequired, "Dianping NobleUserFeeds returned null data (unauthenticated session)",
@@ -517,7 +594,7 @@ func (t *HTTPTransport) ListUserFeeds(ctx context.Context, memberID string, feed
 		out = append(out, pub)
 	}
 	next := ""
-	if resp.Data.HasMore {
+	if resp.Data.HasMore && len(out) > 0 {
 		next = strconv.Itoa(page + 1)
 	}
 	return out, next, nil
@@ -719,7 +796,7 @@ func (t *HTTPTransport) ListShopReviews(ctx context.Context, shopID string, page
 		})
 	}
 	next := ""
-	if resp.HasMore {
+	if resp.HasMore && len(out) > 0 {
 		next = strconv.Itoa(page + 1)
 	}
 	return out, next, nil
@@ -748,8 +825,14 @@ func (t *HTTPTransport) ListCollections(ctx context.Context, pageSize int32, pag
 			HasMore bool `json:"hasMore"`
 		} `json:"data"`
 	}
-	if err := t.getJSON(ctx, t.mobileBaseURL+"/member/ajax/favorShops?"+q.Encode(), "/dianping/collections?"+q.Encode(), &resp); err != nil {
+	gatewayPath := "/dianping/collections?" + q.Encode()
+	if err := t.getJSON(ctx, t.mobileBaseURL+"/member/ajax/favorShops?"+q.Encode(), gatewayPath, &resp); err != nil {
 		return nil, "", err
+	}
+	if resp.Data == nil && t.HasSession() && t.dataGatewayURL != "" {
+		if err := t.doGatewayJSON(ctx, gatewayPath, &resp); err != nil {
+			return nil, "", err
+		}
 	}
 	if resp.Data == nil {
 		return nil, "", domain.WrapError(domain.ErrAuthRequired, "Dianping collections returned null data",
@@ -770,7 +853,7 @@ func (t *HTTPTransport) ListCollections(ctx context.Context, pageSize int32, pag
 		})
 	}
 	next := ""
-	if resp.Data.HasMore {
+	if resp.Data.HasMore && len(out) > 0 {
 		next = strconv.Itoa(page + 1)
 	}
 	return out, next, nil
@@ -999,9 +1082,14 @@ func (t *HTTPTransport) DownloadMedia(ctx context.Context, ref domain.MediaRef) 
 	if err != nil {
 		return nil, domain.BlobMeta{}, wrapTransportError("download dianping media", err)
 	}
+	finalURL := ref.RemoteURL
+	if resp.Request != nil && resp.Request.URL != nil {
+		finalURL = resp.Request.URL.String()
+	}
 	if resp.StatusCode >= 400 {
+		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
 		_ = resp.Body.Close()
-		return nil, domain.BlobMeta{}, classifyRedirectOrBody(ref.RemoteURL, resp.StatusCode, resp.Header.Get("Content-Type"), nil, resp.Header, t.now().UTC())
+		return nil, domain.BlobMeta{}, classifyRedirectOrBody(finalURL, resp.StatusCode, resp.Header.Get("Content-Type"), snippet, resp.Header, t.now().UTC())
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxMediaBytes+1))
 	_ = resp.Body.Close()
@@ -1010,6 +1098,9 @@ func (t *HTTPTransport) DownloadMedia(ctx context.Context, ref domain.MediaRef) 
 	}
 	if len(data) > maxMediaBytes {
 		return nil, domain.BlobMeta{}, domain.WrapError(domain.ErrPayloadTooLarge, "dianping media exceeds 32 MiB limit")
+	}
+	if err := classifyRedirectOrBody(finalURL, resp.StatusCode, resp.Header.Get("Content-Type"), data[:min(len(data), 1024)], resp.Header, t.now().UTC()); err != nil {
+		return nil, domain.BlobMeta{}, err
 	}
 	mime := defaultStr(resp.Header.Get("Content-Type"), defaultStr(ref.MimeType, "application/octet-stream"))
 	return io.NopCloser(bytes.NewReader(data)), domain.BlobMeta{

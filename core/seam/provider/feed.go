@@ -32,22 +32,37 @@ func AggregateFeed(ctx context.Context, accountID string, targets []string, limi
 			continue
 		}
 		for _, it := range items {
-			if _, dup := seen[it.PublicationID]; dup {
-				continue
+			if it.PublicationID != "" {
+				if _, dup := seen[it.PublicationID]; dup {
+					continue
+				}
+				seen[it.PublicationID] = struct{}{}
 			}
-			seen[it.PublicationID] = struct{}{}
 			it.AccountID = accountID
 			result.Items = append(result.Items, it)
 		}
 	}
 	if len(result.Failures) > 0 && len(result.Failures) == len(targets) {
 		first := result.Failures[0]
+		mixed := false
+		anyRetryable := first.Retryable
 		for _, f := range result.Failures[1:] {
 			if f.Code != first.Code {
-				first.Code = "upstream_temporary"
+				mixed = true
 			}
-			first.Retryable = first.Retryable && f.Retryable
+			anyRetryable = anyRetryable || f.Retryable
 			first.RetryAfter = max(first.RetryAfter, f.RetryAfter)
+		}
+		if mixed {
+			if anyRetryable {
+				first.Code = "upstream_temporary"
+				first.Retryable = true
+			} else {
+				first.Retryable = false
+				first.RetryAfter = 0
+			}
+		} else {
+			first.Retryable = anyRetryable
 		}
 		return ListFeedResult{}, domain.WrapError(first.Sentinel(), "all feed targets failed", domain.WithRetryable(first.Retryable, first.RetryAfter), domain.WithDetail("failures", result.Failures))
 	}

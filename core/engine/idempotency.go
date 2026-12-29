@@ -115,13 +115,18 @@ func blockedAttempt(r domain.IdempotencyRecord, state domain.IdempotencyState) e
 		domain.WithRemediation("Check the attempt status; reconcile unknown outcomes before retrying"))
 }
 
+type preDispatchError struct{ err error }
+
+func (e preDispatchError) Error() string { return e.err.Error() }
+func (e preDispatchError) Unwrap() error { return e.err }
+
 func runIdempotent[T any](ctx context.Context, e *Engine, accountID, operation, key string, payload any, fn func() (T, error)) (T, error) {
 	var zero T
 	execute := func() (T, error) {
 		if operation != "CreateAccount" {
 			release, err := e.reserveWrite(ctx, accountID)
 			if err != nil {
-				return zero, domain.NormalizeError(err)
+				return zero, preDispatchError{err: domain.NormalizeError(err)}
 			}
 			defer release()
 		}
@@ -210,7 +215,11 @@ func runIdempotent[T any](ctx context.Context, e *Engine, accountID, operation, 
 }
 
 func definiteRejection(err error) bool {
-	for _, s := range []error{domain.ErrWriteDisabled, domain.ErrCooldownActive, domain.ErrInvalidArgument, domain.ErrPermissionDenied, domain.ErrUnsupportedCapability, domain.ErrAuthRequired, domain.ErrAccountNotReady, domain.ErrPayloadTooLarge, domain.ErrRateLimited, domain.ErrNotFound, domain.ErrAlreadyExists} {
+	var pre preDispatchError
+	if errors.As(err, &pre) {
+		return true
+	}
+	for _, s := range []error{domain.ErrWriteDisabled, domain.ErrCooldownActive, domain.ErrInvalidArgument, domain.ErrPermissionDenied, domain.ErrUnsupportedCapability, domain.ErrAuthRequired, domain.ErrAccountNotReady, domain.ErrPayloadTooLarge, domain.ErrRateLimited, domain.ErrNotFound, domain.ErrAlreadyExists, domain.ErrMaxReentrancyDepth} {
 		if errors.Is(err, s) {
 			return true
 		}

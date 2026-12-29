@@ -36,7 +36,7 @@
 | **X (Twitter)** | `x.personal_web` | Private protocol | Personal | Cookie / session ticket (**guest read-only fallback supported**) | Direct messages, tweets/threads/media/scheduled publishing, replies & reactions, bookmarks & folders, profile edits, feed pinning, watch polling, metrics |
 | **X (Twitter)** | `x.guest_web` | Private protocol | Guest (no login) | **No account / no cookie required** | Look up public profiles, replies, articles, and post metrics; subscribe chronologically to new posts (retweets filtered by default) |
 | **TikTok** | `tiktok.api` | Official API | Creator | OAuth | Video publishing & drafts, media upload/download, account & video analytics, callbacks |
-| **Local Mock** | `mock.memory` | Mock | Mock | None | Local development, demos, and testing across all 60 business capabilities |
+| **Local Mock** | `mock.memory` | Mock | Mock | None | Local development, demos, and testing across all 63 business capabilities |
 
 > Dual- and multi-channel platforms (WeChat, Douyin, Telegram, and X) are completely independent—choose any channel or run them side by side based on your compliance and product requirements.
 
@@ -48,9 +48,9 @@ Legend: `●` Full support | `◐` Partial support (or subject to guest/gateway/
 
 | Channel ID | Auth | Messaging | Directory | Room Admin | Publishing | Engagement | Media | Analytics | Webhooks | Profile & Status | Conv. Ext. | Feed & Subs | Collections | Payments |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `wechat.personal` | ◐ | ◐ | ◐ | ◐ | ◐ | ◐ | ● | ○ | ○ | ● | ● | ● | ● | ● |
+| `wechat.personal` | ◐ | ◐ | ● | ◐ | ◐ | ◐ | ● | ○ | ○ | ● | ● | ● | ● | ● |
 | `wechat.oa` | ○ | ◐ | ◐ | ○ | ◐ | ◐ | ● | ● | ● | ○ | ○ | ○ | ○ | ○ |
-| `telegram.mtproto` | ◐ | ● | ◐ | ◐ | ◐ | ◐ | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ |
+| `telegram.mtproto` | ◐ | ● | ◐ | ● | ◐ | ◐ | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ |
 | `telegram.bot` | ○ | ◐ | ◐ | ◐ | ◐ | ◐ | ● | ○ | ● | ○ | ○ | ○ | ○ | ○ |
 | `douyin.personal_web` | ◐ | ◐ | ◐ | ○ | ◐ | ● | ● | ● | ○ | ◐ | ○ | ◐ | ● | ○ |
 | `douyin.open_api` | ◐ | ○ | ○ | ○ | ◐ | ◐ | ● | ● | ● | ○ | ○ | ○ | ○ | ○ |
@@ -65,9 +65,9 @@ Legend: `●` Full support | `◐` Partial support (or subject to guest/gateway/
 
 ---
 
-## Full Capability Matrix (60 Capabilities × 14 Channels)
+## Full Capability Matrix (63 Capabilities × 14 Channels)
 
-Legend: `✓` Supported | `✓*` Available without full login (guest mode on `x.personal_web`, anonymous mode on `xueqiu.personal_web`, or gateway read-only mode on `xiaohongshu.personal_web` / `dianping.personal_web`) | `—` Not supported
+Legend: `✓` Supported | `✓*` Available without full login (guest mode on `x.personal_web`, anonymous mode on `xueqiu.personal_web`, or gateway read-only mode on `xiaohongshu.personal_web` / `dianping.personal_web`; on `dianping.personal_web`, `profile.read`, `analytics.account`, and `collection.read` require `member_id`) | `—` Not supported
 
 | Domain | Capability | Capability Key | wechat.<br>personal | wechat.<br>oa | telegram.<br>mtproto | telegram.<br>bot | douyin.<br>personal_web | douyin.<br>open_api | xiaohongshu.<br>personal_web | xueqiu.<br>personal_web | dianping.<br>personal_web | x.<br>api_v2 | x.<br>personal_web | x.<br>guest_web | tiktok.<br>api | mock.<br>memory |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
@@ -75,7 +75,7 @@ Legend: `✓` Supported | `✓*` Available without full login (guest mode on `x.
 | Auth | Code / cookie login | `auth.code` | — | — | ✓ | — | ✓ | — | ✓* | ✓* | ✓* | — | ✓* | — | — | ✓ |
 | Auth | OAuth login | `auth.oauth` | — | — | — | — | — | ✓ | — | — | — | ✓ | — | — | ✓ | ✓ |
 | Messaging | Send message | `messaging.send` | ✓ | ✓ | ✓ | ✓ | ✓ | — | — | — | — | ✓ | ✓ | — | — | ✓ |
-| Messaging | Reply to message | `messaging.reply` | ✓ | ✓ | ✓ | ✓ | ✓ | — | — | — | — | ✓ | ✓ | — | — | ✓ |
+| Messaging | Reply to message | `messaging.reply` | ✓ | ✓ | ✓ | ✓ | ✓ | — | — | — | — | — | ✓ | — | — | ✓ |
 | Messaging | Recall message | `messaging.recall` | ✓ | — | ✓ | ✓ | — | — | — | — | — | — | — | — | — | ✓ |
 | Messaging | Edit message | `messaging.edit` | — | — | ✓ | ✓ | — | — | — | — | — | — | — | — | — | ✓ |
 | Messaging | Forward message | `messaging.forward` | ✓ | — | ✓ | ✓ | — | — | — | — | — | — | — | — | — | ✓ |
@@ -87,7 +87,7 @@ Legend: `✓` Supported | `✓*` Available without full login (guest mode on `x.
 | Directory | Sync directory | `directory.sync` | ✓ | ✓ | ✓ | — | ✓ | — | ✓ | ✓* | ✓* | — | ✓ | — | — | ✓ |
 | Directory | Handle friend requests | `room.friendship` | ✓ | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
 | Room Admin | Read room & members | `room.read` | ✓ | — | ✓ | ✓ | — | — | — | — | — | — | — | — | — | ✓ |
-| Room Admin | Add & remove members | `room.members` | ✓ | — | ✓ | — | — | — | — | — | — | — | — | — | — | ✓ |
+| Room Admin | Add & remove members | `room.members` | ✓ | — | ✓ | ✓ | — | — | — | — | — | — | — | — | — | ✓ |
 | Room Admin | Set room topic | `room.topic` | ✓ | — | ✓ | ✓ | — | — | — | — | — | — | — | — | — | ✓ |
 | Room Admin | Set room announcement | `room.announce` | ✓ | — | ✓ | ✓ | — | — | — | — | — | — | — | — | — | ✓ |
 | Room Admin | Restrict / mute member | `room.moderate` | — | — | ✓ | ✓ | — | — | — | — | — | — | — | — | — | ✓ |
@@ -119,9 +119,12 @@ Legend: `✓` Supported | `✓*` Available without full login (guest mode on `x.
 | Conv. Ext. | Transcribe voice message | `messaging.transcribe` | ✓ | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
 | Conv. Ext. | Mute / pin conversation | `directory.target_settings` | ✓ | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
 | Conv. Ext. | Manage contact details & labels | `directory.contact_manage` | ✓ | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| Conv. Ext. | Read contact labels | `directory.labels_read` | ✓ | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
 | Conv. Ext. | Create room | `room.create` | ✓ | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
 | Conv. Ext. | Leave room | `room.leave` | ✓ | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
 | Conv. Ext. | Advanced room settings | `room.settings` | ✓ | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| Conv. Ext. | Read room QR code | `room.qr_code` | ✓ | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| Conv. Ext. | Read friend requests | `room.friendship_read` | ✓ | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
 | Feed & Subs | Browse feed / timeline | `feed.read` | ✓ | — | — | — | ✓ | — | ✓* | ✓* | ✓* | — | ✓* | ✓ | — | ✓ |
 | Feed & Subs | Pin feed item | `feed.pin` | ✓ | — | — | — | ✓ | — | ✓ | ✓ | — | — | ✓ | — | — | ✓ |
 | Feed & Subs | Read full article | `feed.article_read` | ✓ | — | — | — | — | — | — | ✓* | ✓* | — | ✓* | ✓ | — | ✓ |

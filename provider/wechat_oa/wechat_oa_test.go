@@ -626,3 +626,48 @@ func TestWeChatOATCK(t *testing.T) {
 		ExpectWebhookEvent: true,
 	})
 }
+
+func TestWeChatOAEncryptedWebhookRequiresMsgSignature(t *testing.T) {
+	_, srv := newWCMockServer()
+	defer srv.Close()
+
+	ctx := context.Background()
+	token := "my-wx-token"
+	aesKey43 := "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG"
+	drv, err := NewFactory(WithHTTPClient(srv.Client())).NewDriver(ctx, provider.AccountConfig{
+		AccountID: "wx-enc-sig",
+		Config: map[string]any{
+			"app_id":           "wx999999",
+			"app_secret":       "wx-secret",
+			"webhook_token":    token,
+			"encoding_aes_key": aesKey43,
+			"api_base_url":     srv.URL,
+		},
+	}, provider.HostServices{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := drv.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = drv.Stop(ctx) }()
+
+	ts, nonce := "1735000000", "112233"
+	innerXML := []byte(`<xml><ToUserName><![CDATA[gh_test]]></ToUserName><FromUserName><![CDATA[oUser2]]></FromUserName><CreateTime>1735000099</CreateTime><MsgType><![CDATA[text]]></MsgType><Content><![CDATA[hi]]></Content></xml>`)
+	encB64 := encryptTestWeChatXML(t, aesKey43, "wx999999", innerXML)
+	encBody := fmt.Sprintf(`<xml><ToUserName><![CDATA[gh_test]]></ToUserName><Encrypt><![CDATA[%s]]></Encrypt></xml>`, encB64)
+	plainSig := computeWeChatSignature(token, ts, nonce)
+
+	whPort := drv.(provider.WebhookInboundPort)
+	if _, err := whPort.HandleWebhook(ctx, provider.WebhookRequest{
+		Method: http.MethodPost,
+		Query: map[string][]string{
+			"signature": {plainSig},
+			"timestamp": {ts},
+			"nonce":     {nonce},
+		},
+		Body: []byte(encBody),
+	}); !errors.Is(err, domain.ErrPermissionDenied) {
+		t.Fatalf("expected ErrPermissionDenied when msg_signature is missing on encrypted XML, got %v", err)
+	}
+}

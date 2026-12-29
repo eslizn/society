@@ -18,6 +18,9 @@ import (
 // -----------------------------------------------------------------------------
 
 func (d *Driver) StartAuth(_ context.Context, _ provider.StartAuthRequest) (domain.AuthChallenge, error) {
+	if err := d.requireStarted(); err != nil {
+		return domain.AuthChallenge{}, err
+	}
 	ch := domain.AuthChallenge{
 		SessionID: "dianping-cookie-" + strconv.FormatInt(d.now().UnixNano(), 10),
 		AccountID: d.cfg.AccountID,
@@ -27,11 +30,15 @@ func (d *Driver) StartAuth(_ context.Context, _ provider.StartAuthRequest) (doma
 	}
 	d.mu.Lock()
 	d.activeAuth = ch
+	d.notifyAuthWatchersLocked(ch)
 	d.mu.Unlock()
 	return ch, nil
 }
 
 func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (domain.AuthChallenge, error) {
+	if err := d.requireStarted(); err != nil {
+		return domain.AuthChallenge{}, err
+	}
 	cookie := strings.TrimSpace(sub.Secret)
 	if cookie == "" {
 		cookie = strings.TrimSpace(sub.Code)
@@ -41,6 +48,9 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 	}
 	if cookie == "" {
 		return domain.AuthChallenge{}, domain.WrapError(domain.ErrInvalidArgument, "cookie value is required in SubmitAuth secret, code, or fields[cookie]")
+	}
+	if !hasSessionCookie(cookie) {
+		return domain.AuthChallenge{}, domain.WrapError(domain.ErrInvalidArgument, "cookie must include a Dianping session field (dper, ll, uamo, or ctu)")
 	}
 	if err := d.transport.SetCookie(ctx, cookie); err != nil {
 		return domain.AuthChallenge{}, err
@@ -57,15 +67,19 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 		Prompt:    "Dianping session cookie accepted",
 	}
 	d.activeAuth = ch
+	d.ensurePollerLocked()
+	d.notifyAuthWatchersLocked(ch)
 	d.mu.Unlock()
 	return ch, nil
 }
 
 func (d *Driver) WatchAuth(ctx context.Context, sessionID string) (<-chan domain.AuthChallenge, error) {
-	ch := make(chan domain.AuthChallenge, 1)
-	d.mu.RLock()
+	if err := d.requireStarted(); err != nil {
+		return nil, err
+	}
+	w := &dpAuthWatcher{ch: make(chan domain.AuthChallenge, 4)}
+	d.mu.Lock()
 	active := d.activeAuth
-	d.mu.RUnlock()
 	if active.SessionID == "" {
 		active = domain.AuthChallenge{
 			SessionID: sessionID,
@@ -76,17 +90,34 @@ func (d *Driver) WatchAuth(ctx context.Context, sessionID string) (<-chan domain
 	} else if sessionID != "" {
 		active.SessionID = sessionID
 	}
-	ch <- active
-	go func() {
-		defer close(ch)
-		if ctx != nil {
+	w.ch <- active
+	terminal := active.Kind == domain.AuthStepKindCompleted || active.Kind == domain.AuthStepKindFailed
+	if terminal {
+		w.closed = true
+		close(w.ch)
+	} else {
+		d.authWatchers[w] = struct{}{}
+	}
+	d.mu.Unlock()
+	if !terminal && ctx != nil {
+		go func() {
 			<-ctx.Done()
-		}
-	}()
-	return ch, nil
+			d.mu.Lock()
+			if !w.closed {
+				w.closed = true
+				close(w.ch)
+			}
+			delete(d.authWatchers, w)
+			d.mu.Unlock()
+		}()
+	}
+	return w.ch, nil
 }
 
 func (d *Driver) Logout(ctx context.Context) error {
+	if err := d.requireStarted(); err != nil {
+		return err
+	}
 	if err := d.transport.ClearCookie(ctx); err != nil {
 		return err
 	}
@@ -94,8 +125,43 @@ func (d *Driver) Logout(ctx context.Context) error {
 	d.dpCfg.Cookie = ""
 	d.cookieAuthed = false
 	d.lastCheck = d.now()
+	var cancel context.CancelFunc
+	var done chan struct{}
+	if !d.gatewayReady {
+		cancel = d.pollCancel
+		done = d.pollDone
+		d.pollCancel = nil
+		d.pollDone = nil
+	}
 	d.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		<-done
+	}
 	return nil
+}
+
+// GetSessionConfigPatch returns cookie (and member_id if known) when cookie-authenticated.
+func (d *Driver) GetSessionConfigPatch(_ context.Context) (map[string]any, error) {
+	d.mu.RLock()
+	cookie := d.dpCfg.Cookie
+	authed := d.cookieAuthed
+	d.mu.RUnlock()
+	if !authed || cookie == "" {
+		return nil, nil
+	}
+	patch := map[string]any{"cookie": cookie}
+	if mid := strings.TrimSpace(d.transport.SelfMemberID()); mid != "" {
+		patch["member_id"] = mid
+	}
+	return patch, nil
+}
+
+// ClearSessionConfigKeys removes only the cookie on Logout, keeping member_id for gateway read-only mode.
+func (d *Driver) ClearSessionConfigKeys() []string {
+	return []string{"cookie"}
 }
 
 // -----------------------------------------------------------------------------
@@ -260,6 +326,14 @@ func (d *Driver) DownloadMedia(ctx context.Context, ref domain.MediaRef) (io.Rea
 			CreatedAt:  d.now(),
 		}, nil
 	}
+	if ref.BlobSHA256 != "" && d.host.ResolveBlob != nil {
+		data, meta, err := d.host.ResolveBlob(ctx, ref.BlobSHA256)
+		if err != nil {
+			return nil, domain.BlobMeta{}, domain.NormalizeError(err)
+		}
+		meta.AccountID = d.cfg.AccountID
+		return io.NopCloser(bytes.NewReader(data)), meta, nil
+	}
 	rc, meta, err := d.transport.DownloadMedia(ctx, ref)
 	if err != nil {
 		return nil, domain.BlobMeta{}, err
@@ -366,20 +440,47 @@ func (d *Driver) ListFeed(ctx context.Context, req provider.ListFeedRequest) (pr
 		return provider.ListFeedResult{}, err
 	}
 	size := maxInt32(req.PageSize, 20)
-	if strings.TrimSpace(req.AuthorID) == "" && d.transport.SelfMemberID() == "" {
+	feedKind := strings.ToLower(strings.TrimSpace(req.FeedKind))
+	if strings.TrimSpace(req.AuthorID) == "" && (feedKind == "watch" || feedKind == "subscriptions" || d.transport.SelfMemberID() == "") {
 		targets := d.watchTargets()
 		handles := make([]string, 0, len(targets))
-		kindByRef := make(map[string]string, len(targets))
+		targetsByRef := make(map[string][]watchTarget, len(targets))
 		for _, wt := range targets {
-			handles = append(handles, wt.ref)
-			kindByRef[wt.ref] = wt.kind
+			if _, seen := targetsByRef[wt.ref]; !seen {
+				handles = append(handles, wt.ref)
+			}
+			targetsByRef[wt.ref] = append(targetsByRef[wt.ref], wt)
 		}
 		return provider.AggregateFeed(ctx, d.cfg.AccountID, handles, size, func(ctx context.Context, target string) ([]domain.Publication, error) {
-			if kindByRef[target] == "shop" {
-				return d.fetchWatched(ctx, watchTarget{kind: "shop", ref: target})
+			wTargets := targetsByRef[target]
+			if len(wTargets) == 1 && wTargets[0].kind != "shop" {
+				items, _, err := d.transport.ListUserFeeds(ctx, target, req.FeedKind, size, "")
+				return items, err
 			}
-			items, _, err := d.transport.ListUserFeeds(ctx, target, req.FeedKind, size, "")
-			return items, err
+			var combined []domain.Publication
+			var firstErr error
+			for _, wt := range wTargets {
+				var (
+					items []domain.Publication
+					err   error
+				)
+				if wt.kind == "shop" {
+					items, err = d.fetchWatched(ctx, wt)
+				} else {
+					items, _, err = d.transport.ListUserFeeds(ctx, wt.ref, req.FeedKind, size, "")
+				}
+				if err != nil {
+					if firstErr == nil {
+						firstErr = err
+					}
+					continue
+				}
+				combined = append(combined, items...)
+			}
+			if len(combined) == 0 && firstErr != nil {
+				return nil, firstErr
+			}
+			return combined, nil
 		})
 	}
 	items, next, err := d.transport.ListUserFeeds(ctx, req.AuthorID, req.FeedKind, size, req.PageToken)
@@ -433,6 +534,9 @@ func (d *Driver) ListSubscriptions(_ context.Context, req provider.ListSubscript
 	}
 	d.mu.RUnlock()
 	slices.SortFunc(out, func(a, b domain.Subscription) int {
+		if c := strings.Compare(a.Kind, b.Kind); c != 0 {
+			return c
+		}
 		return strings.Compare(a.SubscriptionID, b.SubscriptionID)
 	})
 	return provider.ListSubscriptionsResult{Subscriptions: out}, nil
@@ -442,57 +546,67 @@ func (d *Driver) HandleSubscription(ctx context.Context, req provider.HandleSubs
 	if err := d.requireOnline(); err != nil {
 		return provider.HandleSubscriptionResult{}, err
 	}
-	id := defaultStr(req.SubscriptionID, req.TargetRef)
-	if strings.TrimSpace(id) == "" {
+	rawID := defaultStr(req.SubscriptionID, req.TargetRef)
+	if strings.TrimSpace(rawID) == "" {
 		return provider.HandleSubscriptionResult{}, domain.WrapError(domain.ErrInvalidArgument, "subscription_id or target_ref is required")
+	}
+	kind, clean, explicit := parseWatchRef(rawID, "user")
+	if clean == "" {
+		return provider.HandleSubscriptionResult{}, domain.WrapError(domain.ErrInvalidArgument, "subscription_id or target_ref is required")
+	}
+	if !explicit && strings.HasPrefix(strings.ToUpper(clean), "G") {
+		kind = "shop"
 	}
 	d.mu.RLock()
 	cookieAuthed := d.cookieAuthed
 	d.mu.RUnlock()
 	switch req.Action {
 	case domain.SubscriptionActionFollow:
-		kind := "user"
-		if strings.HasPrefix(strings.ToUpper(id), "G") || strings.HasPrefix(id, "shop:") {
-			kind = "shop"
-			id = strings.TrimPrefix(id, "shop:")
-		}
-		id = strings.TrimPrefix(id, "user:")
 		if cookieAuthed {
-			if err := d.transport.FollowMember(ctx, id, kind, true); err != nil {
+			if err := d.transport.FollowMember(ctx, clean, kind, true); err != nil {
 				return provider.HandleSubscriptionResult{}, err
 			}
 		}
 		sub := domain.Subscription{
-			SubscriptionID: id,
+			SubscriptionID: clean,
 			AccountID:      d.cfg.AccountID,
 			Platform:       Platform,
-			Name:           id,
-			Handle:         id,
+			Name:           clean,
+			Handle:         clean,
 			Kind:           kind,
 		}
+		key := kind + ":" + clean
 		d.mu.Lock()
-		if existing, ok := d.watchMap[id]; ok {
+		if existing, ok := d.watchMap[key]; ok {
 			sub = existing
 		} else {
-			d.watchMap[id] = sub
+			d.watchMap[key] = sub
 		}
 		d.ensurePollerLocked()
 		d.mu.Unlock()
 		return provider.HandleSubscriptionResult{Handled: true, Subscription: &sub}, nil
 	case domain.SubscriptionActionUnfollow:
-		clean := strings.TrimPrefix(strings.TrimPrefix(id, "user:"), "shop:")
-		kind := "user"
-		if strings.HasPrefix(strings.ToUpper(clean), "G") || strings.HasPrefix(id, "shop:") {
-			kind = "shop"
+		if !explicit && kind == "user" {
+			d.mu.RLock()
+			_, hasShop := d.watchMap["shop:"+clean]
+			_, hasUser := d.watchMap["user:"+clean]
+			d.mu.RUnlock()
+			if hasShop && !hasUser {
+				kind = "shop"
+			}
 		}
 		if cookieAuthed {
 			if err := d.transport.FollowMember(ctx, clean, kind, false); err != nil {
 				return provider.HandleSubscriptionResult{}, err
 			}
 		}
+		key := kind + ":" + clean
 		d.mu.Lock()
-		delete(d.watchMap, clean)
+		delete(d.watchMap, key)
 		d.mu.Unlock()
+		if d.poller != nil {
+			d.poller.forget(key)
+		}
 		return provider.HandleSubscriptionResult{Handled: true}, nil
 	default:
 		return provider.HandleSubscriptionResult{}, domain.WrapError(domain.ErrUnsupportedCapability, "dianping.personal_web only supports follow/unfollow subscription actions")

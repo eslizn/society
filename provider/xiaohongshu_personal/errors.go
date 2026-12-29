@@ -140,8 +140,12 @@ func wrapTransportError(op string, err error) error {
 	if err == nil {
 		return nil
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.Canceled) {
 		return domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("%s canceled: %v", op, err),
+			domain.WithRetryable(false, 0))
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("%s timed out: %v", op, err),
 			domain.WithRetryable(true, 0))
 	}
 	return domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("%s failed", op),
@@ -252,4 +256,28 @@ func parseUint64ID(s string) (uint64, bool) {
 	}
 	v, err := strconv.ParseUint(s, 10, 64)
 	return v, err == nil
+}
+
+func isHex24(s string) bool {
+	if len(s) != 24 {
+		return false
+	}
+	for i := 0; i < 24; i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func parseXHSObjectIDTime(id string) (time.Time, bool) {
+	if !isHex24(id) {
+		return time.Time{}, false
+	}
+	sec, err := strconv.ParseUint(id[:8], 16, 64)
+	if err != nil || sec == 0 {
+		return time.Time{}, false
+	}
+	return time.Unix(int64(sec), 0).UTC(), true
 }

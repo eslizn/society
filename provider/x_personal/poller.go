@@ -82,6 +82,12 @@ func newPoller(
 	}
 }
 
+func (p *poller) forget(key string) {
+	p.mu.Lock()
+	delete(p.marks, strings.ToLower(key))
+	p.mu.Unlock()
+}
+
 func (p *poller) run(ctx context.Context, done chan<- struct{}) {
 	defer close(done)
 	if p.interval <= 0 {

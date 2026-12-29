@@ -18,6 +18,9 @@ import (
 // -----------------------------------------------------------------------------
 
 func (d *Driver) StartAuth(_ context.Context, req provider.StartAuthRequest) (domain.AuthChallenge, error) {
+	if err := d.requireStarted(); err != nil {
+		return domain.AuthChallenge{}, err
+	}
 	ch := domain.AuthChallenge{
 		SessionID: "xueqiu-cookie-" + strconv.FormatInt(d.now().UnixNano(), 10),
 		AccountID: d.cfg.AccountID,
@@ -30,11 +33,15 @@ func (d *Driver) StartAuth(_ context.Context, req provider.StartAuthRequest) (do
 	}
 	d.mu.Lock()
 	d.activeAuth = ch
+	d.notifyAuthWatchersLocked(ch)
 	d.mu.Unlock()
 	return ch, nil
 }
 
 func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (domain.AuthChallenge, error) {
+	if err := d.requireStarted(); err != nil {
+		return domain.AuthChallenge{}, err
+	}
 	cookie := strings.TrimSpace(sub.Secret)
 	if cookie == "" {
 		cookie = strings.TrimSpace(sub.Code)
@@ -60,19 +67,28 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 		Prompt:    "Xueqiu session cookie accepted",
 	}
 	if !d.authed {
-		ch.Prompt = "Anonymous Xueqiu cookie accepted; read-only mode remains active"
+		if !d.xqCfg.AllowAnonymousFallback {
+			ch.Kind = domain.AuthStepKindFailed
+			ch.Prompt = ""
+			ch.ErrorMessage = "cookie lacks logged-in Xueqiu session tokens"
+		} else {
+			ch.Prompt = "Anonymous Xueqiu cookie accepted; read-only mode remains active"
+		}
 	}
 	d.activeAuth = ch
 	d.ensurePollerLocked()
+	d.notifyAuthWatchersLocked(ch)
 	d.mu.Unlock()
 	return ch, nil
 }
 
 func (d *Driver) WatchAuth(ctx context.Context, sessionID string) (<-chan domain.AuthChallenge, error) {
-	ch := make(chan domain.AuthChallenge, 1)
-	d.mu.RLock()
+	if err := d.requireStarted(); err != nil {
+		return nil, err
+	}
+	w := &xqAuthWatcher{ch: make(chan domain.AuthChallenge, 4)}
+	d.mu.Lock()
 	active := d.activeAuth
-	d.mu.RUnlock()
 	if active.SessionID == "" {
 		active = domain.AuthChallenge{
 			SessionID: sessionID,
@@ -83,17 +99,34 @@ func (d *Driver) WatchAuth(ctx context.Context, sessionID string) (<-chan domain
 	} else if sessionID != "" {
 		active.SessionID = sessionID
 	}
-	ch <- active
-	go func() {
-		defer close(ch)
-		if ctx != nil {
+	w.ch <- active
+	terminal := active.Kind == domain.AuthStepKindCompleted || active.Kind == domain.AuthStepKindFailed
+	if terminal {
+		w.closed = true
+		close(w.ch)
+	} else {
+		d.authWatchers[w] = struct{}{}
+	}
+	d.mu.Unlock()
+	if !terminal && ctx != nil {
+		go func() {
 			<-ctx.Done()
-		}
-	}()
-	return ch, nil
+			d.mu.Lock()
+			if !w.closed {
+				w.closed = true
+				close(w.ch)
+			}
+			delete(d.authWatchers, w)
+			d.mu.Unlock()
+		}()
+	}
+	return w.ch, nil
 }
 
 func (d *Driver) Logout(ctx context.Context) error {
+	if err := d.requireStarted(); err != nil {
+		return err
+	}
 	if err := d.transport.ClearCookie(ctx); err != nil {
 		return err
 	}
@@ -102,8 +135,43 @@ func (d *Driver) Logout(ctx context.Context) error {
 	d.authed = false
 	d.lastErr = ""
 	d.lastCheck = d.now()
+	var cancel context.CancelFunc
+	var done chan struct{}
+	if !d.xqCfg.AllowAnonymousFallback {
+		cancel = d.pollCancel
+		done = d.pollDone
+		d.pollCancel = nil
+		d.pollDone = nil
+	}
 	d.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		<-done
+	}
 	return nil
+}
+
+// GetSessionConfigPatch returns cookie and user_id for encrypted persistence when logged in.
+func (d *Driver) GetSessionConfigPatch(_ context.Context) (map[string]any, error) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if !d.authed || d.xqCfg.Cookie == "" {
+		return nil, nil
+	}
+	patch := map[string]any{"cookie": d.xqCfg.Cookie}
+	if uid := extractCookieValue(d.xqCfg.Cookie, "u"); uid != "" && uid != "0" {
+		patch["user_id"] = uid
+	} else if d.xqCfg.UserID != "" {
+		patch["user_id"] = d.xqCfg.UserID
+	}
+	return patch, nil
+}
+
+// ClearSessionConfigKeys returns Xueqiu session config keys to remove on Logout.
+func (d *Driver) ClearSessionConfigKeys() []string {
+	return []string{"cookie", "user_id"}
 }
 
 // -----------------------------------------------------------------------------
@@ -114,16 +182,23 @@ func (d *Driver) ListTargets(_ context.Context, req provider.ListTargetsRequest)
 	if err := d.requireReadable(); err != nil {
 		return provider.ListTargetsResult{}, err
 	}
+	d.mu.RLock()
+	authed := d.authed
+	d.mu.RUnlock()
 	q := strings.ToLower(strings.TrimSpace(req.Query))
 	var targets []domain.Target
-	if uid := d.transport.SelfUserID(); uid != "" {
-		targets = append(targets, domain.Target{
-			TargetID:  uid,
-			AccountID: d.cfg.AccountID,
-			Platform:  Platform,
-			Kind:      domain.TargetKindUser,
-			Name:      "Self (" + uid + ")",
-		})
+	if uid := d.transport.SelfUserID(); authed && uid != "" {
+		selfName := "Self (" + uid + ")"
+		if (req.Kind == "" || req.Kind == domain.TargetKindUser) &&
+			(q == "" || strings.Contains(strings.ToLower(uid+" "+selfName), q)) {
+			targets = append(targets, domain.Target{
+				TargetID:  uid,
+				AccountID: d.cfg.AccountID,
+				Platform:  Platform,
+				Kind:      domain.TargetKindUser,
+				Name:      selfName,
+			})
+		}
 	}
 	for _, wt := range d.watchTargets() {
 		kind := domain.TargetKindUser
@@ -188,11 +263,16 @@ func (d *Driver) SyncDirectory(ctx context.Context, req provider.SyncDirectoryRe
 	if err := d.requireReadable(); err != nil {
 		return provider.SyncDirectoryResult{}, err
 	}
+	d.mu.RLock()
+	authed := d.authed
+	d.mu.RUnlock()
 	var contactsSynced int32
-	if req.IncludeContacts {
-		if subs, err := d.transport.ListSubscriptions(ctx, ""); err == nil {
-			contactsSynced = int32(len(subs))
+	if req.IncludeContacts && authed {
+		subs, err := d.transport.ListSubscriptions(ctx, "")
+		if err != nil {
+			return provider.SyncDirectoryResult{}, err
 		}
+		contactsSynced = int32(len(subs))
 	}
 	targetsSynced := int32(len(d.watchTargets()))
 	return provider.SyncDirectoryResult{
@@ -332,7 +412,7 @@ func (d *Driver) UploadMedia(ctx context.Context, req provider.UploadMediaReques
 	if len(data) == 0 && req.Ref.BlobSHA256 != "" && d.host.ResolveBlob != nil {
 		resolved, meta, err := d.host.ResolveBlob(ctx, req.Ref.BlobSHA256)
 		if err != nil {
-			return domain.MediaRef{}, err
+			return domain.MediaRef{}, domain.NormalizeError(err)
 		}
 		data = resolved
 		if mime == "" {
@@ -361,6 +441,14 @@ func (d *Driver) DownloadMedia(ctx context.Context, ref domain.MediaRef) (io.Rea
 			AccountID:  d.cfg.AccountID,
 			CreatedAt:  d.now(),
 		}, nil
+	}
+	if ref.BlobSHA256 != "" && d.host.ResolveBlob != nil {
+		data, meta, err := d.host.ResolveBlob(ctx, ref.BlobSHA256)
+		if err != nil {
+			return nil, domain.BlobMeta{}, domain.NormalizeError(err)
+		}
+		meta.AccountID = d.cfg.AccountID
+		return io.NopCloser(bytes.NewReader(data)), meta, nil
 	}
 	rc, meta, err := d.transport.DownloadMedia(ctx, ref)
 	if err != nil {
@@ -471,6 +559,34 @@ func (d *Driver) ListFeed(ctx context.Context, req provider.ListFeedRequest) (pr
 		items, next, err = d.transport.SearchPosts(ctx, req.Query, symbol, size, req.PageToken)
 	case symbol != "":
 		items, next, err = d.transport.ListStockTimeline(ctx, symbol, size, req.PageToken)
+	case feedKind == "watch" || feedKind == "subscriptions":
+		targets := d.watchTargets()
+		handles := make([]string, 0, len(targets))
+		byRef := make(map[string][]watchTarget, len(targets))
+		for _, wt := range targets {
+			if _, seen := byRef[wt.ref]; !seen {
+				handles = append(handles, wt.ref)
+			}
+			byRef[wt.ref] = append(byRef[wt.ref], wt)
+		}
+		return provider.AggregateFeed(ctx, d.cfg.AccountID, handles, size, func(ctx context.Context, ref string) ([]domain.Publication, error) {
+			var combined []domain.Publication
+			var firstErr error
+			for _, wt := range byRef[ref] {
+				res, wErr := d.fetchWatched(ctx, wt)
+				if wErr != nil {
+					if firstErr == nil {
+						firstErr = wErr
+					}
+					continue
+				}
+				combined = append(combined, res...)
+			}
+			if len(combined) == 0 && firstErr != nil {
+				return nil, firstErr
+			}
+			return combined, nil
+		})
 	case feedKind == "following" || feedKind == "home":
 		if err := d.requireLogin(); err != nil {
 			return provider.ListFeedResult{}, err
@@ -667,6 +783,9 @@ func (d *Driver) HandleSubscription(ctx context.Context, req provider.HandleSubs
 				d.xqCfg.WatchUsers = removeFold(d.xqCfg.WatchUsers, clean)
 			}
 			d.mu.Unlock()
+			if d.poller != nil {
+				d.poller.forget(kind + ":" + clean)
+			}
 			return provider.HandleSubscriptionResult{Handled: true}, nil
 		}
 		if err := d.transport.UnfollowUser(ctx, clean); err != nil {
@@ -675,6 +794,9 @@ func (d *Driver) HandleSubscription(ctx context.Context, req provider.HandleSubs
 		d.mu.Lock()
 		d.xqCfg.WatchUsers = removeFold(d.xqCfg.WatchUsers, clean)
 		d.mu.Unlock()
+		if d.poller != nil {
+			d.poller.forget(kind + ":" + clean)
+		}
 		return provider.HandleSubscriptionResult{Handled: true}, nil
 	default:
 		return provider.HandleSubscriptionResult{}, domain.WrapError(domain.ErrUnsupportedCapability, "xueqiu.personal_web only supports follow/unfollow subscription actions")
@@ -727,22 +849,18 @@ func (d *Driver) UpdateCollection(ctx context.Context, req provider.UpdateCollec
 	if err := d.requireLogin(); err != nil {
 		return domain.CollectionItem{}, err
 	}
-	it, err := d.transport.GetFavorite(ctx, req.ItemID)
-	if err != nil {
-		return domain.CollectionItem{}, err
+	if mem, ok := d.transport.(*MemoryTransport); ok {
+		it, err := mem.updateFavorite(req, d.now())
+		if err != nil {
+			return domain.CollectionItem{}, err
+		}
+		it.AccountID = d.cfg.AccountID
+		return it, nil
 	}
-	it.AccountID = d.cfg.AccountID
-	if req.Text != nil {
-		it.Text = *req.Text
-	}
-	if len(req.AddTags) > 0 {
-		it.Tags = append(it.Tags, req.AddTags...)
-	}
-	if req.Starred != nil {
-		it.Starred = *req.Starred
-	}
-	it.UpdatedAt = d.now()
-	return it, nil
+	return domain.CollectionItem{}, domain.WrapError(
+		domain.ErrUnsupportedCapability,
+		"xueqiu.personal_web favorites do not support updating remote metadata or tags; use CreateCollection or DeleteCollection",
+	)
 }
 
 func (d *Driver) DeleteCollection(ctx context.Context, itemID string) error {

@@ -173,14 +173,42 @@ func needsReviewError(op, id, code, reason string) error {
 	)
 }
 
+func preserveDomainSentinel(err error) (error, bool) {
+	if _, ok := domain.AsDomainError(err); ok {
+		return err, true
+	}
+	for _, s := range []error{
+		domain.ErrUnsupportedCapability,
+		domain.ErrAccountNotReady,
+		domain.ErrWriteDisabled,
+		domain.ErrCooldownActive,
+		domain.ErrAuthRequired,
+		domain.ErrIdempotencyConflict,
+		domain.ErrCursorExpired,
+		domain.ErrPermissionDenied,
+		domain.ErrNotFound,
+		domain.ErrAlreadyExists,
+		domain.ErrInvalidArgument,
+		domain.ErrRateLimited,
+		domain.ErrPayloadTooLarge,
+		domain.ErrMaxReentrancyDepth,
+		domain.ErrUpstreamTemporary,
+	} {
+		if errors.Is(err, s) {
+			return domain.WrapError(s, err.Error()), true
+		}
+	}
+	return nil, false
+}
+
 // mapAgentWeChatError maps HTTP status codes, APIError codes, and transport errors
 // into platform-agnostic core/domain sentinel errors.
 func mapAgentWeChatError(err error) error {
 	if err == nil {
 		return nil
 	}
-	if _, ok := domain.AsDomainError(err); ok {
-		return err
+	if preserved, ok := preserveDomainSentinel(err); ok {
+		return preserved
 	}
 	if errors.Is(err, context.Canceled) {
 		return domain.WrapError(domain.ErrUpstreamTemporary, "request canceled", domain.WithRetryable(false, 0))
@@ -319,8 +347,8 @@ func mapNativeError(err error) error {
 	if err == nil {
 		return nil
 	}
-	if _, ok := domain.AsDomainError(err); ok {
-		return err
+	if preserved, ok := preserveDomainSentinel(err); ok {
+		return preserved
 	}
 	if errors.Is(err, context.Canceled) {
 		return domain.WrapError(domain.ErrUpstreamTemporary, "native request canceled", domain.WithRetryable(false, 0))

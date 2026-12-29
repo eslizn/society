@@ -158,11 +158,11 @@ func (s *Store) MutateAccount(ctx context.Context, id string, change func(*domai
 	if change == nil {
 		return domain.Account{}, domain.ErrInvalidArgument
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := ctx.Err(); err != nil {
+	if err := checkCtx(ctx); err != nil {
 		return domain.Account{}, err
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	a, ok := s.accounts[id]
 	if !ok {
 		return domain.Account{}, domain.ErrNotFound
@@ -179,11 +179,11 @@ func (s *Store) MutateAccount(ctx context.Context, id string, change func(*domai
 }
 
 func (s *Store) TryLockWrite(ctx context.Context, id string) (func(), error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := ctx.Err(); err != nil {
+	if err := checkCtx(ctx); err != nil {
 		return nil, err
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if _, ok := s.accounts[id]; !ok {
 		return nil, domain.ErrNotFound
 	}
@@ -207,6 +207,17 @@ func (s *Store) DeleteAccount(ctx context.Context, accountID string) error {
 		return domain.WrapError(domain.ErrNotFound, fmt.Sprintf("account %q not found", accountID))
 	}
 	delete(s.accounts, accountID)
+	delete(s.writing, accountID)
+	for k := range s.drafts {
+		if k.accountID == accountID {
+			delete(s.drafts, k)
+		}
+	}
+	for k, rec := range s.idempotency {
+		if rec.AccountID == accountID {
+			delete(s.idempotency, k)
+		}
+	}
 	return nil
 }
 
@@ -466,11 +477,14 @@ func (s *Store) CompareAndSwapIdempotency(ctx context.Context, expected, next do
 	if next.Key == "" || next.AttemptID == "" || (expected.Key != "" && expected.Key != next.Key) {
 		return false, domain.ErrInvalidArgument
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if err := checkCtx(ctx); err != nil {
 		return false, err
 	}
+	if now.IsZero() {
+		now = s.now()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	current, ok := s.idempotency[next.Key]
 	if !ok || current.IsExpired(now) {
 		if expected.Key != "" {

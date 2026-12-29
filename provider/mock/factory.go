@@ -213,7 +213,7 @@ type Factory struct {
 
 var _ provider.ProviderFactory = (*Factory)(nil)
 
-// NewFactory creates a mock.memory ProviderFactory. By default all 9 optional
+// NewFactory creates a mock.memory ProviderFactory. By default all 14 optional
 // ports are enabled and realistic demo fixtures are seeded.
 func NewFactory(opts ...FactoryOption) *Factory {
 	ports := make(map[Port]bool, len(allPorts))
@@ -357,9 +357,12 @@ func staticCapsForPorts(ports map[Port]bool) capability.Set {
 			capability.MessagingTranscribe,
 			capability.DirectoryTargetSettings,
 			capability.DirectoryContactManage,
+			capability.DirectoryLabelsRead,
 			capability.RoomCreate,
 			capability.RoomLeave,
 			capability.RoomSettings,
+			capability.RoomQRCode,
+			capability.RoomFriendshipRead,
 		)
 	}
 	if ports[PortFeed] {

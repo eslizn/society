@@ -26,7 +26,7 @@ import (
 	"github.com/eslizn/society/provider/wechat_personal/internal/storage/runtime"
 )
 
-// nativeActiveCaps enumerates the exact 22 capabilities backed by the pure-Go
+// nativeActiveCaps enumerates the exact 25 capabilities backed by the pure-Go
 // native Linux PC WeChat protocol stack. All other StaticCaps() entries are
 // marked false in GetCapabilities with an explicit daemon-mode reason.
 var nativeActiveCaps = map[capability.Cap]bool{
@@ -42,19 +42,23 @@ var nativeActiveCaps = map[capability.Cap]bool{
 	capability.DirectoryAlias:         true,
 	capability.DirectorySync:          true,
 	capability.DirectoryContactManage: true,
+	capability.DirectoryLabelsRead:    true,
 	capability.RoomRead:               true,
 	capability.RoomMembers:            true,
 	capability.RoomTopic:              true,
 	capability.RoomAnnounce:           true,
 	capability.RoomFriendship:         true,
+	capability.RoomFriendshipRead:     true,
 	capability.RoomCreate:             true,
 	capability.RoomLeave:              true,
+	capability.RoomQRCode:             true,
 	capability.MediaUpload:            true,
 	capability.MediaDownload:          true,
 	capability.ProfileRead:            true,
 }
 
 type nativeLoginOp struct {
+	mu        sync.Mutex
 	id        string
 	attempt   driver.LoginAttempt
 	state     string
@@ -131,7 +135,7 @@ func NewNativeTransport(cfg NativeTransportConfig) (*NativeTransport, error) {
 	if cfg.MediaTimeout <= 0 {
 		cfg.MediaTimeout = 5 * time.Minute
 	}
-	return &NativeTransport{
+	nt := &NativeTransport{
 		cfg:          cfg,
 		now:          nowFn,
 		loginService: cfg.loginService,
@@ -145,10 +149,12 @@ func NewNativeTransport(cfg NativeTransportConfig) (*NativeTransport, error) {
 		outboxMedia:  cache.NewOutboxMedia(cache.DefaultOutboxMediaBytes),
 		outboxRecall: cache.NewOutboxRecall(cache.DefaultOutboxRecalls),
 		mediaCache:   cache.NewDownloadedMedia(),
-		uploads:      newStagedMediaCache(defaultStagedMediaBytes),
 		friendReqs:   newIncomingFriendReqStore(),
 		broker:       newEventBroker(nativeMaxEvents),
-	}, nil
+	}
+	stagedCap := max(int64(defaultStagedMediaBytes), int64(nt.maxFileSendLimit()))
+	nt.uploads = newStagedMediaCache(stagedCap)
+	return nt, nil
 }
 
 func (t *NativeTransport) clientOptions() client.ClientOptions {
@@ -310,8 +316,13 @@ func (t *NativeTransport) Close() error {
 	t.credStore = nil
 	t.mu.Unlock()
 
-	if op != nil && op.attempt != nil {
-		op.attempt.Close()
+	if op != nil {
+		op.mu.Lock()
+		if op.attempt != nil {
+			op.attempt.Close()
+			op.attempt = nil
+		}
+		op.mu.Unlock()
 	}
 	var closeErr error
 	if sess != nil {
@@ -444,8 +455,13 @@ func (t *NativeTransport) StartLogin(ctx context.Context, _ LoginRequest) (Nativ
 	if ls == nil {
 		return NativeOperation{}, domain.WrapError(domain.ErrAccountNotReady, "native login service is not initialized")
 	}
-	if prev != nil && prev.attempt != nil {
-		prev.attempt.Close()
+	if prev != nil {
+		prev.mu.Lock()
+		if prev.attempt != nil {
+			prev.attempt.Close()
+			prev.attempt = nil
+		}
+		prev.mu.Unlock()
 	}
 	attempt, err := ls.Start(ctx, t.cfg.ComputerName)
 	if err != nil {
@@ -501,8 +517,12 @@ func (t *NativeTransport) GetOperation(ctx context.Context, operationID string) 
 	if op == nil || (operationID != "" && op.id != operationID) {
 		return NativeOperation{}, domain.WrapError(domain.ErrNotFound, "operation not found: "+operationID)
 	}
-	if op.state == "succeeded" || op.state == "failed" || op.state == "expired" {
-		return op.toNativeOperation(t.cfg.AccountID), nil
+
+	op.mu.Lock()
+	if op.state == "succeeded" || op.state == "failed" || op.state == "expired" || op.attempt == nil {
+		res := op.toNativeOperation(t.cfg.AccountID)
+		op.mu.Unlock()
+		return res, nil
 	}
 
 	status, err := op.attempt.Poll(ctx)
@@ -511,6 +531,7 @@ func (t *NativeTransport) GetOperation(ctx context.Context, operationID string) 
 		op.message = err.Error()
 		op.updatedAt = t.now().UTC()
 		res := op.toNativeOperation(t.cfg.AccountID)
+		op.mu.Unlock()
 		t.emitJSONEvent("operation.updated", "", res)
 		return res, mapNativeError(err)
 	}
@@ -530,11 +551,18 @@ func (t *NativeTransport) GetOperation(ctx context.Context, operationID string) 
 			op.message = compErr.Error()
 			op.updatedAt = now
 			res := op.toNativeOperation(t.cfg.AccountID)
+			op.mu.Unlock()
 			t.emitJSONEvent("operation.updated", "", res)
 			return res, mapNativeError(compErr)
 		}
 		op.attempt.Close()
 		op.attempt = nil
+		op.state = "succeeded"
+		op.message = "logged in"
+		op.updatedAt = now
+		res := op.toNativeOperation(t.cfg.AccountID)
+		op.mu.Unlock()
+
 		if credStore != nil && !t.cfg.DisablePersistence {
 			if cs, ok := sess.(*client.Session); ok {
 				state := cs.ExportState()
@@ -544,13 +572,19 @@ func (t *NativeTransport) GetOperation(ctx context.Context, operationID string) 
 				}
 			}
 		}
+		t.stopSyncLoop()
 		t.mu.Lock()
+		if t.closed {
+			t.mu.Unlock()
+			_ = sess.Close()
+			return res, domain.WrapError(domain.ErrAccountNotReady, "native transport is closed")
+		}
+		oldSess := t.session
 		t.session = sess
 		t.mu.Unlock()
-		op.state = "succeeded"
-		op.message = "logged in"
-		op.updatedAt = now
-		res := op.toNativeOperation(t.cfg.AccountID)
+		if oldSess != nil && oldSess != sess {
+			_ = oldSess.Close()
+		}
 		t.emitJSONEvent("operation.updated", "", res)
 		t.startSyncLoop(sess)
 		return res, nil
@@ -576,6 +610,7 @@ func (t *NativeTransport) GetOperation(ctx context.Context, operationID string) 
 				op.message = "QR code refreshed; please scan again"
 				op.updatedAt = now
 				res := op.toNativeOperation(t.cfg.AccountID)
+				op.mu.Unlock()
 				t.emitJSONEvent("operation.updated", "", res)
 				return res, nil
 			}
@@ -597,6 +632,7 @@ func (t *NativeTransport) GetOperation(ctx context.Context, operationID string) 
 		op.updatedAt = now
 	}
 	res := op.toNativeOperation(t.cfg.AccountID)
+	op.mu.Unlock()
 	t.emitJSONEvent("operation.updated", "", res)
 	return res, nil
 }
@@ -608,10 +644,13 @@ func (t *NativeTransport) GetOperationQR(_ context.Context, operationID string) 
 	if op == nil || (operationID != "" && op.id != operationID) {
 		return nil, domain.WrapError(domain.ErrNotFound, "operation not found: "+operationID)
 	}
-	if len(op.qrPNG) == 0 {
+	op.mu.Lock()
+	png := append([]byte(nil), op.qrPNG...)
+	op.mu.Unlock()
+	if len(png) == 0 {
 		return nil, domain.WrapError(domain.ErrNotFound, "QR image not available for operation: "+operationID)
 	}
-	return append([]byte(nil), op.qrPNG...), nil
+	return png, nil
 }
 
 func (t *NativeTransport) Logout(ctx context.Context, _ string) error {
@@ -825,12 +864,15 @@ func (t *NativeTransport) SendMessage(ctx context.Context, idempotencyKey string
 	if kind == "pat" || kind == "group_note" {
 		return NativeMessage{}, nativeUnsupported(kind + " message sending")
 	}
+	if intent.Quote != nil && strings.TrimSpace(intent.Quote.MessageID) != "" {
+		return NativeMessage{}, nativeUnsupported("quoted reply sending")
+	}
 
 	key := t.nextIdempotencyKey(idempotencyKey)
 	createdAt := t.now().UTC()
 	sendCtx, cancel := context.WithTimeout(ctx, t.cfg.SendTimeout)
 	defer cancel()
-	opts := driver.SendOptions{IdempotencyKey: key, CreatedAt: createdAt}
+	opts := driver.SendOptions{IdempotencyKey: key, CreatedAt: createdAt, PlaySeconds: intent.PlaySeconds}
 	self := sess.OwnUsername()
 
 	// Media upload path

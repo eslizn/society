@@ -44,13 +44,13 @@ func (e *Engine) SendMessage(ctx context.Context, accountID string, req provider
 			Request:   req,
 		})
 		if err != nil {
-			return domain.Message{}, err
+			return domain.Message{}, preDispatchError{err: err}
 		}
 		if err := validateMediaRefs(hooked.Request.Media, nil); err != nil {
-			return domain.Message{}, err
+			return domain.Message{}, preDispatchError{err: err}
 		}
 		if err := validateExtrasForScope(hooked.Request.Extras, rt.driver.Descriptor().ExtraSchemas, "message"); err != nil {
-			return domain.Message{}, err
+			return domain.Message{}, preDispatchError{err: err}
 		}
 		msg, err := port.SendMessage(ctx, hooked.Request)
 		if err != nil {
@@ -100,16 +100,20 @@ func (e *Engine) ReplyMessage(ctx context.Context, accountID string, req provide
 			},
 		})
 		if err != nil {
-			return domain.Message{}, err
+			return domain.Message{}, preDispatchError{err: err}
 		}
 		if err := validateMediaRefs(hooked.Request.Media, nil); err != nil {
-			return domain.Message{}, err
+			return domain.Message{}, preDispatchError{err: err}
 		}
 		if err := validateExtrasForScope(hooked.Request.Extras, rt.driver.Descriptor().ExtraSchemas, "message"); err != nil {
-			return domain.Message{}, err
+			return domain.Message{}, preDispatchError{err: err}
 		}
+		req.TargetID = hooked.Request.TargetID
+		req.TargetKind = hooked.Request.TargetKind
+		req.Kind = hooked.Request.Kind
 		req.Text = hooked.Request.Text
 		req.Media = hooked.Request.Media
+		req.MentionIDs = hooked.Request.MentionIDs
 		req.Extras = hooked.Request.Extras
 		msg, err := port.ReplyMessage(ctx, req)
 		if err != nil {
@@ -122,6 +126,9 @@ func (e *Engine) ReplyMessage(ctx context.Context, accountID string, req provide
 
 // RecallMessage revokes a previously sent message.
 func (e *Engine) RecallMessage(ctx context.Context, accountID string, req provider.RecallMessageRequest) error {
+	if err := req.Extras.Validate(); err != nil {
+		return err
+	}
 	release, _, rt, err := e.beginOp(ctx, accountID, true)
 	if err != nil {
 		return err
@@ -130,6 +137,9 @@ func (e *Engine) RecallMessage(ctx context.Context, accountID string, req provid
 
 	port, err := requirePort[provider.MessagingPort](ctx, rt.driver, "MessagingPort", capability.MessagingRecall)
 	if err != nil {
+		return err
+	}
+	if err := validateExtrasForScope(req.Extras, rt.driver.Descriptor().ExtraSchemas, "message"); err != nil {
 		return err
 	}
 	if err := port.RecallMessage(ctx, req); err != nil {
@@ -183,6 +193,9 @@ func (e *Engine) ForwardMessage(ctx context.Context, accountID string, req provi
 	if err != nil {
 		return nil, err
 	}
+	if err := validateExtrasForScope(req.Extras, rt.driver.Descriptor().ExtraSchemas, "message"); err != nil {
+		return nil, err
+	}
 	return runIdempotent(ctx, e, accountID, "ForwardMessage", req.IdempotencyKey, req, func() ([]domain.Message, error) {
 		msgs, err := port.ForwardMessage(ctx, req)
 		if err != nil {
@@ -210,6 +223,9 @@ func (e *Engine) ListMessages(ctx context.Context, accountID string, req provide
 
 // MarkRead marks a conversation as read up to a given message ID.
 func (e *Engine) MarkRead(ctx context.Context, accountID string, req provider.MarkReadRequest) error {
+	if err := req.Extras.Validate(); err != nil {
+		return err
+	}
 	release, _, rt, err := e.beginOp(ctx, accountID, true)
 	if err != nil {
 		return err
@@ -218,6 +234,9 @@ func (e *Engine) MarkRead(ctx context.Context, accountID string, req provider.Ma
 
 	port, err := requirePort[provider.MessagingPort](ctx, rt.driver, "MessagingPort", capability.MessagingMarkRead)
 	if err != nil {
+		return err
+	}
+	if err := validateExtrasForScope(req.Extras, rt.driver.Descriptor().ExtraSchemas, "message"); err != nil {
 		return err
 	}
 	if err := port.MarkRead(ctx, req); err != nil {

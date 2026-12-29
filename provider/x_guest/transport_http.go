@@ -22,7 +22,7 @@ var (
 	userFeaturesJSON = `{"hidden_profile_subscriptions_enabled":true,"rweb_tipjar_consumption_enabled":true,"responsive_web_graphql_exclude_directive_enabled":true,"verified_phone_label_enabled":false,"subscriptions_verification_info_is_identity_verified_enabled":true,"subscriptions_verification_info_verified_since_enabled":true,"highlights_tweets_tab_ui_enabled":true,"responsive_web_twitter_article_notes_tab_enabled":true,"subscriptions_feature_can_gift_premium":true,"creator_subscriptions_tweet_preview_api_enabled":true,"responsive_web_graphql_skip_user_profile_image_extensions_enabled":false,"responsive_web_graphql_timeline_navigation_enabled":true}`
 	feedFeaturesJSON = `{"rweb_video_screen_enabled":false,"profile_label_improvements_pcf_label_in_post_enabled":true,"rweb_tipjar_consumption_enabled":true,"verified_phone_label_enabled":false,"creator_subscriptions_tweet_preview_api_enabled":true,"responsive_web_graphql_timeline_navigation_enabled":true,"responsive_web_graphql_skip_user_profile_image_extensions_enabled":false,"premium_content_api_read_enabled":false,"communities_web_enable_tweet_community_results_fetch":true,"c9s_tweet_anatomy_moderator_badge_enabled":true,"responsive_web_grok_analyze_button_fetch_trends_enabled":false,"responsive_web_grok_analyze_post_followups_enabled":false,"responsive_web_jetfuel_frame":false,"responsive_web_grok_share_attachment_enabled":true,"articles_preview_enabled":true,"responsive_web_edit_tweet_api_enabled":true,"graphql_is_translatable_rweb_tweet_is_translatable_enabled":true,"view_counts_everywhere_api_enabled":true,"longform_notetweets_consumption_enabled":true,"responsive_web_twitter_article_tweet_consumption_enabled":true,"tweet_awards_web_tipping_enabled":false,"responsive_web_grok_show_grok_translated_post":false,"responsive_web_grok_analysis_button_from_backend":false}`
 	userFieldToggles = `{"withAuxiliaryUserLabels":false}`
-	feedFieldToggles = `{"withArticlePlainText":false}`
+	feedFieldToggles = `{"withArticlePlainText":true}`
 )
 
 type queryIDs struct {
@@ -57,6 +57,10 @@ type HTTPTransport struct {
 func NewHTTPTransport(cfg Config, client *http.Client, now func() time.Time) *HTTPTransport {
 	if client == nil {
 		client = newDefaultHTTPClient()
+	} else if client.Transport == nil {
+		cloned := *client
+		cloned.Transport = newDefaultHTTPClient().Transport
+		client = &cloned
 	}
 	if now == nil {
 		now = time.Now
@@ -238,33 +242,27 @@ func (t *HTTPTransport) doGraphQL(ctx context.Context, queryID, opName, variable
 		}
 
 		rateExhausted := strings.TrimSpace(resp.Header.Get("x-rate-limit-remaining")) == "0"
-		shouldRotate := attempt == 0 && (resp.StatusCode == http.StatusUnauthorized ||
-			resp.StatusCode == http.StatusForbidden ||
-			resp.StatusCode == http.StatusTooManyRequests ||
-			rateExhausted)
-		if shouldRotate {
-			if resp.StatusCode >= 400 || rateExhausted {
-				lastErr = mapHTTPError(resp.StatusCode, fmt.Sprintf("x guest %s rejected", opName), resp.Header, t.now().UTC())
-				if resp.StatusCode == http.StatusOK && rateExhausted {
-					// Return valid body if HTTP 200 already succeeded even though remaining hit 0;
-					// clear token so the next request rotates proactively.
-					t.mu.Lock()
-					t.tokenExpiry = time.Time{}
-					t.mu.Unlock()
-					return body, nil
-				}
+		if resp.StatusCode >= 400 {
+			mapped := mapHTTPError(resp.StatusCode, fmt.Sprintf("x guest %s failed", opName), resp.Header, t.now().UTC())
+			if attempt == 0 && (resp.StatusCode == http.StatusUnauthorized ||
+				resp.StatusCode == http.StatusForbidden ||
+				resp.StatusCode == http.StatusTooManyRequests) {
+				lastErr = mapped
 				continue
 			}
-		}
-		if resp.StatusCode >= 400 {
-			return nil, mapHTTPError(resp.StatusCode, fmt.Sprintf("x guest %s failed", opName), resp.Header, t.now().UTC())
+			return nil, mapped
 		}
 		if hasData, rotate, gqlErr := inspectGraphQLErrors(body, opName, resp.Header, t.now().UTC()); !hasData && gqlErr != nil {
-			if attempt == 0 && rotate {
+			if attempt == 0 && (rotate || rateExhausted) {
 				lastErr = gqlErr
 				continue
 			}
 			return nil, gqlErr
+		}
+		if rateExhausted {
+			t.mu.Lock()
+			t.tokenExpiry = time.Time{}
+			t.mu.Unlock()
 		}
 		return body, nil
 	}
@@ -283,7 +281,8 @@ func inspectGraphQLErrors(body []byte, opName string, hdr http.Header, now time.
 		} `json:"errors"`
 	}
 	if json.Unmarshal(body, &env) != nil {
-		return true, false, nil
+		return false, false, domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("x guest %s returned invalid JSON", opName),
+			domain.WithRetryable(true, 0))
 	}
 	trimmed := bytes.TrimSpace(env.Data)
 	hasData = len(trimmed) > 0 && string(trimmed) != "null" && string(trimmed) != "{}"
@@ -486,7 +485,9 @@ func (t *HTTPTransport) ListUserTweets(ctx context.Context, userRef string, feed
 		if err != nil {
 			return nil, "", err
 		}
-		return filterRetweets(t.parseTimelineResponse(body)), extractBottomCursor(body), nil
+		rawItems := t.parseTimelineResponse(body)
+		items := filterAuthorTweets(filterRetweets(rawItems), restID)
+		return items, guardCursor(extractBottomCursor(body), pageToken, len(rawItems)), nil
 	}
 
 	body, err := t.doGraphQL(ctx, qids.UserTweets, "UserTweets", string(vars), feedFeaturesJSON, feedFieldToggles)
@@ -495,16 +496,19 @@ func (t *HTTPTransport) ListUserTweets(ctx context.Context, userRef string, feed
 		if mode != "all" && errors.Is(err, domain.ErrRateLimited) && strings.TrimSpace(pageToken) == "" {
 			fbBody, fbErr := t.doGraphQL(ctx, qids.UserOriginalsTimeline, "UserOriginalsTimeline", string(vars), feedFeaturesJSON, feedFieldToggles)
 			if fbErr == nil {
-				return filterRetweets(t.parseTimelineResponse(fbBody)), extractBottomCursor(fbBody), nil
+				rawItems := t.parseTimelineResponse(fbBody)
+				items := filterAuthorTweets(filterRetweets(rawItems), restID)
+				return items, guardCursor(extractBottomCursor(fbBody), pageToken, len(rawItems)), nil
 			}
 		}
 		return nil, "", err
 	}
-	items := t.parseTimelineResponse(body)
+	rawItems := t.parseTimelineResponse(body)
+	items := filterAuthorTweets(rawItems, restID)
 	if mode != "all" {
 		items = filterRetweets(items)
 	}
-	return items, extractBottomCursor(body), nil
+	return items, guardCursor(extractBottomCursor(body), pageToken, len(rawItems)), nil
 }
 
 func filterRetweets(items []domain.Publication) []domain.Publication {
@@ -516,6 +520,27 @@ func filterRetweets(items []domain.Publication) []domain.Publication {
 		out = append(out, it)
 	}
 	return out
+}
+
+func filterAuthorTweets(items []domain.Publication, authorRestID string) []domain.Publication {
+	if authorRestID == "" {
+		return items
+	}
+	out := make([]domain.Publication, 0, len(items))
+	for _, it := range items {
+		if it.AuthorID == "" || it.AuthorID == authorRestID {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+func guardCursor(next, prev string, count int) string {
+	next = strings.TrimSpace(next)
+	if count == 0 || next == "" || next == strings.TrimSpace(prev) {
+		return ""
+	}
+	return next
 }
 
 func (t *HTTPTransport) GetUserByRestID(ctx context.Context, restID string) (domain.Contact, error) {
@@ -552,12 +577,12 @@ func (t *HTTPTransport) GetUserByRestID(ctx context.Context, restID string) (dom
 	return c, nil
 }
 
-func (t *HTTPTransport) fetchTweetDetailRaw(ctx context.Context, tweetID string) ([]byte, error) {
+func (t *HTTPTransport) fetchTweetDetailRaw(ctx context.Context, tweetID, cursor string) ([]byte, error) {
 	id := strings.TrimSpace(tweetID)
 	if id == "" {
 		return nil, domain.WrapError(domain.ErrInvalidArgument, "tweet_id is required")
 	}
-	vars, _ := json.Marshal(map[string]any{
+	varsMap := map[string]any{
 		"focalTweetId":                           id,
 		"with_rux_injections":                    false,
 		"includePromotedContent":                 false,
@@ -565,14 +590,18 @@ func (t *HTTPTransport) fetchTweetDetailRaw(ctx context.Context, tweetID string)
 		"withQuickPromoteEligibilityTweetFields": false,
 		"withBirdwatchNotes":                     true,
 		"withVoice":                              true,
-	})
+	}
+	if tok := strings.TrimSpace(cursor); tok != "" {
+		varsMap["cursor"] = tok
+	}
+	vars, _ := json.Marshal(varsMap)
 	qids := t.queryIDsSnapshot()
 	return t.doGraphQL(ctx, qids.TweetDetail, "TweetDetail", string(vars), feedFeaturesJSON, feedFieldToggles)
 }
 
 func (t *HTTPTransport) GetTweetDetail(ctx context.Context, tweetID string) (domain.Publication, error) {
 	id := strings.TrimSpace(tweetID)
-	body, err := t.fetchTweetDetailRaw(ctx, id)
+	body, err := t.fetchTweetDetailRaw(ctx, id, "")
 	if err != nil {
 		return domain.Publication{}, err
 	}
@@ -582,21 +611,27 @@ func (t *HTTPTransport) GetTweetDetail(ctx context.Context, tweetID string) (dom
 			return it, nil
 		}
 	}
-	if len(items) > 0 {
-		return items[0], nil
-	}
 	return domain.Publication{}, domain.WrapError(domain.ErrNotFound, fmt.Sprintf("x tweet %q not found", id))
 }
 
-func (t *HTTPTransport) ListReplies(ctx context.Context, tweetID string, pageSize int32, _ string) ([]domain.Comment, string, error) {
+func (t *HTTPTransport) ListReplies(ctx context.Context, tweetID string, pageSize int32, pageToken string) ([]domain.Comment, string, error) {
 	id := strings.TrimSpace(tweetID)
-	body, err := t.fetchTweetDetailRaw(ctx, id)
+	body, err := t.fetchTweetDetailRaw(ctx, id, pageToken)
 	if err != nil {
 		return nil, "", err
 	}
 	items := t.parseTimelineResponse(body)
+	startIdx := 0
+	if strings.TrimSpace(pageToken) == "" {
+		for i, p := range items {
+			if p.PublicationID == id {
+				startIdx = i + 1
+				break
+			}
+		}
+	}
 	var out []domain.Comment
-	for _, p := range items {
+	for _, p := range items[startIdx:] {
 		if p.PublicationID == id {
 			continue
 		}
@@ -623,16 +658,16 @@ func (t *HTTPTransport) ListReplies(ctx context.Context, tweetID string, pageSiz
 	if pageSize > 0 && int(pageSize) < len(out) {
 		out = out[:pageSize]
 	}
-	return out, extractBottomCursor(body), nil
+	return out, guardCursor(extractBottomCursor(body), pageToken, len(out)), nil
 }
 
 func (t *HTTPTransport) ReadArticle(ctx context.Context, tweetID string) (domain.ArticleContent, error) {
 	id := strings.TrimSpace(tweetID)
-	body, err := t.fetchTweetDetailRaw(ctx, id)
+	body, err := t.fetchTweetDetailRaw(ctx, id, "")
 	if err != nil {
 		return domain.ArticleContent{}, err
 	}
-	if title, md := extractArticleFromRaw(body); md != "" {
+	if title, md := extractArticleFromRaw(body, id); md != "" {
 		return domain.ArticleContent{
 			Title:    title,
 			Markdown: md,
@@ -653,11 +688,12 @@ func (t *HTTPTransport) ReadArticle(ctx context.Context, tweetID string) (domain
 	return domain.ArticleContent{}, domain.WrapError(domain.ErrNotFound, fmt.Sprintf("x tweet or article %q not found", id))
 }
 
-func extractArticleFromRaw(raw []byte) (title, markdown string) {
+func extractArticleFromRaw(raw []byte, targetID string) (title, markdown string) {
 	var root any
 	if json.Unmarshal(raw, &root) != nil {
 		return "", ""
 	}
+	targetID = strings.TrimSpace(targetID)
 	var walk func(v any)
 	walk = func(v any) {
 		if markdown != "" {
@@ -665,7 +701,14 @@ func extractArticleFromRaw(raw []byte) (title, markdown string) {
 		}
 		switch node := v.(type) {
 		case map[string]any:
-			if art, ok := node["article"].(map[string]any); ok {
+			m := node
+			if typ, _ := m["__typename"].(string); typ == "TweetWithVisibilityResults" {
+				if inner, ok := m["tweet"].(map[string]any); ok {
+					m = inner
+				}
+			}
+			restID := stringField(m, "rest_id")
+			if art, ok := m["article"].(map[string]any); ok && (targetID == "" || restID == "" || restID == targetID) {
 				if ar, ok := art["article_results"].(map[string]any); ok {
 					if r, ok := ar["result"].(map[string]any); ok {
 						title = stringField(r, "title")
@@ -680,7 +723,10 @@ func extractArticleFromRaw(raw []byte) (title, markdown string) {
 					}
 				}
 			}
-			for _, child := range node {
+			for k, child := range node {
+				if k == "article" && targetID != "" && restID != "" && restID != targetID {
+					continue
+				}
 				walk(child)
 			}
 		case []any:

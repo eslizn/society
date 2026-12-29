@@ -159,6 +159,14 @@ func (d *Driver) DownloadMedia(ctx context.Context, ref domain.MediaRef) (io.Rea
 			CreatedAt:  d.now(),
 		}, nil
 	}
+	if ref.BlobSHA256 != "" && d.host.ResolveBlob != nil {
+		data, meta, err := d.host.ResolveBlob(ctx, ref.BlobSHA256)
+		if err != nil {
+			return nil, domain.BlobMeta{}, domain.NormalizeError(err)
+		}
+		meta.AccountID = d.cfg.AccountID
+		return io.NopCloser(bytes.NewReader(data)), meta, nil
+	}
 	rc, meta, err := d.transport.DownloadMedia(ctx, ref)
 	if err != nil {
 		return nil, domain.BlobMeta{}, err
@@ -302,6 +310,9 @@ func (d *Driver) HandleSubscription(_ context.Context, req provider.HandleSubscr
 		d.mu.Lock()
 		delete(d.watchMap, key)
 		d.mu.Unlock()
+		if d.poller != nil {
+			d.poller.forget(key)
+		}
 		return provider.HandleSubscriptionResult{Handled: true}, nil
 	default:
 		return provider.HandleSubscriptionResult{}, domain.WrapError(domain.ErrUnsupportedCapability, "x.guest_web only supports follow/unfollow subscription actions")

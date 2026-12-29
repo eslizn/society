@@ -2,6 +2,7 @@ package dianpingpersonal
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -11,6 +12,11 @@ import (
 	"github.com/eslizn/society/core/i18n"
 	"github.com/eslizn/society/core/seam/provider"
 )
+
+type dpAuthWatcher struct {
+	ch     chan domain.AuthChallenge
+	closed bool
+}
 
 // Driver implements AccountDriver and 8 optional ports for dianping.personal_web.
 type Driver struct {
@@ -29,6 +35,7 @@ type Driver struct {
 	lastErr      string
 	lastCheck    time.Time
 	activeAuth   domain.AuthChallenge
+	authWatchers map[*dpAuthWatcher]struct{}
 	watchMap     map[string]domain.Subscription
 	pollCancel   context.CancelFunc
 	pollDone     chan struct{}
@@ -47,32 +54,50 @@ var (
 	_ provider.CollectionPort = (*Driver)(nil)
 )
 
+func parseWatchRef(raw, defaultKind string) (kind, id string, explicit bool) {
+	s := strings.TrimSpace(raw)
+	low := strings.ToLower(s)
+	switch {
+	case strings.HasPrefix(low, "shop:"):
+		return "shop", strings.TrimSpace(s[5:]), true
+	case strings.HasPrefix(low, "user:"):
+		return "user", strings.TrimSpace(s[5:]), true
+	default:
+		if defaultKind == "" {
+			defaultKind = "user"
+		}
+		return defaultKind, s, false
+	}
+}
+
 func newDriver(desc provider.ProviderDescriptor, cfg provider.AccountConfig, dpCfg Config, host provider.HostServices, tr Transport) *Driver {
 	if host.Now == nil {
 		host.Now = time.Now
 	}
 	watchMap := make(map[string]domain.Subscription)
 	for _, u := range dpCfg.WatchUsers {
-		if id := strings.TrimPrefix(strings.TrimSpace(u), "user:"); id != "" {
-			watchMap[id] = domain.Subscription{
+		kind, id, _ := parseWatchRef(u, "user")
+		if id != "" {
+			watchMap[kind+":"+id] = domain.Subscription{
 				SubscriptionID: id,
 				AccountID:      cfg.AccountID,
 				Platform:       Platform,
 				Name:           "User " + id,
 				Handle:         id,
-				Kind:           "user",
+				Kind:           kind,
 			}
 		}
 	}
 	for _, s := range dpCfg.WatchShops {
-		if id := strings.TrimPrefix(strings.TrimSpace(s), "shop:"); id != "" {
-			watchMap[id] = domain.Subscription{
+		kind, id, _ := parseWatchRef(s, "shop")
+		if id != "" {
+			watchMap[kind+":"+id] = domain.Subscription{
 				SubscriptionID: id,
 				AccountID:      cfg.AccountID,
 				Platform:       Platform,
 				Name:           "Shop " + id,
 				Handle:         id,
-				Kind:           "shop",
+				Kind:           kind,
 			}
 		}
 	}
@@ -85,6 +110,7 @@ func newDriver(desc provider.ProviderDescriptor, cfg provider.AccountConfig, dpC
 		events:       make(chan domain.EventEnvelope, 64),
 		cookieAuthed: tr.HasSession() || hasSessionCookie(dpCfg.Cookie),
 		gatewayReady: dpCfg.DataGatewayURL != "",
+		authWatchers: make(map[*dpAuthWatcher]struct{}),
 		watchMap:     watchMap,
 	}
 	d.poller = newPoller(dpCfg.PollInterval, d.watchTargets, d.fetchWatched, d.emitInboundPublication)
@@ -114,7 +140,7 @@ func (d *Driver) Start(ctx context.Context) error {
 }
 
 func (d *Driver) ensurePollerLocked() {
-	if d.started && !d.stopped && d.dpCfg.PollInterval > 0 && len(d.watchMap) > 0 && d.pollCancel == nil {
+	if d.started && !d.stopped && (d.cookieAuthed || d.gatewayReady) && d.dpCfg.PollInterval > 0 && len(d.watchMap) > 0 && d.pollCancel == nil {
 		pCtx, cancel := context.WithCancel(context.Background())
 		done := make(chan struct{})
 		d.pollCancel = cancel
@@ -132,6 +158,13 @@ func (d *Driver) Stop(_ context.Context) error {
 	done := d.pollDone
 	d.pollCancel = nil
 	d.pollDone = nil
+	for w := range d.authWatchers {
+		if !w.closed {
+			w.closed = true
+			close(w.ch)
+		}
+		delete(d.authWatchers, w)
+	}
 	d.mu.Unlock()
 
 	if cancel != nil {
@@ -139,6 +172,43 @@ func (d *Driver) Stop(_ context.Context) error {
 	}
 	if done != nil {
 		<-done
+	}
+	return nil
+}
+
+func (d *Driver) notifyAuthWatchersLocked(ch domain.AuthChallenge) {
+	terminal := ch.Kind == domain.AuthStepKindCompleted || ch.Kind == domain.AuthStepKindFailed
+	for w := range d.authWatchers {
+		if w.closed {
+			delete(d.authWatchers, w)
+			continue
+		}
+		select {
+		case w.ch <- ch:
+		default:
+			select {
+			case <-w.ch:
+			default:
+			}
+			select {
+			case w.ch <- ch:
+			default:
+			}
+		}
+		if terminal {
+			w.closed = true
+			close(w.ch)
+			delete(d.authWatchers, w)
+		}
+	}
+}
+
+func (d *Driver) requireStarted() error {
+	d.mu.RLock()
+	started := d.started && !d.stopped
+	d.mu.RUnlock()
+	if !started {
+		return domain.WrapError(domain.ErrAccountNotReady, "dianping.personal_web driver is not started")
 	}
 	return nil
 }
@@ -197,6 +267,15 @@ func (d *Driver) ResolveCapabilities(_ context.Context) capability.Report {
 				rep.Disable(c, reason)
 			}
 		}
+		if strings.TrimSpace(d.transport.SelfMemberID()) == "" {
+			memberReason := i18n.Text{
+				Key:     "dianping.personal_web.cap.member_id_required",
+				Literal: "Configure member_id or submit a Dianping cookie to read own profile, account metrics, or collections",
+			}
+			for _, c := range []capability.Cap{capability.ProfileRead, capability.AnalyticsAccount, capability.CollectionRead} {
+				rep.Disable(c, memberReason)
+			}
+		}
 		return rep
 	}
 	reason := i18n.Text{Key: "dianping.personal_web.cap.auth_required", Literal: "Dianping Cookie or data_gateway_url is required"}
@@ -240,7 +319,6 @@ func (d *Driver) requireCookieSession() error {
 
 func (d *Driver) watchTargets() []watchTarget {
 	d.mu.RLock()
-	defer d.mu.RUnlock()
 	out := make([]watchTarget, 0, len(d.watchMap))
 	for _, s := range d.watchMap {
 		kind := s.Kind
@@ -249,6 +327,13 @@ func (d *Driver) watchTargets() []watchTarget {
 		}
 		out = append(out, watchTarget{kind: kind, ref: s.SubscriptionID})
 	}
+	d.mu.RUnlock()
+	slices.SortFunc(out, func(a, b watchTarget) int {
+		if c := strings.Compare(a.kind, b.kind); c != 0 {
+			return c
+		}
+		return strings.Compare(a.ref, b.ref)
+	})
 	return out
 }
 

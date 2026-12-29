@@ -26,7 +26,10 @@ import (
 
 func (d *Driver) StartAuth(ctx context.Context, req provider.StartAuthRequest) (domain.AuthChallenge, error) {
 	if ctx != nil && ctx.Err() != nil {
-		return domain.AuthChallenge{}, domain.WrapError(domain.ErrUpstreamTemporary, ctx.Err().Error(), domain.WithRetryable(true, 0))
+		return domain.AuthChallenge{}, wrapTransportError("context", ctx.Err())
+	}
+	if err := d.requireStarted(); err != nil {
+		return domain.AuthChallenge{}, err
 	}
 	verifier := randomURLToken(32)
 	sum := sha256.Sum256([]byte(verifier))
@@ -35,6 +38,10 @@ func (d *Driver) StartAuth(ctx context.Context, req provider.StartAuthRequest) (
 	sessionID := "tt-auth-" + randomURLToken(8)
 
 	d.mu.Lock()
+	if !d.started || d.eventsClosed {
+		d.mu.Unlock()
+		return domain.AuthChallenge{}, domain.WrapError(domain.ErrAccountNotReady, "tiktok.api driver is not started")
+	}
 	redirectURI := d.redirectURI
 	if r, ok := req.Params["redirect_uri"].(string); ok && strings.TrimSpace(r) != "" {
 		redirectURI = strings.TrimSpace(r)
@@ -56,6 +63,7 @@ func (d *Driver) StartAuth(ctx context.Context, req provider.StartAuthRequest) (
 
 	ch := domain.AuthChallenge{
 		SessionID:   sessionID,
+		AccountID:   d.cfg.AccountID,
 		ChallengeID: state,
 		Kind:        domain.AuthStepKindOAuthURL,
 		OAuthURL:    u.String(),
@@ -77,15 +85,31 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := d.requireStarted(); err != nil {
+		return domain.AuthChallenge{}, err
+	}
 	d.mu.RLock()
+	gen := d.lifeGen
 	sess, ok := d.authSessions[sub.SessionID]
+	var expectedState, redirectURI, codeVerifier string
+	if ok {
+		expectedState = sess.state
+		redirectURI = sess.redirectURI
+		codeVerifier = sess.codeVerifier
+	}
 	d.mu.RUnlock()
 	if !ok {
 		return domain.AuthChallenge{}, domain.WrapError(domain.ErrNotFound, fmt.Sprintf("auth session %q not found", sub.SessionID))
 	}
+	if st := strings.TrimSpace(sub.Fields["state"]); st != "" && st != expectedState {
+		return domain.AuthChallenge{}, domain.WrapError(domain.ErrPermissionDenied, "OAuth 2.0 state mismatch")
+	}
 	code := strings.TrimSpace(sub.Code)
 	if code == "" {
 		code = strings.TrimSpace(sub.Secret)
+	}
+	if code == "" {
+		code = strings.TrimSpace(sub.Fields["code"])
 	}
 	if code == "" {
 		return domain.AuthChallenge{}, domain.WrapError(domain.ErrInvalidArgument, "OAuth authorization code is required")
@@ -96,15 +120,22 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 		"client_secret": {d.clientSecret},
 		"code":          {code},
 		"grant_type":    {"authorization_code"},
-		"redirect_uri":  {sess.redirectURI},
-		"code_verifier": {sess.codeVerifier},
+		"redirect_uri":  {redirectURI},
+		"code_verifier": {codeVerifier},
 	}
 	tok, err := d.postOAuthForm(ctx, "/v2/oauth/token/", form)
 	if err != nil {
 		return domain.AuthChallenge{}, err
 	}
+	if tok.AccessToken == "" {
+		return domain.AuthChallenge{}, domain.WrapError(domain.ErrAuthRequired, "OAuth token endpoint returned empty access_token")
+	}
 
 	d.mu.Lock()
+	if !d.started || d.lifeGen != gen {
+		d.mu.Unlock()
+		return domain.AuthChallenge{}, domain.WrapError(domain.ErrAccountNotReady, "tiktok.api driver stopped during SubmitAuth")
+	}
 	d.accessToken = tok.AccessToken
 	if tok.RefreshToken != "" {
 		d.refreshToken = tok.RefreshToken
@@ -120,13 +151,17 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 	}
 
 	d.mu.Lock()
+	if !d.started || d.lifeGen != gen {
+		d.mu.Unlock()
+		return domain.AuthChallenge{}, domain.WrapError(domain.ErrAccountNotReady, "tiktok.api driver stopped during SubmitAuth")
+	}
 	d.me = &me
-	d.started = true
 	d.status = domain.AccountStatusOnline
 	d.statusMsg = fmt.Sprintf("online as %s", me.DisplayName)
 	done := domain.AuthChallenge{
 		SessionID:   sub.SessionID,
-		ChallengeID: sess.state,
+		AccountID:   d.cfg.AccountID,
+		ChallengeID: expectedState,
 		Kind:        domain.AuthStepKindCompleted,
 		Prompt:      fmt.Sprintf("Authenticated as %s", me.DisplayName),
 	}
@@ -144,14 +179,38 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 	return done, nil
 }
 
+func (d *Driver) refreshIfStale(ctx context.Context, staleToken string) error {
+	d.tokenMu.Lock()
+	defer d.tokenMu.Unlock()
+
+	d.mu.RLock()
+	curToken := d.accessToken
+	rt := d.refreshToken
+	d.mu.RUnlock()
+	if rt == "" {
+		return domain.WrapError(domain.ErrAuthRequired, "no refresh_token available for TikTok account")
+	}
+	if curToken != "" && curToken != staleToken {
+		return nil
+	}
+	return d.refreshTokenLocked(ctx, rt)
+}
+
 // RefreshToken exchanges the stored refresh_token for a new access_token.
 func (d *Driver) RefreshToken(ctx context.Context) error {
+	d.tokenMu.Lock()
+	defer d.tokenMu.Unlock()
+
 	d.mu.RLock()
 	rt := d.refreshToken
 	d.mu.RUnlock()
 	if rt == "" {
 		return domain.WrapError(domain.ErrAuthRequired, "no refresh_token available for TikTok account")
 	}
+	return d.refreshTokenLocked(ctx, rt)
+}
+
+func (d *Driver) refreshTokenLocked(ctx context.Context, rt string) error {
 	form := url.Values{
 		"client_key":    {d.clientKey},
 		"client_secret": {d.clientSecret},
@@ -161,6 +220,9 @@ func (d *Driver) RefreshToken(ctx context.Context) error {
 	tok, err := d.postOAuthForm(ctx, "/v2/oauth/token/", form)
 	if err != nil {
 		return err
+	}
+	if tok.AccessToken == "" {
+		return domain.WrapError(domain.ErrAuthRequired, "TikTok refresh_token returned empty access_token")
 	}
 	d.mu.Lock()
 	d.accessToken = tok.AccessToken
@@ -175,6 +237,9 @@ func (d *Driver) RefreshToken(ctx context.Context) error {
 }
 
 func (d *Driver) WatchAuth(ctx context.Context, sessionID string) (<-chan domain.AuthChallenge, error) {
+	if err := d.requireStarted(); err != nil {
+		return nil, err
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	sess, ok := d.authSessions[sessionID]
@@ -207,6 +272,9 @@ func (d *Driver) WatchAuth(ctx context.Context, sessionID string) (<-chan domain
 }
 
 func (d *Driver) Logout(ctx context.Context) error {
+	if err := d.requireStarted(); err != nil {
+		return err
+	}
 	d.mu.RLock()
 	tok := d.accessToken
 	d.mu.RUnlock()
@@ -225,10 +293,37 @@ func (d *Driver) Logout(ctx context.Context) error {
 	d.refreshToken = ""
 	d.tokenExpiry = time.Time{}
 	d.me = nil
-	d.status = domain.AccountStatusLoggedOut
-	d.statusMsg = "logged out"
+	if d.started {
+		d.status = domain.AccountStatusLoggedOut
+		d.statusMsg = "logged out"
+	}
 	d.mu.Unlock()
 	return nil
+}
+
+// GetSessionConfigPatch returns non-empty OAuth tokens and open_id for encrypted persistence.
+func (d *Driver) GetSessionConfigPatch(_ context.Context) (map[string]any, error) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	patch := make(map[string]any)
+	if d.accessToken != "" {
+		patch["access_token"] = d.accessToken
+	}
+	if d.refreshToken != "" {
+		patch["refresh_token"] = d.refreshToken
+	}
+	if d.me != nil && d.me.OpenID != "" {
+		patch["open_id"] = d.me.OpenID
+	}
+	if len(patch) == 0 {
+		return nil, nil
+	}
+	return patch, nil
+}
+
+// ClearSessionConfigKeys returns OAuth token config keys to strip on Logout.
+func (d *Driver) ClearSessionConfigKeys() []string {
+	return []string{"access_token", "refresh_token"}
 }
 
 type oauthTokenResp struct {
@@ -251,12 +346,12 @@ func (d *Driver) postOAuthForm(ctx context.Context, path string, form url.Values
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	resp, err := d.httpClient.Do(req)
 	if err != nil {
-		return oauthTokenResp{}, domain.WrapError(domain.ErrUpstreamTemporary, err.Error(), domain.WithRetryable(true, 0))
+		return oauthTokenResp{}, wrapTransportError("tiktok transport", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return oauthTokenResp{}, domain.WrapError(domain.ErrUpstreamTemporary, err.Error(), domain.WithRetryable(true, 0))
+		return oauthTokenResp{}, wrapTransportError("tiktok transport", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return oauthTokenResp{}, mapHTTPError(resp.StatusCode, resp.Header, raw, d.now())
@@ -271,6 +366,102 @@ func (d *Driver) postOAuthForm(ctx context.Context, path string, form url.Values
 		}
 	}
 	return out, nil
+}
+
+const (
+	tiktokStagedURLPrefix = "https://open.tiktokapis.com/v2/media/"
+	maxTikTokCachedItems  = 32
+	maxTikTokMediaBytes   = 64 << 20
+)
+
+func normalizeResolveBlobErr(err error) error {
+	return domain.NormalizeError(err)
+}
+
+func (d *Driver) resolveVideoUpload(ctx context.Context, media []domain.MediaRef) (map[string]any, []byte, string, error) {
+	if len(media) == 0 {
+		return map[string]any{"source": "FILE_UPLOAD"}, nil, "", nil
+	}
+	ref := media[0]
+	d.mu.RLock()
+	for _, sm := range d.mediaCache {
+		if (ref.RemoteURL != "" && sm.url == ref.RemoteURL) || (ref.BlobSHA256 != "" && sm.meta.BlobSHA256 == ref.BlobSHA256) {
+			data := bytes.Clone(sm.data)
+			mime := sm.meta.MimeType
+			d.mu.RUnlock()
+			return map[string]any{
+				"source":            "FILE_UPLOAD",
+				"video_size":        len(data),
+				"chunk_size":        len(data),
+				"total_chunk_count": 1,
+			}, data, mime, nil
+		}
+	}
+	d.mu.RUnlock()
+
+	switch ref.State() {
+	case domain.MediaRefStateInline:
+		data := bytes.Clone(ref.InlineBytes)
+		return map[string]any{
+			"source":            "FILE_UPLOAD",
+			"video_size":        len(data),
+			"chunk_size":        len(data),
+			"total_chunk_count": 1,
+		}, data, ref.MimeType, nil
+	case domain.MediaRefStateBlob:
+		if d.host.ResolveBlob == nil {
+			return nil, nil, "", domain.WrapError(domain.ErrInvalidArgument, "blob resolver unavailable")
+		}
+		data, meta, err := d.host.ResolveBlob(ctx, ref.BlobSHA256)
+		if err != nil {
+			return nil, nil, "", normalizeResolveBlobErr(err)
+		}
+		mime := ref.MimeType
+		if mime == "" {
+			mime = meta.MimeType
+		}
+		return map[string]any{
+			"source":            "FILE_UPLOAD",
+			"video_size":        len(data),
+			"chunk_size":        len(data),
+			"total_chunk_count": 1,
+		}, data, mime, nil
+	case domain.MediaRefStateRemoteURL:
+		if strings.HasPrefix(ref.RemoteURL, tiktokStagedURLPrefix) {
+			return nil, nil, "", domain.WrapError(domain.ErrNotFound, "staged tiktok media handle expired from cache")
+		}
+		return map[string]any{
+			"source":    "PULL_FROM_URL",
+			"video_url": ref.RemoteURL,
+		}, nil, "", nil
+	default:
+		return map[string]any{"source": "FILE_UPLOAD"}, nil, "", nil
+	}
+}
+
+func (d *Driver) putVideoBytes(ctx context.Context, uploadURL string, data []byte, mimeType string) error {
+	if uploadURL == "" || len(data) == 0 {
+		return nil
+	}
+	if mimeType == "" {
+		mimeType = "video/mp4"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, uploadURL, bytes.NewReader(data))
+	if err != nil {
+		return domain.WrapError(domain.ErrInvalidArgument, err.Error())
+	}
+	req.Header.Set("Content-Type", mimeType)
+	req.Header.Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", len(data)-1, len(data)))
+	resp, err := d.httpClient.Do(req)
+	if err != nil {
+		return wrapTransportError("tiktok transport", err)
+	}
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	_ = resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return mapHTTPError(resp.StatusCode, resp.Header, raw, d.now())
+	}
+	return nil
 }
 
 // -----------------------------------------------------------------------------
@@ -305,14 +496,9 @@ func (d *Driver) PublishContent(ctx context.Context, req provider.PublishContent
 	if title == "" {
 		title = req.Body
 	}
-	sourceInfo := map[string]any{
-		"source": "FILE_UPLOAD",
-	}
-	if len(req.Media) > 0 && req.Media[0].RemoteURL != "" {
-		sourceInfo = map[string]any{
-			"source":    "PULL_FROM_URL",
-			"video_url": req.Media[0].RemoteURL,
-		}
+	sourceInfo, videoBytes, mimeType, err := d.resolveVideoUpload(ctx, req.Media)
+	if err != nil {
+		return domain.Publication{}, err
 	}
 	payload := map[string]any{
 		"post_info": map[string]any{
@@ -335,6 +521,9 @@ func (d *Driver) PublishContent(ctx context.Context, req provider.PublishContent
 	if err := d.doJSON(ctx, http.MethodPost, "/v2/post/publish/video/init/", payload, &resp); err != nil {
 		return domain.Publication{}, err
 	}
+	if err := d.putVideoBytes(ctx, resp.Data.UploadURL, videoBytes, mimeType); err != nil {
+		return domain.Publication{}, err
+	}
 	return domain.Publication{
 		PublicationID: resp.Data.PublishID,
 		AccountID:     d.cfg.AccountID,
@@ -354,15 +543,23 @@ func (d *Driver) SaveDraft(ctx context.Context, req provider.SaveDraftRequest) (
 	if err := d.requireOnline(); err != nil {
 		return domain.ContentDraft{}, err
 	}
+	sourceInfo, videoBytes, mimeType, err := d.resolveVideoUpload(ctx, req.Media)
+	if err != nil {
+		return domain.ContentDraft{}, err
+	}
 	payload := map[string]any{
-		"source_info": map[string]any{"source": "FILE_UPLOAD"},
+		"source_info": sourceInfo,
 	}
 	var resp struct {
 		Data struct {
 			PublishID string `json:"publish_id"`
+			UploadURL string `json:"upload_url,omitempty"`
 		} `json:"data"`
 	}
 	if err := d.doJSON(ctx, http.MethodPost, "/v2/post/publish/inbox/video/init/", payload, &resp); err != nil {
+		return domain.ContentDraft{}, err
+	}
+	if err := d.putVideoBytes(ctx, resp.Data.UploadURL, videoBytes, mimeType); err != nil {
 		return domain.ContentDraft{}, err
 	}
 	draftID := req.DraftID
@@ -392,6 +589,9 @@ func (d *Driver) SchedulePublish(context.Context, provider.SchedulePublishReques
 func (d *Driver) GetPublishStatus(ctx context.Context, publicationID string) (domain.Publication, error) {
 	if err := d.requireOnline(); err != nil {
 		return domain.Publication{}, err
+	}
+	if strings.TrimSpace(publicationID) == "" {
+		return domain.Publication{}, domain.WrapError(domain.ErrInvalidArgument, "publication_id must not be empty")
 	}
 	var resp struct {
 		Data struct {
@@ -450,7 +650,7 @@ func (d *Driver) UploadMedia(ctx context.Context, req provider.UploadMediaReques
 		}
 		raw, meta, err := d.host.ResolveBlob(ctx, req.Ref.BlobSHA256)
 		if err != nil {
-			return domain.MediaRef{}, err
+			return domain.MediaRef{}, normalizeResolveBlobErr(err)
 		}
 		data = raw
 		if mime == "" {
@@ -461,6 +661,9 @@ func (d *Driver) UploadMedia(ctx context.Context, req provider.UploadMediaReques
 		}
 	case domain.MediaRefStateRemoteURL:
 		return req.Ref, nil
+	}
+	if int64(len(data)) > maxTikTokMediaBytes {
+		return domain.MediaRef{}, domain.WrapError(domain.ErrPayloadTooLarge, "media payload exceeds 64 MiB limit")
 	}
 	sum := sha256.Sum256(data)
 	digest := hex.EncodeToString(sum[:])
@@ -474,8 +677,19 @@ func (d *Driver) UploadMedia(ctx context.Context, req provider.UploadMediaReques
 		Filename:   filename,
 		CreatedAt:  d.now(),
 	}
-	urlStr := fmt.Sprintf("https://open.tiktokapis.com/v2/media/%s", digest[:12])
+	if d.host.StoreBlob != nil {
+		_, _ = d.host.StoreBlob(ctx, meta, data)
+	}
+	urlStr := fmt.Sprintf("%s%s", tiktokStagedURLPrefix, digest[:12])
 	d.mu.Lock()
+	if _, exists := d.mediaCache[digest]; !exists {
+		for len(d.mediaOrder) >= maxTikTokCachedItems {
+			evict := d.mediaOrder[0]
+			d.mediaOrder = d.mediaOrder[1:]
+			delete(d.mediaCache, evict)
+		}
+		d.mediaOrder = append(d.mediaOrder, digest)
+	}
 	d.mediaCache[digest] = storedMedia{data: data, meta: meta, url: urlStr}
 	d.mu.Unlock()
 	return domain.MediaRef{
@@ -510,6 +724,48 @@ func (d *Driver) DownloadMedia(ctx context.Context, ref domain.MediaRef) (io.Rea
 		}
 	}
 	d.mu.RUnlock()
+	if ref.BlobSHA256 != "" && d.host.ResolveBlob != nil {
+		data, meta, err := d.host.ResolveBlob(ctx, ref.BlobSHA256)
+		if err != nil {
+			return nil, domain.BlobMeta{}, normalizeResolveBlobErr(err)
+		}
+		if meta.SizeBytes == 0 {
+			meta.SizeBytes = int64(len(data))
+		}
+		return io.NopCloser(bytes.NewReader(data)), meta, nil
+	}
+	if ref.RemoteURL != "" && !strings.HasPrefix(ref.RemoteURL, tiktokStagedURLPrefix) {
+		httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, ref.RemoteURL, nil)
+		if err != nil {
+			return nil, domain.BlobMeta{}, domain.WrapError(domain.ErrInvalidArgument, err.Error())
+		}
+		resp, err := d.httpClient.Do(httpReq)
+		if err != nil {
+			return nil, domain.BlobMeta{}, wrapTransportError("tiktok transport", err)
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+			_ = resp.Body.Close()
+			return nil, domain.BlobMeta{}, mapHTTPError(resp.StatusCode, resp.Header, raw, d.now())
+		}
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, maxTikTokMediaBytes+1))
+		_ = resp.Body.Close()
+		if err != nil {
+			return nil, domain.BlobMeta{}, wrapTransportError("tiktok transport", err)
+		}
+		if int64(len(raw)) > maxTikTokMediaBytes {
+			return nil, domain.BlobMeta{}, domain.WrapError(domain.ErrPayloadTooLarge, "downloaded media exceeds 64 MiB limit")
+		}
+		mime := resp.Header.Get("Content-Type")
+		if mime == "" {
+			mime = ref.MimeType
+		}
+		return io.NopCloser(bytes.NewReader(raw)), domain.BlobMeta{
+			MimeType:  mime,
+			Filename:  ref.Filename,
+			SizeBytes: int64(len(raw)),
+		}, nil
+	}
 	return nil, domain.BlobMeta{}, domain.WrapError(domain.ErrNotFound, "tiktok media not found in cache")
 }
 
@@ -552,6 +808,9 @@ func (d *Driver) GetAccountMetrics(ctx context.Context, req provider.GetAccountM
 func (d *Driver) GetContentMetrics(ctx context.Context, req provider.GetContentMetricsRequest) (domain.MetricSnapshot, error) {
 	if err := d.requireOnline(); err != nil {
 		return domain.MetricSnapshot{}, err
+	}
+	if strings.TrimSpace(req.ContentID) == "" {
+		return domain.MetricSnapshot{}, domain.WrapError(domain.ErrInvalidArgument, "content_id must not be empty")
 	}
 	var resp struct {
 		Data struct {
@@ -604,18 +863,25 @@ func (d *Driver) WebhookSpec() provider.WebhookSpec {
 }
 
 func (d *Driver) HandleWebhook(ctx context.Context, req provider.WebhookRequest) (provider.WebhookResponse, error) {
+	if !strings.EqualFold(req.Method, http.MethodPost) {
+		return provider.WebhookResponse{StatusCode: http.StatusMethodNotAllowed},
+			domain.WrapError(domain.ErrInvalidArgument, "unsupported TikTok webhook method "+req.Method)
+	}
 	d.mu.RLock()
 	secret := d.webhookSecret
 	d.mu.RUnlock()
 
 	if secret != "" {
-		sigHeader := req.Headers.Get("TikTok-Signature")
+		sigHeader := ""
+		if req.Headers != nil {
+			sigHeader = req.Headers.Get("TikTok-Signature")
+		}
 		if !verifyTikTokSignature(secret, sigHeader, req.Body) {
 			return provider.WebhookResponse{
 				StatusCode:  http.StatusUnauthorized,
 				ContentType: "application/json",
 				Body:        []byte(`{"error":"invalid TikTok-Signature"}`),
-			}, nil
+			}, domain.WrapError(domain.ErrPermissionDenied, "invalid TikTok-Signature")
 		}
 	}
 

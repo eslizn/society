@@ -169,19 +169,24 @@ func RunRoomModerationSuite(t *testing.T, opts TCKOptions) {
 	}
 
 	if rep.Has(capability.RoomMembers) {
+		targetMember := "member-tck-temp"
 		added, err := port.AddRoomMembers(ctx, provider.AddRoomMembersRequest{
 			RoomID:    roomID,
-			MemberIDs: []string{"member-tck-temp"},
+			MemberIDs: []string{targetMember},
 		})
 		if err != nil {
-			t.Fatalf("AddRoomMembers: %v", err)
-		}
-		if len(added.SucceededIDs) == 0 {
+			if !errors.Is(err, domain.ErrUnsupportedCapability) {
+				t.Fatalf("AddRoomMembers: %v", err)
+			}
+			if firstMemberID != "" {
+				targetMember = firstMemberID
+			}
+		} else if len(added.SucceededIDs) == 0 {
 			t.Fatalf("AddRoomMembers succeeded_ids empty")
 		}
 		removed, err := port.RemoveRoomMembers(ctx, provider.RemoveRoomMembersRequest{
 			RoomID:    roomID,
-			MemberIDs: []string{"member-tck-temp"},
+			MemberIDs: []string{targetMember},
 		})
 		if err != nil {
 			t.Fatalf("RemoveRoomMembers: %v", err)

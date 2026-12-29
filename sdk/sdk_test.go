@@ -436,6 +436,9 @@ func (convOnlyFactory) Descriptor() provider.ProviderDescriptor {
 		DisplayName: "Conv Only",
 		StaticCaps: capability.NewSet(
 			capability.RoomRead,
+			capability.RoomQRCode,
+			capability.DirectoryLabelsRead,
+			capability.RoomFriendshipRead,
 			capability.RoomCreate,
 			capability.DirectoryContactManage,
 		),
@@ -490,7 +493,7 @@ func (d *convOnlyDriver) UpdateContact(context.Context, provider.UpdateContactRe
 	return domain.Contact{}, domain.ErrUnsupportedCapability
 }
 func (d *convOnlyDriver) ListContactLabels(context.Context) ([]domain.ContactLabel, error) {
-	return nil, nil
+	return []domain.ContactLabel{{LabelID: "1", Name: "VIP"}}, nil
 }
 func (d *convOnlyDriver) CreateContactLabel(_ context.Context, req provider.CreateContactLabelRequest) (domain.ContactLabel, error) {
 	return domain.ContactLabel{LabelID: "1", Name: req.Name}, nil
@@ -550,5 +553,184 @@ func TestSDKConversationRoomQRAndLabels(t *testing.T) {
 	}
 	if err := conv.DeleteContactLabel(ctx, provider.DeleteContactLabelRequest{LabelID: lbl.LabelID}); err != nil {
 		t.Fatalf("DeleteContactLabel: %v", err)
+	}
+}
+
+type pubAuthFactory struct{}
+
+func (pubAuthFactory) Descriptor() provider.ProviderDescriptor {
+	return provider.ProviderDescriptor{
+		Type:        "pubauth.test",
+		Platform:    "test",
+		DisplayName: "Pub Auth Test",
+		StaticCaps: capability.NewSet(
+			capability.AuthCode,
+			capability.PublishText,
+			capability.RoomCreate,
+		),
+	}
+}
+
+func (f pubAuthFactory) NewDriver(_ context.Context, _ provider.AccountConfig, _ provider.HostServices) (provider.AccountDriver, error) {
+	return &pubAuthDriver{desc: f.Descriptor(), events: make(chan domain.EventEnvelope, 2)}, nil
+}
+
+type pubAuthDriver struct {
+	desc   provider.ProviderDescriptor
+	events chan domain.EventEnvelope
+	mu     sync.Mutex
+	online bool
+}
+
+func (d *pubAuthDriver) Descriptor() provider.ProviderDescriptor { return d.desc }
+func (d *pubAuthDriver) Start(context.Context) error             { return nil }
+func (d *pubAuthDriver) Stop(context.Context) error              { return nil }
+func (d *pubAuthDriver) Events() <-chan domain.EventEnvelope     { return d.events }
+func (d *pubAuthDriver) Health(context.Context) provider.HealthReport {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.online {
+		return provider.HealthReport{Status: domain.AccountStatusOnline}
+	}
+	return provider.HealthReport{Status: domain.AccountStatusAuthRequired}
+}
+func (d *pubAuthDriver) ResolveCapabilities(context.Context) capability.Report {
+	return capability.NewReport(d.desc.StaticCaps.Slice()...)
+}
+func (d *pubAuthDriver) StartAuth(context.Context, provider.StartAuthRequest) (domain.AuthChallenge, error) {
+	return domain.AuthChallenge{SessionID: "s1", Kind: domain.AuthStepKindSMSCode}, nil
+}
+func (d *pubAuthDriver) SubmitAuth(_ context.Context, sub domain.AuthSubmission) (domain.AuthChallenge, error) {
+	d.mu.Lock()
+	d.online = true
+	d.mu.Unlock()
+	return domain.AuthChallenge{SessionID: sub.SessionID, Kind: domain.AuthStepKindCompleted}, nil
+}
+func (d *pubAuthDriver) WatchAuth(context.Context, string) (<-chan domain.AuthChallenge, error) {
+	ch := make(chan domain.AuthChallenge)
+	close(ch)
+	return ch, nil
+}
+func (d *pubAuthDriver) Logout(context.Context) error {
+	d.mu.Lock()
+	d.online = false
+	d.mu.Unlock()
+	return nil
+}
+func (d *pubAuthDriver) PublishContent(context.Context, provider.PublishContentRequest) (domain.Publication, error) {
+	return domain.Publication{}, domain.ErrUnsupportedCapability
+}
+func (d *pubAuthDriver) SaveDraft(context.Context, provider.SaveDraftRequest) (domain.ContentDraft, error) {
+	return domain.ContentDraft{}, domain.ErrUnsupportedCapability
+}
+func (d *pubAuthDriver) SchedulePublish(context.Context, provider.SchedulePublishRequest) (domain.Publication, error) {
+	return domain.Publication{}, domain.ErrUnsupportedCapability
+}
+func (d *pubAuthDriver) GetPublishStatus(_ context.Context, id string) (domain.Publication, error) {
+	return domain.Publication{PublicationID: id, Status: domain.PublishStatusPublished}, nil
+}
+func (d *pubAuthDriver) DeletePublication(context.Context, provider.DeletePublicationRequest) error {
+	return domain.ErrUnsupportedCapability
+}
+
+func TestSDKReadSubClientsAccessibleWhenWriteDisabled(t *testing.T) {
+	ctx := context.Background()
+	eng, err := engine.New(engine.Options{SecretBox: security.NewPlaintextBox(), Store: memory.New()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Shutdown(ctx) }()
+	if _, err := eng.RegisterProvider(eng.RootScope(), pubAuthFactory{}); err != nil {
+		t.Fatal(err)
+	}
+	cli := sdk.NewLocal(eng)
+	if _, err := cli.Accounts().Create(ctx, engine.CreateAccountRequest{
+		AccountID: "ro-acc", ProviderID: "pubauth.test", WriteEnabled: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	acc, err := cli.Account(ctx, "ro-acc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := acc.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	auth, ok := acc.Auth()
+	if !ok {
+		t.Fatal("expected Auth() handle")
+	}
+	if _, err := auth.SubmitAuth(ctx, domain.AuthSubmission{SessionID: "s1", Code: "1234"}); err != nil {
+		t.Fatal(err)
+	}
+	if acc.Info().Status != domain.AccountStatusOnline {
+		t.Fatalf("expected Auth().SubmitAuth to refresh AccountHandle to online, got %s", acc.Info().Status)
+	}
+	pub, ok := acc.Publishing()
+	if !ok {
+		t.Fatal("expected Publishing() sub-client accessible when WriteEnabled=false")
+	}
+	if got, err := pub.GetPublishStatus(ctx, "pub-1"); err != nil || got.PublicationID != "pub-1" {
+		t.Fatalf("Publishing().GetPublishStatus failed: %+v err=%v", got, err)
+	}
+	if _, ok := acc.Conversation(); !ok {
+		t.Fatal("expected Conversation() sub-client accessible when WriteEnabled=false")
+	}
+}
+
+type roConvOnlyFactory struct{}
+
+func (roConvOnlyFactory) Descriptor() provider.ProviderDescriptor {
+	return provider.ProviderDescriptor{
+		Type:        "conv.rotest",
+		Platform:    "wechat",
+		DisplayName: "Read-Only Conv",
+		StaticCaps: capability.NewSet(
+			capability.RoomQRCode,
+			capability.DirectoryLabelsRead,
+			capability.RoomFriendshipRead,
+		),
+	}
+}
+
+func (f roConvOnlyFactory) NewDriver(_ context.Context, _ provider.AccountConfig, _ provider.HostServices) (provider.AccountDriver, error) {
+	return &convOnlyDriver{desc: f.Descriptor(), events: make(chan domain.EventEnvelope, 2)}, nil
+}
+
+func TestSDKReadOnlyConversationPortCaps(t *testing.T) {
+	ctx := context.Background()
+	eng, err := engine.New(engine.Options{SecretBox: security.NewPlaintextBox(), Store: memory.New()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Shutdown(ctx) }()
+	if _, err := eng.RegisterProvider(eng.RootScope(), roConvOnlyFactory{}); err != nil {
+		t.Fatal(err)
+	}
+	cli := sdk.NewLocal(eng)
+	if _, err := cli.Accounts().Create(ctx, engine.CreateAccountRequest{
+		AccountID: "ro-conv", ProviderID: "conv.rotest", WriteEnabled: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	acc, err := cli.Account(ctx, "ro-conv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := acc.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	conv, ok := acc.Conversation()
+	if !ok {
+		t.Fatal("expected Conversation() accessible with only RoomQRCode/DirectoryLabelsRead/RoomFriendshipRead")
+	}
+	if qr, err := conv.GetRoomQRCode(ctx, "r1"); err != nil || qr.RoomID != "r1" {
+		t.Fatalf("GetRoomQRCode failed: %+v err=%v", qr, err)
+	}
+	if labels, err := conv.ListContactLabels(ctx); err != nil || len(labels) != 1 {
+		t.Fatalf("ListContactLabels failed: %+v err=%v", labels, err)
+	}
+	if _, err := conv.ListFriendRequests(ctx, provider.ListFriendRequestsRequest{PageSize: 5}); err != nil {
+		t.Fatalf("ListFriendRequests failed: %v", err)
 	}
 }

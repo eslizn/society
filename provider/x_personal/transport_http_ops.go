@@ -3,6 +3,7 @@ package xpersonal
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -213,7 +214,7 @@ func (t *HTTPTransport) SearchUsers(ctx context.Context, query string, pageSize 
 	for _, u := range users {
 		t.cacheContact(u)
 	}
-	return users, extractBottomCursor(body), nil
+	return users, guardCursor(extractBottomCursor(body), pageToken, len(users)), nil
 }
 
 func (t *HTTPTransport) ListCachedUsers(_ context.Context, query string, pageSize int32) ([]domain.Contact, error) {
@@ -287,6 +288,17 @@ func (t *HTTPTransport) GetOwnProfile(ctx context.Context) (domain.OwnProfile, e
 }
 
 func (t *HTTPTransport) UpdateOwnProfile(ctx context.Context, req provider.UpdateOwnProfileRequest) (domain.OwnProfile, error) {
+	var avatarBody []byte
+	if req.Avatar != nil && len(req.Avatar.InlineBytes) > 0 {
+		imgForm := url.Values{
+			"image": {base64.StdEncoding.EncodeToString(req.Avatar.InlineBytes)},
+		}
+		var err error
+		avatarBody, err = t.doREST(ctx, t.apiBaseURL, http.MethodPost, "/1.1/account/update_profile_image.json", nil, imgForm, nil)
+		if err != nil {
+			return domain.OwnProfile{}, err
+		}
+	}
 	form := url.Values{}
 	if req.DisplayName != nil {
 		form.Set("name", *req.DisplayName)
@@ -297,12 +309,18 @@ func (t *HTTPTransport) UpdateOwnProfile(ctx context.Context, req provider.Updat
 	if req.City != nil {
 		form.Set("location", *req.City)
 	}
+	var body []byte
 	if len(form) == 0 {
-		return t.GetOwnProfile(ctx)
-	}
-	body, err := t.doREST(ctx, t.apiBaseURL, http.MethodPost, "/1.1/account/update_profile.json", nil, form, nil)
-	if err != nil {
-		return domain.OwnProfile{}, err
+		if len(avatarBody) == 0 {
+			return t.GetOwnProfile(ctx)
+		}
+		body = avatarBody
+	} else {
+		var err error
+		body, err = t.doREST(ctx, t.apiBaseURL, http.MethodPost, "/1.1/account/update_profile.json", nil, form, nil)
+		if err != nil {
+			return domain.OwnProfile{}, err
+		}
 	}
 	var resp struct {
 		IDStr       string `json:"id_str"`
@@ -372,12 +390,41 @@ func (t *HTTPTransport) ListDMConversations(ctx context.Context, pageSize int32,
 	return targets, "", nil
 }
 
+func (t *HTTPTransport) resolveDMConversationID(ctx context.Context, targetID string) (string, error) {
+	convID := strings.TrimSpace(targetID)
+	if convID == "" {
+		return "", domain.WrapError(domain.ErrInvalidArgument, "target_id is required")
+	}
+	if strings.Contains(convID, "-") {
+		return convID, nil
+	}
+	peerID, err := t.resolveRestID(ctx, convID)
+	if err != nil {
+		return "", err
+	}
+	selfID, err := t.ensureSelfUserID(ctx)
+	if err != nil {
+		return "", err
+	}
+	a, okA := parseUint64ID(selfID)
+	b, okB := parseUint64ID(peerID)
+	if okA && okB {
+		if a > b {
+			a, b = b, a
+		}
+		return strconv.FormatUint(a, 10) + "-" + strconv.FormatUint(b, 10), nil
+	}
+	return selfID + "-" + peerID, nil
+}
+
 func (t *HTTPTransport) SendDM(ctx context.Context, targetID, text, replyToID string, media []domain.MediaRef) (domain.Message, error) {
-	if strings.TrimSpace(targetID) == "" {
-		return domain.Message{}, domain.WrapError(domain.ErrInvalidArgument, "target_id is required")
+	convID, err := t.resolveDMConversationID(ctx, targetID)
+	if err != nil {
+		return domain.Message{}, err
 	}
 	payload := map[string]any{
-		"conversation_id": targetID,
+		"conversation_id": convID,
+		"request_id":      fmt.Sprintf("dm-%d", t.now().UnixNano()),
 		"text":            text,
 		"cards_platform":  "Web-12",
 		"include_cards":   1,
@@ -385,13 +432,20 @@ func (t *HTTPTransport) SendDM(ctx context.Context, targetID, text, replyToID st
 	if strings.TrimSpace(replyToID) != "" {
 		payload["reply_to_dm_id"] = strings.TrimSpace(replyToID)
 	}
-	if len(media) > 0 && len(media[0].InlineBytes) > 0 {
-		up, err := t.UploadMedia(ctx, media[0].Filename, media[0].MimeType, media[0].InlineBytes, "")
-		if err != nil {
-			return domain.Message{}, err
-		}
-		if id, ok := up.Extras["x.media_id"].(string); ok && id != "" {
-			payload["media_id"] = id
+	if len(media) > 0 {
+		m := media[0]
+		if len(m.InlineBytes) > 0 {
+			up, err := t.UploadMedia(ctx, m.Filename, m.MimeType, m.InlineBytes, "")
+			if err != nil {
+				return domain.Message{}, err
+			}
+			if id, ok := up.Extras["x.media_id"].(string); ok && id != "" {
+				payload["media_id"] = id
+			}
+		} else if mid := extraString(m.Extras, "x.media_id"); mid != "" {
+			payload["media_id"] = mid
+		} else if _, isNum := parseUint64ID(m.RemoteURL); isNum {
+			payload["media_id"] = strings.TrimSpace(m.RemoteURL)
 		}
 	}
 	body, err := t.doREST(ctx, t.apiBaseURL, http.MethodPost, "/1.1/dm/new2.json", nil, nil, payload)
@@ -411,7 +465,9 @@ func (t *HTTPTransport) SendDM(ctx context.Context, targetID, text, replyToID st
 			} `json:"message"`
 		} `json:"entries"`
 	}
-	_ = json.Unmarshal(body, &resp)
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return domain.Message{}, domain.WrapError(domain.ErrUpstreamTemporary, "failed to decode dm send response", domain.WithRetryable(true, 0))
+	}
 	msgID := "dm-" + strconv.FormatInt(t.now().UnixNano(), 10)
 	senderID := t.SelfUserID()
 	ts := t.now().UTC()
@@ -427,7 +483,7 @@ func (t *HTTPTransport) SendDM(ctx context.Context, targetID, text, replyToID st
 	return domain.Message{
 		MessageID:        msgID,
 		Platform:         Platform,
-		TargetID:         targetID,
+		TargetID:         convID,
 		TargetKind:       domain.TargetKindUser,
 		SenderID:         senderID,
 		Kind:             domain.MessageKindText,
@@ -439,20 +495,22 @@ func (t *HTTPTransport) SendDM(ctx context.Context, targetID, text, replyToID st
 }
 
 func (t *HTTPTransport) ListDMMessages(ctx context.Context, targetID string, pageSize int32, pageToken string) ([]domain.Message, string, error) {
-	if strings.TrimSpace(targetID) == "" {
-		return nil, "", domain.WrapError(domain.ErrInvalidArgument, "target_id is required")
+	convID, err := t.resolveDMConversationID(ctx, targetID)
+	if err != nil {
+		return nil, "", err
 	}
 	q := url.Values{}
 	if tok := strings.TrimSpace(pageToken); tok != "" {
 		q.Set("max_id", tok)
 	}
-	path := fmt.Sprintf("/1.1/dm/conversation/%s.json", url.PathEscape(targetID))
+	path := fmt.Sprintf("/1.1/dm/conversation/%s.json", url.PathEscape(convID))
 	body, err := t.doREST(ctx, t.apiBaseURL, http.MethodGet, path, q, nil, nil)
 	if err != nil {
 		return nil, "", err
 	}
 	var resp struct {
 		ConversationTimeline struct {
+			Status     string `json:"status"`
 			MinEntryID string `json:"min_entry_id"`
 			Entries    []struct {
 				Message struct {
@@ -484,7 +542,7 @@ func (t *HTTPTransport) ListDMMessages(ctx context.Context, targetID string, pag
 		out = append(out, domain.Message{
 			MessageID:  m.ID,
 			Platform:   Platform,
-			TargetID:   defaultStr(m.ConversationID, targetID),
+			TargetID:   defaultStr(m.ConversationID, convID),
 			TargetKind: domain.TargetKindUser,
 			SenderID:   m.MessageData.SenderID,
 			Kind:       domain.MessageKindText,
@@ -496,19 +554,24 @@ func (t *HTTPTransport) ListDMMessages(ctx context.Context, targetID string, pag
 	if pageSize > 0 && int(pageSize) < len(out) {
 		out = out[:pageSize]
 	}
-	return out, resp.ConversationTimeline.MinEntryID, nil
+	next := strings.TrimSpace(resp.ConversationTimeline.MinEntryID)
+	if len(out) == 0 || strings.EqualFold(resp.ConversationTimeline.Status, "AT_END") || next == strings.TrimSpace(pageToken) {
+		next = ""
+	}
+	return out, next, nil
 }
 
 func (t *HTTPTransport) MarkDMRead(ctx context.Context, targetID, upToMessageID string) error {
-	if strings.TrimSpace(targetID) == "" {
-		return domain.WrapError(domain.ErrInvalidArgument, "target_id is required")
+	convID, err := t.resolveDMConversationID(ctx, targetID)
+	if err != nil {
+		return err
 	}
 	form := url.Values{
-		"conversation_id":    {targetID},
+		"conversation_id":    {convID},
 		"last_read_event_id": {upToMessageID},
 	}
-	path := fmt.Sprintf("/1.1/dm/conversation/%s/mark_read.json", url.PathEscape(targetID))
-	_, err := t.doREST(ctx, t.apiBaseURL, http.MethodPost, path, nil, form, nil)
+	path := fmt.Sprintf("/1.1/dm/conversation/%s/mark_read.json", url.PathEscape(convID))
+	_, err = t.doREST(ctx, t.apiBaseURL, http.MethodPost, path, nil, form, nil)
 	return err
 }
 
@@ -535,23 +598,28 @@ func (t *HTTPTransport) ListUserTweets(ctx context.Context, userRef string, feed
 		if err != nil {
 			return nil, "", err
 		}
-		return filterRetweets(t.parseTimelineResponse(body)), extractBottomCursor(body), nil
+		rawItems := t.parseTimelineResponse(body)
+		items := filterAuthorTweets(filterRetweets(rawItems), restID)
+		return items, guardCursor(extractBottomCursor(body), pageToken, len(rawItems)), nil
 	}
 	body, err := t.doGraphQLGET(ctx, "UserTweets", string(vars), feedFeaturesJSON, feedFieldToggles, false)
 	if err != nil {
 		if mode != "all" && errors.Is(err, domain.ErrRateLimited) && strings.TrimSpace(pageToken) == "" {
 			fbBody, fbErr := t.doGraphQLGET(ctx, "UserOriginalsTimeline", string(vars), feedFeaturesJSON, feedFieldToggles, false)
 			if fbErr == nil {
-				return filterRetweets(t.parseTimelineResponse(fbBody)), extractBottomCursor(fbBody), nil
+				rawItems := t.parseTimelineResponse(fbBody)
+				items := filterAuthorTweets(filterRetweets(rawItems), restID)
+				return items, guardCursor(extractBottomCursor(fbBody), pageToken, len(rawItems)), nil
 			}
 		}
 		return nil, "", err
 	}
-	items := t.parseTimelineResponse(body)
+	rawItems := t.parseTimelineResponse(body)
+	items := filterAuthorTweets(rawItems, restID)
 	if mode != "all" {
 		items = filterRetweets(items)
 	}
-	return items, extractBottomCursor(body), nil
+	return items, guardCursor(extractBottomCursor(body), pageToken, len(rawItems)), nil
 }
 
 func (t *HTTPTransport) ListHomeTimeline(ctx context.Context, feedKind string, pageSize int32, pageToken string) ([]domain.Publication, string, error) {
@@ -572,7 +640,8 @@ func (t *HTTPTransport) ListHomeTimeline(ctx context.Context, feedKind string, p
 	if err != nil {
 		return nil, "", err
 	}
-	return t.parseTimelineResponse(body), extractBottomCursor(body), nil
+	items := t.parseTimelineResponse(body)
+	return items, guardCursor(extractBottomCursor(body), pageToken, len(items)), nil
 }
 
 func (t *HTTPTransport) SearchTweets(ctx context.Context, query, product string, pageSize int32, pageToken string) ([]domain.Publication, string, error) {
@@ -589,13 +658,18 @@ func (t *HTTPTransport) SearchTweets(ctx context.Context, query, product string,
 	if err != nil {
 		return nil, "", err
 	}
-	return t.parseTimelineResponse(body), extractBottomCursor(body), nil
+	items := t.parseTimelineResponse(body)
+	return items, guardCursor(extractBottomCursor(body), pageToken, len(items)), nil
 }
 
 func (t *HTTPTransport) ListUserLikes(ctx context.Context, userRef string, pageSize int32, pageToken string) ([]domain.Publication, string, error) {
 	ref := strings.TrimSpace(userRef)
 	if ref == "" {
-		ref = t.SelfUserID()
+		var err error
+		ref, err = t.ensureSelfUserID(ctx)
+		if err != nil {
+			return nil, "", err
+		}
 	}
 	restID, err := t.resolveRestID(ctx, ref)
 	if err != nil {
@@ -614,7 +688,8 @@ func (t *HTTPTransport) ListUserLikes(ctx context.Context, userRef string, pageS
 	if err != nil {
 		return nil, "", err
 	}
-	return t.parseTimelineResponse(body), extractBottomCursor(body), nil
+	items := t.parseTimelineResponse(body)
+	return items, guardCursor(extractBottomCursor(body), pageToken, len(items)), nil
 }
 
 func (t *HTTPTransport) ListListTimeline(ctx context.Context, listID string, pageSize int32, pageToken string) ([]domain.Publication, string, error) {
@@ -630,15 +705,16 @@ func (t *HTTPTransport) ListListTimeline(ctx context.Context, listID string, pag
 	if err != nil {
 		return nil, "", err
 	}
-	return t.parseTimelineResponse(body), extractBottomCursor(body), nil
+	items := t.parseTimelineResponse(body)
+	return items, guardCursor(extractBottomCursor(body), pageToken, len(items)), nil
 }
 
-func (t *HTTPTransport) fetchTweetDetailRaw(ctx context.Context, tweetID string) ([]byte, error) {
+func (t *HTTPTransport) fetchTweetDetailRaw(ctx context.Context, tweetID, cursor string) ([]byte, error) {
 	id := strings.TrimSpace(tweetID)
 	if id == "" {
 		return nil, domain.WrapError(domain.ErrInvalidArgument, "tweet_id is required")
 	}
-	vars, _ := json.Marshal(map[string]any{
+	varsMap := map[string]any{
 		"focalTweetId":                           id,
 		"with_rux_injections":                    false,
 		"includePromotedContent":                 false,
@@ -646,13 +722,17 @@ func (t *HTTPTransport) fetchTweetDetailRaw(ctx context.Context, tweetID string)
 		"withQuickPromoteEligibilityTweetFields": false,
 		"withBirdwatchNotes":                     true,
 		"withVoice":                              true,
-	})
+	}
+	if tok := strings.TrimSpace(cursor); tok != "" {
+		varsMap["cursor"] = tok
+	}
+	vars, _ := json.Marshal(varsMap)
 	return t.doGraphQLGET(ctx, "TweetDetail", string(vars), feedFeaturesJSON, feedFieldToggles, false)
 }
 
 func (t *HTTPTransport) GetTweetDetail(ctx context.Context, tweetID string) (domain.Publication, error) {
 	id := strings.TrimSpace(tweetID)
-	body, err := t.fetchTweetDetailRaw(ctx, id)
+	body, err := t.fetchTweetDetailRaw(ctx, id, "")
 	if err != nil {
 		return domain.Publication{}, err
 	}
@@ -662,19 +742,16 @@ func (t *HTTPTransport) GetTweetDetail(ctx context.Context, tweetID string) (dom
 			return it, nil
 		}
 	}
-	if len(items) > 0 {
-		return items[0], nil
-	}
 	return domain.Publication{}, domain.WrapError(domain.ErrNotFound, fmt.Sprintf("x tweet %q not found", id))
 }
 
 func (t *HTTPTransport) ReadArticle(ctx context.Context, tweetID string) (domain.ArticleContent, error) {
 	id := strings.TrimSpace(tweetID)
-	body, err := t.fetchTweetDetailRaw(ctx, id)
+	body, err := t.fetchTweetDetailRaw(ctx, id, "")
 	if err != nil {
 		return domain.ArticleContent{}, err
 	}
-	if title, md := extractArticleFromRaw(body); md != "" {
+	if title, md := extractArticleFromRaw(body, id); md != "" {
 		return domain.ArticleContent{
 			Title:    title,
 			Markdown: md,
@@ -721,7 +798,11 @@ func (t *HTTPTransport) PinTweet(ctx context.Context, tweetID string, pinned boo
 func (t *HTTPTransport) ListFollowing(ctx context.Context, userRef string, pageSize int32, pageToken string) ([]domain.Subscription, string, error) {
 	ref := strings.TrimSpace(userRef)
 	if ref == "" {
-		ref = t.SelfUserID()
+		var err error
+		ref, err = t.ensureSelfUserID(ctx)
+		if err != nil {
+			return nil, "", err
+		}
 	}
 	restID, err := t.resolveRestID(ctx, ref)
 	if err != nil {
@@ -755,7 +836,7 @@ func (t *HTTPTransport) ListFollowing(ctx context.Context, userRef string, pageS
 			Extras:         domain.Extras{"x.rest_id": u.ContactID},
 		})
 	}
-	return out, extractBottomCursor(body), nil
+	return out, guardCursor(extractBottomCursor(body), pageToken, len(out)), nil
 }
 
 func (t *HTTPTransport) FollowUser(ctx context.Context, userRef string) (domain.Subscription, error) {
@@ -773,7 +854,9 @@ func (t *HTTPTransport) FollowUser(ctx context.Context, userRef string) (domain.
 		Name       string `json:"name"`
 		AvatarURL  string `json:"profile_image_url_https"`
 	}
-	_ = json.Unmarshal(body, &resp)
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return domain.Subscription{}, domain.WrapError(domain.ErrUpstreamTemporary, "failed to decode follow response", domain.WithRetryable(true, 0))
+	}
 	handle := defaultStr(resp.ScreenName, normalizeHandle(userRef))
 	return domain.Subscription{
 		SubscriptionID: handle,
@@ -857,10 +940,9 @@ func (t *HTTPTransport) createSingleTweet(ctx context.Context, text string, medi
 	return domain.Publication{}, domain.WrapError(domain.ErrUpstreamTemporary, "x "+op+" returned no tweet id", domain.WithRetryable(true, 0))
 }
 
-func (t *HTTPTransport) CreateTweet(ctx context.Context, req provider.PublishContentRequest) (domain.Publication, error) {
-	alts := extraStringSlice(req.Extras, "x.media_alt_texts")
-	mediaIDs := make([]string, 0, len(req.Media))
-	for i, m := range req.Media {
+func (t *HTTPTransport) resolveTweetMediaIDs(ctx context.Context, media []domain.MediaRef, alts []string) ([]string, error) {
+	mediaIDs := make([]string, 0, len(media))
+	for i, m := range media {
 		if len(m.InlineBytes) > 0 {
 			alt := ""
 			if i < len(alts) {
@@ -868,16 +950,27 @@ func (t *HTTPTransport) CreateTweet(ctx context.Context, req provider.PublishCon
 			}
 			up, err := t.UploadMedia(ctx, m.Filename, m.MimeType, m.InlineBytes, alt)
 			if err != nil {
-				return domain.Publication{}, err
+				return nil, err
 			}
 			if id, ok := up.Extras["x.media_id"].(string); ok && id != "" {
 				mediaIDs = append(mediaIDs, id)
 			}
-		} else if id, ok := m.RemoteURL, m.RemoteURL != ""; ok {
+		} else if mid := extraString(m.Extras, "x.media_id"); mid != "" {
+			mediaIDs = append(mediaIDs, mid)
+		} else if id := strings.TrimSpace(m.RemoteURL); id != "" {
 			if _, isNum := parseUint64ID(id); isNum {
 				mediaIDs = append(mediaIDs, id)
 			}
 		}
+	}
+	return mediaIDs, nil
+}
+
+func (t *HTTPTransport) CreateTweet(ctx context.Context, req provider.PublishContentRequest) (domain.Publication, error) {
+	alts := extraStringSlice(req.Extras, "x.media_alt_texts")
+	mediaIDs, err := t.resolveTweetMediaIDs(ctx, req.Media, alts)
+	if err != nil {
+		return domain.Publication{}, err
 	}
 	quoteID := extraString(req.Extras, "x.quote_tweet_id")
 	replySettings := extraString(req.Extras, "x.reply_settings")
@@ -909,12 +1002,17 @@ func (t *HTTPTransport) CreateTweet(ctx context.Context, req provider.PublishCon
 }
 
 func (t *HTTPTransport) ScheduleTweet(ctx context.Context, req provider.SchedulePublishRequest) (domain.Publication, error) {
+	alts := extraStringSlice(req.Extras, "x.media_alt_texts")
+	mediaIDs, err := t.resolveTweetMediaIDs(ctx, req.Media, alts)
+	if err != nil {
+		return domain.Publication{}, err
+	}
 	vars := map[string]any{
 		"post_tweet_request": map[string]any{
 			"auto_populate_reply_metadata": false,
 			"status":                       req.Body,
 			"exclude_reply_user_ids":       []string{},
-			"media_ids":                    []string{},
+			"media_ids":                    mediaIDs,
 		},
 		"execute_at": req.ScheduledAt.UTC().Unix(),
 	}
@@ -929,7 +1027,9 @@ func (t *HTTPTransport) ScheduleTweet(ctx context.Context, req provider.Schedule
 			} `json:"tweet"`
 		} `json:"data"`
 	}
-	_ = json.Unmarshal(body, &resp)
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return domain.Publication{}, domain.WrapError(domain.ErrUpstreamTemporary, "failed to decode scheduled tweet response", domain.WithRetryable(true, 0))
+	}
 	id := defaultStr(resp.Data.Tweet.RestID, extractCreatedTweetID(body))
 	if id == "" {
 		id = "sched-" + strconv.FormatInt(t.now().UnixNano(), 10)
@@ -941,10 +1041,21 @@ func (t *HTTPTransport) ScheduleTweet(ctx context.Context, req provider.Schedule
 		Kind:          req.Kind,
 		Status:        domain.PublishStatusScheduled,
 		Body:          req.Body,
+		Media:         req.Media,
 		ScheduledAt:   req.ScheduledAt.UTC(),
 		CreatedAt:     t.now().UTC(),
 		UpdatedAt:     t.now().UTC(),
+		Extras:        domain.Extras{"x.scheduled": true},
 	}, nil
+}
+
+func (t *HTTPTransport) deleteScheduledTweet(ctx context.Context, scheduledID string) error {
+	id := strings.TrimSpace(scheduledID)
+	if id == "" {
+		return domain.WrapError(domain.ErrInvalidArgument, "scheduled_tweet_id is required")
+	}
+	_, err := t.doGraphQLPOST(ctx, "DeleteScheduledTweet", map[string]any{"scheduled_tweet_id": id}, "")
+	return err
 }
 
 func (t *HTTPTransport) DeleteTweet(ctx context.Context, tweetID string) error {
@@ -952,19 +1063,31 @@ func (t *HTTPTransport) DeleteTweet(ctx context.Context, tweetID string) error {
 	if id == "" {
 		return domain.WrapError(domain.ErrInvalidArgument, "tweet_id is required")
 	}
+	if strings.HasPrefix(id, "sched-") {
+		return t.deleteScheduledTweet(ctx, strings.TrimPrefix(id, "sched-"))
+	}
 	_, err := t.doGraphQLPOST(ctx, "DeleteTweet", map[string]any{"tweet_id": id, "dark_request": false}, "")
 	return err
 }
 
-func (t *HTTPTransport) ListReplies(ctx context.Context, tweetID string, pageSize int32, _ string) ([]domain.Comment, string, error) {
+func (t *HTTPTransport) ListReplies(ctx context.Context, tweetID string, pageSize int32, pageToken string) ([]domain.Comment, string, error) {
 	id := strings.TrimSpace(tweetID)
-	body, err := t.fetchTweetDetailRaw(ctx, id)
+	body, err := t.fetchTweetDetailRaw(ctx, id, pageToken)
 	if err != nil {
 		return nil, "", err
 	}
 	pubs := t.parseTimelineResponse(body)
+	startIdx := 0
+	if strings.TrimSpace(pageToken) == "" {
+		for i, p := range pubs {
+			if p.PublicationID == id {
+				startIdx = i + 1
+				break
+			}
+		}
+	}
 	var out []domain.Comment
-	for _, p := range pubs {
+	for _, p := range pubs[startIdx:] {
 		if p.PublicationID == id {
 			continue
 		}
@@ -984,7 +1107,7 @@ func (t *HTTPTransport) ListReplies(ctx context.Context, tweetID string, pageSiz
 	if pageSize > 0 && int(pageSize) < len(out) {
 		out = out[:pageSize]
 	}
-	return out, extractBottomCursor(body), nil
+	return out, guardCursor(extractBottomCursor(body), pageToken, len(out)), nil
 }
 
 func (t *HTTPTransport) ReplyTweet(ctx context.Context, req provider.ReplyCommentRequest) (domain.Comment, error) {
@@ -1039,6 +1162,28 @@ func (t *HTTPTransport) SetReaction(ctx context.Context, subjectID, reaction str
 	return active, nil
 }
 
+func mediaCategoryForMime(mimeType string) string {
+	low := strings.ToLower(strings.TrimSpace(mimeType))
+	switch {
+	case strings.HasPrefix(low, "video/"):
+		return "tweet_video"
+	case low == "image/gif":
+		return "tweet_gif"
+	default:
+		return "tweet_image"
+	}
+}
+
+type mediaProcessingInfo struct {
+	State          string `json:"state"`
+	CheckAfterSecs int    `json:"check_after_secs"`
+	Error          *struct {
+		Code    int    `json:"code"`
+		Name    string `json:"name"`
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
 func (t *HTTPTransport) UploadMedia(ctx context.Context, filename, mimeType string, data []byte, altText string) (domain.MediaRef, error) {
 	if !t.HasAuthTicket() {
 		return domain.MediaRef{}, domain.WrapError(domain.ErrAuthRequired, "media upload requires authenticated X session credentials")
@@ -1053,9 +1198,10 @@ func (t *HTTPTransport) UploadMedia(ctx context.Context, filename, mimeType stri
 		filename = "upload.bin"
 	}
 	initForm := url.Values{
-		"command":     {"INIT"},
-		"total_bytes": {strconv.Itoa(len(data))},
-		"media_type":  {mimeType},
+		"command":        {"INIT"},
+		"total_bytes":    {strconv.Itoa(len(data))},
+		"media_type":     {mimeType},
+		"media_category": {mediaCategoryForMime(mimeType)},
 	}
 	initBody, err := t.doREST(ctx, t.uploadBaseURL, http.MethodPost, "/i/media/upload.json", nil, initForm, nil)
 	if err != nil {
@@ -1085,7 +1231,7 @@ func (t *HTTPTransport) UploadMedia(ctx context.Context, filename, mimeType stri
 		_ = mw.WriteField("segment_index", strconv.Itoa(segIdx))
 		part, err := mw.CreateFormFile("media", filename)
 		if err != nil {
-			return domain.MediaRef{}, err
+			return domain.MediaRef{}, wrapTransportError("create media form part", err)
 		}
 		_, _ = part.Write(data[offset:end])
 		_ = mw.Close()
@@ -1114,7 +1260,17 @@ func (t *HTTPTransport) UploadMedia(ctx context.Context, filename, mimeType stri
 		"command":  {"FINALIZE"},
 		"media_id": {mediaID},
 	}
-	if _, err := t.doREST(ctx, t.uploadBaseURL, http.MethodPost, "/i/media/upload.json", nil, finForm, nil); err != nil {
+	finBody, err := t.doREST(ctx, t.uploadBaseURL, http.MethodPost, "/i/media/upload.json", nil, finForm, nil)
+	if err != nil {
+		return domain.MediaRef{}, err
+	}
+	var finResp struct {
+		ProcessingInfo *mediaProcessingInfo `json:"processing_info"`
+	}
+	if len(bytes.TrimSpace(finBody)) > 0 {
+		_ = json.Unmarshal(finBody, &finResp)
+	}
+	if err := t.awaitMediaProcessing(ctx, mediaID, finResp.ProcessingInfo); err != nil {
 		return domain.MediaRef{}, err
 	}
 
@@ -1133,6 +1289,50 @@ func (t *HTTPTransport) UploadMedia(ctx context.Context, filename, mimeType stri
 		SizeBytes: int64(len(data)),
 		Extras:    domain.Extras{"x.media_id": mediaID},
 	}, nil
+}
+
+func (t *HTTPTransport) awaitMediaProcessing(ctx context.Context, mediaID string, info *mediaProcessingInfo) error {
+	for checks := 0; info != nil && checks < 30; checks++ {
+		switch strings.ToLower(strings.TrimSpace(info.State)) {
+		case "", "succeeded":
+			return nil
+		case "failed":
+			msg := "x async media processing failed"
+			if info.Error != nil && strings.TrimSpace(info.Error.Message) != "" {
+				msg = "x async media processing failed: " + strings.TrimSpace(info.Error.Message)
+			}
+			return domain.WrapError(domain.ErrInvalidArgument, msg)
+		case "pending", "in_progress":
+			wait := time.Duration(info.CheckAfterSecs) * time.Second
+			if wait <= 0 {
+				wait = 500 * time.Millisecond
+			}
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return wrapTransportError("await x media STATUS", ctx.Err())
+			case <-timer.C:
+			}
+			stBody, err := t.doREST(ctx, t.uploadBaseURL, http.MethodGet, "/i/media/upload.json", url.Values{
+				"command":  {"STATUS"},
+				"media_id": {mediaID},
+			}, nil, nil)
+			if err != nil {
+				return err
+			}
+			var stResp struct {
+				ProcessingInfo *mediaProcessingInfo `json:"processing_info"`
+			}
+			if err := json.Unmarshal(stBody, &stResp); err != nil {
+				return domain.WrapError(domain.ErrUpstreamTemporary, "failed to decode x media STATUS", domain.WithRetryable(true, 0))
+			}
+			info = stResp.ProcessingInfo
+		default:
+			return nil
+		}
+	}
+	return nil
 }
 
 func (t *HTTPTransport) DownloadMedia(ctx context.Context, ref domain.MediaRef) (io.ReadCloser, domain.BlobMeta, error) {
@@ -1275,7 +1475,7 @@ func (t *HTTPTransport) ListBookmarks(ctx context.Context, folderID string, page
 			UpdatedAt:  p.UpdatedAt,
 		})
 	}
-	return items, extractBottomCursor(body), nil
+	return items, guardCursor(extractBottomCursor(body), pageToken, len(items)), nil
 }
 
 func (t *HTTPTransport) GetBookmark(ctx context.Context, itemID string) (domain.CollectionItem, error) {

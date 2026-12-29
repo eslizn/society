@@ -231,14 +231,25 @@ func (m *MemoryWebTransport) GetSelfProfile(_ context.Context) (WebUserProfile, 
 	return m.self, nil
 }
 
-func (m *MemoryWebTransport) UpdateSelfProfile(_ context.Context, displayName, bio, avatarURL string) (WebUserProfile, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+func (m *MemoryWebTransport) UpdateSelfProfile(ctx context.Context, displayName, bio, avatarURL string) (WebUserProfile, error) {
+	var dnPtr, bioPtr *string
 	if displayName != "" {
-		m.self.Nickname = displayName
+		dnPtr = &displayName
 	}
 	if bio != "" {
-		m.self.Signature = bio
+		bioPtr = &bio
+	}
+	return m.updateSelfProfileFields(ctx, dnPtr, bioPtr, avatarURL)
+}
+
+func (m *MemoryWebTransport) updateSelfProfileFields(_ context.Context, displayName, bio *string, avatarURL string) (WebUserProfile, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if displayName != nil {
+		m.self.Nickname = *displayName
+	}
+	if bio != nil {
+		m.self.Signature = *bio
 	}
 	if avatarURL != "" {
 		m.self.AvatarURL = avatarURL
@@ -537,6 +548,19 @@ func (m *MemoryWebTransport) SetCommentDigg(_ context.Context, awemeID, commentI
 		}
 	}
 	return like, nil
+}
+
+func (m *MemoryWebTransport) findCommentAwemeID(commentID string) string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for awemeID, list := range m.comments {
+		for _, c := range list {
+			if c.CommentID == commentID {
+				return awemeID
+			}
+		}
+	}
+	return ""
 }
 
 func (m *MemoryWebTransport) UploadMedia(_ context.Context, filename, mimeType string, data []byte, _ string) (WebMediaObject, error) {

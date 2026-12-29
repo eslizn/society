@@ -215,3 +215,46 @@ func TestBusConcurrentPublishAndSubscribe(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestOnPluginAutoOriginAndReentrancy(t *testing.T) {
+	bus := NewBus()
+	root := scope.NewRoot("root")
+	defer root.Close()
+
+	topic := NewTopic[int]("auto.origin")
+	var selfHits, peerHits atomic.Int32
+
+	OnPlugin(bus, root, "plugin-a", topic, func(ctx context.Context, depth int) error {
+		selfHits.Add(1)
+		// Emit without manually wrapping WithPluginOrigin; OnPlugin must stamp it.
+		return Emit(ctx, bus, topic, depth+1)
+	})
+	OnPlugin(bus, root, "plugin-b", topic, func(ctx context.Context, depth int) error {
+		peerHits.Add(1)
+		return Emit(ctx, bus, topic, depth+1)
+	})
+
+	if err := Emit(context.Background(), bus, topic, 0); err != nil {
+		t.Fatalf("expected non-infinite self-skipping Emit, got %v", err)
+	}
+	// Initial Emit fires A and B (1 each). A's re-emit fires B only; B's re-emit fires A only;
+	// at depth 2 both A and B are already in origins so emission stops cleanly.
+	if selfHits.Load() != 2 || peerHits.Load() != 2 {
+		t.Fatalf("expected A=2, B=2 with auto plugin origin tracking, got A=%d B=%d", selfHits.Load(), peerHits.Load())
+	}
+
+	// Deep mutual recursion across distinct origins still hits ErrMaxReentrancyDepth.
+	deepTopic := NewTopic[int]("auto.deep")
+	OnPlugin(bus, root, "p0", deepTopic, func(ctx context.Context, _ int) error {
+		return Emit(WithPluginOrigin(ctx, "p1"), bus, deepTopic, 1)
+	})
+	OnPlugin(bus, root, "p2", deepTopic, func(ctx context.Context, _ int) error {
+		return Emit(WithPluginOrigin(ctx, "p3"), bus, deepTopic, 2)
+	})
+	OnPlugin(bus, root, "p4", deepTopic, func(ctx context.Context, _ int) error {
+		return Emit(WithPluginOrigin(ctx, "p5"), bus, deepTopic, 3)
+	})
+	if err := Emit(context.Background(), bus, deepTopic, 0); !errors.Is(err, ErrMaxReentrancyDepth) {
+		t.Fatalf("expected ErrMaxReentrancyDepth, got %v", err)
+	}
+}

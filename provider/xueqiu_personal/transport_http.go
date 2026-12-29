@@ -40,10 +40,14 @@ type HTTPTransport struct {
 }
 
 // NewHTTPTransport creates a live HTTP Xueqiu transport using Proxy: nil when
-// client is nil.
+// client or client.Transport is nil.
 func NewHTTPTransport(cfg Config, client *http.Client, now func() time.Time) *HTTPTransport {
 	if client == nil {
 		client = newDefaultHTTPClient()
+	} else if client.Transport == nil {
+		cloned := *client
+		cloned.Transport = newDefaultHTTPClient().Transport
+		client = &cloned
 	}
 	if now == nil {
 		now = time.Now
@@ -68,12 +72,9 @@ func (t *HTTPTransport) SetCookie(_ context.Context, cookie string) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.cookie = strings.TrimSpace(cookie)
-	if a := extractCookieValue(t.cookie, "xq_a_token"); a != "" {
-		t.anonToken = a
-	}
-	if u := extractCookieValue(t.cookie, "u"); u != "" {
-		t.selfID = u
-	}
+	t.anonToken = extractCookieValue(t.cookie, "xq_a_token")
+	t.lastAnonFetch = time.Time{}
+	t.selfID = extractCookieValue(t.cookie, "u")
 	return nil
 }
 
@@ -154,12 +155,19 @@ func (t *HTTPTransport) fetchAnonToken(ctx context.Context) (string, error) {
 		if err != nil {
 			return "", wrapTransportError("fetch xueqiu anonymous token", err)
 		}
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBodyBytes))
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
 		_ = resp.Body.Close()
 		for _, c := range resp.Cookies() {
 			if c.Name == "xq_a_token" && strings.TrimSpace(c.Value) != "" {
 				return strings.TrimSpace(c.Value), nil
 			}
+		}
+		if resp.StatusCode == http.StatusTooManyRequests {
+			return "", mapHTTPError(resp.StatusCode, "", "rate limited during anonymous token bootstrap", resp.Header, t.now().UTC())
+		}
+		if strings.Contains(strings.ToLower(string(body)), "aliyun_waf") {
+			return "", domain.WrapError(domain.ErrAuthRequired, "Xueqiu returned WAF challenge during anonymous token bootstrap",
+				domain.WithRemediation("provide a valid logged-in browser Cookie from a trusted session; Society never bypasses Aliyun WAF"))
 		}
 	}
 	return "", domain.WrapError(domain.ErrAuthRequired, "failed to obtain anonymous xq_a_token from Xueqiu",
@@ -167,9 +175,13 @@ func (t *HTTPTransport) fetchAnonToken(ctx context.Context) (string, error) {
 }
 
 func (t *HTTPTransport) doJSON(ctx context.Context, method, fullURL string, form url.Values, requireLogin bool, out any) error {
+	if requireLogin && !t.HasLoginSession() {
+		return domain.WrapError(domain.ErrAuthRequired, "operation requires a logged-in Xueqiu session",
+			domain.WithRemediation("provide a fresh logged-in Xueqiu browser Cookie via SubmitAuth or account config"))
+	}
 	for attempt := 0; attempt < 2; attempt++ {
 		cookie, loggedIn, err := t.effectiveCookie(ctx, attempt > 0)
-		if err != nil && requireLogin {
+		if err != nil {
 			return err
 		}
 		if requireLogin && !loggedIn {
@@ -473,7 +485,7 @@ func (t *HTTPTransport) SearchUsers(ctx context.Context, query string, page, siz
 		}
 	}
 	next := ""
-	if int(page) < resp.MaxPage {
+	if len(out) > 0 && int(page) < resp.MaxPage {
 		next = strconv.Itoa(int(page + 1))
 	}
 	return out, next, nil
@@ -531,6 +543,29 @@ func (t *HTTPTransport) UpdateOwnProfile(ctx context.Context, req provider.Updat
 	return prof, nil
 }
 
+func decodeHotFeedItem(raw json.RawMessage) (xqStatus, bool) {
+	var wrapper struct {
+		OriginalStatus *xqStatus `json:"original_status"`
+		Data           string    `json:"data"`
+	}
+	if json.Unmarshal(raw, &wrapper) == nil {
+		if wrapper.OriginalStatus != nil && wrapper.OriginalStatus.idString() != "" {
+			return *wrapper.OriginalStatus, true
+		}
+		if strings.TrimSpace(wrapper.Data) != "" {
+			var inner xqStatus
+			if json.Unmarshal([]byte(wrapper.Data), &inner) == nil && inner.idString() != "" {
+				return inner, true
+			}
+		}
+	}
+	var st xqStatus
+	if json.Unmarshal(raw, &st) == nil && st.idString() != "" {
+		return st, true
+	}
+	return xqStatus{}, false
+}
+
 func (t *HTTPTransport) ListHotFeed(ctx context.Context, pageSize int32, pageToken string) ([]domain.Publication, string, error) {
 	if pageSize <= 0 {
 		pageSize = 20
@@ -542,33 +577,40 @@ func (t *HTTPTransport) ListHotFeed(ctx context.Context, pageSize int32, pageTok
 		"size":     {strconv.Itoa(int(pageSize))},
 	}
 	var resp struct {
-		Items      []xqStatus `json:"items"`
-		NextMaxID  int64      `json:"next_max_id"`
-		List       []xqStatus `json:"list"`
-		Statuses   []xqStatus `json:"statuses"`
-		RawWrapped []struct {
-			Data string `json:"data"`
-		} `json:"items_data"`
+		Items     []json.RawMessage `json:"items"`
+		NextMaxID int64             `json:"next_max_id"`
+		List      []xqStatus        `json:"list"`
+		Statuses  []xqStatus        `json:"statuses"`
 	}
 	if err := t.doJSON(ctx, http.MethodGet, t.apiBaseURL+"/statuses/hot/listV2.json?"+q.Encode(), nil, false, &resp); err != nil {
 		return nil, "", err
 	}
-	rawList := resp.Items
-	if len(rawList) == 0 {
-		rawList = resp.List
-	}
-	if len(rawList) == 0 {
-		rawList = resp.Statuses
-	}
-	out := make([]domain.Publication, 0, len(rawList))
-	for _, st := range rawList {
-		if st.idString() != "" {
-			out = append(out, st.toPublication(t.webBaseURL))
+	var out []domain.Publication
+	if len(resp.Items) > 0 {
+		out = make([]domain.Publication, 0, len(resp.Items))
+		for _, raw := range resp.Items {
+			if st, ok := decodeHotFeedItem(raw); ok {
+				out = append(out, st.toPublication(t.webBaseURL))
+			}
+		}
+	} else {
+		rawList := resp.List
+		if len(rawList) == 0 {
+			rawList = resp.Statuses
+		}
+		out = make([]domain.Publication, 0, len(rawList))
+		for _, st := range rawList {
+			if st.idString() != "" {
+				out = append(out, st.toPublication(t.webBaseURL))
+			}
 		}
 	}
 	next := ""
-	if resp.NextMaxID > 0 {
-		next = strconv.FormatInt(resp.NextMaxID, 10)
+	if len(out) > 0 && resp.NextMaxID > 0 {
+		candidate := strconv.FormatInt(resp.NextMaxID, 10)
+		if candidate != strings.TrimSpace(pageToken) {
+			next = candidate
+		}
 	}
 	return out, next, nil
 }
@@ -606,8 +648,11 @@ func (t *HTTPTransport) ListHomeTimeline(ctx context.Context, pageSize int32, pa
 		}
 	}
 	next := ""
-	if resp.NextMaxID > 0 {
-		next = strconv.FormatInt(resp.NextMaxID, 10)
+	if len(out) > 0 && resp.NextMaxID > 0 {
+		candidate := strconv.FormatInt(resp.NextMaxID, 10)
+		if candidate != strings.TrimSpace(pageToken) {
+			next = candidate
+		}
 	}
 	return out, next, nil
 }
@@ -654,7 +699,7 @@ func (t *HTTPTransport) ListUserTimeline(ctx context.Context, userID string, fee
 		}
 	}
 	next := ""
-	if page < resp.MaxPage {
+	if len(out) > 0 && page < resp.MaxPage {
 		next = strconv.Itoa(page + 1)
 	}
 	return out, next, nil
@@ -692,8 +737,11 @@ func (t *HTTPTransport) ListStockTimeline(ctx context.Context, symbol string, pa
 		}
 	}
 	next := ""
-	if resp.NextMaxID > 0 {
-		next = strconv.FormatInt(resp.NextMaxID, 10)
+	if len(out) > 0 && resp.NextMaxID > 0 {
+		candidate := strconv.FormatInt(resp.NextMaxID, 10)
+		if candidate != strings.TrimSpace(pageToken) {
+			next = candidate
+		}
 	}
 	return out, next, nil
 }
@@ -731,7 +779,7 @@ func (t *HTTPTransport) SearchPosts(ctx context.Context, query string, symbol st
 		}
 	}
 	next := ""
-	if page < resp.MaxPage {
+	if len(out) > 0 && page < resp.MaxPage {
 		next = strconv.Itoa(page + 1)
 	}
 	return out, next, nil
@@ -995,7 +1043,7 @@ func (t *HTTPTransport) ListComments(ctx context.Context, postID string, pageSiz
 		out = append(out, item)
 	}
 	next := ""
-	if page < resp.MaxPage {
+	if len(out) > 0 && page < resp.MaxPage {
 		next = strconv.Itoa(page + 1)
 	}
 	return out, next, nil
@@ -1095,7 +1143,7 @@ func (t *HTTPTransport) ListFavorites(ctx context.Context, pageSize int32, pageT
 		})
 	}
 	next := ""
-	if page < resp.MaxPage {
+	if len(out) > 0 && page < resp.MaxPage {
 		next = strconv.Itoa(page + 1)
 	}
 	return out, next, nil
@@ -1148,15 +1196,29 @@ func (t *HTTPTransport) DeleteFavorite(ctx context.Context, itemID string) error
 	return t.doJSON(ctx, http.MethodPost, t.webBaseURL+"/favorites/destroy/"+url.PathEscape(id)+".json", url.Values{}, true, nil)
 }
 
+func sanitizeUploadFilename(name string) string {
+	s := strings.TrimSpace(name)
+	if idx := strings.LastIndexAny(s, `/\`); idx >= 0 {
+		s = s[idx+1:]
+	}
+	s = strings.NewReplacer("\r", "", "\n", "", `"`, "").Replace(s)
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "photo.jpg"
+	}
+	return s
+}
+
 func (t *HTTPTransport) UploadPhoto(ctx context.Context, filename, mimeType string, data []byte) (domain.MediaRef, error) {
 	cookie, loggedIn, err := t.effectiveCookie(ctx, false)
 	if err != nil || !loggedIn {
 		return domain.MediaRef{}, domain.WrapError(domain.ErrAuthRequired, "uploading photos requires a logged-in Xueqiu session")
 	}
+	cleanName := sanitizeUploadFilename(filename)
 	var buf bytes.Buffer
 	w := multipart.NewWriter(&buf)
 	hdr := make(textproto.MIMEHeader)
-	hdr.Set("Content-Disposition", fmt.Sprintf(`form-data; name="file"; filename="%s"`, defaultStr(filename, "photo.jpg")))
+	hdr.Set("Content-Disposition", fmt.Sprintf(`form-data; name="file"; filename="%s"`, cleanName))
 	hdr.Set("Content-Type", defaultStr(mimeType, "image/jpeg"))
 	part, err := w.CreatePart(hdr)
 	if err != nil {
@@ -1176,19 +1238,23 @@ func (t *HTTPTransport) UploadPhoto(ctx context.Context, filename, mimeType stri
 	req.Header.Set("User-Agent", t.userAgent)
 	req.Header.Set("Content-Type", w.FormDataContentType())
 	req.Header.Set("Referer", t.webBaseURL+"/")
+	req.Header.Set("Origin", t.webBaseURL)
 	req.Header.Set("Cookie", cookie)
 
 	resp, err := t.client.Do(req)
 	if err != nil {
 		return domain.MediaRef{}, wrapTransportError("upload xueqiu photo", err)
 	}
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
 	_ = resp.Body.Close()
+	if readErr != nil {
+		return domain.MediaRef{}, wrapTransportError("read xueqiu photo upload response", readErr)
+	}
 	if isWAFHTML(body) {
 		return domain.MediaRef{}, domain.WrapError(domain.ErrAuthRequired, "Xueqiu returned WAF/HTML verification page")
 	}
-	if resp.StatusCode >= 400 {
-		code, desc := extractXueqiuError(body)
+	code, desc := extractXueqiuError(body)
+	if resp.StatusCode >= 400 || (code != "" && code != "0") {
 		return domain.MediaRef{}, mapHTTPError(resp.StatusCode, code, desc, resp.Header, t.now().UTC())
 	}
 	var parsed struct {

@@ -343,6 +343,7 @@ func TestDianpingGatewayReadOnlyAndHotUpgrade(t *testing.T) {
 	mem := NewMemoryTransport(func() time.Time { return now })
 	ctx := context.Background()
 	_ = mem.ClearCookie(ctx)
+	mem.setSelfID("")
 
 	drv, err := NewFactory(WithTransport(mem)).NewDriver(ctx, provider.AccountConfig{
 		AccountID:    "dp-gw-ro",
@@ -367,8 +368,11 @@ func TestDianpingGatewayReadOnlyAndHotUpgrade(t *testing.T) {
 		t.Fatalf("unexpected gateway health: %+v", health)
 	}
 	rep := d.ResolveCapabilities(ctx)
-	if rep.ActiveCaps.Len() != 15 {
-		t.Fatalf("gateway_read_only ActiveCaps = %d, want 15 (%v)", rep.ActiveCaps.Len(), rep.ActiveCaps.Strings())
+	if rep.ActiveCaps.Len() != 12 {
+		t.Fatalf("gateway_read_only without member_id ActiveCaps = %d, want 12 (%v)", rep.ActiveCaps.Len(), rep.ActiveCaps.Strings())
+	}
+	if rep.ActiveCaps.Has(capability.ProfileRead) || rep.ActiveCaps.Has(capability.AnalyticsAccount) || rep.ActiveCaps.Has(capability.CollectionRead) {
+		t.Fatalf("expected self-read caps disabled without member_id: %v", rep.ActiveCaps.Strings())
 	}
 	if !rep.ActiveCaps.Has(capability.FeedArticleRead) || rep.ActiveCaps.Has(capability.EngageCommentsReply) {
 		t.Fatalf("unexpected gateway capability gating: %v", rep.ActiveCaps.Strings())
@@ -378,6 +382,30 @@ func TestDianpingGatewayReadOnlyAndHotUpgrade(t *testing.T) {
 	}
 	if _, err := d.ReadArticle(ctx, provider.ReadArticleRequest{SourceID: "4100000002"}); err != nil {
 		t.Fatalf("expected ReadArticle available in gateway read-only mode, got %v", err)
+	}
+
+	// Gateway-only mode with member_id enables ProfileRead, AnalyticsAccount, and CollectionRead (15 caps).
+	memWithID := NewMemoryTransport(func() time.Time { return now })
+	_ = memWithID.ClearCookie(ctx)
+	drvWithID, err := NewFactory(WithTransport(memWithID)).NewDriver(ctx, provider.AccountConfig{
+		AccountID:    "dp-gw-ro-id",
+		ProviderType: ProviderType,
+		Platform:     Platform,
+		WriteEnabled: true,
+		Config: map[string]any{
+			"data_gateway_url": gw.URL,
+			"member_id":        "88001001",
+		},
+	}, provider.HostServices{Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := drvWithID.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer drvWithID.Stop(ctx)
+	if repID := drvWithID.ResolveCapabilities(ctx); repID.ActiveCaps.Len() != 15 {
+		t.Fatalf("gateway_read_only with member_id ActiveCaps = %d, want 15 (%v)", repID.ActiveCaps.Len(), repID.ActiveCaps.Strings())
 	}
 
 	// Hot-upgrade via SubmitAuth activates all 20 capabilities.
@@ -405,8 +433,8 @@ func TestDianpingGatewayReadOnlyAndHotUpgrade(t *testing.T) {
 	if h := d.Health(ctx); h.Details["session_mode"] != "gateway_read_only" {
 		t.Fatalf("expected gateway_read_only after Logout, got %+v", h)
 	}
-	if rep := d.ResolveCapabilities(ctx); rep.ActiveCaps.Len() != 15 {
-		t.Fatalf("post-logout ActiveCaps = %d, want 15", rep.ActiveCaps.Len())
+	if rep := d.ResolveCapabilities(ctx); rep.ActiveCaps.Len() != 12 {
+		t.Fatalf("post-logout ActiveCaps without member_id = %d, want 12", rep.ActiveCaps.Len())
 	}
 }
 
@@ -587,5 +615,41 @@ func TestAggregatePartialAndAllFailed(t *testing.T) {
 	tr.allFail = true
 	if _, err = port.ListFeed(ctx, provider.ListFeedRequest{}); !errors.Is(err, domain.ErrRateLimited) {
 		t.Fatal(err)
+	}
+}
+
+func TestDianpingSearchKeywordHippoNoFalseCaptcha(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/search/ajax/member" && r.URL.Query().Get("keyword") == "hippo" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"list": []map[string]any{{"memberId": "901", "nickName": "HippoFan"}},
+				},
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	tr := NewHTTPTransport(Config{WebBaseURL: srv.URL, MobileBaseURL: srv.URL, Cookie: "dper=1"}, srv.Client(), time.Now)
+	members, err := tr.SearchMembers(context.Background(), "hippo", 10)
+	if err != nil || len(members) != 1 || members[0].ContactID != "901" {
+		t.Fatalf("expected keyword=hippo search to succeed without false captcha, got %+v err=%v", members, err)
+	}
+}
+
+func TestDianpingAPICodeErrorCheck(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"code":401,"msg":"not logged in"}`))
+	}))
+	defer srv.Close()
+
+	tr := NewHTTPTransport(Config{WebBaseURL: srv.URL, MobileBaseURL: srv.URL, Cookie: "dper=stale"}, srv.Client(), time.Now)
+	if _, err := tr.ReplyReview(context.Background(), "G1", "", "hello"); !errors.Is(err, domain.ErrAuthRequired) {
+		t.Fatalf("expected HTTP 200 code=401 to return ErrAuthRequired, got %v", err)
 	}
 }

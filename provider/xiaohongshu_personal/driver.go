@@ -2,6 +2,7 @@ package xiaohongshupersonal
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"time"
 
@@ -10,6 +11,11 @@ import (
 	"github.com/eslizn/society/core/i18n"
 	"github.com/eslizn/society/core/seam/provider"
 )
+
+type xhsAuthWatcher struct {
+	ch     chan domain.AuthChallenge
+	closed bool
+}
 
 // Driver implements AccountDriver and 9 optional ports for xiaohongshu.personal_web.
 type Driver struct {
@@ -21,6 +27,7 @@ type Driver struct {
 	events    chan domain.EventEnvelope
 
 	mu           sync.RWMutex
+	lifeGen      uint64
 	started      bool
 	stopped      bool
 	authed       bool
@@ -30,6 +37,7 @@ type Driver struct {
 	qrID         string
 	qrCode       string
 	activeAuth   domain.AuthChallenge
+	authWatchers map[*xhsAuthWatcher]struct{}
 	memMode      bool
 	selfID       string
 	watchMap     map[string]struct{}
@@ -70,6 +78,7 @@ func newDriver(desc provider.ProviderDescriptor, cfg provider.AccountConfig, xhs
 		events:       make(chan domain.EventEnvelope, 64),
 		authed:       hasCred || isMem,
 		gatewayReady: xhsCfg.DataGatewayURL != "",
+		authWatchers: make(map[*xhsAuthWatcher]struct{}),
 		memMode:      isMem,
 		watchMap:     watchMap,
 	}
@@ -88,6 +97,8 @@ func (d *Driver) Start(ctx context.Context) error {
 		return wrapTransportError("start xiaohongshu.personal_web", ctx.Err())
 	}
 	d.mu.Lock()
+	d.lifeGen++
+	gen := d.lifeGen
 	d.started = true
 	d.stopped = false
 	d.gatewayReady = d.xhsCfg.DataGatewayURL != ""
@@ -99,29 +110,48 @@ func (d *Driver) Start(ctx context.Context) error {
 	if mem {
 		ok, err := d.transport.CheckSession(ctx)
 		d.mu.Lock()
-		if err == nil {
-			d.authed = ok
+		if d.lifeGen == gen && d.started && !d.stopped {
+			if err == nil {
+				d.authed = ok
+			}
+			d.ensurePollerLocked()
 		}
-		d.ensurePollerLocked()
 		d.mu.Unlock()
 		return nil
 	}
 	if hasCred {
 		ok, err := d.transport.CheckSession(ctx)
-		d.mu.Lock()
+		var resolvedSelfID string
 		if err == nil && ok {
-			d.authed = true
-			d.lastErr = ""
-		} else if err != nil {
-			d.authed = false
-			d.lastErr = err.Error()
+			if ht, okHT := d.transport.(*HTTPTransport); okHT {
+				resolvedSelfID = ht.selfUserID()
+			}
 		}
-		d.ensurePollerLocked()
+		d.mu.Lock()
+		if d.lifeGen == gen && d.started && !d.stopped {
+			if err == nil && ok {
+				d.authed = true
+				d.lastErr = ""
+				if resolvedSelfID != "" {
+					d.selfID = resolvedSelfID
+				}
+			} else {
+				d.authed = false
+				if err != nil {
+					d.lastErr = err.Error()
+				} else {
+					d.lastErr = "xiaohongshu session is not authenticated"
+				}
+			}
+			d.ensurePollerLocked()
+		}
 		d.mu.Unlock()
 		return nil
 	}
 	d.mu.Lock()
-	d.ensurePollerLocked()
+	if d.lifeGen == gen && d.started && !d.stopped {
+		d.ensurePollerLocked()
+	}
 	d.mu.Unlock()
 	return nil
 }
@@ -136,23 +166,9 @@ func (d *Driver) ensurePollerLocked() {
 	}
 }
 
-func (d *Driver) stopPoller() {
-	d.mu.Lock()
-	cancel := d.pollCancel
-	done := d.pollDone
-	d.pollCancel = nil
-	d.pollDone = nil
-	d.mu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-	if done != nil {
-		<-done
-	}
-}
-
 func (d *Driver) Stop(_ context.Context) error {
 	d.mu.Lock()
+	d.lifeGen++
 	d.started = false
 	d.stopped = true
 	d.lastCheck = d.now()
@@ -160,6 +176,13 @@ func (d *Driver) Stop(_ context.Context) error {
 	done := d.pollDone
 	d.pollCancel = nil
 	d.pollDone = nil
+	for w := range d.authWatchers {
+		if !w.closed {
+			w.closed = true
+			close(w.ch)
+		}
+		delete(d.authWatchers, w)
+	}
 	d.mu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -168,6 +191,33 @@ func (d *Driver) Stop(_ context.Context) error {
 		<-done
 	}
 	return nil
+}
+
+func (d *Driver) notifyAuthWatchersLocked(ch domain.AuthChallenge) {
+	terminal := ch.Kind == domain.AuthStepKindCompleted || ch.Kind == domain.AuthStepKindFailed
+	for w := range d.authWatchers {
+		if w.closed {
+			delete(d.authWatchers, w)
+			continue
+		}
+		select {
+		case w.ch <- ch:
+		default:
+			select {
+			case <-w.ch:
+			default:
+			}
+			select {
+			case w.ch <- ch:
+			default:
+			}
+		}
+		if terminal {
+			w.closed = true
+			close(w.ch)
+			delete(d.authWatchers, w)
+		}
+	}
 }
 
 func (d *Driver) Health(_ context.Context) provider.HealthReport {
@@ -235,6 +285,16 @@ func (d *Driver) ResolveCapabilities(_ context.Context) capability.Report {
 	return rep
 }
 
+func (d *Driver) requireStarted() error {
+	d.mu.RLock()
+	started := d.started && !d.stopped
+	d.mu.RUnlock()
+	if !started {
+		return domain.WrapError(domain.ErrAccountNotReady, "xiaohongshu.personal_web driver is not started")
+	}
+	return nil
+}
+
 func (d *Driver) requireReadable() error {
 	d.mu.RLock()
 	started := d.started && !d.stopped
@@ -272,6 +332,7 @@ func (d *Driver) watchTargets() []string {
 	for u := range d.watchMap {
 		out = append(out, u)
 	}
+	slices.Sort(out)
 	return out
 }
 

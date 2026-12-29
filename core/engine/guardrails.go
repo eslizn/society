@@ -14,12 +14,18 @@ import (
 // beginOp admits an operation on accountID, tracking in-flight execution for
 // graceful drain and enforcing unbypassable write & cooldown guardrails.
 func (e *Engine) beginOp(ctx context.Context, accountID string, writeOp bool) (func(), domain.Account, *accountRuntime, error) {
-	return e.admitOp(ctx, accountID, writeOp, false)
+	return e.admitOp(ctx, accountID, writeOp, false, true)
+}
+
+// beginStagingWrite admits a staging write (UploadMedia, SaveDraft) that still
+// enforces WriteEnabled=true but is exempt from cooldown reservation/checking.
+func (e *Engine) beginStagingWrite(ctx context.Context, accountID string) (func(), domain.Account, *accountRuntime, error) {
+	return e.admitOp(ctx, accountID, true, false, false)
 }
 
 // Idempotent writes reserve a cooldown slot only on a cache miss.
 func (e *Engine) beginKeyedWrite(ctx context.Context, accountID string) (func(), domain.Account, *accountRuntime, error) {
-	return e.admitOp(ctx, accountID, true, true)
+	return e.admitOp(ctx, accountID, true, true, true)
 }
 
 func (e *Engine) admitRuntime(ctx context.Context, accountID string) (func(), *accountRuntime, error) {
@@ -83,7 +89,7 @@ func (e *Engine) admitRuntime(ctx context.Context, accountID string) (func(), *a
 	return release, rt, nil
 }
 
-func (e *Engine) admitOp(ctx context.Context, accountID string, writeOp, keyed bool) (func(), domain.Account, *accountRuntime, error) {
+func (e *Engine) admitOp(ctx context.Context, accountID string, writeOp, keyed, enforceCooldown bool) (func(), domain.Account, *accountRuntime, error) {
 	release, rt, err := e.admitRuntime(ctx, accountID)
 	if err != nil {
 		return nil, domain.Account{}, nil, err
@@ -121,7 +127,7 @@ func (e *Engine) admitOp(ctx context.Context, accountID string, writeOp, keyed b
 				domain.WithDetail("account_id", accountID),
 			)
 		}
-		if !keyed {
+		if enforceCooldown && !keyed {
 			unlock, err := e.reserveWrite(ctx, accountID)
 			if err != nil {
 				release()
@@ -221,28 +227,36 @@ func requirePort[P any](ctx context.Context, driver provider.AccountDriver, port
 func validateMediaRefs(refs []domain.MediaRef, cover *domain.MediaRef) error {
 	for i, ref := range refs {
 		if err := ref.Validate(); err != nil {
-			return domain.WrapError(
-				unwrapSentinel(err),
-				fmt.Sprintf("media[%d]: %s", i, err.Error()),
-			)
+			return wrapMediaRefError(fmt.Sprintf("media[%d]", i), err)
 		}
 	}
 	if cover != nil {
 		if err := cover.Validate(); err != nil {
-			return domain.WrapError(
-				unwrapSentinel(err),
-				fmt.Sprintf("cover: %s", err.Error()),
-			)
+			return wrapMediaRefError("cover", err)
 		}
 	}
 	return nil
 }
 
-func unwrapSentinel(err error) error {
+func wrapMediaRefError(field string, err error) error {
 	if de, ok := domain.AsDomainError(err); ok && de.Sentinel != nil {
-		return de.Sentinel
+		opts := []domain.ErrorOption{domain.WithDetail("field", field)}
+		if de.Remediation != "" {
+			opts = append(opts, domain.WithRemediation(de.Remediation))
+		}
+		if de.Retryable || de.RetryAfter > 0 {
+			opts = append(opts, domain.WithRetryable(de.Retryable, de.RetryAfter))
+		}
+		for k, v := range de.Details {
+			opts = append(opts, domain.WithDetail(k, v))
+		}
+		msg := de.Message
+		if msg == "" {
+			msg = err.Error()
+		}
+		return domain.WrapError(de.Sentinel, fmt.Sprintf("%s: %s", field, msg), opts...)
 	}
-	return domain.ErrInvalidArgument
+	return domain.WrapError(domain.ErrInvalidArgument, fmt.Sprintf("%s: %s", field, err.Error()), domain.WithDetail("field", field))
 }
 
 // Normalize external results before crossing the public engine boundary.

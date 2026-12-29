@@ -2,6 +2,7 @@ package xueqiupersonal
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -12,6 +13,11 @@ import (
 	"github.com/eslizn/society/core/seam/provider"
 )
 
+type xqAuthWatcher struct {
+	ch     chan domain.AuthChallenge
+	closed bool
+}
+
 // Driver implements AccountDriver and 9 optional ports for xueqiu.personal_web.
 type Driver struct {
 	desc      provider.ProviderDescriptor
@@ -21,16 +27,17 @@ type Driver struct {
 	transport Transport
 	events    chan domain.EventEnvelope
 
-	mu         sync.RWMutex
-	started    bool
-	stopped    bool
-	authed     bool
-	lastErr    string
-	lastCheck  time.Time
-	activeAuth domain.AuthChallenge
-	pollCancel context.CancelFunc
-	pollDone   chan struct{}
-	poller     *poller
+	mu           sync.RWMutex
+	started      bool
+	stopped      bool
+	authed       bool
+	lastErr      string
+	lastCheck    time.Time
+	activeAuth   domain.AuthChallenge
+	authWatchers map[*xqAuthWatcher]struct{}
+	pollCancel   context.CancelFunc
+	pollDone     chan struct{}
+	poller       *poller
 }
 
 var (
@@ -52,13 +59,14 @@ func newDriver(desc provider.ProviderDescriptor, cfg provider.AccountConfig, xqC
 	}
 	authed := tr.HasLoginSession() || hasLoginCookie(xqCfg.Cookie)
 	d := &Driver{
-		desc:      desc,
-		cfg:       cfg,
-		xqCfg:     xqCfg,
-		host:      host,
-		transport: tr,
-		events:    make(chan domain.EventEnvelope, 64),
-		authed:    authed,
+		desc:         desc,
+		cfg:          cfg,
+		xqCfg:        xqCfg,
+		host:         host,
+		transport:    tr,
+		events:       make(chan domain.EventEnvelope, 64),
+		authed:       authed,
+		authWatchers: make(map[*xqAuthWatcher]struct{}),
 	}
 	d.poller = newPoller(xqCfg.PollInterval, d.watchTargets, d.fetchWatched, d.emitInboundPublication, d.now)
 	return d
@@ -88,7 +96,7 @@ func (d *Driver) Start(ctx context.Context) error {
 }
 
 func (d *Driver) ensurePollerLocked() {
-	shouldPoll := d.started && !d.stopped && d.xqCfg.PollInterval > 0 && (len(d.xqCfg.WatchUsers) > 0 || len(d.xqCfg.WatchSymbols) > 0)
+	shouldPoll := d.started && !d.stopped && (d.authed || d.xqCfg.AllowAnonymousFallback) && d.xqCfg.PollInterval > 0 && (len(d.xqCfg.WatchUsers) > 0 || len(d.xqCfg.WatchSymbols) > 0)
 	if shouldPoll && d.pollCancel == nil {
 		pCtx, cancel := context.WithCancel(context.Background())
 		done := make(chan struct{})
@@ -107,6 +115,13 @@ func (d *Driver) Stop(_ context.Context) error {
 	done := d.pollDone
 	d.pollCancel = nil
 	d.pollDone = nil
+	for w := range d.authWatchers {
+		if !w.closed {
+			w.closed = true
+			close(w.ch)
+		}
+		delete(d.authWatchers, w)
+	}
 	d.mu.Unlock()
 
 	if cancel != nil {
@@ -116,6 +131,43 @@ func (d *Driver) Stop(_ context.Context) error {
 		<-done
 	}
 	// Keep d.events open to avoid send-on-closed-channel races.
+	return nil
+}
+
+func (d *Driver) notifyAuthWatchersLocked(ch domain.AuthChallenge) {
+	terminal := ch.Kind == domain.AuthStepKindCompleted || ch.Kind == domain.AuthStepKindFailed
+	for w := range d.authWatchers {
+		if w.closed {
+			delete(d.authWatchers, w)
+			continue
+		}
+		select {
+		case w.ch <- ch:
+		default:
+			select {
+			case <-w.ch:
+			default:
+			}
+			select {
+			case w.ch <- ch:
+			default:
+			}
+		}
+		if terminal {
+			w.closed = true
+			close(w.ch)
+			delete(d.authWatchers, w)
+		}
+	}
+}
+
+func (d *Driver) requireStarted() error {
+	d.mu.RLock()
+	started := d.started && !d.stopped
+	d.mu.RUnlock()
+	if !started {
+		return domain.WrapError(domain.ErrAccountNotReady, "xueqiu.personal_web driver is not started")
+	}
 	return nil
 }
 
@@ -235,6 +287,12 @@ func (d *Driver) watchTargets() []watchTarget {
 			out = append(out, watchTarget{kind: "symbol", ref: strings.ToUpper(sym)})
 		}
 	}
+	slices.SortFunc(out, func(a, b watchTarget) int {
+		if c := strings.Compare(a.kind, b.kind); c != 0 {
+			return c
+		}
+		return strings.Compare(a.ref, b.ref)
+	})
 	return out
 }
 

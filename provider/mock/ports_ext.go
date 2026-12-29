@@ -349,6 +349,10 @@ func (d *Driver) CreateRoom(ctx context.Context, req provider.CreateRoomRequest)
 	roomID := d.nextID("room")
 	members := make(map[string]domain.RoomMember, len(req.MemberIDs))
 	for _, mid := range req.MemberIDs {
+		mid = strings.TrimSpace(mid)
+		if mid == "" {
+			continue
+		}
 		name := mid
 		if c, ok := d.contacts[mid]; ok && c.Name != "" {
 			name = c.Name

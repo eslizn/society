@@ -424,3 +424,43 @@ func TestXueqiuNewEndpointsWire(t *testing.T) {
 		t.Fatalf("expected all new endpoints hit: home=%v pin=%v profile=%v article=%v", hitHome.Load(), hitPin.Load(), hitProfile.Load(), hitArticle.Load())
 	}
 }
+
+func TestXueqiuDefaultsLoginCookieAndHTTPUpdateCollection(t *testing.T) {
+	if defaultAPIBaseURL != "https://xueqiu.com" {
+		t.Fatalf("expected defaultAPIBaseURL=https://xueqiu.com, got %q", defaultAPIBaseURL)
+	}
+	if hasLoginCookie("u=1234567890; xq_a_token=anon") {
+		t.Fatalf("anonymous guest cookie with numeric u and xq_a_token must not be treated as logged in")
+	}
+	if hasLoginCookie("xq_is_login=1; xq_id_token=id") {
+		t.Fatalf("cookie missing xq_a_token must not be treated as logged in")
+	}
+	if !hasLoginCookie("xq_a_token=tok; xq_is_login=1") || !hasLoginCookie("xq_a_token=tok; xq_id_token=id") {
+		t.Fatalf("expected valid logged-in cookie combinations to return true")
+	}
+
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+	drv, err := NewFactory(WithHTTPClient(srv.Client())).NewDriver(ctx, provider.AccountConfig{
+		AccountID: "xq-http-col",
+		Config: map[string]any{
+			"cookie":       "xq_a_token=a; xq_is_login=1",
+			"api_base_url": srv.URL,
+			"web_base_url": srv.URL,
+		},
+	}, provider.HostServices{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := drv.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = drv.Stop(ctx) }()
+	if _, err := drv.(provider.CollectionPort).UpdateCollection(ctx, provider.UpdateCollectionRequest{ItemID: "1"}); !errors.Is(err, domain.ErrUnsupportedCapability) {
+		t.Fatalf("expected ErrUnsupportedCapability from HTTP UpdateCollection, got %v", err)
+	}
+}

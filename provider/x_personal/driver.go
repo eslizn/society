@@ -2,6 +2,7 @@ package xpersonal
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -12,6 +13,11 @@ import (
 	"github.com/eslizn/society/core/seam/provider"
 )
 
+type xpAuthWatcher struct {
+	ch     chan domain.AuthChallenge
+	closed bool
+}
+
 // Driver implements AccountDriver and 10 optional ports for x.personal_web.
 type Driver struct {
 	desc      provider.ProviderDescriptor
@@ -21,17 +27,18 @@ type Driver struct {
 	transport Transport
 	events    chan domain.EventEnvelope
 
-	mu         sync.RWMutex
-	started    bool
-	stopped    bool
-	authed     bool
-	lastErr    string
-	lastCheck  time.Time
-	activeAuth domain.AuthChallenge
-	watchMap   map[string]domain.Subscription
-	pollCancel context.CancelFunc
-	pollDone   chan struct{}
-	poller     *poller
+	mu           sync.RWMutex
+	started      bool
+	stopped      bool
+	authed       bool
+	lastErr      string
+	lastCheck    time.Time
+	activeAuth   domain.AuthChallenge
+	authWatchers map[*xpAuthWatcher]struct{}
+	watchMap     map[string]domain.Subscription
+	pollCancel   context.CancelFunc
+	pollDone     chan struct{}
+	poller       *poller
 }
 
 var (
@@ -69,14 +76,15 @@ func newDriver(desc provider.ProviderDescriptor, cfg provider.AccountConfig, xCf
 	}
 	authed := tr.HasAuthTicket() || hasAuthTicket(xCfg.credentials())
 	d := &Driver{
-		desc:      desc,
-		cfg:       cfg,
-		xCfg:      xCfg,
-		host:      host,
-		transport: tr,
-		events:    make(chan domain.EventEnvelope, 64),
-		authed:    authed,
-		watchMap:  watchMap,
+		desc:         desc,
+		cfg:          cfg,
+		xCfg:         xCfg,
+		host:         host,
+		transport:    tr,
+		events:       make(chan domain.EventEnvelope, 64),
+		authed:       authed,
+		authWatchers: make(map[*xpAuthWatcher]struct{}),
+		watchMap:     watchMap,
 	}
 	d.poller = newPoller(xCfg.PollInterval, d.watchHandles, d.fetchWatched, d.emitInboundPublication)
 	return d
@@ -104,7 +112,7 @@ func (d *Driver) Start(ctx context.Context) error {
 }
 
 func (d *Driver) ensurePollerLocked() {
-	if d.started && !d.stopped && d.xCfg.PollInterval > 0 && len(d.watchMap) > 0 && d.pollCancel == nil {
+	if d.started && !d.stopped && (d.authed || d.xCfg.AllowGuestFallback) && d.xCfg.PollInterval > 0 && len(d.watchMap) > 0 && d.pollCancel == nil {
 		pCtx, cancel := context.WithCancel(context.Background())
 		done := make(chan struct{})
 		d.pollCancel = cancel
@@ -122,6 +130,13 @@ func (d *Driver) Stop(_ context.Context) error {
 	done := d.pollDone
 	d.pollCancel = nil
 	d.pollDone = nil
+	for w := range d.authWatchers {
+		if !w.closed {
+			w.closed = true
+			close(w.ch)
+		}
+		delete(d.authWatchers, w)
+	}
 	d.mu.Unlock()
 
 	if cancel != nil {
@@ -131,6 +146,33 @@ func (d *Driver) Stop(_ context.Context) error {
 		<-done
 	}
 	return nil
+}
+
+func (d *Driver) notifyAuthWatchersLocked(ch domain.AuthChallenge) {
+	terminal := ch.Kind == domain.AuthStepKindCompleted || ch.Kind == domain.AuthStepKindFailed
+	for w := range d.authWatchers {
+		if w.closed {
+			delete(d.authWatchers, w)
+			continue
+		}
+		select {
+		case w.ch <- ch:
+		default:
+			select {
+			case <-w.ch:
+			default:
+			}
+			select {
+			case w.ch <- ch:
+			default:
+			}
+		}
+		if terminal {
+			w.closed = true
+			close(w.ch)
+			delete(d.authWatchers, w)
+		}
+	}
 }
 
 func (d *Driver) Health(_ context.Context) provider.HealthReport {
@@ -201,6 +243,16 @@ func (d *Driver) ResolveCapabilities(_ context.Context) capability.Report {
 	return rep
 }
 
+func (d *Driver) requireStarted() error {
+	d.mu.RLock()
+	started := d.started && !d.stopped
+	d.mu.RUnlock()
+	if !started {
+		return domain.WrapError(domain.ErrAccountNotReady, "x.personal_web driver is not started")
+	}
+	return nil
+}
+
 func (d *Driver) requireReadable() error {
 	d.mu.RLock()
 	started := d.started && !d.stopped
@@ -239,6 +291,7 @@ func (d *Driver) watchHandles() []string {
 	for _, s := range d.watchMap {
 		out = append(out, s.SubscriptionID)
 	}
+	slices.Sort(out)
 	return out
 }
 

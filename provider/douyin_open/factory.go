@@ -7,7 +7,6 @@ import (
 	"slices"
 
 	"github.com/eslizn/society/core/capability"
-	"github.com/eslizn/society/core/domain"
 	"github.com/eslizn/society/core/seam/provider"
 )
 
@@ -103,7 +102,7 @@ func (f *Factory) Descriptor() provider.ProviderDescriptor {
 // NewDriver constructs a douyin.open_api AccountDriver.
 func (f *Factory) NewDriver(ctx context.Context, cfg provider.AccountConfig, host provider.HostServices) (provider.AccountDriver, error) {
 	if ctx != nil && ctx.Err() != nil {
-		return nil, domain.WrapError(domain.ErrUpstreamTemporary, ctx.Err().Error(), domain.WithRetryable(true, 0))
+		return nil, wrapTransportError("new driver", ctx.Err())
 	}
 	client := f.httpClient
 	if client == nil {

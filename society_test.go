@@ -29,10 +29,12 @@ func (f stubFactory) Descriptor() provider.ProviderDescriptor {
 		typ = "stub.memory"
 	}
 	return provider.ProviderDescriptor{
-		Type:        typ,
-		Platform:    "stub",
-		DisplayName: "Stub Memory",
-		StaticCaps:  capability.NewSet(capability.MessagingSend, capability.MessagingHistory),
+		Type:          typ,
+		Platform:      "stub",
+		AccessChannel: provider.AccessChannelMock,
+		AccountKind:   provider.AccountKindMock,
+		DisplayName:   "Stub Memory",
+		StaticCaps:    capability.NewSet(capability.MessagingSend, capability.MessagingHistory),
 	}
 }
 

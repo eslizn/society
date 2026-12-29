@@ -604,3 +604,68 @@ func TestXPersonalPollerEmitsInboundPublication(t *testing.T) {
 		t.Fatalf("timed out waiting for event.inbound.publication")
 	}
 }
+
+func TestXPersonalFeedPrecedenceBookmarkUpdateAndCanceledError(t *testing.T) {
+	ctx := context.Background()
+	mem := NewMemoryTransport(time.Now)
+	drv, err := NewFactory(WithTransport(mem)).NewDriver(ctx, provider.AccountConfig{
+		AccountID: "x-prec",
+		Config: map[string]any{
+			"auth_token":  "tok",
+			"ct0":         "csrf",
+			"watch_users": []string{"NASA"},
+		},
+	}, provider.HostServices{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := drv.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = drv.Stop(ctx) }()
+
+	fp := drv.(provider.FeedPort)
+	home, err := fp.ListFeed(ctx, provider.ListFeedRequest{})
+	if err != nil || len(home.Items) == 0 {
+		t.Fatalf("expected authenticated empty ListFeed to return home timeline, got %+v err=%v", home, err)
+	}
+	watch, err := fp.ListFeed(ctx, provider.ListFeedRequest{FeedKind: "watch"})
+	if err != nil || len(watch.Items) == 0 {
+		t.Fatalf("expected FeedKind=watch to aggregate watch_users, got %+v err=%v", watch, err)
+	}
+
+	// HTTP-mode UpdateCollection must return ErrUnsupportedCapability.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"data":{}}`))
+	}))
+	defer srv.Close()
+	httpDrv, err := NewFactory(WithHTTPClient(srv.Client())).NewDriver(ctx, provider.AccountConfig{
+		AccountID: "x-http-col",
+		Config: map[string]any{
+			"auth_token":   "tok",
+			"ct0":          "csrf",
+			"api_base_url": srv.URL,
+		},
+	}, provider.HostServices{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := httpDrv.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = httpDrv.Stop(ctx) }()
+	if _, err := httpDrv.(provider.CollectionPort).UpdateCollection(ctx, provider.UpdateCollectionRequest{ItemID: "1"}); !errors.Is(err, domain.ErrUnsupportedCapability) {
+		t.Fatalf("expected ErrUnsupportedCapability from HTTP UpdateCollection, got %v", err)
+	}
+
+	// context.Canceled must map to Retryable=false; context.DeadlineExceeded to Retryable=true.
+	var cErr *domain.DomainError
+	if err := wrapTransportError("op", context.Canceled); !errors.As(err, &cErr) || !errors.Is(err, domain.ErrUpstreamTemporary) || cErr.Retryable {
+		t.Fatalf("expected non-retryable ErrUpstreamTemporary for context.Canceled, got %+v", err)
+	}
+	var dErr *domain.DomainError
+	if err := wrapTransportError("op", context.DeadlineExceeded); !errors.As(err, &dErr) || !errors.Is(err, domain.ErrUpstreamTemporary) || !dErr.Retryable {
+		t.Fatalf("expected retryable ErrUpstreamTemporary for context.DeadlineExceeded, got %+v", err)
+	}
+}

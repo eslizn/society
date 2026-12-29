@@ -3,7 +3,9 @@ package douyinopen
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha1"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
@@ -19,18 +21,36 @@ import (
 	"github.com/eslizn/society/core/seam/provider"
 )
 
+func randomHex(nBytes int) string {
+	buf := make([]byte, nBytes)
+	_, _ = rand.Read(buf)
+	return hex.EncodeToString(buf)
+}
+
+func normalizeResolveBlobErr(err error) error {
+	return domain.NormalizeError(err)
+}
+
 // -----------------------------------------------------------------------------
 // 1. AuthPort (OAuth 2.0)
 // -----------------------------------------------------------------------------
 
-func (d *Driver) StartAuth(_ context.Context, _ provider.StartAuthRequest) (domain.AuthChallenge, error) {
-	sessionID := fmt.Sprintf("dy-oauth-%d", d.now().UnixNano())
+func (d *Driver) StartAuth(_ context.Context, req provider.StartAuthRequest) (domain.AuthChallenge, error) {
+	if err := d.requireStarted(); err != nil {
+		return domain.AuthChallenge{}, err
+	}
+	sessionID := "dy-oauth-" + randomHex(12)
+	state := randomHex(16)
+	redirectURI := d.redirectURI
+	if r, ok := req.Params["redirect_uri"].(string); ok && strings.TrimSpace(r) != "" {
+		redirectURI = strings.TrimSpace(r)
+	}
 	q := url.Values{
 		"client_key":    {d.clientKey},
 		"response_type": {"code"},
 		"scope":         {"user_info,video.create,video.data,video.delete,item.comment,fans.data"},
-		"redirect_uri":  {d.redirectURI},
-		"state":         {sessionID},
+		"redirect_uri":  {redirectURI},
+		"state":         {state},
 	}
 	ch := domain.AuthChallenge{
 		SessionID:   sessionID,
@@ -38,23 +58,51 @@ func (d *Driver) StartAuth(_ context.Context, _ provider.StartAuthRequest) (doma
 		Kind:        domain.AuthStepKindOAuthURL,
 		Prompt:      "Authorize this app on Douyin Open Platform",
 		OAuthURL:    d.authorizeURL + "?" + q.Encode(),
-		ChallengeID: sessionID,
+		ChallengeID: state,
 		ExpiresAt:   d.now().Add(10 * time.Minute),
 	}
 	d.mu.Lock()
-	d.activeAuth = ch
+	if !d.started || d.stopped {
+		d.mu.Unlock()
+		return domain.AuthChallenge{}, domain.WrapError(domain.ErrAccountNotReady, "douyin.open_api driver is not started")
+	}
+	d.authSessions[sessionID] = &dyAuthSession{
+		state:     state,
+		challenge: ch,
+		watchers:  make(map[*dyAuthWatcher]struct{}),
+	}
 	d.mu.Unlock()
 	return ch, nil
 }
 
 func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (domain.AuthChallenge, error) {
-	if strings.TrimSpace(sub.Code) == "" {
+	if err := d.requireStarted(); err != nil {
+		return domain.AuthChallenge{}, err
+	}
+	d.mu.RLock()
+	sess, ok := d.authSessions[sub.SessionID]
+	var expectedState string
+	if ok {
+		expectedState = sess.state
+	}
+	d.mu.RUnlock()
+	if !ok {
+		return domain.AuthChallenge{}, domain.WrapError(domain.ErrNotFound, fmt.Sprintf("auth session %q not found", sub.SessionID))
+	}
+	if st := strings.TrimSpace(sub.Fields["state"]); st != "" && st != expectedState {
+		return domain.AuthChallenge{}, domain.WrapError(domain.ErrPermissionDenied, "OAuth 2.0 state mismatch")
+	}
+	code := strings.TrimSpace(sub.Code)
+	if code == "" {
+		code = strings.TrimSpace(sub.Fields["code"])
+	}
+	if code == "" {
 		return domain.AuthChallenge{}, domain.WrapError(domain.ErrInvalidArgument, "OAuth authorization code is required")
 	}
 	form := url.Values{
 		"client_key":    {d.clientKey},
 		"client_secret": {d.clientSecret},
-		"code":          {sub.Code},
+		"code":          {code},
 		"grant_type":    {"authorization_code"},
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.apiBaseURL+"/oauth/access_token/", strings.NewReader(form.Encode()))
@@ -67,7 +115,10 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 		return domain.AuthChallenge{}, wrapTransportError("oauth access_token", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return domain.AuthChallenge{}, wrapTransportError("read oauth access_token", err)
+	}
 	var parsed struct {
 		Data struct {
 			AccessToken  string `json:"access_token"`
@@ -76,49 +127,95 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 			ErrorCode    int    `json:"error_code"`
 			Description  string `json:"description"`
 		} `json:"data"`
+		Extra struct {
+			ErrorCode   int    `json:"error_code"`
+			Description string `json:"description"`
+		} `json:"extra"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return domain.AuthChallenge{}, domain.WrapError(domain.ErrUpstreamTemporary, "invalid JSON from OAuth token endpoint")
 	}
-	if resp.StatusCode >= 400 || parsed.Data.ErrorCode != 0 {
-		return domain.AuthChallenge{}, mapOpenAPIError(resp.StatusCode, parsed.Data.ErrorCode, parsed.Data.Description, resp.Header, d.now())
+	errCode, desc := parsed.Extra.ErrorCode, parsed.Extra.Description
+	if errCode == 0 && parsed.Data.ErrorCode != 0 {
+		errCode, desc = parsed.Data.ErrorCode, parsed.Data.Description
+	}
+	if resp.StatusCode >= 400 || errCode != 0 {
+		return domain.AuthChallenge{}, mapOpenAPIError(resp.StatusCode, errCode, desc, resp.Header, d.now())
+	}
+	if parsed.Data.AccessToken == "" {
+		return domain.AuthChallenge{}, domain.WrapError(domain.ErrAuthRequired, "OAuth token endpoint returned empty access_token")
+	}
+	ch := domain.AuthChallenge{
+		SessionID:   sub.SessionID,
+		AccountID:   d.cfg.AccountID,
+		Kind:        domain.AuthStepKindCompleted,
+		ChallengeID: defaultStr(sub.ChallengeID, expectedState),
 	}
 	d.mu.Lock()
+	if !d.started || d.stopped {
+		d.mu.Unlock()
+		return domain.AuthChallenge{}, domain.WrapError(domain.ErrAccountNotReady, "douyin.open_api driver is not started")
+	}
 	d.accessToken = parsed.Data.AccessToken
 	d.refreshToken = parsed.Data.RefreshToken
 	if parsed.Data.OpenID != "" {
 		d.openID = parsed.Data.OpenID
 	}
-	d.mu.Unlock()
-	ch := domain.AuthChallenge{
-		SessionID:   sub.SessionID,
-		AccountID:   d.cfg.AccountID,
-		Kind:        domain.AuthStepKindCompleted,
-		ChallengeID: sub.ChallengeID,
+	sess.challenge = ch
+	for w := range sess.watchers {
+		select {
+		case w.ch <- ch:
+		default:
+		}
+		w.close()
 	}
-	d.mu.Lock()
-	d.activeAuth = ch
+	clear(sess.watchers)
 	d.mu.Unlock()
 	return ch, nil
 }
 
 func (d *Driver) WatchAuth(ctx context.Context, sessionID string) (<-chan domain.AuthChallenge, error) {
-	ch := make(chan domain.AuthChallenge, 2)
-	d.mu.RLock()
-	initial := d.activeAuth
-	d.mu.RUnlock()
-	if initial.SessionID == "" {
-		initial = domain.AuthChallenge{SessionID: sessionID, AccountID: d.cfg.AccountID, Kind: domain.AuthStepKindOAuthURL}
+	if err := d.requireStarted(); err != nil {
+		return nil, err
 	}
-	ch <- initial
-	go func() {
-		defer close(ch)
-		<-ctx.Done()
-	}()
-	return ch, nil
+	d.mu.Lock()
+	sess, ok := d.authSessions[sessionID]
+	if !ok {
+		d.mu.Unlock()
+		return nil, domain.WrapError(domain.ErrNotFound, fmt.Sprintf("auth session %q not found", sessionID))
+	}
+	w := &dyAuthWatcher{
+		ch:   make(chan domain.AuthChallenge, 4),
+		done: make(chan struct{}),
+	}
+	w.ch <- sess.challenge
+	if sess.challenge.Kind == domain.AuthStepKindCompleted || sess.challenge.Kind == domain.AuthStepKindFailed {
+		w.close()
+		d.mu.Unlock()
+		return w.ch, nil
+	}
+	sess.watchers[w] = struct{}{}
+	d.mu.Unlock()
+
+	if ctx != nil {
+		go func() {
+			select {
+			case <-ctx.Done():
+				d.mu.Lock()
+				delete(sess.watchers, w)
+				d.mu.Unlock()
+				w.close()
+			case <-w.done:
+			}
+		}()
+	}
+	return w.ch, nil
 }
 
 func (d *Driver) Logout(_ context.Context) error {
+	if err := d.requireStarted(); err != nil {
+		return err
+	}
 	d.mu.Lock()
 	d.accessToken = ""
 	d.refreshToken = ""
@@ -126,12 +223,38 @@ func (d *Driver) Logout(_ context.Context) error {
 	return nil
 }
 
+// GetSessionConfigPatch returns non-empty OAuth tokens and open_id for encrypted persistence.
+func (d *Driver) GetSessionConfigPatch(_ context.Context) (map[string]any, error) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	patch := make(map[string]any)
+	if d.accessToken != "" {
+		patch["access_token"] = d.accessToken
+	}
+	if d.refreshToken != "" {
+		patch["refresh_token"] = d.refreshToken
+	}
+	if d.openID != "" {
+		patch["open_id"] = d.openID
+	}
+	if len(patch) == 0 {
+		return nil, nil
+	}
+	return patch, nil
+}
+
+// ClearSessionConfigKeys returns OAuth token config keys to strip on Logout.
+func (d *Driver) ClearSessionConfigKeys() []string {
+	return []string{"access_token", "refresh_token"}
+}
+
 // -----------------------------------------------------------------------------
 // 5. PublishingPort
 // -----------------------------------------------------------------------------
 
 func (d *Driver) resolvePublishedMediaID(ctx context.Context, ref domain.MediaRef, purpose string) (string, error) {
-	if len(ref.InlineBytes) > 0 || (ref.BlobSHA256 != "" && d.host.ResolveBlob != nil) {
+	if len(ref.InlineBytes) > 0 || (ref.BlobSHA256 != "" && d.host.ResolveBlob != nil) ||
+		(ref.RemoteURL != "" && !strings.HasPrefix(ref.RemoteURL, d.apiBaseURL+"/media/")) {
 		uploaded, err := d.UploadMedia(ctx, provider.UploadMediaRequest{Ref: ref, Purpose: purpose})
 		if err != nil {
 			return "", err
@@ -147,7 +270,7 @@ func (d *Driver) PublishContent(ctx context.Context, req provider.PublishContent
 	}
 	path := "/api/douyin/v1/video/create_video/"
 	payload := map[string]any{"text": req.Body}
-	if req.Kind == domain.ContentKindVideo {
+	if req.Kind == domain.ContentKindVideo || req.Kind == domain.ContentKindShortVideo {
 		if len(req.Media) > 0 {
 			id, err := d.resolvePublishedMediaID(ctx, req.Media[0], "video")
 			if err != nil {
@@ -205,6 +328,9 @@ func (d *Driver) GetPublishStatus(ctx context.Context, publicationID string) (do
 	if err := d.requireOnline(); err != nil {
 		return domain.Publication{}, err
 	}
+	if strings.TrimSpace(publicationID) == "" {
+		return domain.Publication{}, domain.WrapError(domain.ErrInvalidArgument, "publication_id is required")
+	}
 	var resp struct {
 		Data struct {
 			List []struct {
@@ -217,11 +343,11 @@ func (d *Driver) GetPublishStatus(ctx context.Context, publicationID string) (do
 	if err := d.doJSON(ctx, http.MethodPost, "/api/douyin/v1/video/video_data/", nil, map[string]any{"item_ids": []string{publicationID}}, &resp); err != nil {
 		return domain.Publication{}, err
 	}
-	title, shareURL := "", ""
-	if len(resp.Data.List) > 0 {
-		title = resp.Data.List[0].Title
-		shareURL = resp.Data.List[0].ShareURL
+	if len(resp.Data.List) == 0 {
+		return domain.Publication{}, domain.WrapError(domain.ErrNotFound, fmt.Sprintf("douyin publication %q not found", publicationID))
 	}
+	title := resp.Data.List[0].Title
+	shareURL := resp.Data.List[0].ShareURL
 	return domain.Publication{
 		PublicationID: publicationID,
 		AccountID:     d.cfg.AccountID,
@@ -240,6 +366,9 @@ func (d *Driver) DeletePublication(ctx context.Context, req provider.DeletePubli
 		return err
 	}
 	id := defaultStr(req.RemoteID, req.PublicationID)
+	if strings.TrimSpace(id) == "" {
+		return domain.WrapError(domain.ErrInvalidArgument, "publication_id or remote_id is required")
+	}
 	return d.doJSON(ctx, http.MethodPost, "/api/douyin/v1/video/delete/", nil, map[string]any{"item_id": id}, nil)
 }
 
@@ -357,6 +486,8 @@ func (d *Driver) SetReaction(_ context.Context, _ provider.SetReactionRequest) (
 // 7. MediaPort
 // -----------------------------------------------------------------------------
 
+const maxOpenAPIMediaBytes = 32 << 20
+
 func (d *Driver) UploadMedia(ctx context.Context, req provider.UploadMediaRequest) (domain.MediaRef, error) {
 	if err := d.requireOnline(); err != nil {
 		return domain.MediaRef{}, err
@@ -364,10 +495,13 @@ func (d *Driver) UploadMedia(ctx context.Context, req provider.UploadMediaReques
 	data := req.Ref.InlineBytes
 	mimeType := req.Ref.MimeType
 	filename := req.Ref.Filename
-	if len(data) == 0 && req.Ref.BlobSHA256 != "" && d.host.ResolveBlob != nil {
+	if len(data) == 0 && req.Ref.BlobSHA256 != "" {
+		if d.host.ResolveBlob == nil {
+			return domain.MediaRef{}, domain.WrapError(domain.ErrInvalidArgument, "host ResolveBlob unavailable")
+		}
 		resolved, meta, err := d.host.ResolveBlob(ctx, req.Ref.BlobSHA256)
 		if err != nil {
-			return domain.MediaRef{}, err
+			return domain.MediaRef{}, normalizeResolveBlobErr(err)
 		}
 		data = resolved
 		if mimeType == "" {
@@ -377,10 +511,39 @@ func (d *Driver) UploadMedia(ctx context.Context, req provider.UploadMediaReques
 			filename = meta.Filename
 		}
 	}
-	if len(data) == 0 {
-		return domain.MediaRef{}, domain.WrapError(domain.ErrInvalidArgument, "inline_bytes or resolvable blob_sha256 is required for UploadMedia")
+	if len(data) == 0 && req.Ref.RemoteURL != "" {
+		fetchReq, err := http.NewRequestWithContext(ctx, http.MethodGet, req.Ref.RemoteURL, nil)
+		if err != nil {
+			return domain.MediaRef{}, domain.WrapError(domain.ErrInvalidArgument, "invalid media remote_url")
+		}
+		fetchResp, err := d.client.Do(fetchReq)
+		if err != nil {
+			return domain.MediaRef{}, wrapTransportError("fetch remote media", err)
+		}
+		if fetchResp.StatusCode >= 400 {
+			_ = fetchResp.Body.Close()
+			return domain.MediaRef{}, mapOpenAPIError(fetchResp.StatusCode, 0, "fetch remote media failed", fetchResp.Header, d.now())
+		}
+		fetched, rerr := io.ReadAll(io.LimitReader(fetchResp.Body, maxOpenAPIMediaBytes+1))
+		_ = fetchResp.Body.Close()
+		if rerr != nil {
+			return domain.MediaRef{}, wrapTransportError("read remote media", rerr)
+		}
+		if int64(len(fetched)) > maxOpenAPIMediaBytes {
+			return domain.MediaRef{}, domain.WrapError(domain.ErrPayloadTooLarge, "remote media exceeds 32 MiB limit")
+		}
+		data = fetched
+		if mimeType == "" {
+			mimeType = fetchResp.Header.Get("Content-Type")
+		}
 	}
-	isVideo := strings.HasPrefix(strings.ToLower(mimeType), "video/")
+	if len(data) == 0 {
+		return domain.MediaRef{}, domain.WrapError(domain.ErrInvalidArgument, "inline_bytes, resolvable blob_sha256, or remote_url is required for UploadMedia")
+	}
+	if int64(len(data)) > maxOpenAPIMediaBytes {
+		return domain.MediaRef{}, domain.WrapError(domain.ErrPayloadTooLarge, "media payload exceeds 32 MiB limit")
+	}
+	isVideo := strings.HasPrefix(strings.ToLower(mimeType), "video/") || strings.EqualFold(req.Purpose, "video")
 	path := "/api/douyin/v1/video/upload_image/"
 	fieldName := "image"
 	if isVideo {
@@ -397,62 +560,103 @@ func (d *Driver) UploadMedia(ctx context.Context, req provider.UploadMediaReques
 		return domain.MediaRef{}, domain.WrapError(domain.ErrUpstreamTemporary, "failed to write upload payload")
 	}
 	_ = mw.Close()
+	payloadBytes := buf.Bytes()
+	contentType := mw.FormDataContentType()
 
-	d.mu.RLock()
-	tok := d.accessToken
-	openID := d.openID
-	d.mu.RUnlock()
-	q := url.Values{}
-	if openID != "" {
-		q.Set("open_id", openID)
+	for attempt := 0; attempt < 2; attempt++ {
+		d.mu.RLock()
+		tok := d.accessToken
+		openID := d.openID
+		hasRefresh := d.refreshToken != ""
+		d.mu.RUnlock()
+		q := url.Values{}
+		if openID != "" {
+			q.Set("open_id", openID)
+		}
+		fullURL := d.apiBaseURL + path
+		if enc := q.Encode(); enc != "" {
+			fullURL += "?" + enc
+		}
+		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, fullURL, bytes.NewReader(payloadBytes))
+		if err != nil {
+			return domain.MediaRef{}, domain.WrapError(domain.ErrInvalidArgument, "invalid upload request")
+		}
+		httpReq.Header.Set("Content-Type", contentType)
+		httpReq.Header.Set("access-token", tok)
+		resp, err := d.client.Do(httpReq)
+		if err != nil {
+			return domain.MediaRef{}, wrapTransportError("upload media", err)
+		}
+		raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+		_ = resp.Body.Close()
+		if rerr != nil {
+			return domain.MediaRef{}, wrapTransportError("read upload response", rerr)
+		}
+		var parsed struct {
+			Data struct {
+				Video struct {
+					VideoID string `json:"video_id"`
+				} `json:"video"`
+				Image struct {
+					ImageID string `json:"image_id"`
+				} `json:"image"`
+				ErrorCode   int    `json:"error_code"`
+				Description string `json:"description"`
+			} `json:"data"`
+			Extra struct {
+				ErrorCode   int    `json:"error_code"`
+				Description string `json:"description"`
+			} `json:"extra"`
+		}
+		_ = json.Unmarshal(raw, &parsed)
+		errCode, desc := parsed.Extra.ErrorCode, parsed.Extra.Description
+		if errCode == 0 && parsed.Data.ErrorCode != 0 {
+			errCode, desc = parsed.Data.ErrorCode, parsed.Data.Description
+		}
+		if resp.StatusCode >= 400 || errCode != 0 {
+			if attempt == 0 && hasRefresh && (errCode == 10008 || errCode == 2190008) {
+				if refreshed, rerr := d.refreshAccessToken(ctx, tok); rerr == nil && refreshed {
+					continue
+				}
+			}
+			return domain.MediaRef{}, mapOpenAPIError(resp.StatusCode, errCode, desc, resp.Header, d.now())
+		}
+		mediaID := defaultStr(parsed.Data.Video.VideoID, parsed.Data.Image.ImageID)
+		return domain.MediaRef{
+			RemoteURL: d.apiBaseURL + "/media/" + mediaID,
+			MimeType:  mimeType,
+			Filename:  filename,
+			SizeBytes: int64(len(data)),
+		}, nil
 	}
-	fullURL := d.apiBaseURL + path
-	if enc := q.Encode(); enc != "" {
-		fullURL += "?" + enc
-	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, fullURL, &buf)
-	if err != nil {
-		return domain.MediaRef{}, domain.WrapError(domain.ErrInvalidArgument, "invalid upload request")
-	}
-	httpReq.Header.Set("Content-Type", mw.FormDataContentType())
-	httpReq.Header.Set("access-token", tok)
-	resp, err := d.client.Do(httpReq)
-	if err != nil {
-		return domain.MediaRef{}, wrapTransportError("upload media", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-	var parsed struct {
-		Data struct {
-			Video struct {
-				VideoID string `json:"video_id"`
-			} `json:"video"`
-			Image struct {
-				ImageID string `json:"image_id"`
-			} `json:"image"`
-			ErrorCode   int    `json:"error_code"`
-			Description string `json:"description"`
-		} `json:"data"`
-	}
-	_ = json.Unmarshal(raw, &parsed)
-	if resp.StatusCode >= 400 || parsed.Data.ErrorCode != 0 {
-		return domain.MediaRef{}, mapOpenAPIError(resp.StatusCode, parsed.Data.ErrorCode, parsed.Data.Description, resp.Header, d.now())
-	}
-	mediaID := defaultStr(parsed.Data.Video.VideoID, parsed.Data.Image.ImageID)
-	return domain.MediaRef{
-		RemoteURL: d.apiBaseURL + "/media/" + mediaID,
-		MimeType:  mimeType,
-		Filename:  filename,
-		SizeBytes: int64(len(data)),
-	}, nil
+	return domain.MediaRef{}, domain.WrapError(domain.ErrAuthRequired, "douyin.open_api upload OAuth token refresh retry exhausted")
 }
 
 func (d *Driver) DownloadMedia(ctx context.Context, ref domain.MediaRef) (io.ReadCloser, domain.BlobMeta, error) {
 	if err := d.requireOnline(); err != nil {
 		return nil, domain.BlobMeta{}, err
 	}
+	if len(ref.InlineBytes) > 0 {
+		sum := sha256.Sum256(ref.InlineBytes)
+		return io.NopCloser(bytes.NewReader(ref.InlineBytes)), domain.BlobMeta{
+			BlobSHA256: hex.EncodeToString(sum[:]),
+			MimeType:   ref.MimeType,
+			Filename:   ref.Filename,
+			SizeBytes:  int64(len(ref.InlineBytes)),
+		}, nil
+	}
+	if ref.BlobSHA256 != "" && d.host.ResolveBlob != nil {
+		data, meta, err := d.host.ResolveBlob(ctx, ref.BlobSHA256)
+		if err != nil {
+			return nil, domain.BlobMeta{}, normalizeResolveBlobErr(err)
+		}
+		if meta.SizeBytes == 0 {
+			meta.SizeBytes = int64(len(data))
+		}
+		return io.NopCloser(bytes.NewReader(data)), meta, nil
+	}
 	if ref.RemoteURL == "" {
-		return nil, domain.BlobMeta{}, domain.WrapError(domain.ErrInvalidArgument, "remote_url is required")
+		return nil, domain.BlobMeta{}, domain.WrapError(domain.ErrInvalidArgument, "remote_url, inline_bytes, or resolvable blob_sha256 is required")
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ref.RemoteURL, nil)
 	if err != nil {
@@ -466,10 +670,13 @@ func (d *Driver) DownloadMedia(ctx context.Context, ref domain.MediaRef) (io.Rea
 		_ = resp.Body.Close()
 		return nil, domain.BlobMeta{}, mapOpenAPIError(resp.StatusCode, 0, "download failed", resp.Header, d.now())
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxOpenAPIMediaBytes+1))
 	_ = resp.Body.Close()
 	if err != nil {
 		return nil, domain.BlobMeta{}, wrapTransportError("read download", err)
+	}
+	if int64(len(data)) > maxOpenAPIMediaBytes {
+		return nil, domain.BlobMeta{}, domain.WrapError(domain.ErrPayloadTooLarge, "downloaded media exceeds 32 MiB limit")
 	}
 	return io.NopCloser(bytes.NewReader(data)), domain.BlobMeta{
 		MimeType:  defaultStr(resp.Header.Get("Content-Type"), ref.MimeType),
@@ -515,8 +722,11 @@ func (d *Driver) GetAccountMetrics(ctx context.Context, _ provider.GetAccountMet
 		counters["total_issue"] = last.TotalIssue
 		counters["total_fans"] = last.TotalFans
 	}
+	d.mu.RLock()
+	openID := d.openID
+	d.mu.RUnlock()
 	return domain.MetricSnapshot{
-		SubjectID:  defaultStr(d.openID, d.cfg.AccountID),
+		SubjectID:  defaultStr(openID, d.cfg.AccountID),
 		AccountID:  d.cfg.AccountID,
 		Platform:   Platform,
 		CapturedAt: d.now(),
@@ -527,6 +737,9 @@ func (d *Driver) GetAccountMetrics(ctx context.Context, _ provider.GetAccountMet
 func (d *Driver) GetContentMetrics(ctx context.Context, req provider.GetContentMetricsRequest) (domain.MetricSnapshot, error) {
 	if err := d.requireOnline(); err != nil {
 		return domain.MetricSnapshot{}, err
+	}
+	if strings.TrimSpace(req.ContentID) == "" {
+		return domain.MetricSnapshot{}, domain.WrapError(domain.ErrInvalidArgument, "content_id is required")
 	}
 	q := url.Values{"item_id": {req.ContentID}}
 	var resp struct {
@@ -569,9 +782,19 @@ func (d *Driver) WebhookSpec() provider.WebhookSpec {
 }
 
 func (d *Driver) HandleWebhook(_ context.Context, req provider.WebhookRequest) (provider.WebhookResponse, error) {
+	if !strings.EqualFold(req.Method, http.MethodPost) {
+		return provider.WebhookResponse{StatusCode: http.StatusMethodNotAllowed},
+			domain.WrapError(domain.ErrInvalidArgument, "unsupported Douyin webhook method "+req.Method)
+	}
 	if d.webhookSec != "" {
-		got := strings.ToLower(strings.TrimSpace(req.Headers.Get("X-Douyin-Signature")))
-		sum := sha1.Sum(append([]byte(d.webhookSec), req.Body...))
+		got := ""
+		if req.Headers != nil {
+			got = strings.ToLower(strings.TrimSpace(req.Headers.Get("X-Douyin-Signature")))
+		}
+		buf := make([]byte, 0, len(d.webhookSec)+len(req.Body))
+		buf = append(buf, d.webhookSec...)
+		buf = append(buf, req.Body...)
+		sum := sha1.Sum(buf)
 		want := hex.EncodeToString(sum[:])
 		if subtle.ConstantTimeCompare([]byte(got), []byte(want)) != 1 {
 			return provider.WebhookResponse{StatusCode: http.StatusUnauthorized},
@@ -603,8 +826,14 @@ func (d *Driver) HandleWebhook(_ context.Context, req provider.WebhookRequest) (
 	}
 
 	d.mu.Lock()
+	if d.eventsClosed || d.events == nil {
+		d.mu.Unlock()
+		return provider.WebhookResponse{StatusCode: http.StatusServiceUnavailable},
+			domain.WrapError(domain.ErrAccountNotReady, "douyin.open_api driver is stopped")
+	}
 	d.eventSeq++
 	seq := d.eventSeq
+	evCh := d.events
 	d.mu.Unlock()
 
 	env := domain.EventEnvelope{
@@ -626,10 +855,14 @@ func (d *Driver) HandleWebhook(_ context.Context, req provider.WebhookRequest) (
 			CreatedAt: d.now(),
 		}
 	}
-	select {
-	case d.events <- env:
-	default:
+	d.mu.RLock()
+	if !d.eventsClosed && d.events == evCh {
+		select {
+		case d.events <- env:
+		default:
+		}
 	}
+	d.mu.RUnlock()
 
 	return provider.WebhookResponse{
 		StatusCode:  http.StatusOK,

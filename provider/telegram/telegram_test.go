@@ -466,8 +466,14 @@ func TestTelegramBotAllPorts(t *testing.T) {
 		t.Fatalf("expected telegram.file_id=tg-doc-file-1, got %+v", uploaded.Extras)
 	}
 	resolved, err := mediaPort.ResolveMediaRef(ctx, uploaded)
-	if err != nil || !strings.Contains(resolved.RemoteURL, "/file/bot123456:TESTTOKEN/documents/doc.txt") {
-		t.Fatalf("ResolveMediaRef: %+v, err=%v", resolved, err)
+	if err != nil {
+		t.Fatalf("ResolveMediaRef: %v", err)
+	}
+	if resolved.RemoteURL != "" || strings.Contains(resolved.RemoteURL, "TESTTOKEN") {
+		t.Fatalf("expected ResolveMediaRef to omit token-bearing RemoteURL, got %q", resolved.RemoteURL)
+	}
+	if fp, _ := resolved.Extras.GetString("telegram.file_path"); fp != "documents/doc.txt" || resolved.Filename != "doc.txt" {
+		t.Fatalf("expected file_path/filename populated, got %+v", resolved)
 	}
 	rc, meta, err := mediaPort.DownloadMedia(ctx, uploaded)
 	if err != nil {

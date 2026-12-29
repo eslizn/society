@@ -56,7 +56,8 @@ type storedMedia struct {
 
 // Driver implements AccountDriver and 5 optional ports for tiktok.api.
 type Driver struct {
-	mu sync.RWMutex
+	mu      sync.RWMutex
+	tokenMu sync.Mutex
 
 	desc       provider.ProviderDescriptor
 	cfg        provider.AccountConfig
@@ -77,6 +78,7 @@ type Driver struct {
 	tokenExpiry  time.Time
 	me           *ttUserInfo
 
+	lifeGen      uint64
 	started      bool
 	status       domain.AccountStatus
 	statusMsg    string
@@ -86,6 +88,7 @@ type Driver struct {
 	seq          uint64
 	authSessions map[string]*authSession
 	mediaCache   map[string]storedMedia
+	mediaOrder   []string
 }
 
 var (
@@ -101,6 +104,13 @@ func newDriver(desc provider.ProviderDescriptor, cfg provider.AccountConfig, hos
 	nowFn := host.Now
 	if nowFn == nil {
 		nowFn = time.Now
+	}
+	if client == nil {
+		client = newDefaultHTTPClient()
+	} else if client.Transport == nil {
+		cloned := *client
+		cloned.Transport = newDefaultHTTPClient().Transport
+		client = &cloned
 	}
 	if cfg.AccountID == "" {
 		cfg.AccountID = "tiktok-account"
@@ -148,7 +158,7 @@ func (d *Driver) Start(ctx context.Context) error {
 		ctx = context.Background()
 	}
 	if ctx.Err() != nil {
-		return domain.WrapError(domain.ErrUpstreamTemporary, ctx.Err().Error(), domain.WithRetryable(true, 0))
+		return wrapTransportError("context", ctx.Err())
 	}
 
 	d.mu.Lock()
@@ -156,6 +166,8 @@ func (d *Driver) Start(ctx context.Context) error {
 		d.mu.Unlock()
 		return nil
 	}
+	d.lifeGen++
+	gen := d.lifeGen
 	tok := d.accessToken
 	d.mu.Unlock()
 
@@ -165,6 +177,10 @@ func (d *Driver) Start(ctx context.Context) error {
 			return err
 		}
 		d.mu.Lock()
+		if d.lifeGen != gen {
+			d.mu.Unlock()
+			return domain.WrapError(domain.ErrAccountNotReady, "tiktok.api driver stopped during start")
+		}
 		if d.eventsClosed || d.events == nil {
 			d.events = make(chan domain.EventEnvelope, 128)
 			d.eventsClosed = false
@@ -179,6 +195,9 @@ func (d *Driver) Start(ctx context.Context) error {
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.lifeGen != gen {
+		return domain.WrapError(domain.ErrAccountNotReady, "tiktok.api driver stopped during start")
+	}
 	if d.eventsClosed || d.events == nil {
 		d.events = make(chan domain.EventEnvelope, 128)
 		d.eventsClosed = false
@@ -192,13 +211,16 @@ func (d *Driver) Start(ctx context.Context) error {
 // Stop gracefully closes auth watchers and the driver event channel.
 func (d *Driver) Stop(ctx context.Context) error {
 	if ctx != nil && ctx.Err() != nil {
-		return domain.WrapError(domain.ErrUpstreamTemporary, ctx.Err().Error(), domain.WithRetryable(true, 0))
+		return wrapTransportError("context", ctx.Err())
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.lifeGen++
 	d.started = false
 	d.status = domain.AccountStatusStopped
 	d.statusMsg = "stopped"
+	clear(d.mediaCache)
+	d.mediaOrder = nil
 	for _, sess := range d.authSessions {
 		for w := range sess.watchers {
 			w.close()
@@ -286,6 +308,16 @@ func (d *Driver) Events() <-chan domain.EventEnvelope {
 	return d.events
 }
 
+func (d *Driver) requireStarted() error {
+	d.mu.RLock()
+	started, status := d.started, d.status
+	d.mu.RUnlock()
+	if !started || status == domain.AccountStatusStopped || status == domain.AccountStatusError {
+		return domain.WrapError(domain.ErrAccountNotReady, fmt.Sprintf("tiktok.api account %q is not running (status=%s)", d.cfg.AccountID, status))
+	}
+	return nil
+}
+
 func (d *Driver) requireOnline() error {
 	d.mu.RLock()
 	started, status := d.started, d.status
@@ -321,59 +353,87 @@ func (d *Driver) emitEvent(ev domain.EventEnvelope) {
 }
 
 func (d *Driver) doJSON(ctx context.Context, method, path string, body any, out any) error {
-	d.mu.RLock()
-	baseURL := d.apiBaseURL
-	token := d.accessToken
-	d.mu.RUnlock()
-
-	var reader io.Reader
+	var rawBody []byte
 	if body != nil {
-		raw, err := json.Marshal(body)
+		b, err := json.Marshal(body)
 		if err != nil {
 			return domain.WrapError(domain.ErrInvalidArgument, err.Error())
 		}
-		reader = bytes.NewReader(raw)
+		rawBody = b
 	}
 
-	req, err := http.NewRequestWithContext(ctx, method, baseURL+path, reader)
-	if err != nil {
-		return domain.WrapError(domain.ErrInvalidArgument, err.Error())
-	}
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json; charset=UTF-8")
-	}
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
+	d.mu.RLock()
+	expiry := d.tokenExpiry
+	hasRefresh := d.refreshToken != ""
+	curToken := d.accessToken
+	d.mu.RUnlock()
+	if !expiry.IsZero() && !d.now().Before(expiry) && hasRefresh {
+		_ = d.refreshIfStale(ctx, curToken)
 	}
 
-	resp, err := d.httpClient.Do(req)
-	if err != nil {
-		return domain.WrapError(domain.ErrUpstreamTemporary, err.Error(), domain.WithRetryable(true, 0))
-	}
-	defer func() { _ = resp.Body.Close() }()
+	for attempt := 0; attempt < 2; attempt++ {
+		d.mu.RLock()
+		baseURL := d.apiBaseURL
+		token := d.accessToken
+		hasRefresh = d.refreshToken != ""
+		d.mu.RUnlock()
 
-	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if err != nil {
-		return domain.WrapError(domain.ErrUpstreamTemporary, err.Error(), domain.WithRetryable(true, 0))
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return mapHTTPError(resp.StatusCode, resp.Header, respBytes, d.now())
-	}
-
-	var envelope struct {
-		Error apiErrorBody `json:"error"`
-	}
-	if err := json.Unmarshal(respBytes, &envelope); err == nil {
-		if apiErr := mapAPIError(envelope.Error); apiErr != nil {
-			return apiErr
+		var reader io.Reader
+		if body != nil {
+			reader = bytes.NewReader(rawBody)
 		}
-	}
-	if out != nil && len(respBytes) > 0 {
-		if err := json.Unmarshal(respBytes, out); err != nil {
-			return domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("invalid tiktok JSON response: %v", err))
+
+		req, err := http.NewRequestWithContext(ctx, method, baseURL+path, reader)
+		if err != nil {
+			return domain.WrapError(domain.ErrInvalidArgument, err.Error())
 		}
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json; charset=UTF-8")
+		}
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+
+		resp, err := d.httpClient.Do(req)
+		if err != nil {
+			return wrapTransportError("tiktok api", err)
+		}
+
+		respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		_ = resp.Body.Close()
+		if err != nil {
+			return wrapTransportError("tiktok api", err)
+		}
+		if resp.StatusCode == http.StatusUnauthorized && attempt == 0 && hasRefresh {
+			if d.refreshIfStale(ctx, token) == nil {
+				continue
+			}
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return mapHTTPError(resp.StatusCode, resp.Header, respBytes, d.now())
+		}
+
+		var envelope struct {
+			Error apiErrorBody `json:"error"`
+		}
+		if err := json.Unmarshal(respBytes, &envelope); err == nil {
+			if strings.EqualFold(envelope.Error.Code, "access_token_invalid") && attempt == 0 && hasRefresh {
+				if d.refreshIfStale(ctx, token) == nil {
+					continue
+				}
+			}
+			if apiErr := mapAPIError(envelope.Error); apiErr != nil {
+				return apiErr
+			}
+		}
+		if out != nil && len(respBytes) > 0 {
+			if err := json.Unmarshal(respBytes, out); err != nil {
+				return domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("invalid tiktok JSON response: %v", err))
+			}
+		}
+		return nil
 	}
-	return nil
+	return domain.WrapError(domain.ErrAuthRequired, "tiktok OAuth token refresh retry exhausted")
 }
 
 func (d *Driver) fetchUserInfo(ctx context.Context) (ttUserInfo, error) {

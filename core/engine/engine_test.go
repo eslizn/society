@@ -1460,3 +1460,480 @@ func TestSharedStoreWriteReservationAndReplay(t *testing.T) {
 		t.Fatalf("committed cooldown: %v", err)
 	}
 }
+
+func TestNestedSecretConfigEncryptionMaskingAndPreservation(t *testing.T) {
+	now := time.Date(2026, 12, 29, 4, 0, 0, 0, time.UTC)
+	eng, st, _ := newTestEngine(t, &now)
+	ctx := context.Background()
+	defer eng.Shutdown(ctx)
+
+	schema := json.RawMessage(`{
+		"type": "object",
+		"properties": {
+			"nested": {
+				"type": "object",
+				"properties": {
+					"token": {"type": "string", "secret": true}
+				}
+			},
+			"items": {
+				"type": "array",
+				"items": {
+					"type": "object",
+					"properties": {
+						"api_key": {"type": "string", "secret": true}
+					}
+				}
+			}
+		}
+	}`)
+	f := &testFactory{desc: provider.ProviderDescriptor{
+		Type: "nested.sec", Platform: "test", ConfigSchema: schema, StaticCaps: capability.NewSet(capability.RuntimeOfficialAPI),
+	}}
+	if _, err := eng.RegisterProvider(nil, f); err != nil {
+		t.Fatal(err)
+	}
+	created, err := eng.CreateAccount(ctx, CreateAccountRequest{
+		AccountID:  "acc-sec",
+		ProviderID: "nested.sec",
+		Config: map[string]any{
+			"nested": map[string]any{"token": "plain-secret-1"},
+			"items":  []any{map[string]any{"api_key": "plain-secret-2"}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nestedCreated := created.Config["nested"].(map[string]any)
+	itemsCreated := created.Config["items"].([]any)
+	if nestedCreated["token"] != "***" || itemsCreated[0].(map[string]any)["api_key"] != "***" {
+		t.Fatalf("expected masked secrets on CreateAccount, got %#v", created.Config)
+	}
+	rawAcc, err := st.GetAccount(ctx, "acc-sec")
+	if err != nil {
+		t.Fatal(err)
+	}
+	encTok := rawAcc.Config["nested"].(map[string]any)["token"].(string)
+	if encTok == "plain-secret-1" || encTok == "" {
+		t.Fatalf("expected encrypted nested token in store, got %q", encTok)
+	}
+	// Updating with masked "***" preserves the encrypted secret value.
+	if _, err := eng.UpdateAccount(ctx, UpdateAccountRequest{
+		AccountID: "acc-sec",
+		Config: map[string]any{
+			"nested": map[string]any{"token": "***"},
+			"items":  []any{map[string]any{"api_key": "***"}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rawAfter, err := st.GetAccount(ctx, "acc-sec")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := rawAfter.Config["nested"].(map[string]any)["token"].(string); got != encTok {
+		t.Fatalf("expected preserved ciphertext %q, got %q", encTok, got)
+	}
+}
+
+func TestPreDispatchRejectionMarksIdempotencyFailed(t *testing.T) {
+	now := time.Date(2026, 12, 29, 4, 0, 0, 0, time.UTC)
+	eng, _, f := newTestEngine(t, &now)
+	ctx := context.Background()
+	defer eng.Shutdown(ctx)
+
+	if _, err := eng.CreateAccount(ctx, CreateAccountRequest{
+		AccountID: "acc-idem", ProviderID: f.desc.Type, WriteEnabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.StartAccount(ctx, "acc-idem"); err != nil {
+		t.Fatal(err)
+	}
+
+	var block atomic.Bool
+	block.Store(true)
+	event.OnWaterfall(eng.EventBus(), nil, TopicHookOutboundSendMessage, func(_ context.Context, h OutboundSendMessageHook) (OutboundSendMessageHook, error) {
+		if block.Load() {
+			return h, domain.WrapError(domain.ErrPermissionDenied, "blocked by policy")
+		}
+		return h, nil
+	})
+	req := provider.SendMessageRequest{TargetID: "t1", Text: "hi", IdempotencyKey: "k-pre"}
+	if _, err := eng.SendMessage(ctx, "acc-idem", req); !errors.Is(err, domain.ErrPermissionDenied) {
+		t.Fatalf("expected ErrPermissionDenied, got %v", err)
+	}
+	rec, err := eng.GetIdempotencyStatus(ctx, IdempotencyRef{AccountID: "acc-idem", Operation: "SendMessage", Key: "k-pre"})
+	if err != nil || rec.State != domain.IdempotencyFailed {
+		t.Fatalf("expected IdempotencyFailed after pre-dispatch rejection, got rec=%+v err=%v", rec, err)
+	}
+	block.Store(false)
+	if _, err := eng.SendMessage(ctx, "acc-idem", req); err != nil {
+		t.Fatalf("expected retry with same idempotency key to succeed, got %v", err)
+	}
+}
+
+type profileNoStatusDriver struct {
+	desc   provider.ProviderDescriptor
+	events chan domain.EventEnvelope
+}
+
+func (d *profileNoStatusDriver) Descriptor() provider.ProviderDescriptor { return d.desc }
+func (d *profileNoStatusDriver) Start(context.Context) error             { return nil }
+func (d *profileNoStatusDriver) Stop(context.Context) error              { return nil }
+func (d *profileNoStatusDriver) Events() <-chan domain.EventEnvelope     { return d.events }
+func (d *profileNoStatusDriver) Health(context.Context) provider.HealthReport {
+	return provider.HealthReport{Status: domain.AccountStatusOnline}
+}
+func (d *profileNoStatusDriver) ResolveCapabilities(context.Context) capability.Report {
+	return capability.NewReport(d.desc.StaticCaps.Slice()...)
+}
+func (d *profileNoStatusDriver) GetOwnProfile(context.Context, provider.GetOwnProfileRequest) (domain.OwnProfile, error) {
+	return domain.OwnProfile{UserID: "u1"}, nil
+}
+func (d *profileNoStatusDriver) UpdateOwnProfile(context.Context, provider.UpdateOwnProfileRequest) (domain.OwnProfile, error) {
+	return domain.OwnProfile{}, domain.ErrUnsupportedCapability
+}
+func (d *profileNoStatusDriver) GetTextStatus(context.Context) (domain.TextStatus, error) {
+	return domain.TextStatus{Text: "should-not-reach"}, nil
+}
+func (d *profileNoStatusDriver) SetTextStatus(context.Context, provider.SetTextStatusRequest) (domain.TextStatus, error) {
+	return domain.TextStatus{}, domain.ErrUnsupportedCapability
+}
+func (d *profileNoStatusDriver) ClearTextStatus(context.Context) error {
+	return domain.ErrUnsupportedCapability
+}
+func (d *profileNoStatusDriver) SetTyping(context.Context, provider.SetTypingRequest) (provider.SetTypingResult, error) {
+	return provider.SetTypingResult{}, domain.ErrUnsupportedCapability
+}
+
+type profileNoStatusFactory struct{}
+
+func (profileNoStatusFactory) Descriptor() provider.ProviderDescriptor {
+	return provider.ProviderDescriptor{
+		Type: "prof.nostatus", Platform: "test", StaticCaps: capability.NewSet(capability.ProfileRead),
+	}
+}
+func (f profileNoStatusFactory) NewDriver(context.Context, provider.AccountConfig, provider.HostServices) (provider.AccountDriver, error) {
+	return &profileNoStatusDriver{desc: f.Descriptor(), events: make(chan domain.EventEnvelope, 1)}, nil
+}
+
+func TestGetTextStatusGatedOnProfileStatus(t *testing.T) {
+	now := time.Date(2026, 12, 29, 4, 0, 0, 0, time.UTC)
+	eng, _, _ := newTestEngine(t, &now)
+	ctx := context.Background()
+	defer eng.Shutdown(ctx)
+
+	if _, err := eng.RegisterProvider(nil, profileNoStatusFactory{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.CreateAccount(ctx, CreateAccountRequest{AccountID: "acc-p", ProviderID: "prof.nostatus"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.StartAccount(ctx, "acc-p"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.GetTextStatus(ctx, "acc-p"); !errors.Is(err, domain.ErrUnsupportedCapability) {
+		t.Fatalf("expected ErrUnsupportedCapability without ProfileStatus, got %v", err)
+	}
+}
+
+type blockingWatchAuthFactory struct{}
+
+func (blockingWatchAuthFactory) Descriptor() provider.ProviderDescriptor {
+	return provider.ProviderDescriptor{
+		Type: "watchauth.block", Platform: "test", StaticCaps: capability.NewSet(capability.AuthCode),
+	}
+}
+func (f blockingWatchAuthFactory) NewDriver(context.Context, provider.AccountConfig, provider.HostServices) (provider.AccountDriver, error) {
+	return &blockingWatchAuthDriver{authTransitionDriver: authTransitionDriver{desc: f.Descriptor(), events: make(chan domain.EventEnvelope, 1)}}, nil
+}
+
+type blockingWatchAuthDriver struct{ authTransitionDriver }
+
+func (d *blockingWatchAuthDriver) WatchAuth(ctx context.Context, _ string) (<-chan domain.AuthChallenge, error) {
+	ch := make(chan domain.AuthChallenge)
+	go func() {
+		<-ctx.Done()
+		close(ch)
+	}()
+	return ch, nil
+}
+
+func TestWatchAuthCancelledOnStopAccount(t *testing.T) {
+	now := time.Date(2026, 12, 29, 4, 0, 0, 0, time.UTC)
+	eng, _, _ := newTestEngine(t, &now)
+	ctx := context.Background()
+	defer eng.Shutdown(ctx)
+
+	if _, err := eng.RegisterProvider(nil, blockingWatchAuthFactory{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.CreateAccount(ctx, CreateAccountRequest{AccountID: "acc-wa", ProviderID: "watchauth.block"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.StartAccount(ctx, "acc-wa"); err != nil {
+		t.Fatal(err)
+	}
+	stream, err := eng.WatchAuth(ctx, "acc-wa", "sess-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.StopAccount(ctx, "acc-wa"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case _, ok := <-stream:
+		if ok {
+			t.Fatalf("expected closed WatchAuth stream on StopAccount")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for WatchAuth stream to close on StopAccount")
+	}
+}
+
+type sessionPersistFactory struct {
+	mu      sync.Mutex
+	seenCfg []map[string]any
+}
+
+func (f *sessionPersistFactory) Descriptor() provider.ProviderDescriptor {
+	return provider.ProviderDescriptor{
+		Type:     "auth.persist",
+		Platform: "test",
+		StaticCaps: capability.NewSet(
+			capability.AuthCode,
+			capability.RuntimePrivateWeb,
+		),
+		ConfigSchema: json.RawMessage(`{
+			"type": "object",
+			"properties": {
+				"cookie": {"type": "string", "secret": true},
+				"endpoint": {"type": "string"}
+			}
+		}`),
+	}
+}
+
+func (f *sessionPersistFactory) NewDriver(_ context.Context, cfg provider.AccountConfig, _ provider.HostServices) (provider.AccountDriver, error) {
+	f.mu.Lock()
+	f.seenCfg = append(f.seenCfg, maps.Clone(cfg.Config))
+	f.mu.Unlock()
+	cookie, _ := cfg.Config["cookie"].(string)
+	return &sessionPersistDriver{
+		authTransitionDriver: authTransitionDriver{
+			desc:      f.Descriptor(),
+			accountID: cfg.AccountID,
+			events:    make(chan domain.EventEnvelope, 1),
+			online:    cookie != "",
+		},
+		cookie: cookie,
+	}, nil
+}
+
+type sessionPersistDriver struct {
+	authTransitionDriver
+	cookie string
+}
+
+func (d *sessionPersistDriver) SubmitAuth(_ context.Context, sub domain.AuthSubmission) (domain.AuthChallenge, error) {
+	d.mu.Lock()
+	d.cookie = sub.Secret
+	d.online = true
+	d.mu.Unlock()
+	return domain.AuthChallenge{SessionID: sub.SessionID, AccountID: d.accountID, Kind: domain.AuthStepKindCompleted}, nil
+}
+
+func (d *sessionPersistDriver) Logout(context.Context) error {
+	d.mu.Lock()
+	d.cookie = ""
+	d.online = false
+	d.mu.Unlock()
+	return nil
+}
+
+func (d *sessionPersistDriver) GetSessionConfigPatch(context.Context) (map[string]any, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.cookie == "" {
+		return nil, nil
+	}
+	return map[string]any{"cookie": d.cookie}, nil
+}
+
+func (d *sessionPersistDriver) ClearSessionConfigKeys() []string {
+	return []string{"cookie"}
+}
+
+func TestAuthSessionPersistenceAcrossRestartAndLogout(t *testing.T) {
+	now := time.Date(2026, 12, 29, 5, 0, 0, 0, time.UTC)
+	eng, store, _ := newTestEngine(t, &now)
+	ctx := context.Background()
+	defer eng.Shutdown(ctx)
+
+	f := &sessionPersistFactory{}
+	if _, err := eng.RegisterProvider(nil, f); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.CreateAccount(ctx, CreateAccountRequest{
+		AccountID:  "acc-sp",
+		ProviderID: "auth.persist",
+		Config:     map[string]any{"endpoint": "https://example.test"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.StartAccount(ctx, "acc-sp"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.SubmitAuth(ctx, "acc-sp", domain.AuthSubmission{SessionID: "s1", Secret: "sid=fresh-cookie"}); err != nil {
+		t.Fatal(err)
+	}
+
+	raw, err := store.GetAccount(ctx, "acc-sp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc, _ := raw.Config["cookie"].(string)
+	if enc == "" || enc == "sid=fresh-cookie" {
+		t.Fatalf("expected encrypted cookie persisted in store, got %q", enc)
+	}
+
+	if _, err := eng.StopAccount(ctx, "acc-sp"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.StartAccount(ctx, "acc-sp"); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	restartedCookie, _ := f.seenCfg[1]["cookie"].(string)
+	f.mu.Unlock()
+	if restartedCookie != "sid=fresh-cookie" {
+		t.Fatalf("expected decrypted cookie injected on restart, got %q", restartedCookie)
+	}
+
+	if _, err := eng.LogoutAccount(ctx, "acc-sp"); err != nil {
+		t.Fatal(err)
+	}
+	rawAfterLogout, err := store.GetAccount(ctx, "acc-sp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := rawAfterLogout.Config["cookie"]; exists {
+		t.Fatalf("expected cookie removed from persisted config on LogoutAccount, got %#v", rawAfterLogout.Config)
+	}
+	if rawAfterLogout.Config["endpoint"] != "https://example.test" {
+		t.Fatalf("expected unrelated config key preserved, got %#v", rawAfterLogout.Config)
+	}
+
+	if _, err := eng.StopAccount(ctx, "acc-sp"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.StartAccount(ctx, "acc-sp"); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	afterLogoutRestartCookie, _ := f.seenCfg[2]["cookie"].(string)
+	f.mu.Unlock()
+	if afterLogoutRestartCookie != "" {
+		t.Fatalf("expected no cookie re-injected after LogoutAccount + restart, got %q", afterLogoutRestartCookie)
+	}
+}
+
+type stagingFactory struct {
+	desc provider.ProviderDescriptor
+}
+
+func (f stagingFactory) Descriptor() provider.ProviderDescriptor { return f.desc }
+func (f stagingFactory) NewDriver(_ context.Context, cfg provider.AccountConfig, _ provider.HostServices) (provider.AccountDriver, error) {
+	return &stagingDriver{
+		testDriver: testDriver{
+			desc:   f.desc,
+			events: make(chan domain.EventEnvelope, 4),
+		},
+	}, nil
+}
+
+type stagingDriver struct {
+	testDriver
+}
+
+func (d *stagingDriver) UploadMedia(_ context.Context, req provider.UploadMediaRequest) (domain.MediaRef, error) {
+	out := req.Ref.Clone()
+	out.RemoteURL = "https://cdn.example.test/" + req.Ref.Filename
+	return out, nil
+}
+func (d *stagingDriver) DownloadMedia(context.Context, domain.MediaRef) (io.ReadCloser, domain.BlobMeta, error) {
+	return nil, domain.BlobMeta{}, domain.ErrUnsupportedCapability
+}
+func (d *stagingDriver) ResolveMediaRef(_ context.Context, ref domain.MediaRef) (domain.MediaRef, error) {
+	return ref, nil
+}
+
+func TestStagingWritesExemptFromCooldown(t *testing.T) {
+	now := time.Date(2026, 12, 29, 5, 0, 0, 0, time.UTC)
+	eng, _, _ := newTestEngine(t, &now)
+	ctx := context.Background()
+	defer eng.Shutdown(ctx)
+
+	f := stagingFactory{desc: provider.ProviderDescriptor{
+		Type:     "stage.test",
+		Platform: "test",
+		StaticCaps: capability.NewSet(
+			capability.MessagingSend,
+			capability.MediaUpload,
+			capability.PublishDraft,
+		),
+	}}
+	if _, err := eng.RegisterProvider(nil, &f); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.CreateAccount(ctx, CreateAccountRequest{
+		AccountID:    "acc-stage",
+		ProviderID:   "stage.test",
+		WriteEnabled: false,
+		Cooldown:     10 * time.Second,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.StartAccount(ctx, "acc-stage"); err != nil {
+		t.Fatal(err)
+	}
+
+	mediaReq := provider.UploadMediaRequest{Ref: domain.MediaRef{InlineBytes: []byte("img"), Filename: "a.png", MimeType: "image/png"}}
+	draftReq := provider.SaveDraftRequest{Kind: domain.ContentKindPost, Title: "draft", Body: "body"}
+
+	// WriteEnabled=false must still block staging writes.
+	if _, err := eng.UploadMedia(ctx, "acc-stage", mediaReq); !errors.Is(err, domain.ErrWriteDisabled) {
+		t.Fatalf("expected ErrWriteDisabled for UploadMedia, got %v", err)
+	}
+	if _, err := eng.SaveDraft(ctx, "acc-stage", draftReq); !errors.Is(err, domain.ErrWriteDisabled) {
+		t.Fatalf("expected ErrWriteDisabled for SaveDraft, got %v", err)
+	}
+
+	if _, err := eng.SetWriteEnabled(ctx, "acc-stage", true, "enable"); err != nil {
+		t.Fatal(err)
+	}
+	// Consecutive staging writes succeed and do NOT trigger cooldown on SendMessage.
+	if _, err := eng.UploadMedia(ctx, "acc-stage", mediaReq); err != nil {
+		t.Fatalf("UploadMedia #1 failed: %v", err)
+	}
+	if _, err := eng.UploadMedia(ctx, "acc-stage", mediaReq); err != nil {
+		t.Fatalf("UploadMedia #2 failed: %v", err)
+	}
+	if _, err := eng.SaveDraft(ctx, "acc-stage", draftReq); err != nil {
+		t.Fatalf("SaveDraft #1 failed: %v", err)
+	}
+	if _, err := eng.SendMessage(ctx, "acc-stage", provider.SendMessageRequest{TargetID: "t1", Text: "go"}); err != nil {
+		t.Fatalf("SendMessage immediately after staging writes failed: %v", err)
+	}
+	// Even while cooldown IS active from SendMessage, staging writes continue to succeed.
+	if _, err := eng.UploadMedia(ctx, "acc-stage", mediaReq); err != nil {
+		t.Fatalf("UploadMedia during active cooldown failed: %v", err)
+	}
+	if _, err := eng.SaveDraft(ctx, "acc-stage", draftReq); err != nil {
+		t.Fatalf("SaveDraft during active cooldown failed: %v", err)
+	}
+	if _, err := eng.SendMessage(ctx, "acc-stage", provider.SendMessageRequest{TargetID: "t1", Text: "blocked"}); !errors.Is(err, domain.ErrCooldownActive) {
+		t.Fatalf("expected second SendMessage blocked by ErrCooldownActive, got %v", err)
+	}
+}

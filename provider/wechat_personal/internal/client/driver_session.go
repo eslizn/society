@@ -616,6 +616,7 @@ func (s *Session) DownloadVoice(ctx context.Context, serverMessageID, messageXML
 func (s *Session) SendVideo(ctx context.Context, destination, fileName string, data []byte, options driver.SendOptions) (driver.VideoSendReceipt, error) {
 	res, err := s.client.SendVideo(ctx, destination, fileName, data, SendVideoOptions{
 		IdempotencyKey: options.IdempotencyKey,
+		PlaySeconds:    options.PlaySeconds,
 	})
 	if err != nil {
 		return driver.VideoSendReceipt{}, translateDriverError(err)

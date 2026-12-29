@@ -1024,7 +1024,15 @@ func (t *NativeTransport) startSyncLoop(sess driver.AccountSession) {
 	t.mu.Unlock()
 
 	go func() {
-		defer close(done)
+		defer func() {
+			t.mu.Lock()
+			if t.syncDone == done {
+				t.syncCancel = nil
+				t.syncDone = nil
+			}
+			t.mu.Unlock()
+			close(done)
+		}()
 		t.runSyncLoop(ctx, sess)
 	}()
 }

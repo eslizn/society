@@ -400,6 +400,9 @@ func (m *MemoryTransport) UpdateOwnProfile(_ context.Context, req provider.Updat
 	if req.Bio != nil {
 		m.ownProfile.Bio = *req.Bio
 	}
+	if req.Avatar != nil && req.Avatar.RemoteURL != "" {
+		m.ownProfile.AvatarURL = req.Avatar.RemoteURL
+	}
 	m.ownProfile.SyncedAt = m.now().UTC()
 	return m.ownProfile, nil
 }
@@ -912,6 +915,26 @@ func (m *MemoryTransport) AddBookmark(_ context.Context, req provider.SaveCollec
 	if _, exists := m.bookmarks[id]; !exists {
 		m.bookmarkOrd = append(m.bookmarkOrd, id)
 	}
+	m.bookmarks[id] = it
+	return it, nil
+}
+
+func (m *MemoryTransport) updateBookmark(req provider.UpdateCollectionRequest, now time.Time) (domain.CollectionItem, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	id := strings.TrimSpace(req.ItemID)
+	it, ok := m.bookmarks[id]
+	if !ok {
+		return domain.CollectionItem{}, domain.WrapError(domain.ErrNotFound, fmt.Sprintf("x bookmark %q not found", req.ItemID))
+	}
+	if req.Text != nil {
+		it.Text = *req.Text
+	}
+	it.Tags = applyTagUpdates(it.Tags, req.AddTags, req.RemoveTags)
+	if req.Starred != nil {
+		it.Starred = *req.Starred
+	}
+	it.UpdatedAt = now
 	m.bookmarks[id] = it
 	return it, nil
 }

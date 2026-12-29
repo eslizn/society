@@ -398,11 +398,19 @@ func (d *Driver) RestrictMember(ctx context.Context, req provider.RestrictMember
 		delete(members, req.MemberID)
 		room.MemberCount = int32(len(members))
 		d.rooms[req.RoomID] = room
+		if t, hasTarget := d.targets[req.RoomID]; hasTarget {
+			t.MemberCount = room.MemberCount
+			d.targets[req.RoomID] = t
+		}
 	case domain.MemberRestrictionKindBan:
 		delete(members, req.MemberID)
 		d.roomBanned[req.RoomID][req.MemberID] = true
 		room.MemberCount = int32(len(members))
 		d.rooms[req.RoomID] = room
+		if t, hasTarget := d.targets[req.RoomID]; hasTarget {
+			t.MemberCount = room.MemberCount
+			d.targets[req.RoomID] = t
+		}
 	case domain.MemberRestrictionKindUnban:
 		delete(d.roomBanned[req.RoomID], req.MemberID)
 	}

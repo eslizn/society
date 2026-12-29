@@ -560,9 +560,13 @@ type defaultWebSigner struct {
 	xb *XBogusSigner
 }
 
-func newDefaultWebSigner(ua string) *defaultWebSigner {
+func newDefaultWebSigner(ua string, now func() time.Time) *defaultWebSigner {
+	opts := []ABogusOption{WithABogusUserAgent(ua)}
+	if now != nil {
+		opts = append(opts, WithABogusClock(func() int64 { return now().UnixMilli() }))
+	}
 	return &defaultWebSigner{
-		ab: NewABogusSigner(WithABogusUserAgent(ua)),
+		ab: NewABogusSigner(opts...),
 		xb: NewXBogusSigner("Chrome", true, true),
 	}
 }

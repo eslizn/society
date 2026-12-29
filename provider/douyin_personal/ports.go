@@ -17,12 +17,15 @@ import (
 // -----------------------------------------------------------------------------
 
 func (d *Driver) StartAuth(ctx context.Context, req provider.StartAuthRequest) (domain.AuthChallenge, error) {
+	if err := d.requireStarted(); err != nil {
+		return domain.AuthChallenge{}, err
+	}
 	if req.Method == "cookie" || req.Method == "code" {
 		ch := domain.AuthChallenge{
 			SessionID: "dy-cookie-" + strconv.FormatInt(d.now().UnixNano(), 10),
 			AccountID: d.cfg.AccountID,
 			Kind:      domain.AuthStepKindCookie,
-			Prompt:    "Submit a logged-in Douyin Cookie header (or fields[cookie]/fields[ms_token])",
+			Prompt:    "Submit a logged-in Douyin Cookie header (or fields[cookie]/fields[sessionid])",
 			ExpiresAt: d.now().Add(10 * time.Minute),
 		}
 		d.mu.Lock()
@@ -52,14 +55,20 @@ func (d *Driver) StartAuth(ctx context.Context, req provider.StartAuthRequest) (
 }
 
 func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (domain.AuthChallenge, error) {
-	hasCookieFields := sub.Fields != nil && (strings.TrimSpace(sub.Fields["cookie"]) != "" || strings.TrimSpace(sub.Fields["ms_token"]) != "")
-	if sub.Kind == domain.AuthStepKindCookie || strings.TrimSpace(sub.Secret) != "" || strings.TrimSpace(sub.Code) != "" || hasCookieFields {
+	if err := d.requireStarted(); err != nil {
+		return domain.AuthChallenge{}, err
+	}
+	hasCookieFields := sub.Fields != nil && (strings.TrimSpace(sub.Fields["cookie"]) != "" || strings.TrimSpace(sub.Fields["sessionid"]) != "" || strings.TrimSpace(sub.Fields["ms_token"]) != "")
+	if sub.Kind != domain.AuthStepKindQRCode && (sub.Kind == domain.AuthStepKindCookie || strings.TrimSpace(sub.Secret) != "" || strings.TrimSpace(sub.Code) != "" || hasCookieFields) {
 		cookie := strings.TrimSpace(sub.Secret)
 		if cookie == "" {
 			cookie = strings.TrimSpace(sub.Code)
 		}
 		if cookie == "" && sub.Fields != nil {
 			cookie = strings.TrimSpace(sub.Fields["cookie"])
+			if cookie == "" && strings.TrimSpace(sub.Fields["sessionid"]) != "" {
+				cookie = "sessionid=" + strings.TrimSpace(sub.Fields["sessionid"])
+			}
 		}
 		creds := WebCredentials{Cookie: cookie}
 		if sub.Fields != nil {
@@ -71,8 +80,8 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 			creds.BDTicketGuardREEPublicKey = strings.TrimSpace(sub.Fields["bd_ticket_guard_ree_public_key"])
 			creds.SessionDTrait = strings.TrimSpace(sub.Fields["session_dtrait"])
 		}
-		if creds.Cookie == "" && creds.MSToken == "" && creds.TTWID == "" {
-			return domain.AuthChallenge{}, domain.WrapError(domain.ErrInvalidArgument, "cookie or ms_token is required")
+		if creds.Cookie == "" {
+			return domain.AuthChallenge{}, domain.WrapError(domain.ErrInvalidArgument, "logged-in cookie is required")
 		}
 		if err := d.transport.SetCredentials(ctx, creds); err != nil {
 			return domain.AuthChallenge{}, err
@@ -84,9 +93,7 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 			Prompt:    "Douyin session credentials accepted",
 		}
 		d.mu.Lock()
-		if creds.Cookie != "" {
-			d.webCfg.Cookie = creds.Cookie
-		}
+		d.webCfg.Cookie = creds.Cookie
 		if creds.MSToken != "" {
 			d.webCfg.MSToken = creds.MSToken
 		}
@@ -96,12 +103,11 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 		if creds.WebID != "" {
 			d.webCfg.WebID = creds.WebID
 		}
-		if creds.SecUID != "" {
-			d.webCfg.SecUID = creds.SecUID
-		}
+		d.webCfg.SecUID = creds.SecUID
 		d.authed = true
 		d.lastErr = ""
 		d.activeAuth = ch
+		d.notifyAuthWatchersLocked(ch)
 		d.ensurePollerLocked()
 		d.mu.Unlock()
 		return ch, nil
@@ -124,10 +130,24 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 		return domain.AuthChallenge{}, err
 	}
 	kind := domain.AuthStepKindQRCode
+	var errMsg string
 	switch st.Status {
 	case "confirmed":
 		kind = domain.AuthStepKindCompleted
-		d.mu.Lock()
+	case "expired":
+		kind = domain.AuthStepKindFailed
+		errMsg = st.StatusDesc
+	}
+	ch := domain.AuthChallenge{
+		SessionID:    token,
+		AccountID:    d.cfg.AccountID,
+		Kind:         kind,
+		Prompt:       st.StatusDesc,
+		ChallengeID:  token,
+		ErrorMessage: errMsg,
+	}
+	d.mu.Lock()
+	if st.Status == "confirmed" {
 		d.authed = true
 		d.lastErr = ""
 		if st.Cookie != "" {
@@ -137,29 +157,24 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 			d.webCfg.SecUID = st.SecUID
 		}
 		d.ensurePollerLocked()
-		d.mu.Unlock()
-	case "expired":
-		kind = domain.AuthStepKindFailed
 	}
-	ch := domain.AuthChallenge{
-		SessionID:    token,
-		AccountID:    d.cfg.AccountID,
-		Kind:         kind,
-		Prompt:       st.StatusDesc,
-		ChallengeID:  token,
-		ErrorMessage: st.StatusDesc,
-	}
-	d.mu.Lock()
 	d.activeAuth = ch
+	d.notifyAuthWatchersLocked(ch)
 	d.mu.Unlock()
 	return ch, nil
 }
 
 func (d *Driver) WatchAuth(ctx context.Context, sessionID string) (<-chan domain.AuthChallenge, error) {
-	ch := make(chan domain.AuthChallenge, 4)
-	d.mu.RLock()
+	d.mu.Lock()
+	if !d.started || d.stopped {
+		d.mu.Unlock()
+		return nil, domain.WrapError(domain.ErrAccountNotReady, "douyin.personal_web driver is not started")
+	}
+	if d.activeAuth.SessionID != "" && sessionID != "" && sessionID != d.activeAuth.SessionID {
+		d.mu.Unlock()
+		return nil, domain.WrapError(domain.ErrNotFound, "douyin auth session not found")
+	}
 	initial := d.activeAuth
-	d.mu.RUnlock()
 	if initial.SessionID == "" {
 		initial = domain.AuthChallenge{
 			SessionID: sessionID,
@@ -167,27 +182,72 @@ func (d *Driver) WatchAuth(ctx context.Context, sessionID string) (<-chan domain
 			Kind:      domain.AuthStepKindQRCode,
 		}
 	}
-	ch <- initial
+	w := &dyAuthWatcher{ch: make(chan domain.AuthChallenge, 4)}
+	w.ch <- initial
+	if initial.Kind == domain.AuthStepKindCompleted || initial.Kind == domain.AuthStepKindFailed {
+		w.closed = true
+		close(w.ch)
+		d.mu.Unlock()
+		return w.ch, nil
+	}
+	d.authWatchers[w] = struct{}{}
+	d.mu.Unlock()
+
 	go func() {
-		defer close(ch)
 		<-ctx.Done()
+		d.mu.Lock()
+		if !w.closed {
+			w.closed = true
+			close(w.ch)
+		}
+		delete(d.authWatchers, w)
+		d.mu.Unlock()
 	}()
-	return ch, nil
+	return w.ch, nil
 }
 
 func (d *Driver) Logout(ctx context.Context) error {
+	if err := d.requireStarted(); err != nil {
+		return err
+	}
 	if err := d.transport.Logout(ctx); err != nil {
 		return err
 	}
-	d.stopPoller()
 	d.mu.Lock()
 	d.authed = false
 	d.webCfg.Cookie = ""
 	d.webCfg.MSToken = ""
 	d.webCfg.TTWID = ""
+	d.webCfg.SecUID = ""
 	d.activeQR = ""
+	d.activeAuth = domain.AuthChallenge{}
+	cancel := d.pollCancel
+	done := d.pollDone
+	d.pollCancel = nil
+	d.pollDone = nil
 	d.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		<-done
+	}
 	return nil
+}
+
+// GetSessionConfigPatch returns the cookie when authenticated for encrypted persistence.
+func (d *Driver) GetSessionConfigPatch(_ context.Context) (map[string]any, error) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if !d.authed || d.webCfg.Cookie == "" {
+		return nil, nil
+	}
+	return map[string]any{"cookie": d.webCfg.Cookie}, nil
+}
+
+// ClearSessionConfigKeys returns Douyin personal session keys to remove on Logout.
+func (d *Driver) ClearSessionConfigKeys() []string {
+	return []string{"cookie"}
 }
 
 // -----------------------------------------------------------------------------
@@ -342,7 +402,10 @@ func (d *Driver) SyncDirectory(ctx context.Context, _ provider.SyncDirectoryRequ
 	if err != nil {
 		return provider.SyncDirectoryResult{}, err
 	}
-	followings, _, _ := d.transport.ListFollowing(ctx, d.webCfg.SecUID, 50, "")
+	d.mu.RLock()
+	secUID := d.webCfg.SecUID
+	d.mu.RUnlock()
+	followings, _, _ := d.transport.ListFollowing(ctx, secUID, 50, "")
 	return provider.SyncDirectoryResult{
 		ContactsSynced: int32(len(followings)),
 		TargetsSynced:  int32(len(convs)),
@@ -405,6 +468,7 @@ func (d *Driver) SaveDraft(ctx context.Context, req provider.SaveDraftRequest) (
 		Title:      req.Title,
 		Body:       req.Body,
 		Media:      req.Media,
+		Cover:      req.Cover,
 		Tags:       req.Tags,
 		Visibility: req.Visibility,
 		CreatedAt:  aw.CreatedAt,
@@ -426,7 +490,7 @@ func (d *Driver) resolveMediaBytes(ctx context.Context, ref domain.MediaRef) ([]
 	if len(data) == 0 && ref.BlobSHA256 != "" && d.host.ResolveBlob != nil {
 		resolved, meta, err := d.host.ResolveBlob(ctx, ref.BlobSHA256)
 		if err != nil {
-			return nil, "", "", err
+			return nil, "", "", domain.NormalizeError(err)
 		}
 		data = resolved
 		if filename == "" {
@@ -440,6 +504,10 @@ func (d *Driver) resolveMediaBytes(ctx context.Context, ref domain.MediaRef) ([]
 }
 
 func (d *Driver) prepareMediaURIs(ctx context.Context, kind domain.ContentKind, media []domain.MediaRef) ([]string, error) {
+	purpose := string(kind)
+	if kind == domain.ContentKindShortVideo {
+		purpose = "video"
+	}
 	mediaURIs := make([]string, 0, len(media))
 	for _, ref := range media {
 		if len(ref.InlineBytes) > 0 || (ref.BlobSHA256 != "" && d.host.ResolveBlob != nil) {
@@ -447,7 +515,7 @@ func (d *Driver) prepareMediaURIs(ctx context.Context, kind domain.ContentKind, 
 			if err != nil {
 				return nil, err
 			}
-			obj, err := d.transport.UploadMedia(ctx, filename, mimeType, data, string(kind))
+			obj, err := d.transport.UploadMedia(ctx, filename, mimeType, data, purpose)
 			if err != nil {
 				return nil, err
 			}
@@ -473,7 +541,7 @@ func visibilityToInt(visibility string) int {
 }
 
 func awemeKindFor(kind domain.ContentKind, mediaCount int) string {
-	if kind == domain.ContentKindVideo {
+	if kind == domain.ContentKindVideo || kind == domain.ContentKindShortVideo {
 		return "video"
 	}
 	if mediaCount == 1 && kind == domain.ContentKindPost {
@@ -622,10 +690,25 @@ func (d *Driver) SetReaction(ctx context.Context, req provider.SetReactionReques
 	if err := d.requireOnline(); err != nil {
 		return false, err
 	}
-	if req.SubjectKind == "comment" {
-		return d.transport.SetCommentDigg(ctx, req.TargetID, req.SubjectID, req.Active)
+	switch strings.ToLower(strings.TrimSpace(req.SubjectKind)) {
+	case "message":
+		return false, domain.WrapError(domain.ErrUnsupportedCapability, "douyin.personal_web does not support message reactions")
+	case "comment":
+		awemeID := defaultStr(req.TargetID, extraString(req.Extras, "douyin.aweme_id"))
+		if awemeID == "" {
+			if mem, ok := d.transport.(*MemoryWebTransport); ok {
+				awemeID = mem.findCommentAwemeID(req.SubjectID)
+			}
+		}
+		if awemeID == "" {
+			return false, domain.WrapError(domain.ErrInvalidArgument, "target_id or extras[douyin.aweme_id] is required for comment reactions")
+		}
+		return d.transport.SetCommentDigg(ctx, awemeID, req.SubjectID, req.Active)
+	case "", "publication", "post", "video", "aweme":
+		return d.transport.SetAwemeDigg(ctx, req.SubjectID, req.Active)
+	default:
+		return false, domain.WrapError(domain.ErrInvalidArgument, "unsupported subject_kind for douyin.personal_web reaction")
 	}
-	return d.transport.SetAwemeDigg(ctx, req.SubjectID, req.Active)
 }
 
 func (d *Driver) toDomainComment(c WebComment) domain.Comment {
@@ -654,9 +737,18 @@ func (d *Driver) UploadMedia(ctx context.Context, req provider.UploadMediaReques
 	if err := d.requireOnline(); err != nil {
 		return domain.MediaRef{}, err
 	}
+	if len(req.Ref.InlineBytes) == 0 && req.Ref.BlobSHA256 == "" && req.Ref.RemoteURL != "" {
+		if err := req.Ref.Validate(); err != nil {
+			return domain.MediaRef{}, err
+		}
+		return req.Ref, nil
+	}
 	data, filename, mimeType, err := d.resolveMediaBytes(ctx, req.Ref)
 	if err != nil {
 		return domain.MediaRef{}, err
+	}
+	if len(data) == 0 {
+		return domain.MediaRef{}, domain.WrapError(domain.ErrInvalidArgument, "inline_bytes or resolvable blob_sha256 is required for UploadMedia")
 	}
 	obj, err := d.transport.UploadMedia(ctx, filename, mimeType, data, req.Purpose)
 	if err != nil {
@@ -686,7 +778,7 @@ func (d *Driver) DownloadMedia(ctx context.Context, ref domain.MediaRef) (io.Rea
 	if ref.BlobSHA256 != "" && d.host.ResolveBlob != nil {
 		data, meta, err := d.host.ResolveBlob(ctx, ref.BlobSHA256)
 		if err != nil {
-			return nil, domain.BlobMeta{}, err
+			return nil, domain.BlobMeta{}, domain.NormalizeError(err)
 		}
 		if meta.MimeType == "" {
 			meta.MimeType = ref.MimeType
@@ -741,6 +833,13 @@ func (d *Driver) GetAccountMetrics(ctx context.Context, _ provider.GetAccountMet
 	if err != nil {
 		return domain.MetricSnapshot{}, err
 	}
+	if prof.SecUID != "" {
+		d.mu.Lock()
+		if d.webCfg.SecUID == "" {
+			d.webCfg.SecUID = prof.SecUID
+		}
+		d.mu.Unlock()
+	}
 	return domain.MetricSnapshot{
 		SubjectID:  defaultStr(prof.SecUID, d.cfg.AccountID),
 		AccountID:  d.cfg.AccountID,
@@ -782,6 +881,10 @@ func (d *Driver) GetContentMetrics(ctx context.Context, req provider.GetContentM
 // 10. ProfilePort
 // -----------------------------------------------------------------------------
 
+type dySelfProfileFieldUpdater interface {
+	updateSelfProfileFields(ctx context.Context, displayName, bio *string, avatarURI string) (WebUserProfile, error)
+}
+
 func (d *Driver) GetOwnProfile(ctx context.Context, _ provider.GetOwnProfileRequest) (domain.OwnProfile, error) {
 	if err := d.requireOnline(); err != nil {
 		return domain.OwnProfile{}, err
@@ -789,6 +892,13 @@ func (d *Driver) GetOwnProfile(ctx context.Context, _ provider.GetOwnProfileRequ
 	prof, err := d.transport.GetSelfProfile(ctx)
 	if err != nil {
 		return domain.OwnProfile{}, err
+	}
+	if prof.SecUID != "" {
+		d.mu.Lock()
+		if d.webCfg.SecUID == "" {
+			d.webCfg.SecUID = prof.SecUID
+		}
+		d.mu.Unlock()
 	}
 	return domain.OwnProfile{
 		AccountID:   d.cfg.AccountID,
@@ -810,17 +920,41 @@ func (d *Driver) UpdateOwnProfile(ctx context.Context, req provider.UpdateOwnPro
 	if err := d.requireOnline(); err != nil {
 		return domain.OwnProfile{}, err
 	}
-	var displayName, bio, avatarURL string
-	if req.DisplayName != nil {
-		displayName = *req.DisplayName
-	}
-	if req.Bio != nil {
-		bio = *req.Bio
-	}
+	var avatarURI string
 	if req.Avatar != nil {
-		avatarURL = req.Avatar.RemoteURL
+		if len(req.Avatar.InlineBytes) > 0 || req.Avatar.BlobSHA256 != "" {
+			data, filename, mimeType, err := d.resolveMediaBytes(ctx, *req.Avatar)
+			if err != nil {
+				return domain.OwnProfile{}, err
+			}
+			if len(data) == 0 {
+				return domain.OwnProfile{}, domain.WrapError(domain.ErrInvalidArgument, "avatar media bytes are empty")
+			}
+			uploaded, err := d.transport.UploadMedia(ctx, filename, mimeType, data, "image")
+			if err != nil {
+				return domain.OwnProfile{}, err
+			}
+			avatarURI = defaultStr(uploaded.URI, uploaded.URL)
+		} else {
+			avatarURI = req.Avatar.RemoteURL
+		}
 	}
-	prof, err := d.transport.UpdateSelfProfile(ctx, displayName, bio, avatarURL)
+	var (
+		prof WebUserProfile
+		err  error
+	)
+	if u, ok := d.transport.(dySelfProfileFieldUpdater); ok {
+		prof, err = u.updateSelfProfileFields(ctx, req.DisplayName, req.Bio, avatarURI)
+	} else {
+		var displayName, bio string
+		if req.DisplayName != nil {
+			displayName = *req.DisplayName
+		}
+		if req.Bio != nil {
+			bio = *req.Bio
+		}
+		prof, err = d.transport.UpdateSelfProfile(ctx, displayName, bio, avatarURI)
+	}
 	if err != nil {
 		return domain.OwnProfile{}, err
 	}
@@ -860,6 +994,25 @@ func (d *Driver) ListFeed(ctx context.Context, req provider.ListFeedRequest) (pr
 	if err := d.requireOnline(); err != nil {
 		return provider.ListFeedResult{}, err
 	}
+	feedKind := strings.ToLower(strings.TrimSpace(req.FeedKind))
+	if feedKind == "watch" || feedKind == "subscriptions" {
+		size := maxInt32(req.PageSize, 20)
+		targets := d.watchTargets()
+		return provider.AggregateFeed(ctx, d.cfg.AccountID, targets, size, func(ctx context.Context, target string) ([]domain.Publication, error) {
+			items, _, err := d.transport.ListFeed(ctx, target, "", "", "", size, "")
+			if err != nil {
+				return nil, err
+			}
+			pubs := make([]domain.Publication, 0, len(items))
+			for _, aw := range items {
+				if req.PinnedOnly && !aw.Pinned {
+					continue
+				}
+				pubs = append(pubs, d.toDomainPublication(aw))
+			}
+			return pubs, nil
+		})
+	}
 	sortType := extraString(req.Extras, "douyin.search_sort")
 	pubTime := extraString(req.Extras, "douyin.publish_time")
 	items, next, err := d.transport.ListFeed(ctx, req.AuthorID, req.Query, sortType, pubTime, req.PageSize, req.PageToken)
@@ -868,6 +1021,9 @@ func (d *Driver) ListFeed(ctx context.Context, req provider.ListFeedRequest) (pr
 	}
 	out := make([]domain.Publication, 0, len(items))
 	for _, aw := range items {
+		if req.PinnedOnly && !aw.Pinned {
+			continue
+		}
 		out = append(out, d.toDomainPublication(aw))
 	}
 	return provider.ListFeedResult{Items: out, NextPageToken: next}, nil
@@ -903,13 +1059,44 @@ func (d *Driver) ListSubscriptions(ctx context.Context, req provider.ListSubscri
 	if err := d.requireOnline(); err != nil {
 		return provider.ListSubscriptionsResult{}, err
 	}
-	users, next, err := d.transport.ListFollowing(ctx, d.webCfg.SecUID, req.PageSize, req.PageToken)
+	d.mu.RLock()
+	secUID := d.webCfg.SecUID
+	d.mu.RUnlock()
+	users, next, err := d.transport.ListFollowing(ctx, secUID, req.PageSize, req.PageToken)
 	if err != nil {
 		return provider.ListSubscriptionsResult{}, err
 	}
+	needle := strings.ToLower(strings.TrimSpace(req.Query))
+	seen := make(map[string]struct{}, len(users))
 	out := make([]domain.Subscription, 0, len(users))
 	for _, u := range users {
+		id := defaultStr(u.SecUID, u.UID)
+		if id != "" {
+			seen[id] = struct{}{}
+		}
+		if needle != "" && !strings.Contains(strings.ToLower(id+" "+u.Nickname+" "+u.ShortID), needle) {
+			continue
+		}
 		out = append(out, d.toDomainSubscription(u))
+	}
+	if req.PageToken == "" {
+		for _, watched := range d.watchTargets() {
+			if _, ok := seen[watched]; ok {
+				continue
+			}
+			if needle != "" && !strings.Contains(strings.ToLower(watched), needle) {
+				continue
+			}
+			seen[watched] = struct{}{}
+			out = append(out, domain.Subscription{
+				SubscriptionID: watched,
+				AccountID:      d.cfg.AccountID,
+				Platform:       Platform,
+				Name:           watched,
+				Handle:         watched,
+				Kind:           "creator",
+			})
+		}
 	}
 	return provider.ListSubscriptionsResult{Subscriptions: out, NextPageToken: next}, nil
 }
@@ -945,6 +1132,7 @@ func (d *Driver) HandleSubscription(ctx context.Context, req provider.HandleSubs
 		d.mu.Lock()
 		delete(d.watchMap, target)
 		d.mu.Unlock()
+		d.poller.forget(target)
 		sub := d.toDomainSubscription(u)
 		return provider.HandleSubscriptionResult{Handled: true, Subscription: &sub}, nil
 	default:
@@ -1006,6 +1194,9 @@ func (d *Driver) SaveCollection(ctx context.Context, req provider.SaveCollection
 		id = extraString(req.Extras, "douyin.aweme_id")
 	}
 	if id == "" {
+		if !d.memMode {
+			return domain.CollectionItem{}, domain.WrapError(domain.ErrInvalidArgument, "source_message_id or extras[douyin.aweme_id] is required")
+		}
 		id = "fav-" + strconv.FormatInt(d.now().UnixNano(), 10)
 	}
 	aw, err := d.transport.SetCollectAweme(ctx, id, true)
@@ -1018,7 +1209,11 @@ func (d *Driver) SaveCollection(ctx context.Context, req provider.SaveCollection
 		if len(req.Tags) > 0 {
 			folderName = req.Tags[0]
 		}
-		_, _ = d.transport.MoveCollectAweme(ctx, id, folderID, folderName, false)
+		if moved, mErr := d.transport.MoveCollectAweme(ctx, id, folderID, folderName, false); mErr != nil {
+			return domain.CollectionItem{}, mErr
+		} else if moved.AwemeID != "" {
+			aw = moved
+		}
 	}
 	return d.toDomainCollection(aw), nil
 }

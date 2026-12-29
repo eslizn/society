@@ -203,6 +203,12 @@ func (m *MemoryTransport) SeedFeed(pub domain.Publication) string {
 	return pub.PublicationID
 }
 
+func (m *MemoryTransport) setSelfID(id string) {
+	m.mu.Lock()
+	m.selfID = strings.TrimSpace(id)
+	m.mu.Unlock()
+}
+
 func (m *MemoryTransport) SetCookie(_ context.Context, cookie string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()

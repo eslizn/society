@@ -1,7 +1,9 @@
 package x
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -171,4 +173,17 @@ func isAllDigits(s string) bool {
 		}
 	}
 	return true
+}
+
+func wrapTransportError(op string, err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, context.Canceled) {
+		return domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("%s canceled: %v", op, err), domain.WithRetryable(false, 0))
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("%s timed out: %v", op, err), domain.WithRetryable(true, 0))
+	}
+	return domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("%s: %v", op, err), domain.WithRetryable(true, 0))
 }

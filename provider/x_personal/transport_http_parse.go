@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/eslizn/society/core/domain"
@@ -18,6 +19,27 @@ func filterRetweets(items []domain.Publication) []domain.Publication {
 		out = append(out, it)
 	}
 	return out
+}
+
+func filterAuthorTweets(items []domain.Publication, authorRestID string) []domain.Publication {
+	if authorRestID == "" {
+		return items
+	}
+	out := make([]domain.Publication, 0, len(items))
+	for _, it := range items {
+		if it.AuthorID == "" || it.AuthorID == authorRestID {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+func guardCursor(next, prev string, count int) string {
+	next = strings.TrimSpace(next)
+	if count == 0 || next == "" || next == strings.TrimSpace(prev) {
+		return ""
+	}
+	return next
 }
 
 func (t *HTTPTransport) parseUserResults(raw []byte) []domain.Contact {
@@ -207,11 +229,12 @@ func (t *HTTPTransport) parseTweetResult(res any) (domain.Publication, bool) {
 	}, true
 }
 
-func extractArticleFromRaw(raw []byte) (title, markdown string) {
+func extractArticleFromRaw(raw []byte, targetID string) (title, markdown string) {
 	var root any
 	if json.Unmarshal(raw, &root) != nil {
 		return "", ""
 	}
+	targetID = strings.TrimSpace(targetID)
 	var walk func(v any)
 	walk = func(v any) {
 		if markdown != "" {
@@ -219,7 +242,14 @@ func extractArticleFromRaw(raw []byte) (title, markdown string) {
 		}
 		switch node := v.(type) {
 		case map[string]any:
-			if art, ok := node["article"].(map[string]any); ok {
+			m := node
+			if typ, _ := m["__typename"].(string); typ == "TweetWithVisibilityResults" {
+				if inner, ok := m["tweet"].(map[string]any); ok {
+					m = inner
+				}
+			}
+			restID := stringField(m, "rest_id")
+			if art, ok := m["article"].(map[string]any); ok && (targetID == "" || restID == "" || restID == targetID) {
 				if ar, ok := art["article_results"].(map[string]any); ok {
 					if r, ok := ar["result"].(map[string]any); ok {
 						title = stringField(r, "title")
@@ -234,7 +264,10 @@ func extractArticleFromRaw(raw []byte) (title, markdown string) {
 					}
 				}
 			}
-			for _, child := range node {
+			for k, child := range node {
+				if k == "article" && targetID != "" && restID != "" && restID != targetID {
+					continue
+				}
 				walk(child)
 			}
 		case []any:

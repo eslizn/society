@@ -243,6 +243,9 @@ func TestConversationRoomQRAndLabelGuardrails(t *testing.T) {
 	caps := capability.NewSet(
 		capability.RuntimeNativeProtocol,
 		capability.RoomRead,
+		capability.RoomQRCode,
+		capability.DirectoryLabelsRead,
+		capability.RoomFriendshipRead,
 		capability.DirectoryContactManage,
 	)
 	drv := &convLabelTestDriver{

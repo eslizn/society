@@ -25,7 +25,7 @@ func (e *Engine) UploadMedia(ctx context.Context, accountID string, req provider
 	if err := req.Extras.Validate(); err != nil {
 		return domain.MediaRef{}, err
 	}
-	release, _, rt, err := e.beginOp(ctx, accountID, true)
+	release, _, rt, err := e.beginStagingWrite(ctx, accountID)
 	if err != nil {
 		return domain.MediaRef{}, err
 	}
@@ -35,11 +35,13 @@ func (e *Engine) UploadMedia(ctx context.Context, accountID string, req provider
 	if err != nil {
 		return domain.MediaRef{}, err
 	}
+	if err := validateExtrasForScope(req.Extras, rt.driver.Descriptor().ExtraSchemas, "media"); err != nil {
+		return domain.MediaRef{}, err
+	}
 	ref, err := port.UploadMedia(ctx, req)
 	if err != nil {
 		return domain.MediaRef{}, domain.NormalizeError(err)
 	}
-	e.recordWriteCooldown(ctx, accountID)
 	return ref, nil
 }
 
@@ -82,6 +84,9 @@ func (e *Engine) ResolveMediaRef(ctx context.Context, accountID string, ref doma
 // UploadBlob stores a content-addressed blob in the hub's BlobStore, computing
 // its SHA-256 digest and verifying any caller-supplied expected digest.
 func (e *Engine) UploadBlob(ctx context.Context, meta domain.BlobMeta, data []byte) (domain.BlobMeta, bool, error) {
+	if err := meta.Extras.Validate(); err != nil {
+		return domain.BlobMeta{}, false, err
+	}
 	sum := sha256.Sum256(data)
 	digest := hex.EncodeToString(sum[:])
 	if meta.BlobSHA256 != "" && meta.BlobSHA256 != digest {

@@ -218,8 +218,10 @@ func NormalizeError(err error) error {
 	}
 	for _, entry := range failureCodes {
 		if errors.Is(err, entry.sentinel) {
-			if de, ok := AsDomainError(err); ok && de.Sentinel == entry.sentinel {
-				return de
+			if de, ok := AsDomainError(err); ok && errors.Is(de.Sentinel, entry.sentinel) {
+				cp := *de
+				cp.Sentinel = entry.sentinel
+				return &cp
 			}
 			return entry.sentinel
 		}

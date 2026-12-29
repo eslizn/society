@@ -98,9 +98,12 @@ const (
 	MessagingTranscribe     Cap = "messaging.transcribe"
 	DirectoryTargetSettings Cap = "directory.target_settings"
 	DirectoryContactManage  Cap = "directory.contact_manage"
+	DirectoryLabelsRead     Cap = "directory.labels_read"
 	RoomCreate              Cap = "room.create"
 	RoomLeave               Cap = "room.leave"
 	RoomSettings            Cap = "room.settings"
+	RoomQRCode              Cap = "room.qr_code"
+	RoomFriendshipRead      Cap = "room.friendship_read"
 
 	// FeedPort capabilities.
 	FeedRead          Cap = "feed.read"
@@ -130,7 +133,7 @@ var allCaps = []Cap{
 	AnalyticsAccount, AnalyticsContent,
 	WebhookInbound,
 	ProfileRead, ProfileWrite, ProfileStatus, PresenceTyping,
-	MessagingSearch, MessagingTranslate, MessagingTranscribe, DirectoryTargetSettings, DirectoryContactManage, RoomCreate, RoomLeave, RoomSettings,
+	MessagingSearch, MessagingTranslate, MessagingTranscribe, DirectoryTargetSettings, DirectoryContactManage, DirectoryLabelsRead, RoomCreate, RoomLeave, RoomSettings, RoomQRCode, RoomFriendshipRead,
 	FeedRead, FeedPin, FeedArticleRead, SubscriptionRead, SubscriptionWrite,
 	CollectionRead, CollectionWrite,
 	PaymentRead, PaymentAct,
@@ -152,7 +155,7 @@ func Category(c Cap) string {
 
 // IsWriteCap reports whether c represents an outbound write, publish,
 // engagement mutation, or room moderation action subject to account-level
-// WriteEnabled and Cooldown guardrails.
+// WriteEnabled guardrails.
 func IsWriteCap(c Cap) bool {
 	switch c {
 	case MessagingSend, MessagingReply, MessagingRecall, MessagingEdit, MessagingForward, MessagingMarkRead,
@@ -169,6 +172,13 @@ func IsWriteCap(c Cap) bool {
 	default:
 		return false
 	}
+}
+
+// IsCooldownWriteCap reports whether c is subject to the account-level write
+// cooldown window. Staging writes (MediaUpload and PublishDraft) still require
+// WriteEnabled=true but are exempt from cooldown enforcement.
+func IsCooldownWriteCap(c Cap) bool {
+	return IsWriteCap(c) && c != MediaUpload && c != PublishDraft
 }
 
 // Set is a deduplicated collection of canonical capabilities with deterministic
@@ -377,10 +387,10 @@ func (r *Report) Disable(cap Cap, reason i18n.Text) {
 //   - When writeEnabled is false, every active write/publish/engage/moderate
 //     capability is stripped from ActiveCaps, its DisabledReasons entry is
 //     populated, and a warning SummaryChip ("guardrail.write_disabled") is appended.
-//   - When coolingDownUntil is strictly after now, every remaining active write
-//     capability is stripped from ActiveCaps, its DisabledReasons entry is
-//     populated with remaining duration metadata, and a warning SummaryChip
-//     ("guardrail.cooldown") is appended.
+//   - When coolingDownUntil is strictly after now, every remaining active
+//     non-staging write capability (IsCooldownWriteCap) is stripped from
+//     ActiveCaps, its DisabledReasons entry is populated with remaining duration
+//     metadata, and a warning SummaryChip ("guardrail.cooldown") is appended.
 func ApplyGuardrails(report Report, writeEnabled bool, coolingDownUntil time.Time, now time.Time) Report {
 	out := report.Clone()
 	if out.DisabledReasons == nil {
@@ -422,7 +432,7 @@ func ApplyGuardrails(report Report, writeEnabled bool, coolingDownUntil time.Tim
 			},
 		}
 		for _, c := range out.ActiveCaps.Slice() {
-			if IsWriteCap(c) {
+			if IsCooldownWriteCap(c) {
 				out.ActiveCaps.Remove(c)
 				if _, exists := out.DisabledReasons[c]; !exists {
 					out.DisabledReasons[c] = reason

@@ -31,6 +31,7 @@ type HTTPTransport struct {
 	now                func() time.Time
 	txGen              TransactionIDGenerator
 	uploadChunkBytes   int
+	allowGuestFallback bool
 	apiBaseURL         string
 	guestAPIBaseURL    string
 	uploadBaseURL      string
@@ -51,10 +52,14 @@ type HTTPTransport struct {
 }
 
 // NewHTTPTransport builds a live dual-mode X Web HTTPTransport with Proxy: nil
-// when client is nil.
+// when client or client.Transport is nil.
 func NewHTTPTransport(cfg Config, client *http.Client, now func() time.Time, txGen TransactionIDGenerator, uploadChunkBytes int) *HTTPTransport {
 	if client == nil {
 		client = newDefaultHTTPClient()
+	} else if client.Transport == nil {
+		cloned := *client
+		cloned.Transport = newDefaultHTTPClient().Transport
+		client = &cloned
 	}
 	if now == nil {
 		now = time.Now
@@ -68,6 +73,7 @@ func NewHTTPTransport(cfg Config, client *http.Client, now func() time.Time, txG
 		now:                now,
 		txGen:              txGen,
 		uploadChunkBytes:   uploadChunkBytes,
+		allowGuestFallback: cfg.AllowGuestFallback,
 		apiBaseURL:         strings.TrimRight(defaultStr(cfg.APIBaseURL, defaultAPIBaseURL), "/"),
 		guestAPIBaseURL:    strings.TrimRight(defaultStr(cfg.GuestAPIBaseURL, defaultGuestAPIBaseURL), "/"),
 		uploadBaseURL:      strings.TrimRight(defaultStr(cfg.UploadBaseURL, defaultUploadBaseURL), "/"),
@@ -116,40 +122,61 @@ func (t *HTTPTransport) SelfUserID() string {
 	return t.creds.TWID
 }
 
+func (t *HTTPTransport) ensureSelfUserID(ctx context.Context) (string, error) {
+	if id := t.SelfUserID(); id != "" {
+		return id, nil
+	}
+	prof, err := t.GetOwnProfile(ctx)
+	if err != nil {
+		return "", err
+	}
+	if prof.UserID == "" {
+		return "", domain.WrapError(domain.ErrAuthRequired, "unable to resolve authenticated X user ID")
+	}
+	return prof.UserID, nil
+}
+
 func (t *HTTPTransport) mergeSetCookies(hdr http.Header) {
 	if hdr == nil {
 		return
 	}
-	scs := hdr.Values("Set-Cookie")
-	if len(scs) == 0 {
+	parsed := (&http.Response{Header: hdr}).Cookies()
+	if len(parsed) == 0 {
 		return
 	}
+	now := t.now().UTC()
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.cookies == nil {
 		t.cookies = make(map[string]string)
 	}
 	changed := false
-	for _, sc := range scs {
-		pair, _, _ := strings.Cut(sc, ";")
-		k, v, ok := strings.Cut(strings.TrimSpace(pair), "=")
-		if ok && strings.TrimSpace(k) != "" {
-			k = strings.TrimSpace(k)
-			v = strings.TrimSpace(v)
-			if v != "" {
-				t.cookies[k] = v
+	for _, c := range parsed {
+		k := strings.TrimSpace(c.Name)
+		if k == "" {
+			continue
+		}
+		v := strings.TrimSpace(c.Value)
+		expired := c.MaxAge < 0 || (!c.Expires.IsZero() && !c.Expires.After(now))
+		if expired || v == "" {
+			if _, ok := t.cookies[k]; ok {
+				delete(t.cookies, k)
 				changed = true
 			}
+			if (k == "auth_token" && t.creds.AuthToken != "") || (k == "ct0" && t.creds.CT0 != "") {
+				changed = true
+			}
+			continue
+		}
+		if t.cookies[k] != v {
+			t.cookies[k] = v
+			changed = true
 		}
 	}
 	if changed {
 		t.creds.Cookie = buildCookieHeader(t.cookies)
-		if v := t.cookies["auth_token"]; v != "" {
-			t.creds.AuthToken = v
-		}
-		if v := t.cookies["ct0"]; v != "" {
-			t.creds.CT0 = v
-		}
+		t.creds.AuthToken = t.cookies["auth_token"]
+		t.creds.CT0 = t.cookies["ct0"]
 		if t.creds.TWID == "" {
 			t.creds.TWID = extractSelfUserID(t.creds.Cookie, "")
 		}
@@ -285,7 +312,8 @@ func (t *HTTPTransport) inspectGraphQLErrors(body []byte, opName string, hdr htt
 		} `json:"errors"`
 	}
 	if json.Unmarshal(body, &env) != nil {
-		return true, false, nil
+		return false, false, domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("x %s returned invalid JSON", opName),
+			domain.WithRetryable(true, 0))
 	}
 	trimmed := bytes.TrimSpace(env.Data)
 	hasData = len(trimmed) > 0 && string(trimmed) != "null" && string(trimmed) != "{}"
@@ -308,7 +336,7 @@ func (t *HTTPTransport) doGraphQLGET(ctx context.Context, opName, variablesJSON,
 		q.Set("fieldToggles", togglesJSON)
 	}
 	authed := t.HasAuthTicket()
-	if requireAuth && !authed {
+	if !authed && (requireAuth || !t.allowGuestFallback) {
 		return nil, domain.WrapError(domain.ErrAuthRequired, fmt.Sprintf("x %s requires authenticated session credentials", opName),
 			domain.WithRemediation("submit auth_token and ct0 via SubmitAuth"))
 	}
@@ -372,29 +400,27 @@ func (t *HTTPTransport) doGraphQLGET(ctx context.Context, opName, variablesJSON,
 			return nil, wrapTransportError("read x guest "+opName, readErr)
 		}
 		rateExhausted := strings.TrimSpace(resp.Header.Get("x-rate-limit-remaining")) == "0"
-		shouldRotate := attempt == 0 && (resp.StatusCode == http.StatusUnauthorized ||
-			resp.StatusCode == http.StatusForbidden ||
-			resp.StatusCode == http.StatusTooManyRequests ||
-			rateExhausted)
-		if shouldRotate {
-			lastErr = mapHTTPError(resp.StatusCode, fmt.Sprintf("x guest %s rejected", opName), resp.Header, t.now().UTC(), false)
-			if resp.StatusCode == http.StatusOK && rateExhausted {
-				t.mu.Lock()
-				t.tokenExpiry = time.Time{}
-				t.mu.Unlock()
-				return body, nil
-			}
-			continue
-		}
 		if resp.StatusCode >= 400 {
-			return nil, mapHTTPError(resp.StatusCode, fmt.Sprintf("x guest %s failed", opName), resp.Header, t.now().UTC(), false)
+			mapped := mapHTTPError(resp.StatusCode, fmt.Sprintf("x guest %s failed", opName), resp.Header, t.now().UTC(), false)
+			if attempt == 0 && (resp.StatusCode == http.StatusUnauthorized ||
+				resp.StatusCode == http.StatusForbidden ||
+				resp.StatusCode == http.StatusTooManyRequests) {
+				lastErr = mapped
+				continue
+			}
+			return nil, mapped
 		}
 		if hasData, rotate, gqlErr := t.inspectGraphQLErrors(body, opName, resp.Header, t.now().UTC(), false); !hasData && gqlErr != nil {
-			if attempt == 0 && rotate {
+			if attempt == 0 && (rotate || rateExhausted) {
 				lastErr = gqlErr
 				continue
 			}
 			return nil, gqlErr
+		}
+		if rateExhausted {
+			t.mu.Lock()
+			t.tokenExpiry = time.Time{}
+			t.mu.Unlock()
 		}
 		return body, nil
 	}
@@ -442,8 +468,11 @@ func (t *HTTPTransport) doGraphQLPOST(ctx context.Context, opName string, variab
 		return nil, wrapTransportError("read x "+opName, readErr)
 	}
 	if resp.StatusCode >= 400 {
-		if _, _, gqlErr := t.inspectGraphQLErrors(body, opName, resp.Header, t.now().UTC(), true); gqlErr != nil {
-			return nil, gqlErr
+		var check map[string]any
+		if json.Unmarshal(body, &check) == nil {
+			if _, _, gqlErr := t.inspectGraphQLErrors(body, opName, resp.Header, t.now().UTC(), true); gqlErr != nil {
+				return nil, gqlErr
+			}
 		}
 		return nil, mapHTTPError(resp.StatusCode, fmt.Sprintf("x %s failed", opName), resp.Header, t.now().UTC(), true)
 	}
@@ -497,10 +526,17 @@ func (t *HTTPTransport) doREST(ctx context.Context, baseURL, method, path string
 		return nil, wrapTransportError("read x REST "+path, readErr)
 	}
 	if resp.StatusCode >= 400 {
-		if _, _, gqlErr := t.inspectGraphQLErrors(body, path, resp.Header, t.now().UTC(), true); gqlErr != nil {
-			return nil, gqlErr
+		var check map[string]any
+		if json.Unmarshal(body, &check) == nil {
+			if _, _, gqlErr := t.inspectGraphQLErrors(body, path, resp.Header, t.now().UTC(), true); gqlErr != nil {
+				return nil, gqlErr
+			}
 		}
 		return nil, mapHTTPError(resp.StatusCode, fmt.Sprintf("x REST %s failed", path), resp.Header, t.now().UTC(), true)
+	}
+	if trimmed := bytes.TrimSpace(body); len(trimmed) > 0 && trimmed[0] == '<' {
+		return nil, domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("x REST %s returned unexpected HTML response", path),
+			domain.WithRetryable(true, 0))
 	}
 	return body, nil
 }

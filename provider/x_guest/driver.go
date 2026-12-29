@@ -2,6 +2,7 @@ package xguest
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -163,11 +164,12 @@ func (d *Driver) requireOnline() error {
 
 func (d *Driver) watchHandles() []string {
 	d.mu.RLock()
-	defer d.mu.RUnlock()
 	out := make([]string, 0, len(d.watchMap))
 	for _, s := range d.watchMap {
 		out = append(out, s.SubscriptionID)
 	}
+	d.mu.RUnlock()
+	slices.Sort(out)
 	return out
 }
 

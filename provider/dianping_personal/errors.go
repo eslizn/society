@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -58,23 +59,29 @@ func parseRetryAfter(hdr http.Header, now time.Time) time.Duration {
 }
 
 func classifyRedirectOrBody(finalURL string, status int, contentType string, body []byte, hdr http.Header, now time.Time) error {
-	lowerURL := strings.ToLower(finalURL)
+	urlTarget := ""
+	if u, err := url.Parse(finalURL); err == nil {
+		urlTarget = strings.ToLower(u.Host + u.Path)
+	} else {
+		beforeQuery, _, _ := strings.Cut(finalURL, "?")
+		urlTarget = strings.ToLower(beforeQuery)
+	}
 	prefix := strings.ToLower(strings.TrimSpace(string(body[:min(len(body), 1024)])))
 
-	if strings.Contains(lowerURL, "verify.meituan.com") || strings.Contains(lowerURL, "/yoda") || strings.Contains(lowerURL, "hippo") ||
-		strings.Contains(prefix, "verify.meituan.com") || strings.Contains(prefix, "yoda") && strings.HasPrefix(prefix, "<") {
+	if strings.Contains(urlTarget, "verify.meituan.com") || strings.Contains(urlTarget, "/yoda") || strings.Contains(urlTarget, "hippo") ||
+		(strings.HasPrefix(prefix, "<") && (strings.Contains(prefix, "verify.meituan.com") || strings.Contains(prefix, "yoda"))) {
 		return domain.WrapError(domain.ErrPermissionDenied, "Dianping redirected to verification challenge",
 			domain.WithRetryable(false, 0),
 			domain.WithRemediation("configure a fresh logged-in cookie or an authorized data_gateway_url fallback; Society never bypasses yoda/CAPTCHA challenges"),
 			domain.WithDetail("final_url", finalURL))
 	}
-	if strings.Contains(lowerURL, "mlogin") || strings.Contains(lowerURL, "pclogin") || strings.Contains(lowerURL, "account.dianping.com") {
+	if strings.Contains(urlTarget, "mlogin") || strings.Contains(urlTarget, "pclogin") || strings.Contains(urlTarget, "account.dianping.com") {
 		return domain.WrapError(domain.ErrAuthRequired, "Dianping redirected to login page",
 			domain.WithRetryable(false, 0),
 			domain.WithRemediation("provide a fresh logged-in Dianping Cookie (dper, ll, uamo, ctu)"),
 			domain.WithDetail("final_url", finalURL))
 	}
-	if strings.Contains(lowerURL, "/error/error_page") || status == http.StatusNotFound {
+	if strings.Contains(urlTarget, "/error/error_page") || status == http.StatusNotFound {
 		return domain.WrapError(domain.ErrNotFound, "Dianping resource not found",
 			domain.WithDetail("http_status", status),
 			domain.WithDetail("final_url", finalURL))
@@ -124,8 +131,12 @@ func wrapTransportError(op string, err error) error {
 	if err == nil {
 		return nil
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.Canceled) {
 		return domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("%s canceled: %v", op, err),
+			domain.WithRetryable(false, 0))
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("%s timed out: %v", op, err),
 			domain.WithRetryable(true, 0))
 	}
 	return domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("%s failed", op),

@@ -615,7 +615,6 @@ func TestXPlanTierCapabilities(t *testing.T) {
 	freeRep := makeDriver("free").ResolveCapabilities(ctx)
 	for _, disabledCap := range []capability.Cap{
 		capability.MessagingSend,
-		capability.MessagingReply,
 		capability.MessagingHistory,
 		capability.EngageCommentsRead,
 		capability.AnalyticsAccount,
@@ -645,5 +644,15 @@ func TestXPlanTierCapabilities(t *testing.T) {
 		if len(rep.ActiveCaps) != len(rep.StaticCaps) {
 			t.Fatalf("%s tier expected all static caps active, got %d/%d", tier, len(rep.ActiveCaps), len(rep.StaticCaps))
 		}
+		if rep.StaticCaps.Has(capability.MessagingReply) {
+			t.Fatalf("x.api_v2 must not declare MessagingReply")
+		}
+	}
+
+	drv := makeDriver("pro")
+	if _, err := drv.(provider.MessagingPort).ReplyMessage(ctx, provider.ReplyMessageRequest{
+		TargetID: "u1", ReplyToMessageID: "m1", Text: "reply",
+	}); !errors.Is(err, domain.ErrUnsupportedCapability) {
+		t.Fatalf("expected ErrUnsupportedCapability from ReplyMessage, got %v", err)
 	}
 }

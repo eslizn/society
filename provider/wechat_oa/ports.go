@@ -70,6 +70,13 @@ func (d *Driver) sendCustomMessage(
 	if mediaID == "" {
 		mediaID, _ = extras.GetString("wechat.media_id")
 	}
+	if mediaID == "" && len(media) > 0 && (kind == domain.MessageKindImage || kind == domain.MessageKindAudio || kind == domain.MessageKindVideo) {
+		uploaded, err := d.UploadMedia(ctx, provider.UploadMediaRequest{Ref: media[0], Purpose: "message"})
+		if err != nil {
+			return domain.Message{}, err
+		}
+		mediaID, _ = uploaded.Extras.GetString("wechat.media_id")
+	}
 
 	switch kind {
 	case domain.MessageKindImage:
@@ -280,7 +287,9 @@ func (d *Driver) SearchContacts(ctx context.Context, req provider.SearchContacts
 	d.mu.RUnlock()
 
 	if !hasCached {
-		_, _ = d.SyncDirectory(ctx, provider.SyncDirectoryRequest{IncludeContacts: true})
+		if _, err := d.SyncDirectory(ctx, provider.SyncDirectoryRequest{IncludeContacts: true}); err != nil {
+			return provider.SearchContactsResult{}, err
+		}
 	}
 
 	d.mu.RLock()
@@ -781,7 +790,7 @@ func (d *Driver) UploadMedia(ctx context.Context, req provider.UploadMediaReques
 		var err error
 		data, meta, err = d.host.ResolveBlob(ctx, req.Ref.BlobSHA256)
 		if err != nil {
-			return domain.MediaRef{}, domain.WrapError(domain.ErrNotFound, fmt.Sprintf("resolve blob: %v", err))
+			return domain.MediaRef{}, domain.NormalizeError(err)
 		}
 		if filename == "" {
 			filename = meta.Filename
@@ -796,15 +805,19 @@ func (d *Driver) UploadMedia(ctx context.Context, req provider.UploadMediaReques
 		}
 		resp, err := d.httpClient.Do(httpReq)
 		if err != nil {
-			return domain.MediaRef{}, domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("fetch remote media: %v", err), domain.WithRetryable(true, 0))
+			return domain.MediaRef{}, wrapTransportError("fetch remote media", err)
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode >= 400 {
 			return domain.MediaRef{}, mapWeChatError(resp.StatusCode, resp.Header, 0, "")
 		}
-		data, err = io.ReadAll(io.LimitReader(resp.Body, 20<<20))
+		const maxRemoteBytes = 20 << 20
+		data, err = io.ReadAll(io.LimitReader(resp.Body, maxRemoteBytes+1))
 		if err != nil {
-			return domain.MediaRef{}, domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("read remote media: %v", err), domain.WithRetryable(true, 0))
+			return domain.MediaRef{}, wrapTransportError("read remote media", err)
+		}
+		if len(data) > maxRemoteBytes {
+			return domain.MediaRef{}, domain.WrapError(domain.ErrPayloadTooLarge, "remote media exceeds 20 MiB WeChat OA upload limit")
 		}
 	}
 
@@ -856,53 +869,60 @@ func (d *Driver) DownloadMedia(ctx context.Context, ref domain.MediaRef) (io.Rea
 		return nil, domain.BlobMeta{}, domain.WrapError(domain.ErrInvalidArgument, "DownloadMedia requires extras[\"wechat.media_id\"]")
 	}
 
-	tok, err := d.getAccessToken(ctx, false)
-	if err != nil {
-		return nil, domain.BlobMeta{}, err
-	}
 	bodyBytes, _ := json.Marshal(map[string]string{"media_id": mediaID})
-	fullURL := fmt.Sprintf("%s/cgi-bin/material/get_material?access_token=%s", d.apiBaseURL, url.QueryEscape(tok))
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, fullURL, bytes.NewReader(bodyBytes))
-	if err != nil {
-		return nil, domain.BlobMeta{}, domain.WrapError(domain.ErrInvalidArgument, fmt.Sprintf("build get_material request: %v", err))
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-
-	resp, err := d.httpClient.Do(httpReq)
-	if err != nil {
-		return nil, domain.BlobMeta{}, domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("get_material transport error: %v", err), domain.WithRetryable(true, 0))
-	}
-	if resp.StatusCode >= 400 {
-		resp.Body.Close()
-		return nil, domain.BlobMeta{}, mapWeChatError(resp.StatusCode, resp.Header, 0, "")
-	}
-
-	// WeChat returns JSON with errcode != 0 on error even with HTTP 200.
-	ct := resp.Header.Get("Content-Type")
-	if strings.Contains(strings.ToLower(ct), "application/json") || strings.Contains(strings.ToLower(ct), "text/plain") {
-		raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-		resp.Body.Close()
+	for attempt := 0; attempt < 2; attempt++ {
+		tok, err := d.getAccessToken(ctx, attempt > 0)
 		if err != nil {
-			return nil, domain.BlobMeta{}, domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("read get_material body: %v", err), domain.WithRetryable(true, 0))
+			return nil, domain.BlobMeta{}, err
 		}
-		var errBody wcErrorBody
-		if json.Unmarshal(raw, &errBody) == nil && errBody.ErrCode != 0 {
-			return nil, domain.BlobMeta{}, mapWeChatError(resp.StatusCode, resp.Header, errBody.ErrCode, errBody.ErrMsg)
+		fullURL := fmt.Sprintf("%s/cgi-bin/material/get_material?access_token=%s", d.apiBaseURL, url.QueryEscape(tok))
+		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, fullURL, bytes.NewReader(bodyBytes))
+		if err != nil {
+			return nil, domain.BlobMeta{}, domain.WrapError(domain.ErrInvalidArgument, fmt.Sprintf("build get_material request: %v", err))
 		}
-		return io.NopCloser(bytes.NewReader(raw)), domain.BlobMeta{
+		httpReq.Header.Set("Content-Type", "application/json")
+
+		resp, err := d.httpClient.Do(httpReq)
+		if err != nil {
+			return nil, domain.BlobMeta{}, wrapTransportError("get_material", err)
+		}
+		if resp.StatusCode >= 400 {
+			resp.Body.Close()
+			return nil, domain.BlobMeta{}, mapWeChatError(resp.StatusCode, resp.Header, 0, "")
+		}
+
+		// WeChat returns JSON with errcode != 0 on error even with HTTP 200.
+		ct := resp.Header.Get("Content-Type")
+		if strings.Contains(strings.ToLower(ct), "application/json") || strings.Contains(strings.ToLower(ct), "text/plain") {
+			raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+			resp.Body.Close()
+			if err != nil {
+				return nil, domain.BlobMeta{}, wrapTransportError("read get_material", err)
+			}
+			var errBody wcErrorBody
+			if json.Unmarshal(raw, &errBody) == nil && errBody.ErrCode != 0 {
+				if isTokenExpiredCode(errBody.ErrCode) && attempt == 0 {
+					d.invalidateToken()
+					continue
+				}
+				return nil, domain.BlobMeta{}, mapWeChatError(resp.StatusCode, resp.Header, errBody.ErrCode, errBody.ErrMsg)
+			}
+			return io.NopCloser(bytes.NewReader(raw)), domain.BlobMeta{
+				AccountID: d.cfg.AccountID,
+				MimeType:  ct,
+				Filename:  ref.Filename,
+				SizeBytes: int64(len(raw)),
+			}, nil
+		}
+
+		return resp.Body, domain.BlobMeta{
 			AccountID: d.cfg.AccountID,
 			MimeType:  ct,
 			Filename:  ref.Filename,
-			SizeBytes: int64(len(raw)),
+			SizeBytes: resp.ContentLength,
 		}, nil
 	}
-
-	return resp.Body, domain.BlobMeta{
-		AccountID: d.cfg.AccountID,
-		MimeType:  ct,
-		Filename:  ref.Filename,
-		SizeBytes: resp.ContentLength,
-	}, nil
+	return nil, domain.BlobMeta{}, domain.WrapError(domain.ErrAuthRequired, "wechat access_token refresh exhausted")
 }
 
 func (d *Driver) ResolveMediaRef(ctx context.Context, ref domain.MediaRef) (domain.MediaRef, error) {
@@ -1081,16 +1101,18 @@ func (d *Driver) verifyWebhookSignature(q map[string][]string, encrypt string) e
 	}
 	timestamp := queryFirst(q, "timestamp")
 	nonce := queryFirst(q, "nonce")
-	sig := queryFirst(q, "signature")
 	if encrypt != "" {
-		if msgSig := queryFirst(q, "msg_signature"); msgSig != "" {
-			expected := computeWeChatSignature(d.webhookToken, timestamp, nonce, encrypt)
-			if subtle.ConstantTimeCompare([]byte(expected), []byte(msgSig)) != 1 {
-				return domain.WrapError(domain.ErrPermissionDenied, "invalid WeChat msg_signature")
-			}
-			return nil
+		msgSig := queryFirst(q, "msg_signature")
+		if msgSig == "" {
+			return domain.WrapError(domain.ErrPermissionDenied, "missing WeChat msg_signature for encrypted webhook")
 		}
+		expected := computeWeChatSignature(d.webhookToken, timestamp, nonce, encrypt)
+		if subtle.ConstantTimeCompare([]byte(expected), []byte(msgSig)) != 1 {
+			return domain.WrapError(domain.ErrPermissionDenied, "invalid WeChat msg_signature")
+		}
+		return nil
 	}
+	sig := queryFirst(q, "signature")
 	expected := computeWeChatSignature(d.webhookToken, timestamp, nonce)
 	if subtle.ConstantTimeCompare([]byte(expected), []byte(sig)) != 1 {
 		return domain.WrapError(
@@ -1131,11 +1153,16 @@ func (d *Driver) decryptWeChatXML(encryptedB64 string) ([]byte, error) {
 	if len(plain) < 20 {
 		return nil, domain.WrapError(domain.ErrInvalidArgument, "decrypted WeChat payload too short")
 	}
-	msgLen := int(binary.BigEndian.Uint32(plain[16:20]))
-	if msgLen < 0 || 20+msgLen > len(plain) {
+	msgLen := binary.BigEndian.Uint32(plain[16:20])
+	if uint64(msgLen) > uint64(len(plain)-20) {
 		return nil, domain.WrapError(domain.ErrInvalidArgument, "invalid message length in decrypted WeChat payload")
 	}
-	return plain[20 : 20+msgLen], nil
+	end := 20 + int(msgLen)
+	trailingAppID := string(plain[end:])
+	if d.appID != "" && trailingAppID != "" && trailingAppID != d.appID {
+		return nil, domain.WrapError(domain.ErrPermissionDenied, "WeChat encrypted webhook app_id mismatch")
+	}
+	return plain[20:end], nil
 }
 
 func (d *Driver) HandleWebhook(ctx context.Context, req provider.WebhookRequest) (provider.WebhookResponse, error) {

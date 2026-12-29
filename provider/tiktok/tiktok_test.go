@@ -246,8 +246,8 @@ func TestTikTokAPIFlowsWebhookAndErrors(t *testing.T) {
 		Headers: badHdr,
 		Body:    body,
 	})
-	if err != nil || badResp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("expected 401 on invalid signature, got %+v err=%v", badResp, err)
+	if !errors.Is(err, domain.ErrPermissionDenied) || badResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 and ErrPermissionDenied on invalid signature, got %+v err=%v", badResp, err)
 	}
 	goodHdr := http.Header{}
 	goodHdr.Set("TikTok-Signature", signTikTokBody("wh-secret-42", "1700000000", body))

@@ -2,6 +2,7 @@ package douyinpersonal
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"time"
 
@@ -10,6 +11,11 @@ import (
 	"github.com/eslizn/society/core/i18n"
 	"github.com/eslizn/society/core/seam/provider"
 )
+
+type dyAuthWatcher struct {
+	ch     chan domain.AuthChallenge
+	closed bool
+}
 
 // Driver implements AccountDriver and 10 optional ports for douyin.personal_web.
 type Driver struct {
@@ -20,19 +26,21 @@ type Driver struct {
 	transport WebTransport
 	events    chan domain.EventEnvelope
 
-	mu         sync.RWMutex
-	started    bool
-	stopped    bool
-	authed     bool
-	lastErr    string
-	lastCheck  time.Time
-	activeQR   string
-	activeAuth domain.AuthChallenge
-	memMode    bool
-	watchMap   map[string]struct{}
-	pollCancel context.CancelFunc
-	pollDone   chan struct{}
-	poller     *poller
+	mu           sync.RWMutex
+	lifeGen      uint64
+	started      bool
+	stopped      bool
+	authed       bool
+	lastErr      string
+	lastCheck    time.Time
+	activeQR     string
+	activeAuth   domain.AuthChallenge
+	authWatchers map[*dyAuthWatcher]struct{}
+	memMode      bool
+	watchMap     map[string]struct{}
+	pollCancel   context.CancelFunc
+	pollDone     chan struct{}
+	poller       *poller
 }
 
 var (
@@ -59,15 +67,16 @@ func newDriver(desc provider.ProviderDescriptor, cfg provider.AccountConfig, web
 		watchMap[u] = struct{}{}
 	}
 	d := &Driver{
-		desc:      desc,
-		cfg:       cfg,
-		webCfg:    webCfg,
-		host:      host,
-		transport: tr,
-		events:    make(chan domain.EventEnvelope, 64),
-		authed:    webCfg.Cookie != "" || isMem,
-		memMode:   isMem,
-		watchMap:  watchMap,
+		desc:         desc,
+		cfg:          cfg,
+		webCfg:       webCfg,
+		host:         host,
+		transport:    tr,
+		events:       make(chan domain.EventEnvelope, 64),
+		authed:       webCfg.Cookie != "" || isMem,
+		authWatchers: make(map[*dyAuthWatcher]struct{}),
+		memMode:      isMem,
+		watchMap:     watchMap,
 	}
 	d.poller = newPoller(webCfg.PollInterval, d.watchTargets, d.fetchWatched, d.emitInboundPublication)
 	return d
@@ -90,6 +99,8 @@ func (d *Driver) Start(ctx context.Context) error {
 		return wrapTransportError("start douyin.personal_web", ctx.Err())
 	}
 	d.mu.Lock()
+	d.lifeGen++
+	gen := d.lifeGen
 	d.started = true
 	d.stopped = false
 	d.lastCheck = d.now()
@@ -100,24 +111,32 @@ func (d *Driver) Start(ctx context.Context) error {
 	if mem {
 		ok, err := d.transport.CheckSession(ctx)
 		d.mu.Lock()
-		if err == nil {
-			d.authed = ok
+		if d.lifeGen == gen && d.started && !d.stopped {
+			if err == nil {
+				d.authed = ok
+			}
+			d.ensurePollerLocked()
 		}
-		d.ensurePollerLocked()
 		d.mu.Unlock()
 		return nil
 	}
 	if hasCookie {
 		ok, err := d.transport.CheckSession(ctx)
 		d.mu.Lock()
-		if err == nil && ok {
-			d.authed = true
-			d.lastErr = ""
-		} else if err != nil {
-			d.authed = false
-			d.lastErr = err.Error()
+		if d.lifeGen == gen && d.started && !d.stopped {
+			if err == nil && ok {
+				d.authed = true
+				d.lastErr = ""
+			} else {
+				d.authed = false
+				if err != nil {
+					d.lastErr = err.Error()
+				} else {
+					d.lastErr = "douyin session is not authenticated"
+				}
+			}
+			d.ensurePollerLocked()
 		}
-		d.ensurePollerLocked()
 		d.mu.Unlock()
 	}
 	return nil
@@ -133,23 +152,9 @@ func (d *Driver) ensurePollerLocked() {
 	}
 }
 
-func (d *Driver) stopPoller() {
-	d.mu.Lock()
-	cancel := d.pollCancel
-	done := d.pollDone
-	d.pollCancel = nil
-	d.pollDone = nil
-	d.mu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-	if done != nil {
-		<-done
-	}
-}
-
 func (d *Driver) Stop(_ context.Context) error {
 	d.mu.Lock()
+	d.lifeGen++
 	d.started = false
 	d.stopped = true
 	d.lastCheck = d.now()
@@ -157,6 +162,13 @@ func (d *Driver) Stop(_ context.Context) error {
 	done := d.pollDone
 	d.pollCancel = nil
 	d.pollDone = nil
+	for w := range d.authWatchers {
+		if !w.closed {
+			w.closed = true
+			close(w.ch)
+		}
+		delete(d.authWatchers, w)
+	}
 	d.mu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -165,6 +177,33 @@ func (d *Driver) Stop(_ context.Context) error {
 		<-done
 	}
 	return nil
+}
+
+func (d *Driver) notifyAuthWatchersLocked(ch domain.AuthChallenge) {
+	terminal := ch.Kind == domain.AuthStepKindCompleted || ch.Kind == domain.AuthStepKindFailed
+	for w := range d.authWatchers {
+		if w.closed {
+			delete(d.authWatchers, w)
+			continue
+		}
+		select {
+		case w.ch <- ch:
+		default:
+			select {
+			case <-w.ch:
+			default:
+			}
+			select {
+			case w.ch <- ch:
+			default:
+			}
+		}
+		if terminal {
+			w.closed = true
+			close(w.ch)
+			delete(d.authWatchers, w)
+		}
+	}
 }
 
 func (d *Driver) Health(_ context.Context) provider.HealthReport {
@@ -210,6 +249,16 @@ func (d *Driver) ResolveCapabilities(_ context.Context) capability.Report {
 	return rep
 }
 
+func (d *Driver) requireStarted() error {
+	d.mu.RLock()
+	started := d.started && !d.stopped
+	d.mu.RUnlock()
+	if !started {
+		return domain.WrapError(domain.ErrAccountNotReady, "douyin.personal_web driver is not started")
+	}
+	return nil
+}
+
 func (d *Driver) requireOnline() error {
 	d.mu.RLock()
 	started := d.started && !d.stopped
@@ -232,6 +281,7 @@ func (d *Driver) watchTargets() []string {
 	for u := range d.watchMap {
 		out = append(out, u)
 	}
+	slices.Sort(out)
 	return out
 }
 

@@ -123,8 +123,8 @@ var (
 	}
 	conversationCaps = []capability.Cap{
 		capability.MessagingSearch, capability.MessagingTranslate, capability.MessagingTranscribe,
-		capability.DirectoryTargetSettings, capability.DirectoryContactManage,
-		capability.RoomCreate, capability.RoomLeave, capability.RoomSettings,
+		capability.DirectoryTargetSettings, capability.DirectoryContactManage, capability.DirectoryLabelsRead,
+		capability.RoomCreate, capability.RoomLeave, capability.RoomSettings, capability.RoomQRCode, capability.RoomFriendshipRead,
 	}
 	feedCaps = []capability.Cap{
 		capability.FeedRead, capability.FeedPin, capability.FeedArticleRead,
@@ -275,11 +275,12 @@ func (h *AccountHandle) RoomModeration() (*RoomModerationClient, bool) {
 	return &RoomModerationClient{b: h.b, accountID: h.acc.AccountID}, true
 }
 
-// Publishing returns a typed PublishingClient if any publishing capability is active.
+// Publishing returns a typed PublishingClient if any publishing capability is active
+// (or temporarily suppressed solely by write/cooldown guardrails so GetStatus remains usable).
 func (h *AccountHandle) Publishing() (*PublishingClient, bool) {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	if h.acc.Capabilities == nil || !h.acc.Capabilities.HasAny(publishingCaps...) {
+	if h.acc.Capabilities == nil || (!h.acc.Capabilities.HasAny(publishingCaps...) && !hasGuardrailOnlyDisabled(h.acc.Capabilities, publishingCaps...)) {
 		return nil, false
 	}
 	return &PublishingClient{b: h.b, accountID: h.acc.AccountID}, true
@@ -324,8 +325,8 @@ func (h *AccountHandle) Auth() (*AuthClient, bool) {
 		return nil, false
 	}
 	if h.acc.Capabilities.HasAny(authCaps...) ||
-		(h.acc.Status == domain.AccountStatusAuthRequired && h.acc.Capabilities.StaticCaps.HasAny(authCaps...)) {
-		return &AuthClient{b: h.b, accountID: h.acc.AccountID}, true
+		((h.acc.Status == domain.AccountStatusAuthRequired || h.acc.Status == domain.AccountStatusLoggedOut) && h.acc.Capabilities.StaticCaps.HasAny(authCaps...)) {
+		return &AuthClient{b: h.b, accountID: h.acc.AccountID, handle: h}, true
 	}
 	return nil, false
 }
@@ -340,14 +341,31 @@ func (h *AccountHandle) Profile() (*ProfileClient, bool) {
 	return &ProfileClient{b: h.b, accountID: h.acc.AccountID}, true
 }
 
-// Conversation returns a typed ConversationClient if any extended conversation capability is active.
+// Conversation returns a typed ConversationClient if any extended conversation capability is active
+// (or temporarily suppressed solely by write/cooldown guardrails so read operations remain usable).
 func (h *AccountHandle) Conversation() (*ConversationClient, bool) {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	if h.acc.Capabilities == nil || !h.acc.Capabilities.HasAny(conversationCaps...) {
+	if h.acc.Capabilities == nil || (!h.acc.Capabilities.HasAny(conversationCaps...) && !hasGuardrailOnlyDisabled(h.acc.Capabilities, conversationCaps...)) {
 		return nil, false
 	}
 	return &ConversationClient{b: h.b, accountID: h.acc.AccountID}, true
+}
+
+func hasGuardrailOnlyDisabled(rep *capability.Report, caps ...capability.Cap) bool {
+	if rep == nil {
+		return false
+	}
+	for _, c := range caps {
+		if !rep.StaticCaps.Has(c) {
+			continue
+		}
+		if reason, ok := rep.Reason(c); ok &&
+			(reason.Key == "capability.disabled.write_disabled" || reason.Key == "capability.disabled.cooldown_active") {
+			return true
+		}
+	}
+	return false
 }
 
 // Feed returns a typed FeedClient if any feed, article, or subscription capability is active.

@@ -50,7 +50,7 @@ func (e *Engine) IngestEvent(ctx context.Context, ev domain.EventEnvelope) (doma
 			Envelope:  ev,
 		})
 		if err != nil {
-			return domain.EventEnvelope{}, err
+			return domain.EventEnvelope{}, domain.NormalizeError(err)
 		}
 		if hooked.Drop {
 			return hooked.Envelope, nil
@@ -209,6 +209,7 @@ func (e *Engine) SubscribeEvents(ctx context.Context, opts SubscribeOptions) (<-
 		return nil, domain.WrapError(domain.ErrUpstreamTemporary, "cannot read event cursor", domain.WithRetryable(true, time.Second))
 	}
 	after := opts.Cursor
+	futureCursor := after > latest
 	if after == 0 && !opts.IncludeBackfill {
 		after = latest
 	}
@@ -217,7 +218,7 @@ func (e *Engine) SubscribeEvents(ctx context.Context, opts SubscribeOptions) (<-
 		interval = e.defaultHeartbeatInterval
 	}
 	out := make(chan EventFrame, 64)
-	stream := eventStream{engine: e, ctx: ctx, sub: sub, out: out, after: after, latest: latest}
+	stream := eventStream{engine: e, ctx: ctx, sub: sub, out: out, after: after, latest: latest, futureCursor: futureCursor}
 	go stream.run(interval)
 	return out, nil
 }
@@ -228,6 +229,7 @@ type eventStream struct {
 	sub                                *eventSubscriber
 	out                                chan EventFrame
 	after, delivered, latest, earliest int64
+	futureCursor                       bool
 }
 
 func (s *eventStream) send(frame EventFrame) bool {
@@ -255,6 +257,17 @@ func (s *eventStream) catchUp() error {
 			return domain.NormalizeError(err)
 		}
 		s.earliest = earliest
+		if s.futureCursor {
+			s.futureCursor = false
+			if !s.control(domain.EventControlKindCursorExpired, "cursor exceeds store head; resynchronizing") {
+				return s.ctx.Err()
+			}
+			if earliest == 0 {
+				s.after = s.latest
+				return nil
+			}
+			s.after = earliest - 1
+		}
 		if s.after >= s.latest {
 			return nil
 		}

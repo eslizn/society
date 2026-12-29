@@ -54,10 +54,13 @@ type accountRuntime struct {
 	driver       provider.AccountDriver
 	cancelPump   context.CancelFunc
 	pumpDone     chan struct{}
+	stopCh       chan struct{}
+	streamsWG    sync.WaitGroup
 
-	mu       sync.Mutex
-	draining bool
-	inflight sync.WaitGroup
+	mu             sync.Mutex
+	draining       bool
+	inflight       sync.WaitGroup
+	lastActiveCaps []string
 }
 
 type accountTransition struct {

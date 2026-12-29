@@ -17,6 +17,9 @@ import (
 // -----------------------------------------------------------------------------
 
 func (d *Driver) StartAuth(ctx context.Context, req provider.StartAuthRequest) (domain.AuthChallenge, error) {
+	if err := d.requireStarted(); err != nil {
+		return domain.AuthChallenge{}, err
+	}
 	if req.Method == "cookie" {
 		ch := domain.AuthChallenge{
 			SessionID: "xhs-cookie-" + strconv.FormatInt(d.now().UnixNano(), 10),
@@ -78,6 +81,9 @@ func (d *Driver) StartAuth(ctx context.Context, req provider.StartAuthRequest) (
 }
 
 func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (domain.AuthChallenge, error) {
+	if err := d.requireStarted(); err != nil {
+		return domain.AuthChallenge{}, err
+	}
 	if sub.Kind == domain.AuthStepKindSMSCode {
 		phone := sub.ChallengeID
 		if sub.Fields != nil && sub.Fields["phone"] != "" {
@@ -89,16 +95,18 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 		}
 		d.mu.Lock()
 		d.authed = true
+		d.lastErr = ""
 		d.selfID = prof.UserID
 		ch := domain.AuthChallenge{SessionID: sub.SessionID, AccountID: d.cfg.AccountID, Kind: domain.AuthStepKindCompleted}
 		d.activeAuth = ch
+		d.notifyAuthWatchersLocked(ch)
 		d.ensurePollerLocked()
 		d.mu.Unlock()
 		return ch, nil
 	}
 
 	hasCookieFields := sub.Fields != nil && (strings.TrimSpace(sub.Fields["cookie"]) != "" || strings.TrimSpace(sub.Fields["web_session"]) != "")
-	if sub.Kind == domain.AuthStepKindCookie || strings.TrimSpace(sub.Secret) != "" || hasCookieFields {
+	if sub.Kind != domain.AuthStepKindQRCode && (sub.Kind == domain.AuthStepKindCookie || strings.TrimSpace(sub.Secret) != "" || hasCookieFields) {
 		cookie := strings.TrimSpace(sub.Secret)
 		if cookie == "" && sub.Fields != nil {
 			cookie = strings.TrimSpace(sub.Fields["cookie"])
@@ -134,9 +142,11 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 		if creds.B1 != "" {
 			d.xhsCfg.B1 = creds.B1
 		}
+		d.selfID = ""
 		d.authed = true
 		d.lastErr = ""
 		d.activeAuth = ch
+		d.notifyAuthWatchersLocked(ch)
 		d.ensurePollerLocked()
 		d.mu.Unlock()
 		return ch, nil
@@ -160,17 +170,6 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 	switch st.CodeStatus {
 	case 2:
 		kind = domain.AuthStepKindCompleted
-		d.mu.Lock()
-		d.authed = true
-		d.lastErr = ""
-		if st.UserID != "" {
-			d.selfID = st.UserID
-		}
-		if st.Cookie != "" {
-			d.xhsCfg.Cookie = st.Cookie
-		}
-		d.ensurePollerLocked()
-		d.mu.Unlock()
 	case 3:
 		kind = domain.AuthStepKindFailed
 	}
@@ -181,41 +180,114 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 		ChallengeID: code,
 	}
 	d.mu.Lock()
+	if st.CodeStatus == 2 {
+		d.authed = true
+		d.lastErr = ""
+		if st.UserID != "" {
+			d.selfID = st.UserID
+		}
+		if st.Cookie != "" {
+			d.xhsCfg.Cookie = st.Cookie
+		}
+		d.ensurePollerLocked()
+	}
 	d.activeAuth = ch
+	d.notifyAuthWatchersLocked(ch)
 	d.mu.Unlock()
 	return ch, nil
 }
 
 func (d *Driver) WatchAuth(ctx context.Context, sessionID string) (<-chan domain.AuthChallenge, error) {
-	ch := make(chan domain.AuthChallenge, 2)
-	d.mu.RLock()
+	d.mu.Lock()
+	if !d.started || d.stopped {
+		d.mu.Unlock()
+		return nil, domain.WrapError(domain.ErrAccountNotReady, "xiaohongshu.personal_web driver is not started")
+	}
+	if d.activeAuth.SessionID != "" && sessionID != "" && sessionID != d.activeAuth.SessionID {
+		d.mu.Unlock()
+		return nil, domain.WrapError(domain.ErrNotFound, "xiaohongshu auth session not found")
+	}
 	initial := d.activeAuth
-	d.mu.RUnlock()
 	if initial.SessionID == "" {
 		initial = domain.AuthChallenge{SessionID: sessionID, AccountID: d.cfg.AccountID, Kind: domain.AuthStepKindQRCode}
 	}
-	ch <- initial
+	w := &xhsAuthWatcher{ch: make(chan domain.AuthChallenge, 4)}
+	w.ch <- initial
+	if initial.Kind == domain.AuthStepKindCompleted || initial.Kind == domain.AuthStepKindFailed {
+		w.closed = true
+		close(w.ch)
+		d.mu.Unlock()
+		return w.ch, nil
+	}
+	d.authWatchers[w] = struct{}{}
+	d.mu.Unlock()
+
 	go func() {
-		defer close(ch)
 		<-ctx.Done()
+		d.mu.Lock()
+		if !w.closed {
+			w.closed = true
+			close(w.ch)
+		}
+		delete(d.authWatchers, w)
+		d.mu.Unlock()
 	}()
-	return ch, nil
+	return w.ch, nil
 }
 
 func (d *Driver) Logout(ctx context.Context) error {
+	if err := d.requireStarted(); err != nil {
+		return err
+	}
 	if err := d.transport.Logout(ctx); err != nil {
 		return err
 	}
 	d.mu.Lock()
 	d.authed = false
+	d.selfID = ""
 	d.xhsCfg.WebSession = ""
 	d.xhsCfg.Cookie = ""
-	stopPoll := !d.gatewayReady
+	d.activeAuth = domain.AuthChallenge{}
+	var cancel context.CancelFunc
+	var done chan struct{}
+	if !d.gatewayReady {
+		cancel = d.pollCancel
+		done = d.pollDone
+		d.pollCancel = nil
+		d.pollDone = nil
+	}
 	d.mu.Unlock()
-	if stopPoll {
-		d.stopPoller()
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		<-done
 	}
 	return nil
+}
+
+// GetSessionConfigPatch returns cookie (or web_session) when authenticated for encrypted persistence.
+func (d *Driver) GetSessionConfigPatch(_ context.Context) (map[string]any, error) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if !d.authed {
+		return nil, nil
+	}
+	patch := make(map[string]any)
+	if d.xhsCfg.Cookie != "" {
+		patch["cookie"] = d.xhsCfg.Cookie
+	} else if d.xhsCfg.WebSession != "" {
+		patch["web_session"] = d.xhsCfg.WebSession
+	}
+	if len(patch) == 0 {
+		return nil, nil
+	}
+	return patch, nil
+}
+
+// ClearSessionConfigKeys returns Xiaohongshu session keys to remove on Logout.
+func (d *Driver) ClearSessionConfigKeys() []string {
+	return []string{"cookie", "web_session"}
 }
 
 // -----------------------------------------------------------------------------
@@ -316,14 +388,20 @@ func (d *Driver) PublishContent(ctx context.Context, req provider.PublishContent
 		return domain.Publication{}, err
 	}
 	isPrivate := extraBool(req.Extras, "xiaohongshu.is_private") || req.Visibility == "private"
-	return d.createNoteInternal(ctx, req.Kind, req.Title, req.Body, req.Media, req.Tags, isPrivate, time.Time{}, req.DraftID)
+	pub, err := d.createNoteInternal(ctx, req.Kind, req.Title, req.Body, req.Media, req.Tags, isPrivate, time.Time{}, req.DraftID, false)
+	if err != nil {
+		return domain.Publication{}, err
+	}
+	return pub, nil
 }
 
+// SaveDraft persists content as a self-only private note on Xiaohongshu Web
+// and annotates Extras["xiaohongshu.draft_mode"] = "private_note".
 func (d *Driver) SaveDraft(ctx context.Context, req provider.SaveDraftRequest) (domain.ContentDraft, error) {
 	if err := d.requireOnline(); err != nil {
 		return domain.ContentDraft{}, err
 	}
-	n, err := d.createNoteInternal(ctx, req.Kind, req.Title, req.Body, req.Media, req.Tags, true, time.Time{}, req.DraftID)
+	n, err := d.createNoteInternal(ctx, req.Kind, req.Title, req.Body, req.Media, req.Tags, true, time.Time{}, req.DraftID, true)
 	if err != nil {
 		return domain.ContentDraft{}, err
 	}
@@ -334,10 +412,13 @@ func (d *Driver) SaveDraft(ctx context.Context, req provider.SaveDraftRequest) (
 		Kind:       req.Kind,
 		Title:      req.Title,
 		Body:       req.Body,
+		Media:      req.Media,
+		Cover:      req.Cover,
 		Tags:       req.Tags,
 		Visibility: "private",
 		CreatedAt:  n.CreatedAt,
 		UpdatedAt:  n.UpdatedAt,
+		Extras:     domain.Extras{"xiaohongshu.draft_mode": "private_note"},
 	}, nil
 }
 
@@ -345,7 +426,7 @@ func (d *Driver) SchedulePublish(ctx context.Context, req provider.SchedulePubli
 	if err := d.requireOnline(); err != nil {
 		return domain.Publication{}, err
 	}
-	return d.createNoteInternal(ctx, req.Kind, req.Title, req.Body, req.Media, req.Tags, false, req.ScheduledAt, req.DraftID)
+	return d.createNoteInternal(ctx, req.Kind, req.Title, req.Body, req.Media, req.Tags, false, req.ScheduledAt, req.DraftID, false)
 }
 
 func (d *Driver) resolveMediaBytes(ctx context.Context, ref domain.MediaRef) ([]byte, string, string, error) {
@@ -355,7 +436,7 @@ func (d *Driver) resolveMediaBytes(ctx context.Context, ref domain.MediaRef) ([]
 	if len(data) == 0 && ref.BlobSHA256 != "" && d.host.ResolveBlob != nil {
 		resolved, meta, err := d.host.ResolveBlob(ctx, ref.BlobSHA256)
 		if err != nil {
-			return nil, "", "", err
+			return nil, "", "", domain.NormalizeError(err)
 		}
 		data = resolved
 		if filename == "" {
@@ -368,7 +449,11 @@ func (d *Driver) resolveMediaBytes(ctx context.Context, ref domain.MediaRef) ([]
 	return data, filename, mimeType, nil
 }
 
-func (d *Driver) createNoteInternal(ctx context.Context, kind domain.ContentKind, title, body string, media []domain.MediaRef, tags []string, isPrivate bool, scheduledAt time.Time, draftID string) (domain.Publication, error) {
+func (d *Driver) createNoteInternal(ctx context.Context, kind domain.ContentKind, title, body string, media []domain.MediaRef, tags []string, isPrivate bool, scheduledAt time.Time, draftID string, isDraft bool) (domain.Publication, error) {
+	noteKind := "normal"
+	if kind == domain.ContentKindVideo || kind == domain.ContentKindShortVideo {
+		noteKind = "video"
+	}
 	mediaIDs := make([]string, 0, len(media))
 	for _, ref := range media {
 		if len(ref.InlineBytes) > 0 || (ref.BlobSHA256 != "" && d.host.ResolveBlob != nil) {
@@ -376,7 +461,7 @@ func (d *Driver) createNoteInternal(ctx context.Context, kind domain.ContentKind
 			if err != nil {
 				return domain.Publication{}, err
 			}
-			obj, err := d.transport.UploadMedia(ctx, filename, mimeType, data, string(kind))
+			obj, err := d.transport.UploadMedia(ctx, filename, mimeType, data, noteKind)
 			if err != nil {
 				return domain.Publication{}, err
 			}
@@ -387,13 +472,12 @@ func (d *Driver) createNoteInternal(ctx context.Context, kind domain.ContentKind
 			mediaIDs = append(mediaIDs, ref.BlobSHA256)
 		}
 	}
-	noteKind := "normal"
-	if kind == domain.ContentKindVideo {
-		noteKind = "video"
-	}
 	n, err := d.transport.CreateNote(ctx, noteKind, title, body, mediaIDs, tags, isPrivate, scheduledAt)
 	if err != nil {
 		return domain.Publication{}, err
+	}
+	if !isDraft && n.Status == "draft" {
+		n.Status = "published"
 	}
 	pub := d.toDomainPublication(n)
 	pub.DraftID = draftID
@@ -530,10 +614,25 @@ func (d *Driver) SetReaction(ctx context.Context, req provider.SetReactionReques
 	if err := d.requireOnline(); err != nil {
 		return false, err
 	}
-	if req.SubjectKind == "comment" {
-		return d.transport.SetCommentLike(ctx, req.TargetID, req.SubjectID, req.Active)
+	switch strings.ToLower(strings.TrimSpace(req.SubjectKind)) {
+	case "message":
+		return false, domain.WrapError(domain.ErrUnsupportedCapability, "xiaohongshu.personal_web does not support message reactions")
+	case "comment":
+		noteID := defaultStr(req.TargetID, extraString(req.Extras, "xiaohongshu.note_id"))
+		if noteID == "" {
+			if mem, ok := d.transport.(*MemoryTransport); ok {
+				noteID = mem.findCommentNoteID(req.SubjectID)
+			}
+		}
+		if noteID == "" {
+			return false, domain.WrapError(domain.ErrInvalidArgument, "target_id or extras[xiaohongshu.note_id] is required for comment reactions")
+		}
+		return d.transport.SetCommentLike(ctx, noteID, req.SubjectID, req.Active)
+	case "", "publication", "post", "note":
+		return d.transport.SetNoteLike(ctx, req.SubjectID, req.Active)
+	default:
+		return false, domain.WrapError(domain.ErrInvalidArgument, "unsupported subject_kind for xiaohongshu.personal_web reaction")
 	}
-	return d.transport.SetNoteLike(ctx, req.SubjectID, req.Active)
 }
 
 func (d *Driver) toDomainComment(c Comment) domain.Comment {
@@ -603,7 +702,7 @@ func (d *Driver) DownloadMedia(ctx context.Context, ref domain.MediaRef) (io.Rea
 	if ref.BlobSHA256 != "" && d.host.ResolveBlob != nil {
 		data, meta, err := d.host.ResolveBlob(ctx, ref.BlobSHA256)
 		if err != nil {
-			return nil, domain.BlobMeta{}, err
+			return nil, domain.BlobMeta{}, domain.NormalizeError(err)
 		}
 		if meta.MimeType == "" {
 			meta.MimeType = ref.MimeType
@@ -658,8 +757,11 @@ func (d *Driver) GetAccountMetrics(ctx context.Context, _ provider.GetAccountMet
 	if err != nil {
 		return domain.MetricSnapshot{}, err
 	}
+	d.mu.RLock()
+	selfID := d.selfID
+	d.mu.RUnlock()
 	return domain.MetricSnapshot{
-		SubjectID:  defaultStr(d.selfID, d.cfg.AccountID),
+		SubjectID:  defaultStr(selfID, d.cfg.AccountID),
 		AccountID:  d.cfg.AccountID,
 		Platform:   Platform,
 		CapturedAt: d.now(),
@@ -700,6 +802,10 @@ func (d *Driver) GetContentMetrics(ctx context.Context, req provider.GetContentM
 // 10. ProfilePort
 // -----------------------------------------------------------------------------
 
+type selfProfileFieldUpdater interface {
+	updateSelfProfileFields(ctx context.Context, displayName, bio *string, avatarURL string) (UserProfile, error)
+}
+
 func (d *Driver) GetOwnProfile(ctx context.Context, _ provider.GetOwnProfileRequest) (domain.OwnProfile, error) {
 	if err := d.requireOnline(); err != nil {
 		return domain.OwnProfile{}, err
@@ -707,6 +813,11 @@ func (d *Driver) GetOwnProfile(ctx context.Context, _ provider.GetOwnProfileRequ
 	prof, err := d.transport.GetSelfInfo(ctx)
 	if err != nil {
 		return domain.OwnProfile{}, err
+	}
+	if prof.UserID != "" {
+		d.mu.Lock()
+		d.selfID = prof.UserID
+		d.mu.Unlock()
 	}
 	return domain.OwnProfile{
 		AccountID:   d.cfg.AccountID,
@@ -722,17 +833,34 @@ func (d *Driver) UpdateOwnProfile(ctx context.Context, req provider.UpdateOwnPro
 	if err := d.requireOnline(); err != nil {
 		return domain.OwnProfile{}, err
 	}
-	var displayName, bio, avatarURL string
-	if req.DisplayName != nil {
-		displayName = *req.DisplayName
-	}
-	if req.Bio != nil {
-		bio = *req.Bio
-	}
+	var avatarURL string
 	if req.Avatar != nil {
-		avatarURL = req.Avatar.RemoteURL
+		if len(req.Avatar.InlineBytes) > 0 || req.Avatar.BlobSHA256 != "" {
+			uploaded, err := d.UploadMedia(ctx, provider.UploadMediaRequest{Ref: *req.Avatar, Purpose: "image"})
+			if err != nil {
+				return domain.OwnProfile{}, err
+			}
+			avatarURL = uploaded.RemoteURL
+		} else {
+			avatarURL = req.Avatar.RemoteURL
+		}
 	}
-	prof, err := d.transport.UpdateSelfProfile(ctx, displayName, bio, avatarURL)
+	var (
+		prof UserProfile
+		err  error
+	)
+	if u, ok := d.transport.(selfProfileFieldUpdater); ok {
+		prof, err = u.updateSelfProfileFields(ctx, req.DisplayName, req.Bio, avatarURL)
+	} else {
+		var displayName, bio string
+		if req.DisplayName != nil {
+			displayName = *req.DisplayName
+		}
+		if req.Bio != nil {
+			bio = *req.Bio
+		}
+		prof, err = d.transport.UpdateSelfProfile(ctx, displayName, bio, avatarURL)
+	}
 	if err != nil {
 		return domain.OwnProfile{}, err
 	}
@@ -771,6 +899,12 @@ func (d *Driver) ListFeed(ctx context.Context, req provider.ListFeedRequest) (pr
 	if err := d.requireReadable(); err != nil {
 		return provider.ListFeedResult{}, err
 	}
+	d.mu.RLock()
+	authed := d.authed
+	gatewayReady := d.gatewayReady
+	d.mu.RUnlock()
+
+	feedKind := strings.ToLower(strings.TrimSpace(req.FeedKind))
 	var (
 		notes []Note
 		next  string
@@ -784,6 +918,23 @@ func (d *Driver) ListFeed(ctx context.Context, req provider.ListFeedRequest) (pr
 		notes, next, err = d.transport.SearchNotes(ctx, req.Query, sort, nt, useGW, req.PageSize, req.PageToken)
 	case req.AuthorID != "":
 		notes, next, err = d.transport.ListUserPosted(ctx, req.AuthorID, req.PageSize, req.PageToken)
+	case feedKind == "watch" || feedKind == "subscriptions" || (!authed && gatewayReady):
+		size := maxInt32(req.PageSize, 20)
+		targets := d.watchTargets()
+		return provider.AggregateFeed(ctx, d.cfg.AccountID, targets, size, func(ctx context.Context, uid string) ([]domain.Publication, error) {
+			userNotes, _, uErr := d.transport.ListUserPosted(ctx, uid, size, "")
+			if uErr != nil {
+				return nil, uErr
+			}
+			pubs := make([]domain.Publication, 0, len(userNotes))
+			for _, n := range userNotes {
+				if req.PinnedOnly && !n.Pinned {
+					continue
+				}
+				pubs = append(pubs, d.toDomainPublication(n))
+			}
+			return pubs, nil
+		})
 	default:
 		cat := extraString(req.Extras, "xiaohongshu.feed_category")
 		notes, next, err = d.transport.ListHomeFeed(ctx, cat, req.PageSize, req.PageToken)
@@ -793,6 +944,9 @@ func (d *Driver) ListFeed(ctx context.Context, req provider.ListFeedRequest) (pr
 	}
 	out := make([]domain.Publication, 0, len(notes))
 	for _, n := range notes {
+		if req.PinnedOnly && !n.Pinned {
+			continue
+		}
 		out = append(out, d.toDomainPublication(n))
 	}
 	return provider.ListFeedResult{Items: out, NextPageToken: next}, nil
@@ -861,6 +1015,9 @@ func (d *Driver) ListSubscriptions(ctx context.Context, req provider.ListSubscri
 		if _, ok := seen[u.UserID]; ok {
 			continue
 		}
+		if needle != "" && !strings.Contains(strings.ToLower(u.UserID+" "+u.Nickname+" "+u.RedID), needle) {
+			continue
+		}
 		seen[u.UserID] = struct{}{}
 		out = append(out, d.toDomainSubscription(u))
 	}
@@ -919,6 +1076,7 @@ func (d *Driver) HandleSubscription(ctx context.Context, req provider.HandleSubs
 		d.mu.Lock()
 		delete(d.watchMap, target)
 		d.mu.Unlock()
+		d.poller.forget(target)
 		return provider.HandleSubscriptionResult{Handled: true, Subscription: &sub}, nil
 	default:
 		return provider.HandleSubscriptionResult{}, domain.WrapError(domain.ErrUnsupportedCapability, "xiaohongshu.personal_web only supports follow/unfollow subscription actions")
@@ -978,11 +1136,23 @@ func (d *Driver) SaveCollection(ctx context.Context, req provider.SaveCollection
 	}
 	id := defaultStr(req.SourceMessageID, extraString(req.Extras, "xiaohongshu.note_id"))
 	if id == "" {
+		if !d.memMode {
+			return domain.CollectionItem{}, domain.WrapError(domain.ErrInvalidArgument, "source_message_id or extras[xiaohongshu.note_id] is required")
+		}
 		id = "note-" + strconv.FormatInt(d.now().UnixNano(), 10)
 	}
 	n, err := d.transport.SetCollectNote(ctx, id, true)
 	if err != nil {
 		return domain.CollectionItem{}, err
+	}
+	if len(req.Tags) > 0 {
+		if mem, ok := d.transport.(*MemoryTransport); ok {
+			if updated, uErr := mem.updateNoteTags(n.NoteID, req.Tags, nil); uErr == nil {
+				n = updated
+			}
+		} else {
+			n.Tags = append(n.Tags, req.Tags...)
+		}
 	}
 	return d.toDomainCollection(n), nil
 }
@@ -991,14 +1161,45 @@ func (d *Driver) UpdateCollection(ctx context.Context, req provider.UpdateCollec
 	if err := d.requireOnline(); err != nil {
 		return domain.CollectionItem{}, err
 	}
-	n, err := d.transport.GetNoteDetail(ctx, req.ItemID, "", "pc_feed")
-	if err != nil {
-		return domain.CollectionItem{}, err
+	if mem, ok := d.transport.(*MemoryTransport); ok {
+		n, err := mem.updateNoteTags(req.ItemID, req.AddTags, req.RemoveTags)
+		if err != nil {
+			return domain.CollectionItem{}, err
+		}
+		return d.toDomainCollection(n), nil
 	}
-	if len(req.AddTags) > 0 {
-		n.Tags = append(n.Tags, req.AddTags...)
+	return domain.CollectionItem{}, domain.WrapError(
+		domain.ErrUnsupportedCapability,
+		"xiaohongshu.personal_web note collections do not support updating remote metadata or tags; use CreateCollection or DeleteCollection",
+	)
+}
+
+func mergeAndRemoveTags(existing, add, remove []string) []string {
+	rm := make(map[string]struct{}, len(remove))
+	for _, r := range remove {
+		rm[r] = struct{}{}
 	}
-	return d.toDomainCollection(n), nil
+	seen := make(map[string]struct{}, len(existing)+len(add))
+	var out []string
+	for _, t := range existing {
+		if _, drop := rm[t]; drop {
+			continue
+		}
+		if _, dup := seen[t]; !dup {
+			seen[t] = struct{}{}
+			out = append(out, t)
+		}
+	}
+	for _, t := range add {
+		if _, drop := rm[t]; drop {
+			continue
+		}
+		if _, dup := seen[t]; !dup {
+			seen[t] = struct{}{}
+			out = append(out, t)
+		}
+	}
+	return out
 }
 
 func (d *Driver) DeleteCollection(ctx context.Context, itemID string) error {

@@ -50,23 +50,27 @@ type MTProtoSignInResult struct {
 
 // MTProtoSendRequest carries parameters to send a message over MTProto.
 type MTProtoSendRequest struct {
-	ChatID           string        `json:"chat_id"`
-	Text             string        `json:"text"`
-	ReplyToMessageID string        `json:"reply_to_message_id,omitempty"`
-	Extras           domain.Extras `json:"extras,omitempty"`
+	ChatID           string             `json:"chat_id"`
+	Kind             domain.MessageKind `json:"kind,omitempty"`
+	Text             string             `json:"text"`
+	Media            []domain.MediaRef  `json:"media,omitempty"`
+	ReplyToMessageID string             `json:"reply_to_message_id,omitempty"`
+	Extras           domain.Extras      `json:"extras,omitempty"`
 }
 
 // MTProtoMessage represents a Telegram message exchanged via MTProto.
 type MTProtoMessage struct {
-	MessageID        string    `json:"message_id"`
-	ChatID           string    `json:"chat_id"`
-	SenderID         string    `json:"sender_id,omitempty"`
-	SenderName       string    `json:"sender_name,omitempty"`
-	Text             string    `json:"text,omitempty"`
-	ReplyToMessageID string    `json:"reply_to_message_id,omitempty"`
-	IsOutgoing       bool      `json:"is_outgoing,omitempty"`
-	IsEdited         bool      `json:"is_edited,omitempty"`
-	Timestamp        time.Time `json:"timestamp,omitempty"`
+	MessageID        string             `json:"message_id"`
+	ChatID           string             `json:"chat_id"`
+	SenderID         string             `json:"sender_id,omitempty"`
+	SenderName       string             `json:"sender_name,omitempty"`
+	Kind             domain.MessageKind `json:"kind,omitempty"`
+	Text             string             `json:"text,omitempty"`
+	Media            []domain.MediaRef  `json:"media,omitempty"`
+	ReplyToMessageID string             `json:"reply_to_message_id,omitempty"`
+	IsOutgoing       bool               `json:"is_outgoing,omitempty"`
+	IsEdited         bool               `json:"is_edited,omitempty"`
+	Timestamp        time.Time          `json:"timestamp,omitempty"`
 }
 
 // MTProtoDialog represents a Telegram dialog (private chat, group, or channel).
@@ -435,16 +439,41 @@ func (t *InMemoryMTProtoTransport) SendMessage(ctx context.Context, req MTProtoS
 	if err := t.checkReadyLocked(); err != nil {
 		return MTProtoMessage{}, err
 	}
-	if req.ChatID == "" || req.Text == "" {
-		return MTProtoMessage{}, domain.WrapError(domain.ErrInvalidArgument, "chat_id and text must not be empty")
+	if req.ChatID == "" || (req.Text == "" && len(req.Media) == 0) {
+		return MTProtoMessage{}, domain.WrapError(domain.ErrInvalidArgument, "chat_id and text or media must not be empty")
 	}
 	t.seq++
+	kind := req.Kind
+	if kind == domain.MessageKindUnspecified {
+		if len(req.Media) > 0 {
+			if strings.HasPrefix(req.Media[0].MimeType, "video/") {
+				kind = domain.MessageKindVideo
+			} else if strings.HasPrefix(req.Media[0].MimeType, "image/") {
+				kind = domain.MessageKindImage
+			} else if strings.HasPrefix(req.Media[0].MimeType, "audio/") {
+				kind = domain.MessageKindAudio
+			} else {
+				kind = domain.MessageKindFile
+			}
+		} else {
+			kind = domain.MessageKindText
+		}
+	}
+	var mediaCopy []domain.MediaRef
+	if len(req.Media) > 0 {
+		mediaCopy = make([]domain.MediaRef, len(req.Media))
+		for i, m := range req.Media {
+			mediaCopy[i] = m.Clone()
+		}
+	}
 	msg := MTProtoMessage{
 		MessageID:        strconv.FormatInt(t.seq, 10),
 		ChatID:           req.ChatID,
 		SenderID:         t.me.ID,
 		SenderName:       t.me.displayName(),
+		Kind:             kind,
 		Text:             req.Text,
+		Media:            mediaCopy,
 		ReplyToMessageID: req.ReplyToMessageID,
 		IsOutgoing:       true,
 		Timestamp:        time.Now().UTC(),
@@ -506,12 +535,21 @@ func (t *InMemoryMTProtoTransport) ForwardMessage(ctx context.Context, fromChatI
 		return MTProtoMessage{}, domain.WrapError(domain.ErrNotFound, fmt.Sprintf("source message %s not found", messageID))
 	}
 	t.seq++
+	var mediaCopy []domain.MediaRef
+	if len(src.Media) > 0 {
+		mediaCopy = make([]domain.MediaRef, len(src.Media))
+		for i, m := range src.Media {
+			mediaCopy[i] = m.Clone()
+		}
+	}
 	fwd := MTProtoMessage{
 		MessageID:  strconv.FormatInt(t.seq, 10),
 		ChatID:     toChatID,
 		SenderID:   t.me.ID,
 		SenderName: t.me.displayName(),
+		Kind:       src.Kind,
 		Text:       src.Text,
+		Media:      mediaCopy,
 		IsOutgoing: true,
 		Timestamp:  time.Now().UTC(),
 	}
@@ -878,10 +916,16 @@ type JSONBridgeMTProtoTransport struct {
 
 var _ MTProtoTransport = (*JSONBridgeMTProtoTransport)(nil)
 
+const maxBridgeResponseBytes = 64 << 20
+
 // NewJSONBridgeMTProtoTransport constructs a JSONBridgeMTProtoTransport.
 func NewJSONBridgeMTProtoTransport(baseURL string, client *http.Client) *JSONBridgeMTProtoTransport {
 	if client == nil {
 		client = newDefaultHTTPClient()
+	} else if client.Transport == nil {
+		cloned := *client
+		cloned.Transport = newDefaultHTTPClient().Transport
+		client = &cloned
 	}
 	return &JSONBridgeMTProtoTransport{
 		baseURL: strings.TrimRight(baseURL, "/"),
@@ -904,13 +948,16 @@ func (j *JSONBridgeMTProtoTransport) rpc(ctx context.Context, method string, in,
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := j.client.Do(req)
 	if err != nil {
-		return domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("mtproto bridge %s transport error: %v", method, err), domain.WithRetryable(true, 0))
+		return wrapTransportError("mtproto bridge "+method, err)
 	}
 	defer resp.Body.Close()
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxBridgeResponseBytes+1))
 	if err != nil {
-		return domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("read mtproto bridge %s response: %v", method, err), domain.WithRetryable(true, 0))
+		return wrapTransportError("read mtproto bridge "+method, err)
+	}
+	if int64(len(raw)) > maxBridgeResponseBytes {
+		return domain.WrapError(domain.ErrPayloadTooLarge, fmt.Sprintf("mtproto bridge %s response exceeds 64 MiB limit", method))
 	}
 	if resp.StatusCode >= 400 {
 		var env tgEnvelope

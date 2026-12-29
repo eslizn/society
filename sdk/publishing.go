@@ -116,6 +116,7 @@ func (a *AnalyticsClient) GetContentMetrics(ctx context.Context, req provider.Ge
 type AuthClient struct {
 	b         Backend
 	accountID string
+	handle    *AccountHandle
 }
 
 func (a *AuthClient) StartAuth(ctx context.Context, req provider.StartAuthRequest) (domain.AuthChallenge, error) {
@@ -123,13 +124,47 @@ func (a *AuthClient) StartAuth(ctx context.Context, req provider.StartAuthReques
 }
 
 func (a *AuthClient) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (domain.AuthChallenge, error) {
-	return a.b.SubmitAuth(ctx, a.accountID, sub)
+	ch, err := a.b.SubmitAuth(ctx, a.accountID, sub)
+	if err != nil {
+		return domain.AuthChallenge{}, err
+	}
+	if a.handle != nil {
+		_ = a.handle.Refresh(ctx)
+	}
+	return ch, nil
 }
 
 func (a *AuthClient) WatchAuth(ctx context.Context, sessionID string) (<-chan domain.AuthChallenge, error) {
-	return a.b.WatchAuth(ctx, a.accountID, sessionID)
+	src, err := a.b.WatchAuth(ctx, a.accountID, sessionID)
+	if err != nil || a.handle == nil {
+		return src, err
+	}
+	out := make(chan domain.AuthChallenge, 8)
+	go func() {
+		defer close(out)
+		for ch := range src {
+			if ch.Kind == domain.AuthStepKindCompleted || ch.Kind == domain.AuthStepKindFailed {
+				_ = a.handle.Refresh(ctx)
+			}
+			select {
+			case out <- ch:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return out, nil
 }
 
 func (a *AuthClient) Logout(ctx context.Context) (domain.Account, error) {
-	return a.b.LogoutAccount(ctx, a.accountID)
+	acc, err := a.b.LogoutAccount(ctx, a.accountID)
+	if err != nil {
+		return domain.Account{}, err
+	}
+	if a.handle != nil {
+		a.handle.mu.Lock()
+		a.handle.acc = acc.Clone()
+		a.handle.mu.Unlock()
+	}
+	return acc, nil
 }

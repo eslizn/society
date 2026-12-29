@@ -313,7 +313,12 @@ func validateAvatarImage(raw []byte) (string, error) {
 
 func newPublicAvatarHTTPClient(timeout time.Duration) *http.Client {
 	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
-	transport := http.DefaultTransport.(*http.Transport).Clone()
+	var transport *http.Transport
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
+		transport = dt.Clone()
+	} else {
+		transport = &http.Transport{}
+	}
 	transport.Proxy = nil
 	transport.DisableCompression = true
 	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {

@@ -12,7 +12,7 @@ import (
 )
 
 const (
-	defaultAPIBaseURL = "https://api.xueqiu.com"
+	defaultAPIBaseURL = "https://xueqiu.com"
 	defaultWebBaseURL = "https://xueqiu.com"
 	defaultUserAgent  = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 	maxMediaBytes     = 32 << 20
@@ -56,19 +56,20 @@ func parseConfig(raw map[string]any) Config {
 	}
 }
 
-// hasLoginCookie reports whether cookie carries indicators of a logged-in
-// Xueqiu browser session (xq_id_token, xq_is_login=1, or numeric u).
+// hasLoginCookie reports whether cookie carries a logged-in Xueqiu browser
+// session (non-empty xq_a_token plus xq_is_login=1 or xq_id_token). Anonymous
+// visitor cookies often include a numeric u without login flags.
 func hasLoginCookie(cookie string) bool {
 	if strings.TrimSpace(cookie) == "" {
 		return false
 	}
-	if extractCookieValue(cookie, "xq_id_token") != "" {
-		return true
+	if extractCookieValue(cookie, "xq_a_token") == "" {
+		return false
 	}
 	if extractCookieValue(cookie, "xq_is_login") == "1" {
 		return true
 	}
-	if u := extractCookieValue(cookie, "u"); u != "" && u != "0" {
+	if extractCookieValue(cookie, "xq_id_token") != "" {
 		return true
 	}
 	return false

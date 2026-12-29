@@ -39,6 +39,7 @@ type Driver struct {
 	tokenExpiry time.Time
 
 	started      bool
+	lifeGen      uint64
 	status       domain.AccountStatus
 	statusMsg    string
 	events       chan domain.EventEnvelope
@@ -61,6 +62,11 @@ var (
 )
 
 func newDriver(desc provider.ProviderDescriptor, cfg provider.AccountConfig, host provider.HostServices, client *http.Client) *Driver {
+	if client != nil && client.Transport == nil {
+		cp := *client
+		cp.Transport = newDefaultHTTPClient().Transport
+		client = &cp
+	}
 	nowFn := host.Now
 	if nowFn == nil {
 		nowFn = time.Now
@@ -102,7 +108,7 @@ func (d *Driver) Start(ctx context.Context) error {
 		ctx = context.Background()
 	}
 	if ctx.Err() != nil {
-		return domain.WrapError(domain.ErrUpstreamTemporary, ctx.Err().Error(), domain.WithRetryable(true, 0))
+		return wrapTransportError("context", ctx.Err())
 	}
 
 	d.mu.Lock()
@@ -110,6 +116,8 @@ func (d *Driver) Start(ctx context.Context) error {
 		d.mu.Unlock()
 		return nil
 	}
+	d.lifeGen++
+	gen := d.lifeGen
 	appID, appSecret := d.appID, d.appSecret
 	d.mu.Unlock()
 
@@ -127,7 +135,7 @@ func (d *Driver) Start(ctx context.Context) error {
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.started {
+	if d.started || d.lifeGen != gen {
 		return nil
 	}
 	if d.eventsClosed || d.events == nil {
@@ -143,10 +151,11 @@ func (d *Driver) Start(ctx context.Context) error {
 // Stop gracefully stops the driver and closes the event stream.
 func (d *Driver) Stop(ctx context.Context) error {
 	if ctx != nil && ctx.Err() != nil {
-		return domain.WrapError(domain.ErrUpstreamTemporary, ctx.Err().Error(), domain.WithRetryable(true, 0))
+		return wrapTransportError("context", ctx.Err())
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.lifeGen++
 	if !d.started {
 		d.status = domain.AccountStatusStopped
 		d.statusMsg = "stopped"
@@ -284,13 +293,13 @@ func (d *Driver) getAccessToken(ctx context.Context, forceRefresh bool) (string,
 	}
 	resp, err := d.httpClient.Do(req)
 	if err != nil {
-		return "", domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("fetch access_token transport error: %v", err), domain.WithRetryable(true, 0))
+		return "", wrapTransportError("fetch access_token", err)
 	}
 	defer resp.Body.Close()
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
-		return "", domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("read access_token response: %v", err), domain.WithRetryable(true, 0))
+		return "", wrapTransportError("read access_token", err)
 	}
 
 	var tr struct {
@@ -370,12 +379,12 @@ func (d *Driver) callJSON(ctx context.Context, method, apiPath string, query url
 
 		resp, err := d.httpClient.Do(req)
 		if err != nil {
-			return domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("wechat %s transport error: %v", apiPath, err), domain.WithRetryable(true, 0))
+			return wrapTransportError("wechat "+apiPath, err)
 		}
 		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 		resp.Body.Close()
 		if readErr != nil {
-			return domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("read wechat %s response: %v", apiPath, readErr), domain.WithRetryable(true, 0))
+			return wrapTransportError("read wechat "+apiPath, readErr)
 		}
 
 		var errBody wcErrorBody
@@ -446,12 +455,12 @@ func (d *Driver) callMultipart(ctx context.Context, apiPath string, query url.Va
 
 		resp, err := d.httpClient.Do(req)
 		if err != nil {
-			return domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("wechat multipart transport error: %v", err), domain.WithRetryable(true, 0))
+			return wrapTransportError("wechat multipart", err)
 		}
 		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 		resp.Body.Close()
 		if readErr != nil {
-			return domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("read multipart response: %v", readErr), domain.WithRetryable(true, 0))
+			return wrapTransportError("read multipart", readErr)
 		}
 
 		var errBody wcErrorBody

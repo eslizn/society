@@ -166,7 +166,7 @@ func (f *MTProtoFactory) Descriptor() provider.ProviderDescriptor {
 // NewDriver constructs an MTProtoDriver for cfg and host services.
 func (f *MTProtoFactory) NewDriver(ctx context.Context, cfg provider.AccountConfig, host provider.HostServices) (provider.AccountDriver, error) {
 	if ctx != nil && ctx.Err() != nil {
-		return nil, domain.WrapError(domain.ErrUpstreamTemporary, ctx.Err().Error(), domain.WithRetryable(true, 0))
+		return nil, wrapTransportError("context", ctx.Err())
 	}
 	var tr MTProtoTransport
 	if f.transportFactory != nil {
@@ -225,6 +225,7 @@ type MTProtoDriver struct {
 	sessionData      string
 	defaultChannelID string
 
+	lifeGen      uint64
 	started      bool
 	status       domain.AccountStatus
 	statusMsg    string
@@ -286,7 +287,7 @@ func (d *MTProtoDriver) Start(ctx context.Context) error {
 		ctx = context.Background()
 	}
 	if ctx.Err() != nil {
-		return domain.WrapError(domain.ErrUpstreamTemporary, ctx.Err().Error(), domain.WithRetryable(true, 0))
+		return wrapTransportError("context", ctx.Err())
 	}
 
 	d.mu.Lock()
@@ -294,6 +295,8 @@ func (d *MTProtoDriver) Start(ctx context.Context) error {
 		d.mu.Unlock()
 		return nil
 	}
+	d.lifeGen++
+	gen := d.lifeGen
 	apiID, apiHash, sessData := d.apiID, d.apiHash, d.sessionData
 	d.mu.Unlock()
 
@@ -302,11 +305,16 @@ func (d *MTProtoDriver) Start(ctx context.Context) error {
 	}
 	authed, me, err := d.transport.IsAuthorized(ctx)
 	if err != nil {
+		_ = d.transport.Disconnect(context.Background())
 		return err
 	}
 
 	d.mu.Lock()
-	defer d.mu.Unlock()
+	if d.lifeGen != gen {
+		d.mu.Unlock()
+		_ = d.transport.Disconnect(context.Background())
+		return domain.WrapError(domain.ErrAccountNotReady, "telegram.mtproto driver stopped during start")
+	}
 	if d.eventsClosed || d.events == nil {
 		d.events = make(chan domain.EventEnvelope, 128)
 		d.eventsClosed = false
@@ -324,15 +332,17 @@ func (d *MTProtoDriver) Start(ctx context.Context) error {
 		d.status = domain.AccountStatusAuthRequired
 		d.statusMsg = "interactive phone/code authentication required"
 	}
+	d.mu.Unlock()
 	return nil
 }
 
 func (d *MTProtoDriver) Stop(ctx context.Context) error {
 	if ctx != nil && ctx.Err() != nil {
-		return domain.WrapError(domain.ErrUpstreamTemporary, ctx.Err().Error(), domain.WithRetryable(true, 0))
+		return wrapTransportError("context", ctx.Err())
 	}
 
 	d.mu.Lock()
+	d.lifeGen++
 	if !d.started {
 		d.status = domain.AccountStatusStopped
 		d.statusMsg = "stopped"
@@ -438,6 +448,21 @@ func (d *MTProtoDriver) ExportSession(ctx context.Context) (string, error) {
 	return sess, nil
 }
 
+// GetSessionConfigPatch returns session_data for encrypted persistence when authorized.
+func (d *MTProtoDriver) GetSessionConfigPatch(_ context.Context) (map[string]any, error) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if d.status != domain.AccountStatusOnline || d.sessionData == "" {
+		return nil, nil
+	}
+	return map[string]any{"session_data": d.sessionData}, nil
+}
+
+// ClearSessionConfigKeys returns session_data to remove from Account.Config on Logout.
+func (d *MTProtoDriver) ClearSessionConfigKeys() []string {
+	return []string{"session_data"}
+}
+
 func (d *MTProtoDriver) requireOnline() error {
 	d.mu.RLock()
 	started, status := d.started, d.status
@@ -519,6 +544,9 @@ func (d *MTProtoDriver) StartAuth(ctx context.Context, req provider.StartAuthReq
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if !d.started {
+		return domain.AuthChallenge{}, domain.WrapError(domain.ErrAccountNotReady, "mtproto driver must be started before StartAuth")
+	}
 	sessID := d.nextIDLocked("mt-auth")
 	ch := domain.AuthChallenge{
 		SessionID:   sessID,
@@ -540,6 +568,11 @@ func (d *MTProtoDriver) StartAuth(ctx context.Context, req provider.StartAuthReq
 
 func (d *MTProtoDriver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (domain.AuthChallenge, error) {
 	d.mu.RLock()
+	if !d.started {
+		d.mu.RUnlock()
+		return domain.AuthChallenge{}, domain.WrapError(domain.ErrAccountNotReady, "mtproto driver must be started before SubmitAuth")
+	}
+	gen := d.lifeGen
 	sess, ok := d.authSessions[sub.SessionID]
 	if !ok {
 		d.mu.RUnlock()
@@ -566,6 +599,9 @@ func (d *MTProtoDriver) SubmitAuth(ctx context.Context, sub domain.AuthSubmissio
 
 		d.mu.Lock()
 		defer d.mu.Unlock()
+		if !d.started || d.lifeGen != gen {
+			return domain.AuthChallenge{}, domain.WrapError(domain.ErrAccountNotReady, "mtproto driver stopped during SubmitAuth")
+		}
 		if res.NeedPassword {
 			prompt := "Enter your Telegram 2FA cloud password"
 			if res.PasswordHint != "" {
@@ -602,6 +638,9 @@ func (d *MTProtoDriver) SubmitAuth(ctx context.Context, sub domain.AuthSubmissio
 		}
 		d.mu.Lock()
 		defer d.mu.Unlock()
+		if !d.started || d.lifeGen != gen {
+			return domain.AuthChallenge{}, domain.WrapError(domain.ErrAccountNotReady, "mtproto driver stopped during SubmitAuth")
+		}
 		return d.completeAuthLocked(sess, sub.SessionID, user, sessionData), nil
 
 	default:
@@ -655,6 +694,10 @@ func (d *MTProtoDriver) WatchAuth(ctx context.Context, sessionID string) (<-chan
 		ctx = context.Background()
 	}
 	d.mu.Lock()
+	if !d.started {
+		d.mu.Unlock()
+		return nil, domain.WrapError(domain.ErrAccountNotReady, "mtproto driver must be started before WatchAuth")
+	}
 	sess, ok := d.authSessions[sessionID]
 	if !ok {
 		d.mu.Unlock()
@@ -688,6 +731,12 @@ func (d *MTProtoDriver) WatchAuth(ctx context.Context, sessionID string) (<-chan
 }
 
 func (d *MTProtoDriver) Logout(ctx context.Context) error {
+	d.mu.RLock()
+	started := d.started
+	d.mu.RUnlock()
+	if !started {
+		return domain.WrapError(domain.ErrAccountNotReady, "mtproto driver must be started before Logout")
+	}
 	if err := d.transport.Logout(ctx); err != nil {
 		return err
 	}
@@ -695,19 +744,21 @@ func (d *MTProtoDriver) Logout(ctx context.Context) error {
 	defer d.mu.Unlock()
 	d.me = nil
 	d.sessionData = ""
-	d.status = domain.AccountStatusLoggedOut
-	d.statusMsg = "logged out"
-	acc := domain.Account{
-		AccountID:  d.cfg.AccountID,
-		ProviderID: d.desc.Type,
-		Platform:   Platform,
-		Status:     d.status,
-		UpdatedAt:  d.now(),
+	if d.started {
+		d.status = domain.AccountStatusLoggedOut
+		d.statusMsg = "logged out"
+		acc := domain.Account{
+			AccountID:  d.cfg.AccountID,
+			ProviderID: d.desc.Type,
+			Platform:   Platform,
+			Status:     d.status,
+			UpdatedAt:  d.now(),
+		}
+		d.emitEventLocked(domain.EventEnvelope{
+			Topic:   "event.account.status",
+			Account: &acc,
+		})
 	}
-	d.emitEventLocked(domain.EventEnvelope{
-		Topic:   "event.account.status",
-		Account: &acc,
-	})
 	return nil
 }
 
@@ -715,7 +766,53 @@ func (d *MTProtoDriver) Logout(ctx context.Context) error {
 // MessagingPort
 // -----------------------------------------------------------------------------
 
+func (d *MTProtoDriver) resolveMTProtoMedia(ctx context.Context, refs []domain.MediaRef) ([]domain.MediaRef, error) {
+	if len(refs) == 0 {
+		return nil, nil
+	}
+	out := make([]domain.MediaRef, 0, len(refs))
+	for _, ref := range refs {
+		if mid, ok := ref.Extras.GetString("telegram.media_id"); ok && mid != "" {
+			out = append(out, ref.Clone())
+			continue
+		}
+		if ref.State() == domain.MediaRefStateInline || ref.State() == domain.MediaRefStateBlob {
+			uploaded, err := d.UploadMedia(ctx, provider.UploadMediaRequest{Ref: ref})
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, uploaded)
+			continue
+		}
+		out = append(out, ref.Clone())
+	}
+	return out, nil
+}
+
 func (d *MTProtoDriver) toDomainMessage(m MTProtoMessage) domain.Message {
+	kind := m.Kind
+	if kind == domain.MessageKindUnspecified {
+		if len(m.Media) > 0 {
+			if strings.HasPrefix(m.Media[0].MimeType, "video/") {
+				kind = domain.MessageKindVideo
+			} else if strings.HasPrefix(m.Media[0].MimeType, "image/") {
+				kind = domain.MessageKindImage
+			} else if strings.HasPrefix(m.Media[0].MimeType, "audio/") {
+				kind = domain.MessageKindAudio
+			} else {
+				kind = domain.MessageKindFile
+			}
+		} else {
+			kind = domain.MessageKindText
+		}
+	}
+	var mediaCopy []domain.MediaRef
+	if len(m.Media) > 0 {
+		mediaCopy = make([]domain.MediaRef, len(m.Media))
+		for i, ref := range m.Media {
+			mediaCopy[i] = ref.Clone()
+		}
+	}
 	return domain.Message{
 		MessageID:        m.MessageID,
 		AccountID:        d.cfg.AccountID,
@@ -723,8 +820,9 @@ func (d *MTProtoDriver) toDomainMessage(m MTProtoMessage) domain.Message {
 		TargetID:         m.ChatID,
 		SenderID:         m.SenderID,
 		SenderName:       m.SenderName,
-		Kind:             domain.MessageKindText,
+		Kind:             kind,
 		Text:             m.Text,
+		Media:            mediaCopy,
 		ReplyToMessageID: m.ReplyToMessageID,
 		IsOutgoing:       m.IsOutgoing,
 		IsEdited:         m.IsEdited,
@@ -736,9 +834,15 @@ func (d *MTProtoDriver) SendMessage(ctx context.Context, req provider.SendMessag
 	if err := d.requireOnline(); err != nil {
 		return domain.Message{}, err
 	}
+	resolvedMedia, err := d.resolveMTProtoMedia(ctx, req.Media)
+	if err != nil {
+		return domain.Message{}, err
+	}
 	m, err := d.transport.SendMessage(ctx, MTProtoSendRequest{
 		ChatID: req.TargetID,
+		Kind:   req.Kind,
 		Text:   req.Text,
+		Media:  resolvedMedia,
 		Extras: req.Extras,
 	})
 	if err != nil {
@@ -751,9 +855,15 @@ func (d *MTProtoDriver) ReplyMessage(ctx context.Context, req provider.ReplyMess
 	if err := d.requireOnline(); err != nil {
 		return domain.Message{}, err
 	}
+	resolvedMedia, err := d.resolveMTProtoMedia(ctx, req.Media)
+	if err != nil {
+		return domain.Message{}, err
+	}
 	m, err := d.transport.SendMessage(ctx, MTProtoSendRequest{
 		ChatID:           req.TargetID,
+		Kind:             req.Kind,
 		Text:             req.Text,
+		Media:            resolvedMedia,
 		ReplyToMessageID: req.ReplyToMessageID,
 		Extras:           req.Extras,
 	})
@@ -1113,9 +1223,34 @@ func (d *MTProtoDriver) PublishContent(ctx context.Context, req provider.Publish
 	} else if req.Title != "" {
 		text = req.Title
 	}
+	resolvedMedia, err := d.resolveMTProtoMedia(ctx, req.Media)
+	if err != nil {
+		return domain.Publication{}, err
+	}
+	msgKind := domain.MessageKindText
+	switch req.Kind {
+	case domain.ContentKindVideo, domain.ContentKindShortVideo:
+		if len(resolvedMedia) > 0 {
+			msgKind = domain.MessageKindVideo
+		}
+	case domain.ContentKindImageGallery:
+		if len(resolvedMedia) > 0 {
+			msgKind = domain.MessageKindImage
+		}
+	default:
+		if len(resolvedMedia) > 0 {
+			if strings.HasPrefix(resolvedMedia[0].MimeType, "video/") {
+				msgKind = domain.MessageKindVideo
+			} else if strings.HasPrefix(resolvedMedia[0].MimeType, "image/") {
+				msgKind = domain.MessageKindImage
+			}
+		}
+	}
 	sent, err := d.transport.SendMessage(ctx, MTProtoSendRequest{
 		ChatID: chatID,
+		Kind:   msgKind,
 		Text:   text,
+		Media:  resolvedMedia,
 		Extras: req.Extras,
 	})
 	if err != nil {
@@ -1133,6 +1268,8 @@ func (d *MTProtoDriver) PublishContent(ctx context.Context, req provider.Publish
 		RemoteID:      sent.MessageID,
 		Title:         req.Title,
 		Body:          req.Body,
+		Media:         resolvedMedia,
+		Tags:          req.Tags,
 		PublishedAt:   now,
 		CreatedAt:     now,
 		UpdatedAt:     now,
@@ -1320,7 +1457,7 @@ func (d *MTProtoDriver) UploadMedia(ctx context.Context, req provider.UploadMedi
 		var err error
 		data, meta, err = d.host.ResolveBlob(ctx, req.Ref.BlobSHA256)
 		if err != nil {
-			return domain.MediaRef{}, err
+			return domain.MediaRef{}, normalizeResolveBlobErr(err)
 		}
 		if mimeType == "" {
 			mimeType = meta.MimeType
@@ -1392,7 +1529,7 @@ func (d *MTProtoDriver) DownloadMedia(ctx context.Context, ref domain.MediaRef) 
 	if ref.State() == domain.MediaRefStateBlob && d.host.ResolveBlob != nil {
 		data, meta, err := d.host.ResolveBlob(ctx, ref.BlobSHA256)
 		if err != nil {
-			return nil, domain.BlobMeta{}, err
+			return nil, domain.BlobMeta{}, normalizeResolveBlobErr(err)
 		}
 		return io.NopCloser(bytes.NewReader(data)), meta, nil
 	}

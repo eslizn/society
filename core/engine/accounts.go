@@ -59,6 +59,9 @@ func (e *Engine) CreateAccount(ctx context.Context, req CreateAccountRequest) (d
 	if err != nil {
 		return domain.Account{}, err
 	}
+	if err := validateExtrasForScope(req.Extras, desc.ExtraSchemas, "account"); err != nil {
+		return domain.Account{}, err
+	}
 
 	return runIdempotent(ctx, e, "global", "CreateAccount", req.IdempotencyKey, req, func() (domain.Account, error) {
 		accID := req.AccountID
@@ -143,6 +146,9 @@ func (e *Engine) UpdateAccount(ctx context.Context, req UpdateAccountRequest) (d
 	}
 	desc, err := e.GetProvider(acc.ProviderID)
 	if err != nil {
+		return domain.Account{}, err
+	}
+	if err := validateExtrasForScope(req.Extras, desc.ExtraSchemas, "account"); err != nil {
 		return domain.Account{}, err
 	}
 

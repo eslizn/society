@@ -293,7 +293,12 @@ func NewCDNClient(config wire.CDNConfig, timeout time.Duration) (*CDNClient, err
 	if connectTimeout > 10*time.Second {
 		connectTimeout = 10 * time.Second
 	}
-	transport := http.DefaultTransport.(*http.Transport).Clone()
+	var transport *http.Transport
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
+		transport = dt.Clone()
+	} else {
+		transport = &http.Transport{}
+	}
 	transport.Proxy = nil
 	transport.MaxIdleConnsPerHost = 1
 	transport.IdleConnTimeout = 15 * time.Second

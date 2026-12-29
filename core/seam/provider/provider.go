@@ -177,7 +177,7 @@ type ProviderFactory interface {
 }
 
 // AccountDriver is the minimal lifecycle contract implemented by every platform
-// driver. Feature-specific operations live in the 9 optional segregated ports.
+// driver. Feature-specific operations live in the 14 optional segregated ports.
 type AccountDriver interface {
 	Descriptor() ProviderDescriptor
 	Start(ctx context.Context) error

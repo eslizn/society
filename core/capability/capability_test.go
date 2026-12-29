@@ -59,8 +59,8 @@ func TestIsWriteCapClassification(t *testing.T) {
 		RuntimeOfficialAPI, RuntimeBotAPI, RuntimeMTProto, RuntimeNativeProtocol, RuntimePrivateWeb,
 		AuthQR, AuthCode, AuthOAuth,
 		MessagingHistory, MessagingSearch, MessagingTranslate, MessagingTranscribe,
-		DirectoryTargets, DirectoryContacts, DirectorySync,
-		RoomRead,
+		DirectoryTargets, DirectoryContacts, DirectorySync, DirectoryLabelsRead,
+		RoomRead, RoomQRCode, RoomFriendshipRead,
 		EngageCommentsRead,
 		MediaDownload,
 		AnalyticsAccount, AnalyticsContent,
@@ -90,6 +90,7 @@ func TestApplyGuardrailsWriteDisabled(t *testing.T) {
 		RoomRead,
 		RoomModerate,
 		PublishArticleHTML,
+		PublishDraft,
 		EngageCommentsRead,
 		EngageCommentsReply,
 		MediaUpload,
@@ -106,7 +107,7 @@ func TestApplyGuardrailsWriteDisabled(t *testing.T) {
 	}
 
 	// All write caps stripped, all read/runtime caps preserved.
-	for _, stripped := range []Cap{MessagingSend, RoomModerate, PublishArticleHTML, EngageCommentsReply, MediaUpload} {
+	for _, stripped := range []Cap{MessagingSend, RoomModerate, PublishArticleHTML, PublishDraft, EngageCommentsReply, MediaUpload} {
 		if guarded.Has(stripped) {
 			t.Errorf("expected %q stripped when writeEnabled=false", stripped)
 		}
@@ -137,13 +138,16 @@ func TestApplyGuardrailsWriteDisabled(t *testing.T) {
 }
 
 func TestApplyGuardrailsCooldown(t *testing.T) {
-	base := NewReport(MessagingSend, MessagingHistory, PublishText)
+	base := NewReport(MessagingSend, MessagingHistory, PublishText, MediaUpload, PublishDraft)
 	now := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
 
-	// Active cooldown strips write caps and includes remaining duration in reason.
+	// Active cooldown strips non-staging write caps and preserves staging writes (MediaUpload, PublishDraft).
 	cooling := ApplyGuardrails(base, true, now.Add(45*time.Second), now)
 	if cooling.Has(MessagingSend) || cooling.Has(PublishText) {
-		t.Fatalf("expected write caps stripped during cooldown")
+		t.Fatalf("expected non-staging write caps stripped during cooldown")
+	}
+	if !cooling.Has(MediaUpload) || !cooling.Has(PublishDraft) {
+		t.Fatalf("expected staging write caps (MediaUpload, PublishDraft) preserved during cooldown")
 	}
 	if !cooling.Has(MessagingHistory) {
 		t.Fatalf("expected read cap preserved during cooldown")

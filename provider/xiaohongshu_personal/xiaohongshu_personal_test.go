@@ -549,3 +549,128 @@ func itoa(n int) string {
 	}
 	return string(buf[i:])
 }
+
+func TestXiaohongshuBuildURLMatchesSignedContentString(t *testing.T) {
+	params := map[string]any{
+		"z_ids":  []string{"a", "b,c"},
+		"a_note": "hello world",
+		"m_num":  42,
+	}
+	content, err := BuildContentString(http.MethodGet, "/api/sns/web/v1/feed", params, nil)
+	if err != nil {
+		t.Fatalf("BuildContentString: %v", err)
+	}
+	fullURL, err := BuildURL("https://edith.xiaohongshu.com/api/sns/web/v1/feed", params)
+	if err != nil {
+		t.Fatalf("BuildURL: %v", err)
+	}
+	wantSuffix := strings.TrimPrefix(content, "/api/sns/web/v1/feed")
+	if !strings.HasSuffix(fullURL, wantSuffix) {
+		t.Fatalf("BuildURL %q does not match signed content string %q", fullURL, content)
+	}
+	if !strings.Contains(wantSuffix, "z_ids=a,b,c") || !strings.HasPrefix(wantSuffix, "?a_note=") {
+		t.Fatalf("expected sorted keys and unescaped commas, got %q", wantSuffix)
+	}
+}
+
+func TestXHSGatewayReadEndpointsUntopDraftModeAndHTTPUpdateCollection(t *testing.T) {
+	ctx := context.Background()
+	var mu sync.Mutex
+	seen := map[string]bool{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen[r.URL.Path] = true
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/crawler/user/info":
+			if r.Header.Get("X-API-Key") != "gw-key" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_, _ = w.Write([]byte(`{"data":{"data":{"basic_info":{"nickname":"Alice","red_id":"alice123"},"interactions":[{"type":"fans","count":"42"}]}}}`))
+		case "/crawler/user/notes":
+			_, _ = w.Write([]byte(`{"data":{"data":{"items":[{"id":"n1","xsec_token":"xt1","note_card":{"note_id":"n1","title":"Hello","desc":"World"}}],"cursor":"c2","has_more":true}}}`))
+		case "/crawler/note/detail":
+			_, _ = w.Write([]byte(`{"data":{"data":{"note":{"note_id":"n1","title":"Detail","desc":"Body"}}}}`))
+		case "/crawler/note/comments":
+			_, _ = w.Write([]byte(`{"data":{"data":{"comments":[{"id":"cm1","content":"Nice","user_info":{"user_id":"u2","nickname":"Bob"}}],"has_more":false}}}`))
+		case "/crawler/search/notes":
+			_, _ = w.Write([]byte(`{"data":{"data":{"data":{"items":[{"id":"n2","note_card":{"note_id":"n2","title":"Found"}}]}}}}`))
+		case "/api/sns/web/v2/user/me":
+			_, _ = w.Write([]byte(`{"success":true,"code":0,"data":{"user_id":"self-1","red_id":"self_red","nickname":"Self","guest":false}}`))
+		case "/api/sns/web/v1/note/untop", "/api/sns/web/v1/comment/untop":
+			_, _ = w.Write([]byte(`{"success":true,"code":0,"data":{}}`))
+		case "/web_api/sns/v2/note":
+			_, _ = w.Write([]byte(`{"success":true,"code":0,"data":{"id":"draft-1"}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	// Unauthenticated gateway-only mode hits all 5 rnote.dev endpoints.
+	gwTr := NewHTTPTransport(Config{
+		APIBaseURL:        srv.URL,
+		CreatorBaseURL:    srv.URL,
+		DataGatewayURL:    srv.URL,
+		DataGatewayAPIKey: "gw-key",
+	}, srv.Client(), nil, time.Now)
+	if prof, err := gwTr.GetUserInfo(ctx, "u1"); err != nil || prof.Nickname != "Alice" || prof.FollowerCount != 42 {
+		t.Fatalf("gateway GetUserInfo: %+v err=%v", prof, err)
+	}
+	if notes, next, err := gwTr.ListUserPosted(ctx, "u1", 10, ""); err != nil || len(notes) != 1 || next != "c2" {
+		t.Fatalf("gateway ListUserPosted: %+v next=%q err=%v", notes, next, err)
+	}
+	if note, err := gwTr.GetNoteDetail(ctx, "n1", "", ""); err != nil || note.Title != "Detail" {
+		t.Fatalf("gateway GetNoteDetail: %+v err=%v", note, err)
+	}
+	if cmts, _, err := gwTr.ListComments(ctx, "n1", "", "", 10, ""); err != nil || len(cmts) != 1 || cmts[0].Content != "Nice" {
+		t.Fatalf("gateway ListComments: %+v err=%v", cmts, err)
+	}
+	if srch, _, err := gwTr.SearchNotes(ctx, "hello", "general", "all", false, 10, "1"); err != nil || len(srch) != 1 {
+		t.Fatalf("gateway SearchNotes: %+v err=%v", srch, err)
+	}
+
+	// Authenticated HTTP mode: unpin hits /untop, SaveDraft sets draft_mode, UpdateCollection unsupported.
+	authDrv, err := NewFactory(WithHTTPClient(srv.Client())).NewDriver(ctx, provider.AccountConfig{
+		AccountID: "xhs-http-auth",
+		Config: map[string]any{
+			"cookie":           "web_session=ws1; a1=a1val",
+			"api_base_url":     srv.URL,
+			"creator_base_url": srv.URL,
+		},
+	}, provider.HostServices{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := authDrv.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = authDrv.Stop(ctx) }()
+
+	if _, err := authDrv.(provider.FeedPort).PinFeedItem(ctx, provider.PinFeedItemRequest{ItemID: "n1", Pinned: false}); err != nil {
+		t.Fatalf("PinFeedItem(false): %v", err)
+	}
+	if _, err := authDrv.(provider.EngagementPort).PinComment(ctx, provider.PinCommentRequest{ContentID: "n1", CommentID: "cm1", Pinned: false}); err != nil {
+		t.Fatalf("PinComment(false): %v", err)
+	}
+	draft, err := authDrv.(provider.PublishingPort).SaveDraft(ctx, provider.SaveDraftRequest{Kind: domain.ContentKindPost, Title: "t", Body: "b"})
+	if err != nil {
+		t.Fatalf("SaveDraft: %v", err)
+	}
+	if mode, _ := draft.Extras.GetString("xiaohongshu.draft_mode"); mode != "private_note" {
+		t.Fatalf("expected xiaohongshu.draft_mode=private_note, got %#v", draft.Extras)
+	}
+	if _, err := authDrv.(provider.CollectionPort).UpdateCollection(ctx, provider.UpdateCollectionRequest{ItemID: "n1"}); !errors.Is(err, domain.ErrUnsupportedCapability) {
+		t.Fatalf("expected ErrUnsupportedCapability from HTTP UpdateCollection, got %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	for _, want := range []string{"/crawler/user/info", "/crawler/user/notes", "/crawler/note/detail", "/crawler/note/comments", "/crawler/search/notes", "/api/sns/web/v1/note/untop", "/api/sns/web/v1/comment/untop"} {
+		if !seen[want] {
+			t.Errorf("expected endpoint %s to be called", want)
+		}
+	}
+}

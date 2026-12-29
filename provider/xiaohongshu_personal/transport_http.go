@@ -9,12 +9,18 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/eslizn/society/core/domain"
+)
+
+const (
+	maxXHSMediaBytes  = 32 << 20
+	maxCachedXSecToks = 1024
 )
 
 // HTTPTransport implements Transport against Xiaohongshu Web, Creator Center,
@@ -26,16 +32,22 @@ type HTTPTransport struct {
 	session *SessionManager
 	now     func() time.Time
 
-	mu      sync.RWMutex
-	cookies map[string]string
-	b1      string
-	selfID  string
+	mu         sync.RWMutex
+	cookies    map[string]string
+	b1         string
+	selfID     string
+	xsecTokens map[string]string
+	xsecOrder  []string
 }
 
 // NewHTTPTransport creates a live signed HTTP transport for xiaohongshu.personal_web.
 func NewHTTPTransport(cfg Config, client *http.Client, signer RequestSigner, now func() time.Time) *HTTPTransport {
 	if client == nil {
 		client = newDefaultHTTPClient()
+	} else if client.Transport == nil {
+		cloned := *client
+		cloned.Transport = newDefaultHTTPClient().Transport
+		client = &cloned
 	}
 	cryptoCfg := DefaultCryptoConfig()
 	if signer == nil {
@@ -61,14 +73,50 @@ func NewHTTPTransport(cfg Config, client *http.Client, signer RequestSigner, now
 		cookies["webId"] = GenerateWebID(cookies["a1"])
 	}
 	return &HTTPTransport{
-		cfg:     cfg,
-		client:  client,
-		signer:  signer,
-		session: NewSessionManager(cryptoCfg, now()),
-		now:     now,
-		cookies: cookies,
-		b1:      cfg.B1,
+		cfg:        cfg,
+		client:     client,
+		signer:     signer,
+		session:    NewSessionManager(cryptoCfg, now()),
+		now:        now,
+		cookies:    cookies,
+		b1:         cfg.B1,
+		xsecTokens: make(map[string]string),
 	}
+}
+
+func (h *HTTPTransport) selfUserID() string {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.selfID
+}
+
+func (h *HTTPTransport) cacheNoteToken(note Note) {
+	if note.NoteID == "" || note.XSecToken == "" {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.xsecTokens == nil {
+		h.xsecTokens = make(map[string]string)
+	}
+	if _, exists := h.xsecTokens[note.NoteID]; !exists {
+		h.xsecOrder = append(h.xsecOrder, note.NoteID)
+		for len(h.xsecOrder) > maxCachedXSecToks {
+			evict := h.xsecOrder[0]
+			h.xsecOrder = h.xsecOrder[1:]
+			delete(h.xsecTokens, evict)
+		}
+	}
+	h.xsecTokens[note.NoteID] = note.XSecToken
+}
+
+func (h *HTTPTransport) lookupXSecToken(noteID string) string {
+	if noteID == "" {
+		return ""
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.xsecTokens[noteID]
 }
 
 func (h *HTTPTransport) SetCredentials(_ context.Context, creds Credentials) error {
@@ -78,12 +126,14 @@ func (h *HTTPTransport) SetCredentials(_ context.Context, creds Credentials) err
 		for k, v := range parseCookieHeader(creds.Cookie) {
 			h.cookies[k] = v
 		}
+		h.selfID = ""
 	}
 	if strings.TrimSpace(creds.A1) != "" {
 		h.cookies["a1"] = strings.TrimSpace(creds.A1)
 	}
 	if strings.TrimSpace(creds.WebSession) != "" {
 		h.cookies["web_session"] = strings.TrimSpace(creds.WebSession)
+		h.selfID = ""
 	}
 	if strings.TrimSpace(creds.B1) != "" {
 		b1 := strings.TrimSpace(creds.B1)
@@ -121,9 +171,14 @@ func (h *HTTPTransport) snapshotCookies() map[string]string {
 }
 
 func (h *HTTPTransport) cookieString(cookies map[string]string) string {
-	parts := make([]string, 0, len(cookies))
-	for k, v := range cookies {
-		parts = append(parts, k+"="+v)
+	keys := make([]string, 0, len(cookies))
+	for k := range cookies {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, k+"="+cookies[k])
 	}
 	return strings.Join(parts, "; ")
 }
@@ -177,8 +232,14 @@ func (h *HTTPTransport) doSigned(ctx context.Context, method, baseURL, uri strin
 	b1 := h.b1
 	h.mu.RUnlock()
 
+	var host string
+	if parsedBase, pErr := url.Parse(baseURL); pErr == nil {
+		host = parsedBase.Host
+	}
+
 	sigHdr, err := h.signer.SignHeaders(SignHeadersRequest{
 		Method:     method,
+		Host:       host,
 		URI:        uri,
 		Cookies:    cookies,
 		Params:     params,
@@ -295,11 +356,14 @@ func (h *HTTPTransport) CheckQRCode(ctx context.Context, qrID, code string) (QRS
 		return QRStatus{}, err
 	}
 	if resp.Data.CodeStatus == 2 {
+		h.mu.Lock()
 		if resp.Data.LoginInfo.Session != "" {
-			h.mu.Lock()
 			h.cookies["web_session"] = resp.Data.LoginInfo.Session
-			h.mu.Unlock()
 		}
+		if resp.Data.LoginInfo.UserID != "" {
+			h.selfID = resp.Data.LoginInfo.UserID
+		}
+		h.mu.Unlock()
 		// Trigger post-login activation endpoint best-effort.
 		_ = h.doSigned(ctx, http.MethodPost, h.cfg.APIBaseURL, "/api/sns/web/v1/login/activate", nil, map[string]any{}, nil)
 	}
@@ -353,7 +417,19 @@ func (h *HTTPTransport) CheckSession(ctx context.Context) (bool, error) {
 
 func (h *HTTPTransport) Logout(_ context.Context) error {
 	h.mu.Lock()
-	delete(h.cookies, "web_session")
+	for _, k := range []string{
+		"web_session",
+		"websectiga",
+		"sec_poison_id",
+		"gid",
+		"customerClientId",
+		"x-user-id-creator.xiaohongshu.com",
+		"access-token-creator.xiaohongshu.com",
+		"galaxy_creator_session_id",
+	} {
+		delete(h.cookies, k)
+	}
+	h.selfID = ""
 	h.mu.Unlock()
 	return nil
 }
@@ -390,12 +466,26 @@ func (h *HTTPTransport) GetSelfInfo(ctx context.Context) (UserProfile, error) {
 }
 
 func (h *HTTPTransport) UpdateSelfProfile(ctx context.Context, displayName, bio, avatarURL string) (UserProfile, error) {
-	payload := map[string]any{}
+	var dnPtr, bioPtr *string
 	if displayName != "" {
-		payload["nickname"] = displayName
+		dnPtr = &displayName
 	}
 	if bio != "" {
-		payload["desc"] = bio
+		bioPtr = &bio
+	}
+	return h.updateSelfProfileFields(ctx, dnPtr, bioPtr, avatarURL)
+}
+
+func (h *HTTPTransport) updateSelfProfileFields(ctx context.Context, displayName, bio *string, avatarURL string) (UserProfile, error) {
+	payload := map[string]any{}
+	var dnVal, bioVal string
+	if displayName != nil {
+		dnVal = *displayName
+		payload["nickname"] = dnVal
+	}
+	if bio != nil {
+		bioVal = *bio
+		payload["desc"] = bioVal
 	}
 	if avatarURL != "" {
 		payload["images"] = avatarURL
@@ -415,11 +505,15 @@ func (h *HTTPTransport) UpdateSelfProfile(ctx context.Context, displayName, bio,
 	h.mu.RLock()
 	uid := defaultStr(resp.Data.UserID, h.selfID)
 	h.mu.RUnlock()
+	desc := resp.Data.Desc
+	if bio != nil && desc == "" {
+		desc = bioVal
+	}
 	return UserProfile{
 		UserID:    uid,
 		RedID:     resp.Data.RedID,
-		Nickname:  defaultStr(resp.Data.Nickname, displayName),
-		Desc:      defaultStr(resp.Data.Desc, bio),
+		Nickname:  defaultStr(resp.Data.Nickname, dnVal),
+		Desc:      desc,
 		AvatarURL: defaultStr(resp.Data.Images, avatarURL),
 	}, nil
 }
@@ -449,6 +543,9 @@ func (h *HTTPTransport) GetAccountStats(ctx context.Context) (AccountStats, erro
 }
 
 func (h *HTTPTransport) GetUserInfo(ctx context.Context, userID string) (UserProfile, error) {
+	if !h.hasSessionCookie() && h.cfg.DataGatewayURL != "" {
+		return h.getUserInfoViaGateway(ctx, userID)
+	}
 	var resp struct {
 		Data struct {
 			BasicInfo struct {
@@ -464,6 +561,9 @@ func (h *HTTPTransport) GetUserInfo(ctx context.Context, userID string) (UserPro
 		} `json:"data"`
 	}
 	if err := h.doSigned(ctx, http.MethodGet, h.cfg.APIBaseURL, "/api/sns/web/v1/user/otherinfo", map[string]any{"target_user_id": userID}, nil, &resp); err != nil {
+		if h.shouldFallbackGateway(err) {
+			return h.getUserInfoViaGateway(ctx, userID)
+		}
 		return UserProfile{}, err
 	}
 	prof := UserProfile{
@@ -482,6 +582,45 @@ func (h *HTTPTransport) GetUserInfo(ctx context.Context, userID string) (UserPro
 			prof.FollowingCount = v
 		case "interaction":
 			prof.LikedCount = v
+		}
+	}
+	return prof, nil
+}
+
+func (h *HTTPTransport) getUserInfoViaGateway(ctx context.Context, userID string) (UserProfile, error) {
+	q := url.Values{"user_id": {userID}}
+	var raw map[string]any
+	if err := h.doGatewayGET(ctx, "/crawler/user/info", q, &raw); err != nil {
+		return UserProfile{}, err
+	}
+	body := unwrapGatewayData(raw)
+	prof := UserProfile{UserID: userID}
+	if bi, ok := body["basic_info"].(map[string]any); ok {
+		prof.Nickname = firstStrMap(bi, "nickname", "name")
+		prof.RedID = firstStrMap(bi, "red_id", "redId")
+		prof.Desc = firstStrMap(bi, "desc", "bio")
+		prof.AvatarURL = firstStrMap(bi, "images", "image", "avatar")
+	} else {
+		prof.Nickname = firstStrMap(body, "nickname", "name")
+		prof.RedID = firstStrMap(body, "red_id", "redId")
+		prof.Desc = firstStrMap(body, "desc", "bio")
+		prof.AvatarURL = firstStrMap(body, "images", "image", "avatar")
+	}
+	if inters, ok := body["interactions"].([]any); ok {
+		for _, item := range inters {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			v := parseCount(fmt.Sprint(m["count"]))
+			switch fmt.Sprint(m["type"]) {
+			case "fans":
+				prof.FollowerCount = v
+			case "follows":
+				prof.FollowingCount = v
+			case "interaction":
+				prof.LikedCount = v
+			}
 		}
 	}
 	return prof, nil
@@ -518,7 +657,7 @@ func (h *HTTPTransport) SearchUsers(ctx context.Context, query string, pageSize 
 		out = append(out, UserProfile{UserID: u.ID, Nickname: u.Name, Desc: u.SubTitle, AvatarURL: u.Image})
 	}
 	next := ""
-	if resp.Data.HasMore {
+	if resp.Data.HasMore && len(out) > 0 {
 		next = strconv.Itoa(page + 1)
 	}
 	return out, next, nil
@@ -549,7 +688,7 @@ func (h *HTTPTransport) ListConnections(ctx context.Context, pageSize int32, pag
 		}
 	}
 	next := ""
-	if resp.Data.HasMore {
+	if resp.Data.HasMore && resp.Data.Cursor != "" && resp.Data.Cursor != pageToken {
 		next = resp.Data.Cursor
 	}
 	return out, next, nil
@@ -574,12 +713,21 @@ func (h *HTTPTransport) ListHomeFeed(ctx context.Context, category string, pageS
 	}
 	out := make([]Note, 0, len(resp.Data.Items))
 	for _, item := range resp.Data.Items {
-		out = append(out, item.toNote())
+		note := item.toNote()
+		h.cacheNoteToken(note)
+		out = append(out, note)
 	}
-	return out, resp.Data.CursorScore, nil
+	next := ""
+	if len(out) > 0 && resp.Data.CursorScore != "" && resp.Data.CursorScore != pageToken {
+		next = resp.Data.CursorScore
+	}
+	return out, next, nil
 }
 
 func (h *HTTPTransport) ListUserPosted(ctx context.Context, userID string, pageSize int32, pageToken string) ([]Note, string, error) {
+	if !h.hasSessionCookie() && h.cfg.DataGatewayURL != "" {
+		return h.listUserPostedViaGateway(ctx, userID, pageSize, pageToken)
+	}
 	params := map[string]any{
 		"num":     int(maxInt32(pageSize, 30)),
 		"cursor":  pageToken,
@@ -593,24 +741,162 @@ func (h *HTTPTransport) ListUserPosted(ctx context.Context, userID string, pageS
 		} `json:"data"`
 	}
 	if err := h.doSigned(ctx, http.MethodGet, h.cfg.APIBaseURL, "/api/sns/web/v1/user_posted", params, nil, &resp); err != nil {
+		if h.shouldFallbackGateway(err) {
+			return h.listUserPostedViaGateway(ctx, userID, pageSize, pageToken)
+		}
 		return nil, "", err
 	}
 	out := make([]Note, 0, len(resp.Data.Notes))
 	for _, n := range resp.Data.Notes {
-		out = append(out, n.toNote(h.now()))
+		note := n.toNote()
+		h.cacheNoteToken(note)
+		out = append(out, note)
 	}
 	next := ""
-	if resp.Data.HasMore {
+	if resp.Data.HasMore && resp.Data.Cursor != "" && resp.Data.Cursor != pageToken {
 		next = resp.Data.Cursor
 	}
 	return out, next, nil
 }
 
-func (h *HTTPTransport) SearchNotes(ctx context.Context, query, sort, noteType string, useGateway bool, pageSize int32, pageToken string) ([]Note, string, error) {
-	if useGateway && h.cfg.DataGatewayURL != "" && h.cfg.DataGatewayAPIKey != "" {
-		return h.searchViaGateway(ctx, query, sort, pageSize)
+func (h *HTTPTransport) listUserPostedViaGateway(ctx context.Context, userID string, pageSize int32, pageToken string) ([]Note, string, error) {
+	q := url.Values{
+		"user_id": {userID},
+		"count":   {strconv.Itoa(int(maxInt32(pageSize, 20)))},
 	}
+	if pageToken != "" {
+		q.Set("cursor", pageToken)
+	}
+	var raw map[string]any
+	if err := h.doGatewayGET(ctx, "/crawler/user/notes", q, &raw); err != nil {
+		return nil, "", err
+	}
+	body := unwrapGatewayData(raw)
+	notes, cursor, hasMore := decodeGatewayNotes(body)
+	for _, n := range notes {
+		h.cacheNoteToken(n)
+	}
+	next := ""
+	if hasMore && cursor != "" && cursor != pageToken && len(notes) > 0 {
+		next = cursor
+	}
+	return notes, next, nil
+}
+
+func (h *HTTPTransport) hasSessionCookie() bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.cookies["web_session"] != ""
+}
+
+func (h *HTTPTransport) shouldFallbackGateway(err error) bool {
+	return h.cfg.DataGatewayURL != "" &&
+		(errors.Is(err, domain.ErrRateLimited) || errors.Is(err, domain.ErrAuthRequired) || errors.Is(err, domain.ErrPermissionDenied))
+}
+
+func (h *HTTPTransport) doGatewayGET(ctx context.Context, path string, q url.Values, out any) error {
+	endpoint := strings.TrimRight(h.cfg.DataGatewayURL, "/") + path
+	if len(q) > 0 {
+		endpoint += "?" + q.Encode()
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return domain.WrapError(domain.ErrInvalidArgument, "invalid data_gateway_url")
+	}
+	if h.cfg.DataGatewayAPIKey != "" {
+		req.Header.Set("X-API-Key", h.cfg.DataGatewayAPIKey)
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", h.cfg.UserAgent)
+
+	resp, err := h.client.Do(req)
+	if err != nil {
+		return wrapTransportError("data gateway "+path, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+	if err != nil {
+		return wrapTransportError("read data gateway "+path, err)
+	}
+	if resp.StatusCode >= 400 {
+		return mapAPIError(resp.StatusCode, 0, "data gateway error", resp.Header, h.now())
+	}
+	if out != nil {
+		if err := json.Unmarshal(raw, out); err != nil {
+			return domain.WrapError(domain.ErrUpstreamTemporary, "invalid JSON from data gateway")
+		}
+	}
+	return nil
+}
+
+func unwrapGatewayData(raw map[string]any) map[string]any {
+	cur := raw
+	for range 3 {
+		sub, ok := cur["data"].(map[string]any)
+		if !ok {
+			break
+		}
+		cur = sub
+	}
+	return cur
+}
+
+func firstStrMap(m map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if v, ok := m[k].(string); ok && strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+func decodeGatewayNotes(body map[string]any) ([]Note, string, bool) {
+	var rawList []any
+	if items, ok := body["items"].([]any); ok {
+		rawList = items
+	} else if notes, ok := body["notes"].([]any); ok {
+		rawList = notes
+	}
+	var out []Note
+	for _, elem := range rawList {
+		b, err := json.Marshal(elem)
+		if err != nil {
+			continue
+		}
+		var wrap struct {
+			ID        string      `json:"id"`
+			XSecToken string      `json:"xsec_token"`
+			Note      *rawXHSNote `json:"note"`
+			NoteCard  *rawXHSNote `json:"note_card"`
+		}
+		if err := json.Unmarshal(b, &wrap); err == nil && (wrap.Note != nil || wrap.NoteCard != nil) {
+			n := wrap.Note
+			if n == nil {
+				n = wrap.NoteCard
+			}
+			note := n.toNote()
+			if note.NoteID == "" {
+				note.NoteID = wrap.ID
+			}
+			note.XSecToken = defaultStr(note.XSecToken, wrap.XSecToken)
+			out = append(out, note)
+			continue
+		}
+		var direct rawXHSNote
+		if err := json.Unmarshal(b, &direct); err == nil && (direct.NoteID != "" || direct.ID != "") {
+			out = append(out, direct.toNote())
+		}
+	}
+	cursor := firstStrMap(body, "cursor")
+	hasMore, _ := body["has_more"].(bool)
+	return out, cursor, hasMore
+}
+
+func (h *HTTPTransport) SearchNotes(ctx context.Context, query, sort, noteType string, useGateway bool, pageSize int32, pageToken string) ([]Note, string, error) {
 	page := defaultInt(pageToken, 1)
+	if (useGateway || !h.hasSessionCookie()) && h.cfg.DataGatewayURL != "" {
+		return h.searchViaGateway(ctx, query, sort, pageSize, page)
+	}
 	nt := 0
 	switch noteType {
 	case "video":
@@ -635,18 +921,19 @@ func (h *HTTPTransport) SearchNotes(ctx context.Context, query, sort, noteType s
 	err := h.doSigned(ctx, http.MethodPost, h.cfg.APIBaseURL, "/api/sns/web/v1/search/notes", nil, payload, &resp)
 	if err != nil {
 		// Fallback to rnote.dev-compatible data gateway (mom-index pattern) on risk control / auth failure.
-		if (errors.Is(err, domain.ErrRateLimited) || errors.Is(err, domain.ErrAuthRequired)) &&
-			h.cfg.DataGatewayURL != "" && h.cfg.DataGatewayAPIKey != "" {
-			return h.searchViaGateway(ctx, query, sort, pageSize)
+		if h.shouldFallbackGateway(err) {
+			return h.searchViaGateway(ctx, query, sort, pageSize, page)
 		}
 		return nil, "", err
 	}
 	out := make([]Note, 0, len(resp.Data.Items))
 	for _, item := range resp.Data.Items {
-		out = append(out, item.toNote())
+		note := item.toNote()
+		h.cacheNoteToken(note)
+		out = append(out, note)
 	}
 	next := ""
-	if resp.Data.HasMore {
+	if resp.Data.HasMore && len(out) > 0 {
 		next = strconv.Itoa(page + 1)
 	}
 	return out, next, nil
@@ -654,62 +941,33 @@ func (h *HTTPTransport) SearchNotes(ctx context.Context, query, sort, noteType s
 
 // searchViaGateway implements the rnote.dev-compatible API contract used by
 // mihang123/mom-index/collectors/xhs_collector.py.
-func (h *HTTPTransport) searchViaGateway(ctx context.Context, query, sort string, pageSize int32) ([]Note, string, error) {
+func (h *HTTPTransport) searchViaGateway(ctx context.Context, query, sort string, pageSize int32, page int) ([]Note, string, error) {
 	q := url.Values{
 		"keyword": {query},
 		"count":   {strconv.Itoa(int(maxInt32(pageSize, 20)))},
 		"sort":    {defaultStr(sort, "general")},
 	}
-	endpoint := strings.TrimRight(h.cfg.DataGatewayURL, "/") + "/crawler/search/notes?" + q.Encode()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return nil, "", domain.WrapError(domain.ErrInvalidArgument, "invalid data_gateway_url")
+	if page > 1 {
+		q.Set("page", strconv.Itoa(page))
 	}
-	req.Header.Set("X-API-Key", h.cfg.DataGatewayAPIKey)
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", h.cfg.UserAgent)
-
-	resp, err := h.client.Do(req)
-	if err != nil {
-		return nil, "", wrapTransportError("data gateway search", err)
+	var raw map[string]any
+	if err := h.doGatewayGET(ctx, "/crawler/search/notes", q, &raw); err != nil {
+		return nil, "", err
 	}
-	defer func() { _ = resp.Body.Close() }()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
-	if err != nil {
-		return nil, "", wrapTransportError("read data gateway", err)
+	notes, _, _ := decodeGatewayNotes(unwrapGatewayData(raw))
+	for _, n := range notes {
+		h.cacheNoteToken(n)
 	}
-	if resp.StatusCode >= 400 {
-		return nil, "", mapAPIError(resp.StatusCode, 0, "data gateway search error", resp.Header, h.now())
-	}
-	// Matches mom-index response path: data.data.data.items[].note (or note_card).
-	var parsed struct {
-		Data struct {
-			Data struct {
-				Items []struct {
-					ID       string      `json:"id"`
-					Note     *rawXHSNote `json:"note"`
-					NoteCard *rawXHSNote `json:"note_card"`
-				} `json:"items"`
-			} `json:"data"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return nil, "", domain.WrapError(domain.ErrUpstreamTemporary, "invalid JSON from data gateway")
-	}
-	out := make([]Note, 0, len(parsed.Data.Data.Items))
-	for _, it := range parsed.Data.Data.Items {
-		n := it.Note
-		if n == nil {
-			n = it.NoteCard
-		}
-		if n != nil {
-			out = append(out, n.toNote(h.now()))
-		}
-	}
-	return out, "", nil
+	return notes, "", nil
 }
 
 func (h *HTTPTransport) GetNoteDetail(ctx context.Context, noteID, xsecToken, xsecSource string) (Note, error) {
+	if !h.hasSessionCookie() && h.cfg.DataGatewayURL != "" {
+		return h.getNoteDetailViaGateway(ctx, noteID)
+	}
+	if xsecToken == "" {
+		xsecToken = h.lookupXSecToken(noteID)
+	}
 	payload := map[string]any{
 		"source_note_id": noteID,
 		"image_formats":  []string{"jpg", "webp", "avif"},
@@ -723,17 +981,71 @@ func (h *HTTPTransport) GetNoteDetail(ctx context.Context, noteID, xsecToken, xs
 		} `json:"data"`
 	}
 	if err := h.doSigned(ctx, http.MethodPost, h.cfg.APIBaseURL, "/api/sns/web/v1/feed", nil, payload, &resp); err != nil {
+		if h.shouldFallbackGateway(err) {
+			return h.getNoteDetailViaGateway(ctx, noteID)
+		}
 		return Note{}, err
 	}
 	if len(resp.Data.Items) == 0 {
 		return Note{}, domain.WrapError(domain.ErrNotFound, "xiaohongshu note not found")
 	}
-	return resp.Data.Items[0].toNote(), nil
+	note := resp.Data.Items[0].toNote()
+	h.cacheNoteToken(note)
+	return note, nil
+}
+
+func (h *HTTPTransport) getNoteDetailViaGateway(ctx context.Context, noteID string) (Note, error) {
+	q := url.Values{"note_id": {noteID}}
+	var raw map[string]any
+	if err := h.doGatewayGET(ctx, "/crawler/note/detail", q, &raw); err != nil {
+		return Note{}, err
+	}
+	body := unwrapGatewayData(raw)
+	if notes, _, _ := decodeGatewayNotes(body); len(notes) > 0 {
+		note := notes[0]
+		if note.NoteID == "" {
+			note.NoteID = noteID
+		}
+		h.cacheNoteToken(note)
+		return note, nil
+	}
+	b, err := json.Marshal(body)
+	if err == nil {
+		var wrap struct {
+			ID        string      `json:"id"`
+			XSecToken string      `json:"xsec_token"`
+			Note      *rawXHSNote `json:"note"`
+			NoteCard  *rawXHSNote `json:"note_card"`
+		}
+		if json.Unmarshal(b, &wrap) == nil && (wrap.Note != nil || wrap.NoteCard != nil) {
+			n := wrap.Note
+			if n == nil {
+				n = wrap.NoteCard
+			}
+			note := n.toNote()
+			note.NoteID = defaultStr(note.NoteID, defaultStr(wrap.ID, noteID))
+			note.XSecToken = defaultStr(note.XSecToken, wrap.XSecToken)
+			h.cacheNoteToken(note)
+			return note, nil
+		}
+		var direct rawXHSNote
+		if json.Unmarshal(b, &direct) == nil && (direct.NoteID != "" || direct.ID != "" || direct.Title != "" || direct.Desc != "") {
+			note := direct.toNote()
+			note.NoteID = defaultStr(note.NoteID, noteID)
+			h.cacheNoteToken(note)
+			return note, nil
+		}
+	}
+	return Note{}, domain.WrapError(domain.ErrNotFound, "xiaohongshu note not found in data gateway response")
 }
 
 func (h *HTTPTransport) PinNote(ctx context.Context, noteID string, pinned bool) (Note, error) {
+	uri := "/api/sns/web/v1/note/untop"
+	if pinned {
+		uri = "/api/sns/web/v1/note/top"
+	}
 	payload := map[string]any{"note_id": noteID, "pinned": pinned}
-	if err := h.doSigned(ctx, http.MethodPost, h.cfg.APIBaseURL, "/api/sns/web/v1/note/top", nil, payload, nil); err != nil {
+	if err := h.doSigned(ctx, http.MethodPost, h.cfg.APIBaseURL, uri, nil, payload, nil); err != nil {
 		return Note{}, err
 	}
 	return Note{NoteID: noteID, Pinned: pinned}, nil
@@ -752,7 +1064,7 @@ func (h *HTTPTransport) SetFollow(ctx context.Context, userID string, follow boo
 
 func (h *HTTPTransport) UploadMedia(ctx context.Context, filename, mimeType string, data []byte, purpose string) (MediaObject, error) {
 	fileType := "image"
-	if strings.HasPrefix(strings.ToLower(mimeType), "video/") || purpose == "video" {
+	if strings.HasPrefix(strings.ToLower(mimeType), "video/") || purpose == "video" || purpose == string(domain.ContentKindShortVideo) {
 		fileType = "video"
 	}
 	var permit struct {
@@ -817,6 +1129,8 @@ func (h *HTTPTransport) DownloadMedia(ctx context.Context, fileIDOrURL string) (
 	if err != nil {
 		return MediaObject{}, domain.WrapError(domain.ErrInvalidArgument, "invalid download URL")
 	}
+	req.Header.Set("User-Agent", h.cfg.UserAgent)
+	req.Header.Set("Referer", "https://www.xiaohongshu.com/")
 	resp, err := h.client.Do(req)
 	if err != nil {
 		return MediaObject{}, wrapTransportError("download media", err)
@@ -825,9 +1139,12 @@ func (h *HTTPTransport) DownloadMedia(ctx context.Context, fileIDOrURL string) (
 	if resp.StatusCode >= 400 {
 		return MediaObject{}, mapAPIError(resp.StatusCode, 0, "media download failed", resp.Header, h.now())
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxXHSMediaBytes+1))
 	if err != nil {
 		return MediaObject{}, wrapTransportError("read media", err)
+	}
+	if len(data) > maxXHSMediaBytes {
+		return MediaObject{}, domain.WrapError(domain.ErrPayloadTooLarge, "xiaohongshu media exceeds 32 MiB limit")
 	}
 	return MediaObject{
 		URL:      fileIDOrURL,
@@ -894,6 +1211,12 @@ func (h *HTTPTransport) DeleteNote(ctx context.Context, noteID string) error {
 }
 
 func (h *HTTPTransport) ListComments(ctx context.Context, noteID, parentCommentID, xsecToken string, pageSize int32, pageToken string) ([]Comment, string, error) {
+	if !h.hasSessionCookie() && h.cfg.DataGatewayURL != "" {
+		return h.listCommentsViaGateway(ctx, noteID, parentCommentID, pageToken)
+	}
+	if xsecToken == "" {
+		xsecToken = h.lookupXSecToken(noteID)
+	}
 	uri := "/api/sns/web/v2/comment/page"
 	params := map[string]any{
 		"note_id":    noteID,
@@ -924,11 +1247,14 @@ func (h *HTTPTransport) ListComments(ctx context.Context, noteID, parentCommentI
 		} `json:"data"`
 	}
 	if err := h.doSigned(ctx, http.MethodGet, h.cfg.APIBaseURL, uri, params, nil, &resp); err != nil {
+		if h.shouldFallbackGateway(err) {
+			return h.listCommentsViaGateway(ctx, noteID, parentCommentID, pageToken)
+		}
 		return nil, "", err
 	}
 	out := make([]Comment, 0, len(resp.Data.Comments))
 	for _, c := range resp.Data.Comments {
-		ts := h.now().UTC()
+		var ts time.Time
 		if c.CreateTime > 0 {
 			ts = time.UnixMilli(c.CreateTime).UTC()
 		}
@@ -946,8 +1272,66 @@ func (h *HTTPTransport) ListComments(ctx context.Context, noteID, parentCommentI
 		})
 	}
 	next := ""
-	if resp.Data.HasMore {
+	if resp.Data.HasMore && resp.Data.Cursor != "" && resp.Data.Cursor != pageToken {
 		next = resp.Data.Cursor
+	}
+	return out, next, nil
+}
+
+func (h *HTTPTransport) listCommentsViaGateway(ctx context.Context, noteID, parentCommentID, pageToken string) ([]Comment, string, error) {
+	q := url.Values{"note_id": {noteID}}
+	if pageToken != "" {
+		q.Set("cursor", pageToken)
+	}
+	if parentCommentID != "" {
+		q.Set("root_comment_id", parentCommentID)
+	}
+	var raw map[string]any
+	if err := h.doGatewayGET(ctx, "/crawler/note/comments", q, &raw); err != nil {
+		return nil, "", err
+	}
+	body := unwrapGatewayData(raw)
+	var parsed struct {
+		Comments []struct {
+			ID         string `json:"id"`
+			Content    string `json:"content"`
+			LikeCount  string `json:"like_count"`
+			SubCount   string `json:"sub_comment_count"`
+			CreateTime int64  `json:"create_time"`
+			UserInfo   struct {
+				UserID   string `json:"user_id"`
+				Nickname string `json:"nickname"`
+				Image    string `json:"image"`
+			} `json:"user_info"`
+		} `json:"comments"`
+		Cursor  string `json:"cursor"`
+		HasMore bool   `json:"has_more"`
+	}
+	if b, err := json.Marshal(body); err == nil {
+		_ = json.Unmarshal(b, &parsed)
+	}
+	out := make([]Comment, 0, len(parsed.Comments))
+	for _, c := range parsed.Comments {
+		var ts time.Time
+		if c.CreateTime > 0 {
+			ts = time.UnixMilli(c.CreateTime).UTC()
+		}
+		out = append(out, Comment{
+			CommentID:       c.ID,
+			NoteID:          noteID,
+			ParentCommentID: parentCommentID,
+			AuthorID:        c.UserInfo.UserID,
+			AuthorName:      c.UserInfo.Nickname,
+			AuthorAvatarURL: c.UserInfo.Image,
+			Content:         c.Content,
+			LikeCount:       parseCount(c.LikeCount),
+			SubCount:        parseCount(c.SubCount),
+			CreatedAt:       ts,
+		})
+	}
+	next := ""
+	if parsed.HasMore && parsed.Cursor != "" && parsed.Cursor != pageToken && len(out) > 0 {
+		next = parsed.Cursor
 	}
 	return out, next, nil
 }
@@ -988,12 +1372,16 @@ func (h *HTTPTransport) DeleteComment(ctx context.Context, noteID, commentID str
 }
 
 func (h *HTTPTransport) PinComment(ctx context.Context, noteID, commentID string, pinned bool) (Comment, error) {
+	uri := "/api/sns/web/v1/comment/untop"
+	if pinned {
+		uri = "/api/sns/web/v1/comment/top"
+	}
 	payload := map[string]any{
 		"note_id":    noteID,
 		"comment_id": commentID,
 		"pinned":     pinned,
 	}
-	if err := h.doSigned(ctx, http.MethodPost, h.cfg.APIBaseURL, "/api/sns/web/v1/comment/top", nil, payload, nil); err != nil {
+	if err := h.doSigned(ctx, http.MethodPost, h.cfg.APIBaseURL, uri, nil, payload, nil); err != nil {
 		return Comment{}, err
 	}
 	return Comment{NoteID: noteID, CommentID: commentID, Pinned: pinned}, nil
@@ -1025,6 +1413,13 @@ func (h *HTTPTransport) ListCollectedNotes(ctx context.Context, userID string, p
 	h.mu.RLock()
 	uid := defaultStr(userID, h.selfID)
 	h.mu.RUnlock()
+	if uid == "" {
+		prof, err := h.GetSelfInfo(ctx)
+		if err != nil {
+			return nil, "", err
+		}
+		uid = prof.UserID
+	}
 	params := map[string]any{
 		"user_id": uid,
 		"num":     int(maxInt32(pageSize, 30)),
@@ -1042,12 +1437,13 @@ func (h *HTTPTransport) ListCollectedNotes(ctx context.Context, userID string, p
 	}
 	out := make([]Note, 0, len(resp.Data.Notes))
 	for _, n := range resp.Data.Notes {
-		note := n.toNote(h.now())
+		note := n.toNote()
 		note.Collected = true
+		h.cacheNoteToken(note)
 		out = append(out, note)
 	}
 	next := ""
-	if resp.Data.HasMore {
+	if resp.Data.HasMore && resp.Data.Cursor != "" && resp.Data.Cursor != pageToken {
 		next = resp.Data.Cursor
 	}
 	return out, next, nil
@@ -1077,9 +1473,17 @@ type rawXHSItem struct {
 }
 
 func (it rawXHSItem) toNote() Note {
-	n := it.NoteCard.toNote(time.Now())
+	n := it.NoteCard.toNote()
 	if n.NoteID == "" {
 		n.NoteID = it.ID
+		if n.ShareURL == "https://www.xiaohongshu.com/explore/" && it.ID != "" {
+			n.ShareURL = "https://www.xiaohongshu.com/explore/" + it.ID
+		}
+		if n.CreatedAt.IsZero() {
+			if oidTS, ok := parseXHSObjectIDTime(it.ID); ok {
+				n.CreatedAt = oidTS
+			}
+		}
 	}
 	n.XSecToken = defaultStr(n.XSecToken, it.XSecToken)
 	return n
@@ -1088,6 +1492,7 @@ func (it rawXHSItem) toNote() Note {
 type rawXHSNote struct {
 	ID           string `json:"id"`
 	NoteID       string `json:"note_id"`
+	XSecToken    string `json:"xsec_token"`
 	Type         string `json:"type"`
 	Title        string `json:"title"`
 	DisplayTitle string `json:"display_title"`
@@ -1097,22 +1502,38 @@ type rawXHSNote struct {
 		Nickname string `json:"nickname"`
 	} `json:"user"`
 	InteractInfo struct {
-		LikedCount     any `json:"liked_count"`
-		CollectedCount any `json:"collected_count"`
-		CommentCount   any `json:"comment_count"`
-		ShareCount     any `json:"share_count"`
+		LikedCount     any  `json:"liked_count"`
+		CollectedCount any  `json:"collected_count"`
+		CommentCount   any  `json:"comment_count"`
+		ShareCount     any  `json:"share_count"`
+		Liked          bool `json:"liked"`
+		Collected      bool `json:"collected"`
 	} `json:"interact_info"`
 	Cover struct {
 		URLDefault string `json:"url_default"`
 		URL        string `json:"url"`
 	} `json:"cover"`
+	ImageList []struct {
+		URLDefault string `json:"url_default"`
+		URL        string `json:"url"`
+	} `json:"image_list"`
+	Video struct {
+		Media struct {
+			Stream struct {
+				H264 []struct {
+					MasterURL string `json:"master_url"`
+				} `json:"h264"`
+			} `json:"stream"`
+		} `json:"media"`
+	} `json:"video"`
 	TagList []struct {
 		Name string `json:"name"`
 	} `json:"tag_list"`
+	Top  bool  `json:"top"`
 	Time int64 `json:"time"`
 }
 
-func (rn rawXHSNote) toNote(fallbackNow time.Time) Note {
+func (rn rawXHSNote) toNote() Note {
 	id := defaultStr(rn.NoteID, rn.ID)
 	title := defaultStr(rn.Title, rn.DisplayTitle)
 	tags := make([]string, 0, len(rn.TagList))
@@ -1121,12 +1542,24 @@ func (rn rawXHSNote) toNote(fallbackNow time.Time) Note {
 			tags = append(tags, t.Name)
 		}
 	}
-	ts := fallbackNow.UTC()
+	var mediaURLs []string
+	for _, img := range rn.ImageList {
+		if u := defaultStr(img.URLDefault, img.URL); u != "" {
+			mediaURLs = append(mediaURLs, u)
+		}
+	}
+	if len(rn.Video.Media.Stream.H264) > 0 && rn.Video.Media.Stream.H264[0].MasterURL != "" {
+		mediaURLs = append(mediaURLs, rn.Video.Media.Stream.H264[0].MasterURL)
+	}
+	var ts time.Time
 	if rn.Time > 0 {
 		ts = time.UnixMilli(rn.Time).UTC()
+	} else if oidTS, ok := parseXHSObjectIDTime(id); ok {
+		ts = oidTS
 	}
 	return Note{
 		NoteID:       id,
+		XSecToken:    rn.XSecToken,
 		AuthorID:     rn.User.UserID,
 		AuthorName:   rn.User.Nickname,
 		Kind:         defaultStr(rn.Type, "normal"),
@@ -1134,11 +1567,15 @@ func (rn rawXHSNote) toNote(fallbackNow time.Time) Note {
 		Desc:         rn.Desc,
 		ShareURL:     "https://www.xiaohongshu.com/explore/" + id,
 		CoverURL:     defaultStr(rn.Cover.URLDefault, rn.Cover.URL),
+		MediaURLs:    mediaURLs,
 		Tags:         tags,
 		LikedCount:   parseAnyCount(rn.InteractInfo.LikedCount),
 		CollectCount: parseAnyCount(rn.InteractInfo.CollectedCount),
 		CommentCount: parseAnyCount(rn.InteractInfo.CommentCount),
 		ShareCount:   parseAnyCount(rn.InteractInfo.ShareCount),
+		Liked:        rn.InteractInfo.Liked,
+		Collected:    rn.InteractInfo.Collected,
+		Pinned:       rn.Top,
 		CreatedAt:    ts,
 		Status:       "published",
 	}

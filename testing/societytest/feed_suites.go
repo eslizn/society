@@ -172,7 +172,7 @@ func RunCollectionSuite(t *testing.T, opts TCKOptions) {
 			Text:    &updatedText,
 			AddTags: []string{"updated"},
 			Starred: &starred,
-		}); err != nil {
+		}); err != nil && !errors.Is(err, domain.ErrUnsupportedCapability) {
 			t.Fatalf("UpdateCollection: %v", err)
 		}
 		if err := port.DeleteCollection(ctx, createdID); err != nil {

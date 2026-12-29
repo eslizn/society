@@ -67,7 +67,7 @@ func (e *Engine) GetTextStatus(ctx context.Context, accountID string) (domain.Te
 	}
 	defer release()
 
-	port, err := requirePort[provider.ProfilePort](ctx, rt.driver, "ProfilePort", capability.ProfileRead)
+	port, err := requirePort[provider.ProfilePort](ctx, rt.driver, "ProfilePort", capability.ProfileStatus)
 	if err != nil {
 		return domain.TextStatus{}, err
 	}
@@ -234,6 +234,9 @@ func (e *Engine) CreateRoom(ctx context.Context, accountID string, req provider.
 	if err != nil {
 		return domain.Room{}, err
 	}
+	if err := validateExtrasForScope(req.Extras, rt.driver.Descriptor().ExtraSchemas, "room"); err != nil {
+		return domain.Room{}, err
+	}
 	return runIdempotent(ctx, e, accountID, "CreateRoom", req.IdempotencyKey, req, func() (domain.Room, error) {
 		room, err := port.CreateRoom(ctx, req)
 		if err != nil {
@@ -244,12 +247,12 @@ func (e *Engine) CreateRoom(ctx context.Context, accountID string, req provider.
 	})
 }
 
-// LeaveRoom leaves a joined group room.
+// LeaveRoom leaves a joined group room with optional idempotency protection.
 func (e *Engine) LeaveRoom(ctx context.Context, accountID string, req provider.LeaveRoomRequest) error {
 	if err := req.Extras.Validate(); err != nil {
 		return err
 	}
-	release, _, rt, err := e.beginOp(ctx, accountID, true)
+	release, _, rt, err := e.beginKeyedWrite(ctx, accountID)
 	if err != nil {
 		return err
 	}
@@ -259,11 +262,17 @@ func (e *Engine) LeaveRoom(ctx context.Context, accountID string, req provider.L
 	if err != nil {
 		return err
 	}
-	if err := port.LeaveRoom(ctx, req); err != nil {
-		return domain.NormalizeError(err)
+	if err := validateExtrasForScope(req.Extras, rt.driver.Descriptor().ExtraSchemas, "room"); err != nil {
+		return err
 	}
-	e.recordWriteCooldown(ctx, accountID)
-	return nil
+	_, err = runIdempotent(ctx, e, accountID, "LeaveRoom", req.IdempotencyKey, req, func() (struct{}, error) {
+		if err := port.LeaveRoom(ctx, req); err != nil {
+			return struct{}{}, domain.NormalizeError(err)
+		}
+		e.recordWriteCooldown(ctx, accountID)
+		return struct{}{}, nil
+	})
+	return err
 }
 
 // UpdateRoomSettings updates group settings, admins, personal name/remark, or invite QR.
@@ -279,6 +288,9 @@ func (e *Engine) UpdateRoomSettings(ctx context.Context, accountID string, req p
 
 	port, err := requirePort[provider.ConversationPort](ctx, rt.driver, "ConversationPort", capability.RoomSettings)
 	if err != nil {
+		return domain.Room{}, err
+	}
+	if err := validateExtrasForScope(req.Extras, rt.driver.Descriptor().ExtraSchemas, "room"); err != nil {
 		return domain.Room{}, err
 	}
 	room, err := port.UpdateRoomSettings(ctx, req)
@@ -297,7 +309,7 @@ func (e *Engine) GetRoomQRCode(ctx context.Context, accountID, roomID string) (d
 	}
 	defer release()
 
-	port, err := requirePort[provider.ConversationPort](ctx, rt.driver, "ConversationPort", capability.RoomRead)
+	port, err := requirePort[provider.ConversationPort](ctx, rt.driver, "ConversationPort", capability.RoomQRCode)
 	if err != nil {
 		return domain.RoomQRCode{}, err
 	}
@@ -319,6 +331,9 @@ func (e *Engine) UpdateContact(ctx context.Context, accountID string, req provid
 	if err != nil {
 		return domain.Contact{}, err
 	}
+	if err := validateExtrasForScope(req.Extras, rt.driver.Descriptor().ExtraSchemas, "contact"); err != nil {
+		return domain.Contact{}, err
+	}
 	contact, err := port.UpdateContact(ctx, req)
 	if err != nil {
 		return domain.Contact{}, domain.NormalizeError(err)
@@ -335,7 +350,7 @@ func (e *Engine) ListContactLabels(ctx context.Context, accountID string) ([]dom
 	}
 	defer release()
 
-	port, err := requirePort[provider.ConversationPort](ctx, rt.driver, "ConversationPort", capability.DirectoryContacts)
+	port, err := requirePort[provider.ConversationPort](ctx, rt.driver, "ConversationPort", capability.DirectoryLabelsRead)
 	if err != nil {
 		return nil, err
 	}
@@ -355,6 +370,9 @@ func (e *Engine) CreateContactLabel(ctx context.Context, accountID string, req p
 
 	port, err := requirePort[provider.ConversationPort](ctx, rt.driver, "ConversationPort", capability.DirectoryContactManage)
 	if err != nil {
+		return domain.ContactLabel{}, err
+	}
+	if err := validateExtrasForScope(req.Extras, rt.driver.Descriptor().ExtraSchemas, "contact"); err != nil {
 		return domain.ContactLabel{}, err
 	}
 	return runIdempotent(ctx, e, accountID, "CreateContactLabel", req.IdempotencyKey, req, func() (domain.ContactLabel, error) {
@@ -382,6 +400,9 @@ func (e *Engine) DeleteContactLabel(ctx context.Context, accountID string, req p
 	if err != nil {
 		return err
 	}
+	if err := validateExtrasForScope(req.Extras, rt.driver.Descriptor().ExtraSchemas, "contact"); err != nil {
+		return err
+	}
 	if err := port.DeleteContactLabel(ctx, req); err != nil {
 		return domain.NormalizeError(err)
 	}
@@ -397,7 +418,7 @@ func (e *Engine) ListFriendRequests(ctx context.Context, accountID string, req p
 	}
 	defer release()
 
-	port, err := requirePort[provider.ConversationPort](ctx, rt.driver, "ConversationPort", capability.DirectoryContacts)
+	port, err := requirePort[provider.ConversationPort](ctx, rt.driver, "ConversationPort", capability.RoomFriendshipRead)
 	if err != nil {
 		return provider.ListFriendRequestsResult{}, err
 	}

@@ -89,6 +89,9 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if !d.started {
+		return domain.AuthChallenge{}, domain.WrapError(domain.ErrAccountNotReady, "mock driver is stopped")
+	}
 	sess, ok := d.authSessions[sub.SessionID]
 	if !ok {
 		return domain.AuthChallenge{}, domain.WrapError(domain.ErrNotFound, fmt.Sprintf("auth session %q not found", sub.SessionID))

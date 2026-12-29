@@ -492,3 +492,26 @@ func TestDouyinNewEndpointsWire(t *testing.T) {
 		}
 	}
 }
+
+func TestDouyinPersonalListFeedWatch(t *testing.T) {
+	ctx := context.Background()
+	mem := NewMemoryWebTransport(time.Now)
+	drv, err := NewFactory(WithTransport(mem)).NewDriver(ctx, provider.AccountConfig{
+		AccountID: "dy-watch",
+		Config: map[string]any{
+			"cookie":      "sessionid=ok",
+			"watch_users": []string{"MS4wLjABAAAA_creator_alice"},
+		},
+	}, provider.HostServices{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := drv.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = drv.Stop(ctx) }()
+	res, err := drv.(provider.FeedPort).ListFeed(ctx, provider.ListFeedRequest{FeedKind: "watch"})
+	if err != nil || len(res.Items) == 0 {
+		t.Fatalf("expected FeedKind=watch to aggregate watch_users, got %+v err=%v", res, err)
+	}
+}

@@ -6,9 +6,10 @@
 //   - AccountKind: personal
 //   - Runtime tier: runtime.private_web
 //
-// Implements 14 canonical capabilities across 8 optional ports, reusing
-// Publication author fields, EventTopicInboundPublication, and an optional
-// data_gateway_url fallback.
+// Implements 20 canonical capabilities across 8 optional ports (12-15 in gateway
+// read-only mode: ProfileRead, AnalyticsAccount, and CollectionRead require
+// member_id), reusing Publication author fields,
+// EventTopicInboundPublication, and an optional data_gateway_url fallback.
 //
 // Reads zero environment variables and never attempts to bypass Meituan yoda
 // verification, CAPTCHAs, or WOFF custom-font obfuscation. Unicode PUA

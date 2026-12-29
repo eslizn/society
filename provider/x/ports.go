@@ -104,6 +104,9 @@ func (d *Driver) StartAuth(ctx context.Context, req provider.StartAuthRequest) (
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if !d.started {
+		return domain.AuthChallenge{}, domain.WrapError(domain.ErrAccountNotReady, "x.api_v2 driver must be started before StartAuth")
+	}
 	sessID := d.nextIDLocked("x-oauth")
 	ch := domain.AuthChallenge{
 		SessionID:   sessID,
@@ -130,7 +133,11 @@ func (d *Driver) StartAuth(ctx context.Context, req provider.StartAuthRequest) (
 }
 
 func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (domain.AuthChallenge, error) {
+	if err := d.requireStarted(); err != nil {
+		return domain.AuthChallenge{}, err
+	}
 	d.mu.RLock()
+	gen := d.lifeGen
 	sess, ok := d.authSessions[sub.SessionID]
 	if !ok {
 		d.mu.RUnlock()
@@ -166,6 +173,10 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 	}
 
 	d.mu.Lock()
+	if !d.started || d.lifeGen != gen {
+		d.mu.Unlock()
+		return domain.AuthChallenge{}, domain.WrapError(domain.ErrAccountNotReady, "x.api_v2 driver stopped during SubmitAuth")
+	}
 	d.accessToken = tokResp.AccessToken
 	if tokResp.RefreshToken != "" {
 		d.refreshToken = tokResp.RefreshToken
@@ -182,6 +193,9 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if !d.started || d.lifeGen != gen {
+		return domain.AuthChallenge{}, domain.WrapError(domain.ErrAccountNotReady, "x.api_v2 driver stopped during SubmitAuth")
+	}
 	d.me = &me
 	d.status = domain.AccountStatusOnline
 	d.statusMsg = fmt.Sprintf("online as @%s", me.Username)
@@ -220,6 +234,9 @@ func (d *Driver) WatchAuth(ctx context.Context, sessionID string) (<-chan domain
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := d.requireStarted(); err != nil {
+		return nil, err
+	}
 	d.mu.Lock()
 	sess, ok := d.authSessions[sessionID]
 	if !ok {
@@ -254,6 +271,9 @@ func (d *Driver) WatchAuth(ctx context.Context, sessionID string) (<-chan domain
 }
 
 func (d *Driver) Logout(ctx context.Context) error {
+	if err := d.requireStarted(); err != nil {
+		return err
+	}
 	d.mu.RLock()
 	tok := d.accessToken
 	clientID := d.clientID
@@ -283,19 +303,21 @@ func (d *Driver) Logout(ctx context.Context) error {
 	d.refreshToken = ""
 	d.tokenExpiry = time.Time{}
 	d.me = nil
-	d.status = domain.AccountStatusLoggedOut
-	d.statusMsg = "logged out"
-	acc := domain.Account{
-		AccountID:  d.cfg.AccountID,
-		ProviderID: d.desc.Type,
-		Platform:   Platform,
-		Status:     d.status,
-		UpdatedAt:  d.now(),
+	if d.started {
+		d.status = domain.AccountStatusLoggedOut
+		d.statusMsg = "logged out"
+		acc := domain.Account{
+			AccountID:  d.cfg.AccountID,
+			ProviderID: d.desc.Type,
+			Platform:   Platform,
+			Status:     d.status,
+			UpdatedAt:  d.now(),
+		}
+		d.emitEventLocked(domain.EventEnvelope{
+			Topic:   "event.account.status",
+			Account: &acc,
+		})
 	}
-	d.emitEventLocked(domain.EventEnvelope{
-		Topic:   "event.account.status",
-		Account: &acc,
-	})
 	return nil
 }
 
@@ -313,14 +335,26 @@ func (d *Driver) SendMessage(ctx context.Context, req provider.SendMessageReques
 	return d.sendDM(ctx, req.TargetID, req.Text, req.Media, "")
 }
 
-func (d *Driver) ReplyMessage(ctx context.Context, req provider.ReplyMessageRequest) (domain.Message, error) {
-	if err := d.requireOnline(); err != nil {
-		return domain.Message{}, err
+func (d *Driver) ReplyMessage(_ context.Context, _ provider.ReplyMessageRequest) (domain.Message, error) {
+	return domain.Message{}, domain.WrapError(
+		domain.ErrUnsupportedCapability,
+		"x.api_v2 DM API does not support native message reply quoting; use SendMessage",
+	)
+}
+
+func (d *Driver) resolveXMediaID(ctx context.Context, m domain.MediaRef, purpose string) (string, domain.MediaRef, error) {
+	if mid, ok := m.Extras.GetString("x.media_id"); ok && mid != "" {
+		return mid, m, nil
 	}
-	if req.TargetID == "" {
-		return domain.Message{}, domain.WrapError(domain.ErrInvalidArgument, "target_id (participant_id) must not be empty")
+	uploaded, err := d.UploadMedia(ctx, provider.UploadMediaRequest{Ref: m, Purpose: purpose})
+	if err != nil {
+		return "", domain.MediaRef{}, err
 	}
-	return d.sendDM(ctx, req.TargetID, req.Text, req.Media, req.ReplyToMessageID)
+	mid, _ := uploaded.Extras.GetString("x.media_id")
+	if mid == "" {
+		return "", domain.MediaRef{}, domain.WrapError(domain.ErrUpstreamTemporary, "x UploadMedia returned empty x.media_id")
+	}
+	return mid, uploaded, nil
 }
 
 func (d *Driver) sendDM(ctx context.Context, participantID, text string, media []domain.MediaRef, replyToID string) (domain.Message, error) {
@@ -328,12 +362,17 @@ func (d *Driver) sendDM(ctx context.Context, participantID, text string, media [
 	if text != "" {
 		payload["text"] = text
 	}
+	var outMedia []domain.MediaRef
 	if len(media) > 0 {
 		attachments := make([]map[string]string, 0, len(media))
+		outMedia = make([]domain.MediaRef, 0, len(media))
 		for _, m := range media {
-			if mid, ok := m.Extras.GetString("x.media_id"); ok && mid != "" {
-				attachments = append(attachments, map[string]string{"media_id": mid})
+			mid, resolvedRef, err := d.resolveXMediaID(ctx, m, "dm")
+			if err != nil {
+				return domain.Message{}, err
 			}
+			attachments = append(attachments, map[string]string{"media_id": mid})
+			outMedia = append(outMedia, resolvedRef)
 		}
 		if len(attachments) > 0 {
 			payload["attachments"] = attachments
@@ -368,6 +407,17 @@ func (d *Driver) sendDM(ctx context.Context, participantID, text string, media [
 	}
 	d.mu.Unlock()
 
+	msgKind := domain.MessageKindText
+	if len(outMedia) > 0 {
+		if strings.HasPrefix(outMedia[0].MimeType, "video/") {
+			msgKind = domain.MessageKindVideo
+		} else if strings.HasPrefix(outMedia[0].MimeType, "image/") {
+			msgKind = domain.MessageKindImage
+		} else {
+			msgKind = domain.MessageKindFile
+		}
+	}
+
 	return domain.Message{
 		MessageID:        resp.Data.DMEventID,
 		AccountID:        d.cfg.AccountID,
@@ -375,9 +425,9 @@ func (d *Driver) sendDM(ctx context.Context, participantID, text string, media [
 		TargetID:         participantID,
 		TargetKind:       domain.TargetKindUser,
 		SenderID:         meID,
-		Kind:             domain.MessageKindText,
+		Kind:             msgKind,
 		Text:             text,
-		Media:            media,
+		Media:            outMedia,
 		ReplyToMessageID: replyToID,
 		IsOutgoing:       true,
 		Timestamp:        now,
@@ -605,8 +655,9 @@ func (d *Driver) HandleFriendship(ctx context.Context, req provider.HandleFriend
 // -----------------------------------------------------------------------------
 
 func (d *Driver) postSingleTweet(ctx context.Context, text, replyToID string, mediaIDs []string, extras domain.Extras) (string, error) {
-	payload := map[string]any{
-		"text": text,
+	payload := map[string]any{}
+	if text != "" || len(mediaIDs) == 0 {
+		payload["text"] = text
 	}
 	if replyToID != "" {
 		payload["reply"] = map[string]string{"in_reply_to_tweet_id": replyToID}
@@ -649,10 +700,14 @@ func (d *Driver) PublishContent(ctx context.Context, req provider.PublishContent
 	}
 
 	var mediaIDs []string
+	var resolvedMedia []domain.MediaRef
 	for _, m := range req.Media {
-		if mid, ok := m.Extras.GetString("x.media_id"); ok && mid != "" {
-			mediaIDs = append(mediaIDs, mid)
+		mid, resolvedRef, err := d.resolveXMediaID(ctx, m, "tweet")
+		if err != nil {
+			return domain.Publication{}, err
 		}
+		mediaIDs = append(mediaIDs, mid)
+		resolvedMedia = append(resolvedMedia, resolvedRef)
 	}
 
 	// Build ordered posts (1 post for single tweet, N posts for Thread).
@@ -678,7 +733,11 @@ func (d *Driver) PublishContent(ctx context.Context, req provider.PublishContent
 		}
 	}
 	if len(posts) == 0 {
-		return domain.Publication{}, domain.WrapError(domain.ErrInvalidArgument, "tweet text must not be empty")
+		if len(mediaIDs) > 0 {
+			posts = []string{""}
+		} else {
+			return domain.Publication{}, domain.WrapError(domain.ErrInvalidArgument, "tweet text or media must not be empty")
+		}
 	}
 
 	threadIDs := make([]string, 0, len(posts))
@@ -714,7 +773,7 @@ func (d *Driver) PublishContent(ctx context.Context, req provider.PublishContent
 		RemoteURL:     "https://x.com/i/status/" + rootID,
 		Title:         req.Title,
 		Body:          req.Body,
-		Media:         req.Media,
+		Media:         resolvedMedia,
 		Tags:          req.Tags,
 		PublishedAt:   now,
 		CreatedAt:     now,
@@ -947,6 +1006,12 @@ func (d *Driver) SetReaction(ctx context.Context, req provider.SetReactionReques
 // MediaPort (Chunked INIT / APPEND / FINALIZE upload)
 // -----------------------------------------------------------------------------
 
+const maxXUploadMediaBytes = 50 << 20
+
+func normalizeResolveBlobErr(err error) error {
+	return domain.NormalizeError(err)
+}
+
 func (d *Driver) UploadMedia(ctx context.Context, req provider.UploadMediaRequest) (domain.MediaRef, error) {
 	if err := d.requireOnline(); err != nil {
 		return domain.MediaRef{}, err
@@ -954,8 +1019,7 @@ func (d *Driver) UploadMedia(ctx context.Context, req provider.UploadMediaReques
 	if err := req.Ref.Validate(); err != nil {
 		return domain.MediaRef{}, err
 	}
-	tok, err := d.currentToken(ctx)
-	if err != nil {
+	if _, err := d.currentToken(ctx); err != nil {
 		return domain.MediaRef{}, err
 	}
 
@@ -970,9 +1034,10 @@ func (d *Driver) UploadMedia(ctx context.Context, req provider.UploadMediaReques
 			return domain.MediaRef{}, domain.WrapError(domain.ErrInvalidArgument, "host ResolveBlob unavailable")
 		}
 		var meta domain.BlobMeta
+		var err error
 		data, meta, err = d.host.ResolveBlob(ctx, req.Ref.BlobSHA256)
 		if err != nil {
-			return domain.MediaRef{}, domain.WrapError(domain.ErrNotFound, fmt.Sprintf("resolve blob: %v", err))
+			return domain.MediaRef{}, normalizeResolveBlobErr(err)
 		}
 		if mimeType == "" {
 			mimeType = meta.MimeType
@@ -987,16 +1052,19 @@ func (d *Driver) UploadMedia(ctx context.Context, req provider.UploadMediaReques
 		}
 		resp, err := d.httpClient.Do(httpReq)
 		if err != nil {
-			return domain.MediaRef{}, domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("fetch remote media: %v", err), domain.WithRetryable(true, 0))
+			return domain.MediaRef{}, wrapTransportError("fetch remote media", err)
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode >= 400 {
 			return domain.MediaRef{}, mapXError(resp.StatusCode, resp.Header, nil, d.now())
 		}
-		data, err = io.ReadAll(io.LimitReader(resp.Body, 50<<20))
+		data, err = io.ReadAll(io.LimitReader(resp.Body, maxXUploadMediaBytes+1))
 		if err != nil {
-			return domain.MediaRef{}, domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("read remote media: %v", err), domain.WithRetryable(true, 0))
+			return domain.MediaRef{}, wrapTransportError("read remote media", err)
 		}
+	}
+	if int64(len(data)) > maxXUploadMediaBytes {
+		return domain.MediaRef{}, domain.WrapError(domain.ErrPayloadTooLarge, "x media payload exceeds 50 MiB limit")
 	}
 	if mimeType == "" {
 		mimeType = "application/octet-stream"
@@ -1004,7 +1072,15 @@ func (d *Driver) UploadMedia(ctx context.Context, req provider.UploadMediaReques
 
 	uploadURL := d.uploadBaseURL + "/1.1/media/upload.json"
 	category := "tweet_image"
-	if strings.HasPrefix(mimeType, "video/") {
+	if strings.EqualFold(req.Purpose, "dm") {
+		if strings.HasPrefix(mimeType, "video/") {
+			category = "dm_video"
+		} else if mimeType == "image/gif" {
+			category = "dm_gif"
+		} else {
+			category = "dm_image"
+		}
+	} else if strings.HasPrefix(mimeType, "video/") {
 		category = "tweet_video"
 	} else if mimeType == "image/gif" {
 		category = "tweet_gif"
@@ -1020,7 +1096,7 @@ func (d *Driver) UploadMedia(ctx context.Context, req provider.UploadMediaReques
 	var initResp struct {
 		MediaIDString string `json:"media_id_string"`
 	}
-	if err := d.postUploadForm(ctx, uploadURL, tok, initForm, &initResp); err != nil {
+	if err := d.postUploadForm(ctx, uploadURL, initForm, &initResp); err != nil {
 		return domain.MediaRef{}, err
 	}
 	if initResp.MediaIDString == "" {
@@ -1034,7 +1110,7 @@ func (d *Driver) UploadMedia(ctx context.Context, req provider.UploadMediaReques
 		if end > len(data) {
 			end = len(data)
 		}
-		if err := d.postUploadAppend(ctx, uploadURL, tok, initResp.MediaIDString, segIdx, filename, data[offset:end]); err != nil {
+		if err := d.postUploadAppend(ctx, uploadURL, initResp.MediaIDString, segIdx, filename, data[offset:end]); err != nil {
 			return domain.MediaRef{}, err
 		}
 	}
@@ -1053,7 +1129,7 @@ func (d *Driver) UploadMedia(ctx context.Context, req provider.UploadMediaReques
 			} `json:"error,omitempty"`
 		} `json:"processing_info,omitempty"`
 	}
-	if err := d.postUploadForm(ctx, uploadURL, tok, finForm, &finResp); err != nil {
+	if err := d.postUploadForm(ctx, uploadURL, finForm, &finResp); err != nil {
 		return domain.MediaRef{}, err
 	}
 	if finResp.ProcessingInfo != nil && finResp.ProcessingInfo.State == "failed" {
@@ -1085,34 +1161,50 @@ func (d *Driver) UploadMedia(ctx context.Context, req provider.UploadMediaReques
 	}, nil
 }
 
-func (d *Driver) postUploadForm(ctx context.Context, uploadURL, tok string, form url.Values, out any) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, uploadURL, strings.NewReader(form.Encode()))
-	if err != nil {
-		return domain.WrapError(domain.ErrInvalidArgument, fmt.Sprintf("build upload request: %v", err))
-	}
-	req.Header.Set("Authorization", "Bearer "+tok)
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := d.httpClient.Do(req)
-	if err != nil {
-		return domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("upload transport error: %v", err), domain.WithRetryable(true, 0))
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if err != nil {
-		return domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("read upload response: %v", err), domain.WithRetryable(true, 0))
-	}
-	if resp.StatusCode >= 400 {
-		return mapXError(resp.StatusCode, resp.Header, raw, d.now())
-	}
-	if out != nil && len(raw) > 0 {
-		if err := json.Unmarshal(raw, out); err != nil {
-			return domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("decode upload response: %v", err), domain.WithRetryable(true, 0))
+func (d *Driver) postUploadForm(ctx context.Context, uploadURL string, form url.Values, out any) error {
+	encoded := form.Encode()
+	for attempt := 0; attempt < 2; attempt++ {
+		tok, err := d.currentToken(ctx)
+		if err != nil {
+			return err
 		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, uploadURL, strings.NewReader(encoded))
+		if err != nil {
+			return domain.WrapError(domain.ErrInvalidArgument, fmt.Sprintf("build upload request: %v", err))
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		resp, err := d.httpClient.Do(req)
+		if err != nil {
+			return wrapTransportError("upload", err)
+		}
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		resp.Body.Close()
+		if err != nil {
+			return wrapTransportError("read upload", err)
+		}
+		if resp.StatusCode == http.StatusUnauthorized && attempt == 0 {
+			d.mu.RLock()
+			hasRefresh := d.refreshToken != ""
+			d.mu.RUnlock()
+			if hasRefresh && d.refreshAccessToken(ctx, tok) == nil {
+				continue
+			}
+		}
+		if resp.StatusCode >= 400 {
+			return mapXError(resp.StatusCode, resp.Header, raw, d.now())
+		}
+		if out != nil && len(raw) > 0 {
+			if err := json.Unmarshal(raw, out); err != nil {
+				return domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("decode upload response: %v", err), domain.WithRetryable(true, 0))
+			}
+		}
+		return nil
 	}
-	return nil
+	return domain.WrapError(domain.ErrAuthRequired, "x.api_v2 upload OAuth token refresh retry exhausted")
 }
 
-func (d *Driver) postUploadAppend(ctx context.Context, uploadURL, tok, mediaID string, segmentIndex int, filename string, chunk []byte) error {
+func (d *Driver) postUploadAppend(ctx context.Context, uploadURL, mediaID string, segmentIndex int, filename string, chunk []byte) error {
 	var buf bytes.Buffer
 	mw := multipart.NewWriter(&buf)
 	_ = mw.WriteField("command", "APPEND")
@@ -1129,33 +1221,60 @@ func (d *Driver) postUploadAppend(ctx context.Context, uploadURL, tok, mediaID s
 		return domain.WrapError(domain.ErrInvalidArgument, fmt.Sprintf("write append chunk: %v", err))
 	}
 	_ = mw.Close()
+	payloadBytes := buf.Bytes()
+	contentType := mw.FormDataContentType()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, uploadURL, &buf)
-	if err != nil {
-		return domain.WrapError(domain.ErrInvalidArgument, fmt.Sprintf("build append request: %v", err))
+	for attempt := 0; attempt < 2; attempt++ {
+		tok, err := d.currentToken(ctx)
+		if err != nil {
+			return err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, uploadURL, bytes.NewReader(payloadBytes))
+		if err != nil {
+			return domain.WrapError(domain.ErrInvalidArgument, fmt.Sprintf("build append request: %v", err))
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Content-Type", contentType)
+		resp, err := d.httpClient.Do(req)
+		if err != nil {
+			return wrapTransportError("append", err)
+		}
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusUnauthorized && attempt == 0 {
+			d.mu.RLock()
+			hasRefresh := d.refreshToken != ""
+			d.mu.RUnlock()
+			if hasRefresh && d.refreshAccessToken(ctx, tok) == nil {
+				continue
+			}
+		}
+		if resp.StatusCode >= 400 {
+			return mapXError(resp.StatusCode, resp.Header, raw, d.now())
+		}
+		return nil
 	}
-	req.Header.Set("Authorization", "Bearer "+tok)
-	req.Header.Set("Content-Type", mw.FormDataContentType())
-	resp, err := d.httpClient.Do(req)
-	if err != nil {
-		return domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("append transport error: %v", err), domain.WithRetryable(true, 0))
-	}
-	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if resp.StatusCode >= 400 {
-		return mapXError(resp.StatusCode, resp.Header, raw, d.now())
-	}
-	return nil
+	return domain.WrapError(domain.ErrAuthRequired, "x.api_v2 append OAuth token refresh retry exhausted")
 }
 
 func (d *Driver) DownloadMedia(ctx context.Context, ref domain.MediaRef) (io.ReadCloser, domain.BlobMeta, error) {
 	if err := d.requireOnline(); err != nil {
 		return nil, domain.BlobMeta{}, err
 	}
+	if len(ref.InlineBytes) > 0 {
+		sum := sha256.Sum256(ref.InlineBytes)
+		return io.NopCloser(bytes.NewReader(ref.InlineBytes)), domain.BlobMeta{
+			BlobSHA256: hex.EncodeToString(sum[:]),
+			AccountID:  d.cfg.AccountID,
+			MimeType:   ref.MimeType,
+			Filename:   ref.Filename,
+			SizeBytes:  int64(len(ref.InlineBytes)),
+		}, nil
+	}
 	if ref.BlobSHA256 != "" && d.host.ResolveBlob != nil {
 		data, meta, err := d.host.ResolveBlob(ctx, ref.BlobSHA256)
 		if err != nil {
-			return nil, domain.BlobMeta{}, domain.WrapError(domain.ErrNotFound, fmt.Sprintf("resolve blob %s: %v", ref.BlobSHA256, err))
+			return nil, domain.BlobMeta{}, normalizeResolveBlobErr(err)
 		}
 		if meta.SizeBytes == 0 {
 			meta.SizeBytes = int64(len(data))
@@ -1163,7 +1282,7 @@ func (d *Driver) DownloadMedia(ctx context.Context, ref domain.MediaRef) (io.Rea
 		return io.NopCloser(bytes.NewReader(data)), meta, nil
 	}
 	if ref.RemoteURL == "" {
-		return nil, domain.BlobMeta{}, domain.WrapError(domain.ErrInvalidArgument, "DownloadMedia on x.api_v2 requires remote_url or stored blob_sha256")
+		return nil, domain.BlobMeta{}, domain.WrapError(domain.ErrInvalidArgument, "DownloadMedia on x.api_v2 requires remote_url, inline_bytes, or stored blob_sha256")
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ref.RemoteURL, nil)
 	if err != nil {
@@ -1171,7 +1290,7 @@ func (d *Driver) DownloadMedia(ctx context.Context, ref domain.MediaRef) (io.Rea
 	}
 	resp, err := d.httpClient.Do(req)
 	if err != nil {
-		return nil, domain.BlobMeta{}, domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("download media: %v", err), domain.WithRetryable(true, 0))
+		return nil, domain.BlobMeta{}, wrapTransportError("download media", err)
 	}
 	if resp.StatusCode >= 400 {
 		resp.Body.Close()

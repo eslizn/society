@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"net/http"
 	"time"
 
 	"github.com/eslizn/society/core/domain"
@@ -107,15 +108,6 @@ func (e *Engine) StartAccount(ctx context.Context, accountID string) (domain.Acc
 		return domain.Account{}, domain.NormalizeError(err)
 	}
 
-	// Mount WebhookInboundPort dynamically bound to accScope.
-	if whPort, ok := provider.As[provider.WebhookInboundPort](drv); ok {
-		mountPath := e.webhooks.Prefix() + "/" + desc.Type + "/" + acc.AccountID
-		if _, err := e.webhooks.Register(accScope, desc.Type, acc.AccountID, webhook.AdaptProvider(whPort, mountPath)); err != nil {
-			accScope.Close()
-			return domain.Account{}, domain.NormalizeError(err)
-		}
-	}
-
 	if err := drv.Start(ctx); err != nil {
 		accScope.Close()
 		return domain.Account{}, domain.NormalizeError(err)
@@ -129,11 +121,13 @@ func (e *Engine) StartAccount(ctx context.Context, accountID string) (domain.Acc
 		driver:       drv,
 		cancelPump:   cancelPump,
 		pumpDone:     make(chan struct{}),
+		stopCh:       make(chan struct{}),
 	}
 
 	e.mu.Lock()
 	if e.draining || e.closed {
 		e.mu.Unlock()
+		close(rt.stopCh)
 		cancelPump()
 		stopCtx, stopCancel := context.WithTimeout(context.WithoutCancel(ctx), e.drainTimeout)
 		_ = drv.Stop(stopCtx)
@@ -144,7 +138,40 @@ func (e *Engine) StartAccount(ctx context.Context, accountID string) (domain.Acc
 	e.runtimes[acc.AccountID] = rt
 	e.mu.Unlock()
 
+	rollbackRuntime := func() {
+		e.mu.Lock()
+		delete(e.runtimes, accountID)
+		e.mu.Unlock()
+		close(rt.stopCh)
+		rt.streamsWG.Wait()
+		cancelPump()
+		stopCtx, stopCancel := context.WithTimeout(context.WithoutCancel(ctx), e.drainTimeout)
+		_ = drv.Stop(stopCtx)
+		stopCancel()
+		<-rt.pumpDone
+		accScope.Close()
+	}
+
 	go e.pumpDriverEvents(pumpCtx, acc.AccountID, acc.Platform, rt)
+
+	// Mount WebhookInboundPort dynamically bound to accScope after runtime is live.
+	if whPort, ok := provider.As[provider.WebhookInboundPort](drv); ok {
+		mountPath := e.webhooks.Prefix() + "/" + desc.Type + "/" + acc.AccountID
+		adapted := webhook.AdaptProvider(whPort, mountPath)
+		guarded := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			rel, _, admitErr := e.admitRuntime(r.Context(), acc.AccountID)
+			if admitErr != nil {
+				http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			defer rel()
+			adapted.ServeHTTP(w, r)
+		})
+		if _, err := e.webhooks.Register(accScope, desc.Type, acc.AccountID, guarded); err != nil {
+			rollbackRuntime()
+			return domain.Account{}, domain.NormalizeError(err)
+		}
+	}
 
 	health := drv.Health(ctx)
 	status := health.Status
@@ -158,19 +185,16 @@ func (e *Engine) StartAccount(ctx context.Context, accountID string) (domain.Acc
 	acc.LastSeenAt = now
 	acc, err = e.persistStatus(ctx, acc)
 	if err != nil {
-		e.mu.Lock()
-		delete(e.runtimes, accountID)
-		e.mu.Unlock()
-		cancelPump()
-		stopCtx, stopCancel := context.WithTimeout(context.WithoutCancel(ctx), e.drainTimeout)
-		_ = drv.Stop(stopCtx)
-		stopCancel()
-		<-rt.pumpDone
-		accScope.Close()
+		rollbackRuntime()
 		return domain.Account{}, err
 	}
 
 	presented := e.presentAccount(ctx, acc, desc)
+	if presented.Capabilities != nil {
+		rt.mu.Lock()
+		rt.lastActiveCaps = presented.Capabilities.ActiveCaps.Strings()
+		rt.mu.Unlock()
+	}
 	unlock()
 	e.emitAccountStatusEvent(ctx, presented)
 	return presented, nil
@@ -236,6 +260,8 @@ func (e *Engine) stopAccountLocked(ctx context.Context, accountID string) (domai
 	delete(e.runtimes, accountID)
 	e.mu.Unlock()
 
+	close(rt.stopCh)
+	rt.streamsWG.Wait()
 	rt.cancelPump()
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), e.drainTimeout)
 	defer cancel()

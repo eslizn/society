@@ -28,6 +28,17 @@ type AuthPort interface {
 	Logout(ctx context.Context) error
 }
 
+// SessionPersistenceHook is an optional hook implemented by drivers whose
+// interactive authentication flows acquire or rotate credentials that should be
+// encrypted and persisted in Account.Config and cleared on Logout.
+type SessionPersistenceHook interface {
+	// GetSessionConfigPatch returns updated config keys (for example cookies,
+	// tokens, or session strings) to encrypt and merge into Account.Config.
+	GetSessionConfigPatch(ctx context.Context) (map[string]any, error)
+	// ClearSessionConfigKeys returns Account.Config keys to remove when Logout succeeds.
+	ClearSessionConfigKeys() []string
+}
+
 // -----------------------------------------------------------------------------
 // 2. MessagingPort
 // -----------------------------------------------------------------------------

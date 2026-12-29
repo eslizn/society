@@ -7,7 +7,6 @@ import (
 	"slices"
 
 	"github.com/eslizn/society/core/capability"
-	"github.com/eslizn/society/core/domain"
 	"github.com/eslizn/society/core/i18n"
 	"github.com/eslizn/society/core/seam/provider"
 )
@@ -56,6 +55,8 @@ var extraSchemas = []provider.ExtraSchema{
 	{Key: "x.list_id", Scope: "event", Type: "string", Title: i18n.Text{Key: "x_personal.extra.list_id.title", Literal: "X List ID"}},
 	{Key: "x.tweet_id", Scope: "event", Type: "string", Title: i18n.Text{Key: "x_personal.extra.tweet_id.title", Literal: "X Tweet ID"}},
 	{Key: "x.bookmark_folder_id", Scope: "event", Type: "string", Title: i18n.Text{Key: "x_personal.extra.bookmark_folder_id.title", Literal: "Bookmark Folder ID"}},
+	{Key: "x.scheduled", Scope: "publication", Type: "boolean", Title: i18n.Text{Key: "x_personal.extra.scheduled.title", Literal: "Scheduled Tweet Flag"}},
+	{Key: "x.media_id", Scope: "event", Type: "string", Title: i18n.Text{Key: "x_personal.extra.media_id.title", Literal: "X Media ID"}},
 }
 
 // StaticCaps returns the 32 canonical capabilities declared by x.personal_web
@@ -200,7 +201,7 @@ func (f *Factory) Descriptor() provider.ProviderDescriptor {
 // NewDriver constructs an x.personal_web AccountDriver.
 func (f *Factory) NewDriver(ctx context.Context, cfg provider.AccountConfig, host provider.HostServices) (provider.AccountDriver, error) {
 	if ctx != nil && ctx.Err() != nil {
-		return nil, domain.WrapError(domain.ErrUpstreamTemporary, ctx.Err().Error(), domain.WithRetryable(true, 0))
+		return nil, wrapTransportError("new driver", ctx.Err())
 	}
 	parsed := parseConfig(cfg.Config)
 	tr := f.transport
@@ -213,6 +214,8 @@ func (f *Factory) NewDriver(ctx context.Context, cfg provider.AccountConfig, hos
 		} else {
 			tr = NewHTTPTransport(parsed, f.httpClient, host.Now, f.txGen, f.uploadChunkBytes)
 		}
+	} else if hasAuthTicket(parsed.credentials()) {
+		_ = tr.SetCredentials(ctx, parsed.credentials())
 	}
 	return newDriver(f.Descriptor(), cfg, parsed, host, tr), nil
 }

@@ -185,6 +185,9 @@ func (e *Engine) SaveCollection(ctx context.Context, accountID string, req provi
 	if err != nil {
 		return domain.CollectionItem{}, err
 	}
+	if err := validateExtrasForScope(req.Extras, rt.driver.Descriptor().ExtraSchemas, "collection"); err != nil {
+		return domain.CollectionItem{}, err
+	}
 	return runIdempotent(ctx, e, accountID, "SaveCollection", req.IdempotencyKey, req, func() (domain.CollectionItem, error) {
 		item, err := port.SaveCollection(ctx, req)
 		if err != nil {
@@ -208,6 +211,9 @@ func (e *Engine) UpdateCollection(ctx context.Context, accountID string, req pro
 
 	port, err := requirePort[provider.CollectionPort](ctx, rt.driver, "CollectionPort", capability.CollectionWrite)
 	if err != nil {
+		return domain.CollectionItem{}, err
+	}
+	if err := validateExtrasForScope(req.Extras, rt.driver.Descriptor().ExtraSchemas, "collection"); err != nil {
 		return domain.CollectionItem{}, err
 	}
 	item, err := port.UpdateCollection(ctx, req)
@@ -286,6 +292,9 @@ func (e *Engine) GetPayment(ctx context.Context, accountID string, req provider.
 	if err != nil {
 		return domain.PaymentItem{}, err
 	}
+	if err := validateExtrasForScope(req.Extras, rt.driver.Descriptor().ExtraSchemas, "payment"); err != nil {
+		return domain.PaymentItem{}, err
+	}
 	return checked(port.GetPayment(ctx, req))
 }
 
@@ -316,6 +325,9 @@ func (e *Engine) HandlePayment(ctx context.Context, accountID string, req provid
 
 	port, err := requirePort[provider.PaymentPort](ctx, rt.driver, "PaymentPort", capability.PaymentAct)
 	if err != nil {
+		return domain.PaymentActionResult{}, err
+	}
+	if err := validateExtrasForScope(req.Extras, rt.driver.Descriptor().ExtraSchemas, "payment"); err != nil {
 		return domain.PaymentActionResult{}, err
 	}
 	return runIdempotent(ctx, e, accountID, "HandlePayment", req.IdempotencyKey, req, func() (domain.PaymentActionResult, error) {

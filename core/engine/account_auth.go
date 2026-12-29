@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 
 	"github.com/eslizn/society/core/domain"
 	"github.com/eslizn/society/core/seam/provider"
@@ -14,6 +15,9 @@ import (
 
 // StartAuth initiates an interactive authentication flow via the driver's AuthPort.
 func (e *Engine) StartAuth(ctx context.Context, accountID string, req provider.StartAuthRequest) (domain.AuthChallenge, error) {
+	if err := req.Extras.Validate(); err != nil {
+		return domain.AuthChallenge{}, err
+	}
 	release, rt, err := e.admitRuntime(ctx, accountID)
 	if err != nil {
 		return domain.AuthChallenge{}, err
@@ -36,6 +40,9 @@ func (e *Engine) StartAuth(ctx context.Context, accountID string, req provider.S
 
 // SubmitAuth submits user credentials, OTP, or challenge responses via AuthPort.
 func (e *Engine) SubmitAuth(ctx context.Context, accountID string, sub domain.AuthSubmission) (domain.AuthChallenge, error) {
+	if err := sub.Extras.Validate(); err != nil {
+		return domain.AuthChallenge{}, err
+	}
 	release, rt, err := e.admitRuntime(ctx, accountID)
 	if err != nil {
 		return domain.AuthChallenge{}, err
@@ -53,6 +60,9 @@ func (e *Engine) SubmitAuth(ctx context.Context, accountID string, sub domain.Au
 	if ch.AccountID == "" {
 		ch.AccountID = accountID
 	}
+	if ch.Kind == domain.AuthStepKindCompleted || rt.driver.Health(ctx).Status == domain.AccountStatusOnline {
+		e.persistDriverSession(ctx, accountID, rt)
+	}
 	e.emitAuthChallengeEvent(ctx, accountID, ch)
 	e.syncRuntimeAccountStatus(ctx, accountID, rt)
 	return ch, nil
@@ -60,6 +70,9 @@ func (e *Engine) SubmitAuth(ctx context.Context, accountID string, sub domain.Au
 
 // WatchAuth streams authentication state transitions from the driver's AuthPort.
 func (e *Engine) WatchAuth(ctx context.Context, accountID, sessionID string) (<-chan domain.AuthChallenge, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if e.IsDraining() {
 		return nil, domain.WrapError(domain.ErrAccountNotReady, "engine is shutting down")
 	}
@@ -78,13 +91,27 @@ func (e *Engine) WatchAuth(ctx context.Context, accountID, sessionID string) (<-
 		cancel()
 		return nil, domain.NormalizeError(err)
 	}
+	rt.mu.Lock()
+	if rt.draining || e.IsDraining() {
+		rt.mu.Unlock()
+		cancel()
+		return nil, domain.WrapError(domain.ErrAccountNotReady, "account is stopping/draining")
+	}
+	rt.streamsWG.Add(1)
+	e.streamWG.Add(1)
+	rt.mu.Unlock()
+
 	out := make(chan domain.AuthChallenge, 8)
 	go func() {
+		defer rt.streamsWG.Done()
+		defer e.streamWG.Done()
 		defer close(out)
 		defer cancel()
 		for {
 			select {
 			case <-ctx.Done():
+				return
+			case <-rt.stopCh:
 				return
 			case <-e.shutdownCh:
 				return
@@ -95,11 +122,23 @@ func (e *Engine) WatchAuth(ctx context.Context, accountID, sessionID string) (<-
 				if ch.AccountID == "" {
 					ch.AccountID = accountID
 				}
-				e.emitAuthChallengeEvent(ctx, accountID, ch)
-				e.syncRuntimeAccountStatus(ctx, accountID, rt)
+				select {
+				case <-rt.stopCh:
+					return
+				case <-e.shutdownCh:
+					return
+				default:
+				}
+				if ch.Kind == domain.AuthStepKindCompleted {
+					e.persistDriverSession(watchCtx, accountID, rt)
+				}
+				e.emitAuthChallengeEvent(watchCtx, accountID, ch)
+				e.syncRuntimeAccountStatus(watchCtx, accountID, rt)
 				select {
 				case out <- ch:
 				case <-ctx.Done():
+					return
+				case <-rt.stopCh:
 					return
 				case <-e.shutdownCh:
 					return
@@ -110,8 +149,9 @@ func (e *Engine) WatchAuth(ctx context.Context, accountID, sessionID string) (<-
 	return out, nil
 }
 
-// LogoutAccount logs out the remote platform session via AuthPort and marks
-// the account LoggedOut.
+// LogoutAccount logs out the remote platform session via AuthPort, clears any
+// persisted session config keys declared by SessionPersistenceHook, and persists
+// the post-logout runtime status (LoggedOut, AuthRequired, or degraded read-only Online).
 func (e *Engine) LogoutAccount(ctx context.Context, accountID string) (domain.Account, error) {
 	release, rt, err := e.admitRuntime(ctx, accountID)
 	if err != nil {
@@ -125,23 +165,72 @@ func (e *Engine) LogoutAccount(ctx context.Context, accountID string) (domain.Ac
 	if err := port.Logout(ctx); err != nil {
 		return domain.Account{}, domain.NormalizeError(err)
 	}
+	var clearKeys []string
+	if hook, ok := provider.As[provider.SessionPersistenceHook](rt.driver); ok {
+		clearKeys = hook.ClearSessionConfigKeys()
+	}
 	acc, err := e.store.GetAccount(ctx, accountID)
 	if err != nil {
 		return domain.Account{}, domain.NormalizeError(err)
 	}
-	acc.Status = domain.AccountStatusLoggedOut
+	h := rt.driver.Health(ctx)
+	status := domain.AccountStatusLoggedOut
+	msg := h.Message
+	if h.Status != domain.AccountStatusUnspecified {
+		status = h.Status
+	}
+	acc.Status = status
+	acc.StatusMessage = msg
 	acc.UpdatedAt = e.Now()
-	acc, err = e.persistStatus(ctx, acc)
+	acc, err = e.persistStatusAndClearConfig(ctx, acc, clearKeys)
 	if err != nil {
 		return domain.Account{}, domain.NormalizeError(err)
 	}
 	desc, _ := e.GetProvider(acc.ProviderID)
 	presented := e.presentAccount(ctx, acc, desc)
+	if presented.Capabilities != nil {
+		rt.mu.Lock()
+		rt.lastActiveCaps = presented.Capabilities.ActiveCaps.Strings()
+		rt.mu.Unlock()
+	}
 	e.emitAccountStatusEvent(ctx, presented)
 	return presented, nil
 }
 
+func (e *Engine) persistDriverSession(ctx context.Context, accountID string, rt *accountRuntime) {
+	hook, ok := provider.As[provider.SessionPersistenceHook](rt.driver)
+	if !ok {
+		return
+	}
+	patch, err := hook.GetSessionConfigPatch(ctx)
+	if err != nil || len(patch) == 0 {
+		return
+	}
+	acc, err := e.store.GetAccount(ctx, accountID)
+	if err != nil {
+		return
+	}
+	desc, _ := e.GetProvider(acc.ProviderID)
+	_, _ = e.store.MutateAccount(ctx, accountID, func(current *domain.Account) error {
+		cloned := maps.Clone(current.Config)
+		enc, encErr := e.encryptConfig(accountID, desc.ConfigSchema, cloned, patch, nil)
+		if encErr != nil {
+			return encErr
+		}
+		current.Config = enc
+		current.UpdatedAt = e.Now()
+		return nil
+	})
+}
+
 func (e *Engine) syncRuntimeAccountStatus(ctx context.Context, accountID string, rt *accountRuntime) {
+	select {
+	case <-rt.stopCh:
+		return
+	case <-e.shutdownCh:
+		return
+	default:
+	}
 	acc, err := e.store.GetAccount(ctx, accountID)
 	if err != nil {
 		return
@@ -150,7 +239,21 @@ func (e *Engine) syncRuntimeAccountStatus(ctx context.Context, accountID string,
 	if h.Status == domain.AccountStatusUnspecified {
 		return
 	}
-	if acc.Status == h.Status && acc.StatusMessage == h.Message {
+	desc, _ := e.GetProvider(acc.ProviderID)
+	nextAcc := acc
+	nextAcc.Status = h.Status
+	nextAcc.StatusMessage = h.Message
+	rep := e.resolveCapabilities(ctx, nextAcc, desc)
+	nextCaps := rep.ActiveCaps.Strings()
+
+	rt.mu.Lock()
+	capsChanged := !slices.Equal(rt.lastActiveCaps, nextCaps)
+	if capsChanged {
+		rt.lastActiveCaps = nextCaps
+	}
+	rt.mu.Unlock()
+
+	if acc.Status == h.Status && acc.StatusMessage == h.Message && !capsChanged {
 		return
 	}
 	now := e.Now()
@@ -162,18 +265,28 @@ func (e *Engine) syncRuntimeAccountStatus(ctx context.Context, accountID string,
 	if err != nil {
 		return
 	}
-	desc, _ := e.GetProvider(acc.ProviderID)
 	presented := e.presentAccount(ctx, acc, desc)
 	e.emitAccountStatusEvent(ctx, presented)
 }
 
 func (e *Engine) persistStatus(ctx context.Context, snapshot domain.Account) (domain.Account, error) {
+	return e.persistStatusAndClearConfig(ctx, snapshot, nil)
+}
+
+func (e *Engine) persistStatusAndClearConfig(ctx context.Context, snapshot domain.Account, clearKeys []string) (domain.Account, error) {
 	return checked(e.store.MutateAccount(ctx, snapshot.AccountID, func(current *domain.Account) error {
 		current.Status = snapshot.Status
 		current.StatusMessage = snapshot.StatusMessage
 		current.UpdatedAt = e.Now()
 		if snapshot.LastSeenAt.After(current.LastSeenAt) {
 			current.LastSeenAt = snapshot.LastSeenAt
+		}
+		if len(clearKeys) > 0 && len(current.Config) > 0 {
+			cloned := maps.Clone(current.Config)
+			for _, k := range clearKeys {
+				delete(cloned, k)
+			}
+			current.Config = cloned
 		}
 		return nil
 	}))
@@ -207,6 +320,16 @@ func (e *Engine) encryptConfig(
 	clearSecrets []string,
 ) (map[string]any, error) {
 	schemaSecrets := provider.SecretFieldNames(rawSchema)
+	return e.encryptConfigMap(accountID, schemaSecrets, prev, incoming, clearSecrets)
+}
+
+func (e *Engine) encryptConfigMap(
+	accountID string,
+	schemaSecrets map[string]bool,
+	prev map[string]any,
+	incoming map[string]any,
+	clearSecrets []string,
+) (map[string]any, error) {
 	out := make(map[string]any, len(prev)+len(incoming))
 	maps.Copy(out, prev)
 
@@ -218,6 +341,23 @@ func (e *Engine) encryptConfig(
 
 	for k, v := range incoming {
 		if clearSet[k] {
+			continue
+		}
+		switch typed := v.(type) {
+		case map[string]any:
+			prevSub, _ := prev[k].(map[string]any)
+			encSub, err := e.encryptConfigMap(accountID, schemaSecrets, prevSub, typed, nil)
+			if err != nil {
+				return nil, err
+			}
+			out[k] = encSub
+			continue
+		case []any:
+			encSlice, err := e.encryptConfigSlice(accountID, schemaSecrets, provider.IsSecretField(schemaSecrets, k), typed)
+			if err != nil {
+				return nil, err
+			}
+			out[k] = encSlice
 			continue
 		}
 		if !provider.IsSecretField(schemaSecrets, k) {
@@ -247,13 +387,66 @@ func (e *Engine) encryptConfig(
 	return out, nil
 }
 
+func (e *Engine) encryptConfigSlice(accountID string, schemaSecrets map[string]bool, secretKey bool, items []any) ([]any, error) {
+	out := make([]any, len(items))
+	for i, item := range items {
+		switch typed := item.(type) {
+		case map[string]any:
+			encSub, err := e.encryptConfigMap(accountID, schemaSecrets, nil, typed, nil)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = encSub
+		case []any:
+			encSub, err := e.encryptConfigSlice(accountID, schemaSecrets, secretKey, typed)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = encSub
+		case string:
+			if secretKey && !security.IsMaskedOrEmpty(typed) {
+				enc, err := e.secretBox.EncryptWithContext("account-secret", accountID, typed)
+				if err != nil {
+					return nil, domain.WrapError(domain.ErrAccountNotReady, "cannot encrypt account credential")
+				}
+				out[i] = enc
+			} else {
+				out[i] = typed
+			}
+		default:
+			out[i] = item
+		}
+	}
+	return out, nil
+}
+
 func (e *Engine) decryptConfig(accountID string, rawSchema json.RawMessage, stored map[string]any) (map[string]any, error) {
 	if len(stored) == 0 {
 		return nil, nil
 	}
 	schemaSecrets := provider.SecretFieldNames(rawSchema)
+	return e.decryptConfigMap(accountID, schemaSecrets, stored)
+}
+
+func (e *Engine) decryptConfigMap(accountID string, schemaSecrets map[string]bool, stored map[string]any) (map[string]any, error) {
 	out := make(map[string]any, len(stored))
 	for k, v := range stored {
+		switch typed := v.(type) {
+		case map[string]any:
+			decSub, err := e.decryptConfigMap(accountID, schemaSecrets, typed)
+			if err != nil {
+				return nil, err
+			}
+			out[k] = decSub
+			continue
+		case []any:
+			decSlice, err := e.decryptConfigSlice(accountID, schemaSecrets, provider.IsSecretField(schemaSecrets, k), typed)
+			if err != nil {
+				return nil, err
+			}
+			out[k] = decSlice
+			continue
+		}
 		if !provider.IsSecretField(schemaSecrets, k) {
 			out[k] = v
 			continue
@@ -275,19 +468,88 @@ func (e *Engine) decryptConfig(accountID string, rawSchema json.RawMessage, stor
 	return out, nil
 }
 
+func (e *Engine) decryptConfigSlice(accountID string, schemaSecrets map[string]bool, secretKey bool, items []any) ([]any, error) {
+	out := make([]any, len(items))
+	for i, item := range items {
+		switch typed := item.(type) {
+		case map[string]any:
+			decSub, err := e.decryptConfigMap(accountID, schemaSecrets, typed)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = decSub
+		case []any:
+			decSub, err := e.decryptConfigSlice(accountID, schemaSecrets, secretKey, typed)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = decSub
+		case string:
+			if secretKey && typed != "" {
+				dec, err := e.secretBox.DecryptWithContext("account-secret", accountID, typed)
+				if err != nil {
+					if errors.Is(err, security.ErrInvalidCiphertext) && !e.secretBox.IsPlaintext() {
+						return nil, domain.WrapError(domain.ErrPermissionDenied, "failed to decrypt secret field")
+					}
+					return nil, domain.WrapError(domain.ErrAccountNotReady, "cannot decrypt account credential")
+				}
+				out[i] = dec
+			} else {
+				out[i] = typed
+			}
+		default:
+			out[i] = item
+		}
+	}
+	return out, nil
+}
+
 func maskConfig(rawSchema json.RawMessage, stored map[string]any) map[string]any {
 	if len(stored) == 0 {
 		return nil
 	}
 	schemaSecrets := provider.SecretFieldNames(rawSchema)
+	return maskConfigMap(schemaSecrets, stored)
+}
+
+func maskConfigMap(schemaSecrets map[string]bool, stored map[string]any) map[string]any {
 	out := make(map[string]any, len(stored))
 	for k, v := range stored {
+		switch typed := v.(type) {
+		case map[string]any:
+			out[k] = maskConfigMap(schemaSecrets, typed)
+			continue
+		case []any:
+			out[k] = maskConfigSlice(schemaSecrets, provider.IsSecretField(schemaSecrets, k), typed)
+			continue
+		}
 		if !provider.IsSecretField(schemaSecrets, k) {
 			out[k] = v
 			continue
 		}
 		strVal, _ := v.(string)
 		out[k] = security.MaskValue(strVal)
+	}
+	return out
+}
+
+func maskConfigSlice(schemaSecrets map[string]bool, secretKey bool, items []any) []any {
+	out := make([]any, len(items))
+	for i, item := range items {
+		switch typed := item.(type) {
+		case map[string]any:
+			out[i] = maskConfigMap(schemaSecrets, typed)
+		case []any:
+			out[i] = maskConfigSlice(schemaSecrets, secretKey, typed)
+		case string:
+			if secretKey {
+				out[i] = security.MaskValue(typed)
+			} else {
+				out[i] = typed
+			}
+		default:
+			out[i] = item
+		}
 	}
 	return out
 }

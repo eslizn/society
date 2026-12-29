@@ -70,6 +70,9 @@ func (d *Driver) HandleWebhook(ctx context.Context, req provider.WebhookRequest)
 			Body:        []byte(challenge),
 		}, nil
 	}
+	if !strings.EqualFold(req.Method, http.MethodPost) {
+		return provider.WebhookResponse{StatusCode: http.StatusMethodNotAllowed}, domain.WrapError(domain.ErrInvalidArgument, "unsupported webhook method "+req.Method)
+	}
 
 	var payload mockWebhookPayload
 	if len(req.Body) > 0 {

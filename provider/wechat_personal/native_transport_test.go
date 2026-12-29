@@ -516,8 +516,8 @@ func TestNativeWeChatPersonalTCK(t *testing.T) {
 			}
 		}
 	}
-	if active != 22 || disabled != 28 {
-		t.Fatalf("expected 22 active and 28 disabled native caps, got active=%d disabled=%d", active, disabled)
+	if active != 25 || disabled != 28 {
+		t.Fatalf("expected 25 active and 28 disabled native caps, got active=%d disabled=%d", active, disabled)
 	}
 
 	f := NewFactory(WithTransportFactory(func(provider.AccountConfig) Transport {

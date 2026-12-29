@@ -80,3 +80,45 @@ func TestRouterScopeLifecycleAnd404(t *testing.T) {
 		t.Fatalf("expected 404 after scope close, got %d", rec.Code)
 	}
 }
+
+type errWebhookPort struct {
+	resp provider.WebhookResponse
+	err  error
+}
+
+func (p *errWebhookPort) WebhookSpec() provider.WebhookSpec {
+	return provider.WebhookSpec{Methods: []string{http.MethodPost}}
+}
+func (p *errWebhookPort) HandleWebhook(context.Context, provider.WebhookRequest) (provider.WebhookResponse, error) {
+	return p.resp, p.err
+}
+
+func TestAdaptProviderErrorSanitizationAndStatusMapping(t *testing.T) {
+	cases := []struct {
+		name     string
+		resp     provider.WebhookResponse
+		err      error
+		wantCode int
+	}{
+		{"permission-denied", provider.WebhookResponse{}, domain.WrapError(domain.ErrPermissionDenied, "secret-token-leak"), http.StatusForbidden},
+		{"invalid-arg", provider.WebhookResponse{}, domain.WrapError(domain.ErrInvalidArgument, "secret-token-leak"), http.StatusBadRequest},
+		{"rate-limited", provider.WebhookResponse{}, domain.WrapError(domain.ErrRateLimited, "secret-token-leak"), http.StatusTooManyRequests},
+		{"not-found", provider.WebhookResponse{}, domain.WrapError(domain.ErrNotFound, "secret-token-leak"), http.StatusNotFound},
+		{"account-not-ready", provider.WebhookResponse{}, domain.WrapError(domain.ErrAccountNotReady, "secret-token-leak"), http.StatusServiceUnavailable},
+		{"generic-upstream", provider.WebhookResponse{}, errors.New("secret-token-leak"), http.StatusBadGateway},
+		{"explicit-status", provider.WebhookResponse{StatusCode: http.StatusTeapot}, domain.WrapError(domain.ErrPermissionDenied, "secret-token-leak"), http.StatusTeapot},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := AdaptProvider(&errWebhookPort{resp: tc.resp, err: tc.err}, "/webhooks/p/a")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/webhooks/p/a", nil))
+			if rec.Code != tc.wantCode {
+				t.Fatalf("status = %d, want %d", rec.Code, tc.wantCode)
+			}
+			if strings.Contains(rec.Body.String(), "secret-token-leak") {
+				t.Fatalf("response leaked raw error message: %q", rec.Body.String())
+			}
+		})
+	}
+}

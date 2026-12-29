@@ -32,11 +32,11 @@ func RunCoreSuite(t *testing.T, opts TCKOptions) {
 		if !strings.HasPrefix(desc.Type, desc.Platform+".") {
 			t.Fatalf("Descriptor().Type %q must start with platform prefix %q", desc.Type, desc.Platform+".")
 		}
-		if desc.AccessChannel != "" && !desc.AccessChannel.Valid() {
-			t.Fatalf("Descriptor().AccessChannel %q is invalid", desc.AccessChannel)
+		if !desc.AccessChannel.Valid() {
+			t.Fatalf("Descriptor().AccessChannel %q must be explicitly declared and valid", desc.AccessChannel)
 		}
-		if desc.AccountKind != "" && !desc.AccountKind.Valid() {
-			t.Fatalf("Descriptor().AccountKind %q is invalid", desc.AccountKind)
+		if !desc.AccountKind.Valid() {
+			t.Fatalf("Descriptor().AccountKind %q must be explicitly declared and valid", desc.AccountKind)
 		}
 		if desc.DisplayName == "" {
 			t.Fatalf("Descriptor().DisplayName must not be empty")
@@ -161,6 +161,11 @@ func RunCoreSuite(t *testing.T, opts TCKOptions) {
 		_, hasMedia := provider.As[provider.MediaPort](probe)
 		_, hasAnalytics := provider.As[provider.AnalyticsPort](probe)
 		_, hasWebhook := provider.As[provider.WebhookInboundPort](probe)
+		_, hasProfile := provider.As[provider.ProfilePort](probe)
+		_, hasConversation := provider.As[provider.ConversationPort](probe)
+		_, hasFeed := provider.As[provider.FeedPort](probe)
+		_, hasCollection := provider.As[provider.CollectionPort](probe)
+		_, hasPayment := provider.As[provider.PaymentPort](probe)
 		cleanupProbe()
 
 		eng, err := engine.New(engine.Options{SecretBox: security.NewPlaintextBox(),
@@ -264,6 +269,26 @@ func RunCoreSuite(t *testing.T, opts TCKOptions) {
 			if _, mounted := eng.Webhooks().Lookup(desc.Type, acc.AccountID); mounted {
 				t.Errorf("provider without WebhookInboundPort must not mount a webhook route")
 			}
+		}
+		if !hasProfile {
+			_, err := eng.GetOwnProfile(ctx, acc.AccountID, provider.GetOwnProfileRequest{})
+			assertUnsupported("ProfilePort", err)
+		}
+		if !hasConversation {
+			_, err := eng.SearchMessages(ctx, acc.AccountID, provider.SearchMessagesRequest{Query: "hello"})
+			assertUnsupported("ConversationPort", err)
+		}
+		if !hasFeed {
+			_, err := eng.ListFeed(ctx, acc.AccountID, provider.ListFeedRequest{})
+			assertUnsupported("FeedPort", err)
+		}
+		if !hasCollection {
+			_, err := eng.ListCollections(ctx, acc.AccountID, provider.ListCollectionsRequest{})
+			assertUnsupported("CollectionPort", err)
+		}
+		if !hasPayment {
+			_, err := eng.ListPayments(ctx, acc.AccountID, provider.ListPaymentsRequest{})
+			assertUnsupported("PaymentPort", err)
 		}
 	})
 

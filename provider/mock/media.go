@@ -57,7 +57,7 @@ func (d *Driver) UploadMedia(ctx context.Context, req provider.UploadMediaReques
 		} else if d.host.ResolveBlob != nil {
 			resolvedData, resolvedMeta, err := d.host.ResolveBlob(ctx, req.Ref.BlobSHA256)
 			if err != nil {
-				return domain.MediaRef{}, err
+				return domain.MediaRef{}, domain.NormalizeError(err)
 			}
 			data = resolvedData
 			meta = resolvedMeta
@@ -131,7 +131,7 @@ func (d *Driver) DownloadMedia(ctx context.Context, ref domain.MediaRef) (io.Rea
 		if d.host.ResolveBlob != nil {
 			data, meta, err := d.host.ResolveBlob(ctx, ref.BlobSHA256)
 			if err != nil {
-				return nil, domain.BlobMeta{}, err
+				return nil, domain.BlobMeta{}, domain.NormalizeError(err)
 			}
 			return io.NopCloser(bytes.NewReader(data)), meta, nil
 		}
@@ -198,7 +198,7 @@ func (d *Driver) ResolveMediaRef(ctx context.Context, ref domain.MediaRef) (doma
 		if d.host.ResolveBlob != nil {
 			_, meta, err := d.host.ResolveBlob(ctx, ref.BlobSHA256)
 			if err != nil {
-				return domain.MediaRef{}, err
+				return domain.MediaRef{}, domain.NormalizeError(err)
 			}
 			out := ref.Clone()
 			out.SizeBytes = meta.SizeBytes

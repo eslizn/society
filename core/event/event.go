@@ -206,7 +206,11 @@ func Emit[T any](ctx context.Context, b *Bus, topic Topic[T], payload T) error {
 		if h.pluginID != "" && HasPluginOrigin(ctx, h.pluginID) {
 			continue
 		}
-		if err := h.fn(ctx, payload); err != nil {
+		callCtx := ctx
+		if h.pluginID != "" {
+			callCtx = WithPluginOrigin(ctx, h.pluginID)
+		}
+		if err := h.fn(callCtx, payload); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -230,7 +234,11 @@ func Serial[T any](ctx context.Context, b *Bus, topic Topic[T], payload T) error
 		if h.pluginID != "" && HasPluginOrigin(ctx, h.pluginID) {
 			continue
 		}
-		if err := h.fn(ctx, payload); err != nil {
+		callCtx := ctx
+		if h.pluginID != "" {
+			callCtx = WithPluginOrigin(ctx, h.pluginID)
+		}
+		if err := h.fn(callCtx, payload); err != nil {
 			return err
 		}
 	}
@@ -248,12 +256,12 @@ func Parallel[T any](ctx context.Context, b *Bus, topic Topic[T], payload T) err
 	if len(fns) == 0 {
 		return nil
 	}
-	eligible := make([]func(context.Context, T) error, 0, len(fns))
+	eligible := make([]typedListener[T], 0, len(fns))
 	for _, h := range fns {
 		if h.pluginID != "" && HasPluginOrigin(ctx, h.pluginID) {
 			continue
 		}
-		eligible = append(eligible, h.fn)
+		eligible = append(eligible, h)
 	}
 	if len(eligible) == 0 {
 		return nil
@@ -261,11 +269,15 @@ func Parallel[T any](ctx context.Context, b *Bus, topic Topic[T], payload T) err
 	errs := make([]error, len(eligible))
 	var wg sync.WaitGroup
 	wg.Add(len(eligible))
-	for i, fn := range eligible {
-		go func(idx int, handler func(context.Context, T) error) {
+	for i, h := range eligible {
+		callCtx := ctx
+		if h.pluginID != "" {
+			callCtx = WithPluginOrigin(ctx, h.pluginID)
+		}
+		go func(idx int, hCtx context.Context, handler func(context.Context, T) error) {
 			defer wg.Done()
-			errs[idx] = handler(ctx, payload)
-		}(i, fn)
+			errs[idx] = handler(hCtx, payload)
+		}(i, callCtx, h.fn)
 	}
 	wg.Wait()
 	return errors.Join(errs...)
@@ -289,7 +301,11 @@ func Waterfall[T any](ctx context.Context, b *Bus, topic Topic[T], initial T) (T
 		if h.pluginID != "" && HasPluginOrigin(ctx, h.pluginID) {
 			continue
 		}
-		next, err := h.fn(ctx, val)
+		callCtx := ctx
+		if h.pluginID != "" {
+			callCtx = WithPluginOrigin(ctx, h.pluginID)
+		}
+		next, err := h.fn(callCtx, val)
 		if err != nil {
 			return val, err
 		}

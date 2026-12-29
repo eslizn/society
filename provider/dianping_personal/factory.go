@@ -7,7 +7,6 @@ import (
 	"slices"
 
 	"github.com/eslizn/society/core/capability"
-	"github.com/eslizn/society/core/domain"
 	"github.com/eslizn/society/core/i18n"
 	"github.com/eslizn/society/core/seam/provider"
 )
@@ -156,16 +155,25 @@ func (f *Factory) Descriptor() provider.ProviderDescriptor {
 // NewDriver constructs a dianping.personal_web AccountDriver.
 func (f *Factory) NewDriver(ctx context.Context, cfg provider.AccountConfig, host provider.HostServices) (provider.AccountDriver, error) {
 	if ctx != nil && ctx.Err() != nil {
-		return nil, domain.WrapError(domain.ErrUpstreamTemporary, ctx.Err().Error(), domain.WithRetryable(true, 0))
+		return nil, wrapTransportError("new driver", ctx.Err())
 	}
 	parsed := parseConfig(cfg.Config)
 	tr := f.transport
 	if tr == nil {
 		if parsed.UseInMemoryTransport {
-			tr = NewMemoryTransport(host.Now)
+			mem := NewMemoryTransport(host.Now)
+			if parsed.Cookie != "" {
+				_ = mem.SetCookie(ctx, parsed.Cookie)
+			}
+			if parsed.MemberID != "" {
+				mem.setSelfID(parsed.MemberID)
+			}
+			tr = mem
 		} else {
 			tr = NewHTTPTransport(parsed, f.httpClient, host.Now)
 		}
+	} else if parsed.Cookie != "" {
+		_ = tr.SetCookie(ctx, parsed.Cookie)
 	}
 	return newDriver(f.Descriptor(), cfg, parsed, host, tr), nil
 }

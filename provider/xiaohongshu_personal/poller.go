@@ -16,6 +16,7 @@ const maxSeenPerUser = 512
 type pollWatermark struct {
 	initialized bool
 	maxID       uint64
+	maxHexID    string
 	maxTime     time.Time
 	seen        map[string]struct{}
 	seenOrder   []string
@@ -36,6 +37,11 @@ func (w *pollWatermark) remember(id string, pubTime time.Time) {
 	}
 	if num, ok := parseUint64ID(id); ok && num > w.maxID {
 		w.maxID = num
+	} else if isHex24(id) {
+		low := strings.ToLower(id)
+		if low > w.maxHexID {
+			w.maxHexID = low
+		}
 	}
 	if pubTime.After(w.maxTime) {
 		w.maxTime = pubTime
@@ -54,6 +60,9 @@ func (w *pollWatermark) isNew(id string, pubTime time.Time) bool {
 	}
 	if !w.maxTime.IsZero() && !pubTime.IsZero() {
 		return pubTime.After(w.maxTime)
+	}
+	if isHex24(id) && w.maxHexID != "" {
+		return strings.ToLower(id) > w.maxHexID
 	}
 	return true
 }
@@ -80,6 +89,12 @@ func newPoller(
 		fetch:    fetch,
 		emit:     emit,
 	}
+}
+
+func (p *poller) forget(key string) {
+	p.mu.Lock()
+	delete(p.marks, key)
+	p.mu.Unlock()
 }
 
 func (p *poller) run(ctx context.Context, done chan<- struct{}) {

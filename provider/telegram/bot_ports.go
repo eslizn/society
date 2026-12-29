@@ -1,6 +1,7 @@
 package telegram
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -42,6 +43,30 @@ func (d *BotDriver) ReplyMessage(ctx context.Context, req provider.ReplyMessageR
 	return d.sendChatPayload(ctx, req.TargetID, req.Kind, req.Text, req.Media, req.ReplyToMessageID, req.Extras)
 }
 
+func telegramMediaMethodAndField(kind domain.MessageKind, mimeType string) (string, string) {
+	switch kind {
+	case domain.MessageKindImage:
+		return "sendPhoto", "photo"
+	case domain.MessageKindVideo:
+		return "sendVideo", "video"
+	case domain.MessageKindAudio:
+		return "sendAudio", "audio"
+	case domain.MessageKindFile:
+		return "sendDocument", "document"
+	default:
+		if strings.HasPrefix(mimeType, "image/") {
+			return "sendPhoto", "photo"
+		}
+		if strings.HasPrefix(mimeType, "video/") {
+			return "sendVideo", "video"
+		}
+		if strings.HasPrefix(mimeType, "audio/") {
+			return "sendAudio", "audio"
+		}
+		return "sendDocument", "document"
+	}
+}
+
 func (d *BotDriver) sendChatPayload(
 	ctx context.Context,
 	targetID string,
@@ -54,66 +79,103 @@ func (d *BotDriver) sendChatPayload(
 	payload := map[string]any{
 		"chat_id": targetID,
 	}
+	var replyNum int64
 	if replyToID != "" {
-		replyNum, err := parseMessageID(replyToID)
+		var err error
+		replyNum, err = parseMessageID(replyToID)
 		if err != nil {
 			return domain.Message{}, err
 		}
 		payload["reply_to_message_id"] = replyNum
 	}
-	if pm, ok := extras.GetString("telegram.parse_mode"); ok && pm != "" {
-		payload["parse_mode"] = pm
+	parseMode, _ := extras.GetString("telegram.parse_mode")
+	if parseMode != "" {
+		payload["parse_mode"] = parseMode
 	}
-	if rm, ok := extras.Get("telegram.reply_markup"); ok && rm != nil {
-		payload["reply_markup"] = rm
+	replyMarkup, hasMarkup := extras.Get("telegram.reply_markup")
+	if hasMarkup && replyMarkup != nil {
+		payload["reply_markup"] = replyMarkup
 	}
-	if dn, ok := extras.GetBool("telegram.disable_notification"); ok && dn {
+	disableNotif, _ := extras.GetBool("telegram.disable_notification")
+	if disableNotif {
 		payload["disable_notification"] = true
 	}
 
+	var sent tgMessage
+	usedMultipart := false
 	method := "sendMessage"
 	if len(media) > 0 {
 		m := media[0]
 		refStr := resolveTelegramMediaValue(m)
 		if refStr != "" {
-			switch kind {
-			case domain.MessageKindImage:
-				method = "sendPhoto"
-				payload["photo"] = refStr
-				if text != "" {
-					payload["caption"] = text
+			var field string
+			method, field = telegramMediaMethodAndField(kind, m.MimeType)
+			payload[field] = refStr
+			if text != "" {
+				payload["caption"] = text
+			}
+		} else if m.State() == domain.MediaRefStateInline || m.State() == domain.MediaRefStateBlob {
+			var rawData []byte
+			filename := m.Filename
+			mimeType := m.MimeType
+			if m.State() == domain.MediaRefStateInline {
+				rawData = m.InlineBytes
+			} else {
+				if d.host.ResolveBlob == nil {
+					return domain.Message{}, domain.WrapError(domain.ErrInvalidArgument, "host ResolveBlob is unavailable to resolve blob_sha256")
 				}
-			case domain.MessageKindVideo:
-				method = "sendVideo"
-				payload["video"] = refStr
-				if text != "" {
-					payload["caption"] = text
+				var meta domain.BlobMeta
+				var err error
+				rawData, meta, err = d.host.ResolveBlob(ctx, m.BlobSHA256)
+				if err != nil {
+					return domain.Message{}, normalizeResolveBlobErr(err)
 				}
-			case domain.MessageKindAudio:
-				method = "sendAudio"
-				payload["audio"] = refStr
-				if text != "" {
-					payload["caption"] = text
+				if filename == "" {
+					filename = meta.Filename
 				}
-			default:
-				method = "sendDocument"
-				payload["document"] = refStr
-				if text != "" {
-					payload["caption"] = text
+				if mimeType == "" {
+					mimeType = meta.MimeType
 				}
 			}
+			if int64(len(rawData)) > maxBotMediaBytes {
+				return domain.Message{}, domain.WrapError(domain.ErrPayloadTooLarge, "telegram media exceeds 50 MiB Bot API limit")
+			}
+			var fileField string
+			method, fileField = telegramMediaMethodAndField(kind, mimeType)
+			fields := map[string]string{"chat_id": targetID}
+			if text != "" {
+				fields["caption"] = text
+			}
+			if replyToID != "" {
+				fields["reply_to_message_id"] = strconv.FormatInt(replyNum, 10)
+			}
+			if parseMode != "" {
+				fields["parse_mode"] = parseMode
+			}
+			if hasMarkup && replyMarkup != nil {
+				if rmBytes, err := json.Marshal(replyMarkup); err == nil {
+					fields["reply_markup"] = string(rmBytes)
+				}
+			}
+			if disableNotif {
+				fields["disable_notification"] = "true"
+			}
+			if err := d.callMultipart(ctx, method, fields, fileField, filename, rawData, &sent); err != nil {
+				return domain.Message{}, err
+			}
+			usedMultipart = true
 		}
 	}
-	if method == "sendMessage" {
-		if text == "" {
-			return domain.Message{}, domain.WrapError(domain.ErrInvalidArgument, "message text must not be empty")
+	if !usedMultipart {
+		if method == "sendMessage" {
+			if text == "" {
+				return domain.Message{}, domain.WrapError(domain.ErrInvalidArgument, "message text must not be empty")
+			}
+			payload["text"] = text
 		}
-		payload["text"] = text
-	}
-
-	var sent tgMessage
-	if err := d.callJSON(ctx, method, payload, &sent); err != nil {
-		return domain.Message{}, err
+		if err := d.callJSON(ctx, method, payload, &sent); err != nil {
+			return domain.Message{}, err
+		}
 	}
 	msg := d.normalizeMessage(sent, true, false)
 	if msg.TargetID == "" || msg.TargetID == "0" {
@@ -817,6 +879,8 @@ func (d *BotDriver) SetReaction(ctx context.Context, req provider.SetReactionReq
 // MediaPort
 // -----------------------------------------------------------------------------
 
+const maxBotMediaBytes = 50 << 20
+
 func (d *BotDriver) UploadMedia(ctx context.Context, req provider.UploadMediaRequest) (domain.MediaRef, error) {
 	if err := d.requireOnline(); err != nil {
 		return domain.MediaRef{}, err
@@ -839,7 +903,7 @@ func (d *BotDriver) UploadMedia(ctx context.Context, req provider.UploadMediaReq
 		var err error
 		data, meta, err = d.host.ResolveBlob(ctx, req.Ref.BlobSHA256)
 		if err != nil {
-			return domain.MediaRef{}, domain.WrapError(domain.ErrNotFound, fmt.Sprintf("resolve blob %s: %v", req.Ref.BlobSHA256, err))
+			return domain.MediaRef{}, normalizeResolveBlobErr(err)
 		}
 		if filename == "" {
 			filename = meta.Filename
@@ -854,16 +918,19 @@ func (d *BotDriver) UploadMedia(ctx context.Context, req provider.UploadMediaReq
 		}
 		resp, err := d.httpClient.Do(httpReq)
 		if err != nil {
-			return domain.MediaRef{}, domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("fetch remote media: %v", err), domain.WithRetryable(true, 0))
+			return domain.MediaRef{}, wrapTransportError("fetch remote media", err)
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode >= 400 {
 			return domain.MediaRef{}, mapTelegramError(resp.StatusCode, resp.Header, nil)
 		}
-		data, err = io.ReadAll(io.LimitReader(resp.Body, 50<<20))
+		data, err = io.ReadAll(io.LimitReader(resp.Body, maxBotMediaBytes+1))
 		if err != nil {
-			return domain.MediaRef{}, domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("read remote media: %v", err), domain.WithRetryable(true, 0))
+			return domain.MediaRef{}, wrapTransportError("read remote media", err)
 		}
+	}
+	if int64(len(data)) > maxBotMediaBytes {
+		return domain.MediaRef{}, domain.WrapError(domain.ErrPayloadTooLarge, "telegram media exceeds 50 MiB Bot API limit")
 	}
 
 	chatID, _ := req.Extras.GetString("telegram.chat_id")
@@ -905,8 +972,19 @@ func (d *BotDriver) UploadMedia(ctx context.Context, req provider.UploadMediaReq
 	}
 
 	sum := sha256.Sum256(data)
+	digest := hex.EncodeToString(sum[:])
+	if d.host.StoreBlob != nil {
+		_, _ = d.host.StoreBlob(ctx, domain.BlobMeta{
+			BlobSHA256: digest,
+			MimeType:   mimeType,
+			Filename:   filename,
+			SizeBytes:  int64(len(data)),
+			AccountID:  d.cfg.AccountID,
+			CreatedAt:  d.now(),
+		}, data)
+	}
 	out := domain.MediaRef{
-		BlobSHA256: hex.EncodeToString(sum[:]),
+		BlobSHA256: digest,
 		MimeType:   mimeType,
 		Filename:   filename,
 		SizeBytes:  int64(len(data)),
@@ -940,7 +1018,23 @@ func (d *BotDriver) DownloadMedia(ctx context.Context, ref domain.MediaRef) (io.
 		}
 	}
 	if downloadURL == "" {
-		return nil, domain.BlobMeta{}, domain.WrapError(domain.ErrInvalidArgument, "DownloadMedia requires extras[\"telegram.file_id\"] or remote_url")
+		if len(ref.InlineBytes) > 0 {
+			sum := sha256.Sum256(ref.InlineBytes)
+			meta.BlobSHA256 = hex.EncodeToString(sum[:])
+			meta.SizeBytes = int64(len(ref.InlineBytes))
+			return io.NopCloser(bytes.NewReader(ref.InlineBytes)), meta, nil
+		}
+		if ref.BlobSHA256 != "" && d.host.ResolveBlob != nil {
+			data, blobMeta, err := d.host.ResolveBlob(ctx, ref.BlobSHA256)
+			if err != nil {
+				return nil, domain.BlobMeta{}, normalizeResolveBlobErr(err)
+			}
+			if blobMeta.SizeBytes == 0 {
+				blobMeta.SizeBytes = int64(len(data))
+			}
+			return io.NopCloser(bytes.NewReader(data)), blobMeta, nil
+		}
+		return nil, domain.BlobMeta{}, domain.WrapError(domain.ErrInvalidArgument, "DownloadMedia requires extras[\"telegram.file_id\"], remote_url, inline_bytes, or blob_sha256")
 	}
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL, nil)
@@ -949,7 +1043,7 @@ func (d *BotDriver) DownloadMedia(ctx context.Context, ref domain.MediaRef) (io.
 	}
 	resp, err := d.httpClient.Do(httpReq)
 	if err != nil {
-		return nil, domain.BlobMeta{}, domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("download telegram file: %v", err), domain.WithRetryable(true, 0))
+		return nil, domain.BlobMeta{}, wrapTransportError("download telegram file", err)
 	}
 	if resp.StatusCode >= 400 {
 		resp.Body.Close()
@@ -975,9 +1069,12 @@ func (d *BotDriver) ResolveMediaRef(ctx context.Context, ref domain.MediaRef) (d
 			return domain.MediaRef{}, err
 		}
 		if f.FilePath != "" {
-			out.BlobSHA256 = ""
-			out.InlineBytes = nil
-			out.RemoteURL = fmt.Sprintf("%s/file/bot%s/%s", d.apiBaseURL, d.botToken, strings.TrimLeft(f.FilePath, "/"))
+			// Preserve BlobSHA256/InlineBytes to keep the 3-state MediaRef valid,
+			// and never embed botToken in RemoteURL (which may be logged or persisted);
+			// callers should fetch media bytes via DownloadMedia instead.
+			if strings.Contains(out.RemoteURL, d.botToken) && d.botToken != "" {
+				out.RemoteURL = ""
+			}
 			out.SizeBytes = f.FileSize
 			if out.Filename == "" {
 				out.Filename = path.Base(f.FilePath)

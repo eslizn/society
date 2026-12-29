@@ -222,6 +222,12 @@ func (m *MemoryTransport) SeedPost(pub domain.Publication) string {
 	return pub.PublicationID
 }
 
+func (m *MemoryTransport) setSelfID(id string) {
+	m.mu.Lock()
+	m.selfID = strings.TrimSpace(id)
+	m.mu.Unlock()
+}
+
 func (m *MemoryTransport) SetCookie(_ context.Context, cookie string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -236,6 +242,7 @@ func (m *MemoryTransport) ClearCookie(_ context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.cookie = ""
+	m.selfID = ""
 	return nil
 }
 
@@ -695,6 +702,46 @@ func (m *MemoryTransport) AddFavorite(_ context.Context, req provider.SaveCollec
 	}
 	m.favs[id] = it
 	return it, nil
+}
+
+func (m *MemoryTransport) updateFavorite(req provider.UpdateCollectionRequest, now time.Time) (domain.CollectionItem, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	id := strings.TrimSpace(req.ItemID)
+	it, ok := m.favs[id]
+	if !ok {
+		return domain.CollectionItem{}, domain.WrapError(domain.ErrNotFound, fmt.Sprintf("xueqiu favorite %q not found", id))
+	}
+	if req.Text != nil {
+		it.Text = *req.Text
+	}
+	it.Tags = applyTagUpdates(it.Tags, req.AddTags, req.RemoveTags)
+	if req.Starred != nil {
+		it.Starred = *req.Starred
+	}
+	it.UpdatedAt = now
+	m.favs[id] = it
+	return it, nil
+}
+
+func applyTagUpdates(existing, addTags, removeTags []string) []string {
+	out := slices.Clone(existing)
+	for _, tag := range addTags {
+		t := strings.TrimSpace(tag)
+		if t != "" && !slices.Contains(out, t) {
+			out = append(out, t)
+		}
+	}
+	if len(removeTags) > 0 {
+		filtered := make([]string, 0, len(out))
+		for _, tag := range out {
+			if !slices.Contains(removeTags, tag) {
+				filtered = append(filtered, tag)
+			}
+		}
+		out = filtered
+	}
+	return out
 }
 
 func (m *MemoryTransport) DeleteFavorite(_ context.Context, itemID string) error {

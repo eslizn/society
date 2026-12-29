@@ -34,6 +34,7 @@ type BotDriver struct {
 	pollInterval     time.Duration
 	defaultChannelID string
 
+	lifeGen      uint64
 	started      bool
 	status       domain.AccountStatus
 	statusMsg    string
@@ -67,6 +68,13 @@ func newBotDriver(desc provider.ProviderDescriptor, cfg provider.AccountConfig, 
 	nowFn := host.Now
 	if nowFn == nil {
 		nowFn = time.Now
+	}
+	if client == nil {
+		client = newDefaultHTTPClient()
+	} else if client.Transport == nil {
+		cloned := *client
+		cloned.Transport = newDefaultHTTPClient().Transport
+		client = &cloned
 	}
 	if cfg.AccountID == "" {
 		cfg.AccountID = "telegram-bot"
@@ -117,7 +125,7 @@ func (d *BotDriver) Start(ctx context.Context) error {
 		ctx = context.Background()
 	}
 	if ctx.Err() != nil {
-		return domain.WrapError(domain.ErrUpstreamTemporary, ctx.Err().Error(), domain.WithRetryable(true, 0))
+		return wrapTransportError("context", ctx.Err())
 	}
 
 	d.mu.Lock()
@@ -125,6 +133,8 @@ func (d *BotDriver) Start(ctx context.Context) error {
 		d.mu.Unlock()
 		return nil
 	}
+	d.lifeGen++
+	gen := d.lifeGen
 	token := d.botToken
 	d.mu.Unlock()
 
@@ -142,6 +152,10 @@ func (d *BotDriver) Start(ctx context.Context) error {
 	}
 
 	d.mu.Lock()
+	if d.lifeGen != gen {
+		d.mu.Unlock()
+		return domain.WrapError(domain.ErrAccountNotReady, "telegram.bot driver stopped during start")
+	}
 	if d.started {
 		d.mu.Unlock()
 		return nil
@@ -168,10 +182,11 @@ func (d *BotDriver) Start(ctx context.Context) error {
 // Stop halts optional long-polling and closes the event stream cleanly.
 func (d *BotDriver) Stop(ctx context.Context) error {
 	if ctx != nil && ctx.Err() != nil {
-		return domain.WrapError(domain.ErrUpstreamTemporary, ctx.Err().Error(), domain.WithRetryable(true, 0))
+		return wrapTransportError("context", ctx.Err())
 	}
 
 	d.mu.Lock()
+	d.lifeGen++
 	if !d.started {
 		d.status = domain.AccountStatusStopped
 		d.statusMsg = "stopped"
@@ -330,13 +345,13 @@ func (d *BotDriver) callJSON(ctx context.Context, method string, payload any, ou
 
 	resp, err := d.httpClient.Do(req)
 	if err != nil {
-		return domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("telegram %s transport error: %v", method, err), domain.WithRetryable(true, 0))
+		return wrapTransportError("telegram "+method, err)
 	}
 	defer resp.Body.Close()
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if err != nil {
-		return domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("read telegram %s response: %v", method, err), domain.WithRetryable(true, 0))
+		return wrapTransportError("read telegram "+method, err)
 	}
 
 	var env tgEnvelope
@@ -393,13 +408,13 @@ func (d *BotDriver) callMultipart(ctx context.Context, method string, fields map
 
 	resp, err := d.httpClient.Do(req)
 	if err != nil {
-		return domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("telegram %s multipart transport error: %v", method, err), domain.WithRetryable(true, 0))
+		return wrapTransportError("telegram "+method+" multipart", err)
 	}
 	defer resp.Body.Close()
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if err != nil {
-		return domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("read telegram %s multipart response: %v", method, err), domain.WithRetryable(true, 0))
+		return wrapTransportError("read telegram "+method+" multipart", err)
 	}
 	var env tgEnvelope
 	if len(raw) > 0 {

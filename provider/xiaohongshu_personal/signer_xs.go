@@ -12,6 +12,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -70,6 +71,7 @@ func (sm *SessionManager) NextState(uri string) SignState {
 // SignHeadersRequest describes inputs for signing a Xiaohongshu Web request.
 type SignHeadersRequest struct {
 	Method     string
+	Host       string
 	URI        string
 	Cookies    map[string]string
 	XSecAppID  string
@@ -183,18 +185,11 @@ func BuildContentString(method, uri string, params map[string]any, payload any) 
 	if len(params) == 0 {
 		return uri, nil
 	}
-	// Preserve XHS query encoding (quote value with safe=",").
-	var parts []string
-	for k, v := range params {
-		valStr := formatParamValue(v)
-		encodedVal := quoteKeepComma(valStr)
-		parts = append(parts, k+"="+encodedVal)
-	}
-	return uri + "?" + strings.Join(parts, "&"), nil
+	return uri + "?" + encodeSortedParams(params), nil
 }
 
-// BuildURL builds a Xiaohongshu query URL encoding ONLY '=' as '%3D' in values
-// (matching Cloxl/xhshow/utils/url_utils.py:build_url).
+// BuildURL builds a deterministic Xiaohongshu query URL whose parameter order
+// and value encoding match BuildContentString exactly.
 func BuildURL(baseURL string, params map[string]any) (string, error) {
 	if strings.TrimSpace(baseURL) == "" {
 		return "", domain.WrapError(domain.ErrInvalidArgument, "baseURL must not be empty")
@@ -202,13 +197,7 @@ func BuildURL(baseURL string, params map[string]any) (string, error) {
 	if len(params) == 0 {
 		return baseURL, nil
 	}
-	parts := make([]string, 0, len(params))
-	for k, v := range params {
-		valStr := formatParamValue(v)
-		encodedVal := strings.ReplaceAll(valStr, "=", "%3D")
-		parts = append(parts, k+"="+encodedVal)
-	}
-	qs := strings.Join(parts, "&")
+	qs := encodeSortedParams(params)
 	sep := "?"
 	if strings.Contains(baseURL, "?") {
 		if strings.HasSuffix(baseURL, "?") || strings.HasSuffix(baseURL, "&") {
@@ -218,6 +207,21 @@ func BuildURL(baseURL string, params map[string]any) (string, error) {
 		}
 	}
 	return baseURL + sep + qs, nil
+}
+
+func encodeSortedParams(params map[string]any) string {
+	keys := make([]string, 0, len(params))
+	for k := range params {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		valStr := formatParamValue(params[k])
+		encodedVal := quoteKeepComma(valStr)
+		parts = append(parts, k+"="+encodedVal)
+	}
+	return strings.Join(parts, "&")
 }
 
 func formatParamValue(v any) string {
@@ -496,7 +500,7 @@ func (s *XhshowSigner) SignHeaders(req SignHeadersRequest) (http.Header, error) 
 		return nil, err
 	}
 
-	xsc, err := s.SignXSCommon(req.Cookies, req.ExplicitB1)
+	xsc, err := s.signXSCommonAt(req.Cookies, req.ExplicitB1, ts)
 	if err != nil {
 		return nil, err
 	}
@@ -519,7 +523,11 @@ func (s *XhshowSigner) SignHeaders(req SignHeadersRequest) (http.Header, error) 
 		if rapData == nil {
 			rapData = map[string]any{}
 		}
-		rap, err := BuildXRapParam("//edith.xiaohongshu.com"+uri, rapData, WithXRapTimestampMS(tsMS), WithXRapGzipMtime(ts.Unix()))
+		host := strings.TrimSpace(req.Host)
+		if host == "" {
+			host = "edith.xiaohongshu.com"
+		}
+		rap, err := BuildXRapParam("//"+host+uri, rapData, WithXRapTimestampMS(tsMS), WithXRapGzipMtime(ts.Unix()))
 		if err != nil {
 			return nil, err
 		}

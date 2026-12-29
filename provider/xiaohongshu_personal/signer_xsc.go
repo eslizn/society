@@ -51,6 +51,13 @@ func (s *XhshowSigner) GenerateB1(cookies map[string]string, userAgent string, t
 // SignXSCommon generates the x-s-common header matching Cloxl/xhshow/core/common_sign.py.
 // If explicitB1 (or cookies["b1"]) is provided, that real browser fingerprint is preserved.
 func (s *XhshowSigner) SignXSCommon(cookies map[string]string, explicitB1 string) (string, error) {
+	return s.signXSCommonAt(cookies, explicitB1, s.now())
+}
+
+func (s *XhshowSigner) signXSCommonAt(cookies map[string]string, explicitB1 string, ts time.Time) (string, error) {
+	if ts.IsZero() {
+		ts = s.now()
+	}
 	a1 := cookies["a1"]
 	if a1 == "" {
 		return "", domain.WrapError(domain.ErrInvalidArgument, "missing 'a1' in cookies for x-s-common")
@@ -60,7 +67,7 @@ func (s *XhshowSigner) SignXSCommon(cookies map[string]string, explicitB1 string
 		b1 = strings.TrimSpace(cookies["b1"])
 	}
 	if b1 == "" {
-		b1 = s.GenerateB1(cookies, s.cfg.DefaultUserAgent, s.now().UnixMilli())
+		b1 = s.GenerateB1(cookies, s.cfg.DefaultUserAgent, ts.UnixMilli())
 	}
 	x9 := CRC32JSInt(b1)
 	webBuild := s.cfg.WebBuild

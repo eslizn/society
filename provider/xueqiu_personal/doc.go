@@ -7,10 +7,10 @@
 //   - Runtime tier: runtime.private_web
 //
 // When a logged-in session Cookie (containing xq_id_token, xq_is_login=1, or u)
-// is provided, all 22 canonical capabilities across 8 optional ports are active.
+// is provided, all 27 canonical capabilities across 9 optional ports are active.
 // When unauthenticated and allow_anonymous_fallback is true (default), Start()
-// enters Online immediately without blocking I/O and degrades cleanly to 10
-// read-only capabilities (12 write/personal disabled) using a lazily refreshed
+// enters Online immediately without blocking I/O and degrades cleanly to 12
+// read-only and local-watch capabilities (15 write/personal disabled) using a lazily refreshed
 // anonymous xq_a_token.
 //
 // Reads zero environment variables and never attempts to solve or bypass

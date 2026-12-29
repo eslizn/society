@@ -151,6 +151,9 @@ func (e *Engine) ListRoomMembers(ctx context.Context, accountID string, req prov
 
 // AddRoomMembers invites or adds members to a group room.
 func (e *Engine) AddRoomMembers(ctx context.Context, accountID string, req provider.AddRoomMembersRequest) (provider.RoomMembersMutationResult, error) {
+	if err := req.Extras.Validate(); err != nil {
+		return provider.RoomMembersMutationResult{}, err
+	}
 	release, _, rt, err := e.beginOp(ctx, accountID, true)
 	if err != nil {
 		return provider.RoomMembersMutationResult{}, err
@@ -159,6 +162,9 @@ func (e *Engine) AddRoomMembers(ctx context.Context, accountID string, req provi
 
 	port, err := requirePort[provider.RoomModerationPort](ctx, rt.driver, "RoomModerationPort", capability.RoomMembers)
 	if err != nil {
+		return provider.RoomMembersMutationResult{}, err
+	}
+	if err := validateExtrasForScope(req.Extras, rt.driver.Descriptor().ExtraSchemas, "room"); err != nil {
 		return provider.RoomMembersMutationResult{}, err
 	}
 	res, err := port.AddRoomMembers(ctx, req)
@@ -171,6 +177,9 @@ func (e *Engine) AddRoomMembers(ctx context.Context, accountID string, req provi
 
 // RemoveRoomMembers removes members from a group room.
 func (e *Engine) RemoveRoomMembers(ctx context.Context, accountID string, req provider.RemoveRoomMembersRequest) (provider.RoomMembersMutationResult, error) {
+	if err := req.Extras.Validate(); err != nil {
+		return provider.RoomMembersMutationResult{}, err
+	}
 	release, _, rt, err := e.beginOp(ctx, accountID, true)
 	if err != nil {
 		return provider.RoomMembersMutationResult{}, err
@@ -179,6 +188,9 @@ func (e *Engine) RemoveRoomMembers(ctx context.Context, accountID string, req pr
 
 	port, err := requirePort[provider.RoomModerationPort](ctx, rt.driver, "RoomModerationPort", capability.RoomMembers)
 	if err != nil {
+		return provider.RoomMembersMutationResult{}, err
+	}
+	if err := validateExtrasForScope(req.Extras, rt.driver.Descriptor().ExtraSchemas, "room"); err != nil {
 		return provider.RoomMembersMutationResult{}, err
 	}
 	res, err := port.RemoveRoomMembers(ctx, req)
@@ -231,6 +243,9 @@ func (e *Engine) SetRoomAnnounce(ctx context.Context, accountID, roomID, announc
 
 // RestrictMember applies or lifts a mute/ban/kick moderation restriction.
 func (e *Engine) RestrictMember(ctx context.Context, accountID string, req provider.RestrictMemberRequest) (provider.RestrictMemberResult, error) {
+	if err := req.Extras.Validate(); err != nil {
+		return provider.RestrictMemberResult{}, err
+	}
 	release, _, rt, err := e.beginOp(ctx, accountID, true)
 	if err != nil {
 		return provider.RestrictMemberResult{}, err
@@ -239,6 +254,9 @@ func (e *Engine) RestrictMember(ctx context.Context, accountID string, req provi
 
 	port, err := requirePort[provider.RoomModerationPort](ctx, rt.driver, "RoomModerationPort", capability.RoomModerate)
 	if err != nil {
+		return provider.RestrictMemberResult{}, err
+	}
+	if err := validateExtrasForScope(req.Extras, rt.driver.Descriptor().ExtraSchemas, "room"); err != nil {
 		return provider.RestrictMemberResult{}, err
 	}
 	res, err := port.RestrictMember(ctx, req)
@@ -251,6 +269,9 @@ func (e *Engine) RestrictMember(ctx context.Context, accountID string, req provi
 
 // PinMessage pins or unpins a message in a conversation.
 func (e *Engine) PinMessage(ctx context.Context, accountID string, req provider.PinMessageRequest) (bool, error) {
+	if err := req.Extras.Validate(); err != nil {
+		return false, err
+	}
 	release, _, rt, err := e.beginOp(ctx, accountID, true)
 	if err != nil {
 		return false, err
@@ -259,6 +280,9 @@ func (e *Engine) PinMessage(ctx context.Context, accountID string, req provider.
 
 	port, err := requirePort[provider.RoomModerationPort](ctx, rt.driver, "RoomModerationPort", capability.RoomPin)
 	if err != nil {
+		return false, err
+	}
+	if err := validateExtrasForScope(req.Extras, rt.driver.Descriptor().ExtraSchemas, "room"); err != nil {
 		return false, err
 	}
 	pinned, err := port.PinMessage(ctx, req)

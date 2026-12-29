@@ -15,10 +15,12 @@ type stubFactory struct{}
 
 func (stubFactory) Descriptor() provider.ProviderDescriptor {
 	return provider.ProviderDescriptor{
-		Type:        "stub.minimal",
-		Platform:    "stub",
-		DisplayName: "Minimal Stub Provider",
-		StaticCaps:  capability.NewSet(capability.RuntimeOfficialAPI),
+		Type:          "stub.minimal",
+		Platform:      "stub",
+		AccessChannel: provider.AccessChannelMock,
+		AccountKind:   provider.AccountKindMock,
+		DisplayName:   "Minimal Stub Provider",
+		StaticCaps:    capability.NewSet(capability.RuntimeOfficialAPI),
 	}
 }
 

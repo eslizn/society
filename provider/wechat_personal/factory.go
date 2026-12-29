@@ -359,9 +359,12 @@ func StaticCaps() capability.Set {
 		capability.MessagingTranscribe,
 		capability.DirectoryTargetSettings,
 		capability.DirectoryContactManage,
+		capability.DirectoryLabelsRead,
 		capability.RoomCreate,
 		capability.RoomLeave,
 		capability.RoomSettings,
+		capability.RoomQRCode,
+		capability.RoomFriendshipRead,
 		// FeedPort
 		capability.FeedRead,
 		capability.FeedPin,
