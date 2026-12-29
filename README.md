@@ -1,51 +1,107 @@
+<div align="center">
+
 # Society
 
-**Society** is a unified pure-Go capability SDK for instant messaging (IM) and social/content platforms. It normalizes **official open APIs**, **native client protocols**, and **guest/fallback web sessions** behind one `SubjectRef`-addressed capability model so you can manage accounts, send and edit messages, administer rooms, publish media and articles, moderate comments, monitor users/shops/stock tickers, manage collections and tags, and read analytics through pluggable providers.
+**One Go SDK for Instant Messaging & Social Platforms**
+
+Unify **official open APIs**, **native client protocols**, and **zero-login guest feeds** across WeChat, Telegram, X, TikTok, Douyin, Xiaohongshu, Xueqiu, and Dianping behind a single pluggable capability model.
+
+[![CI](https://github.com/eslizn/society/actions/workflows/ci.yml/badge.svg)](https://github.com/eslizn/society/actions/workflows/ci.yml)
+![Go 1.27+](https://img.shields.io/badge/Go-1.27%2B-00ADD8?style=flat-square&logo=go&logoColor=white)
+![Zero Core Dependencies](https://img.shields.io/badge/core_deps-0-2EA44F?style=flat-square)
+![Providers](https://img.shields.io/badge/providers-13-0969DA?style=flat-square)
+![Capabilities](https://img.shields.io/badge/capabilities-83-8250DF?style=flat-square)
+[![License: MIT](https://img.shields.io/badge/license-MIT-6E7781?style=flat-square)](LICENSE)
+
+[What You Can Do](#what-you-can-do) · [Platforms & Channels](#platforms--channels) · [Capability Matrix](#capability-matrix) · [Quick Start](#quick-start) · [Built-in Safety](#built-in-safety) · [Documentation](#documentation)
+
+</div>
+
+---
+
+## Why Society?
+
+Integrating messaging apps and social networks usually means juggling incompatible APIs, auth flows, media pipelines, and rate limits. **Society** gives your Go application one clean, type-safe interface while letting every platform remain independently pluggable.
+
+<table>
+<tr>
+<td width="50%">
+
+**🔌 Pluggable Channels**  
+Mix official APIs, native client protocols, and web/guest adapters side by side—or swap channels without rewriting application code.
+
+</td>
+<td width="50%">
+
+**🧩 13 Orthogonal Domains**  
+Auth, entities, relations, rooms, messaging, content, drafts, interactions, collections, tags, media, insights, and webhooks—composed per platform.
+
+</td>
+</tr>
+<tr>
+<td width="50%">
+
+**👀 Zero-Account Monitoring**  
+Track public X accounts, Xueqiu users and stock tickers, or Xiaohongshu/Dianping feeds in read-only fallback mode, and upgrade live with a cookie or login.
+
+</td>
+<td width="50%">
+
+**🛡️ Safe by Default**  
+Read-only toggles, bucketed cooldowns, 24-hour duplicate protection, encrypted credential storage, and zero environment variable reads.
+
+</td>
+</tr>
+</table>
 
 ---
 
 ## What You Can Do
 
-| Scenario | Capabilities & Actions | Supported Providers |
+| Scenario | Capabilities & Actions | Platforms |
 |---|---|---|
-| **Instant Messaging & Direct Messages** | Send, edit, forward, recall, pin, search, and read message history; mark conversations read | `wechat.personal`, `wechat.oa`, `telegram.mtproto`, `telegram.bot`, `douyin.personal_web`, `x.api_v2`, `x.web` |
-| **Contacts, Entities, Shops & Tickers** | Read self/user/conversation/room/shop/symbol profiles, fetch QR codes, update metadata, sync directories | `wechat.personal`, `wechat.oa`, `telegram.mtproto`, `telegram.bot`, `douyin.personal_web`, `xiaohongshu.personal_web`, `xueqiu.personal_web`, `dianping.personal_web`, `x.api_v2`, `x.web`, `tiktok.api` |
-| **Social Graph & Relationships** | List followers/friends and follow, unfollow, accept, or follow shops | `wechat.personal`, `douyin.personal_web`, `xiaohongshu.personal_web`, `xueqiu.personal_web`, `dianping.personal_web` (users & shops), `x.api_v2`, `x.web` |
-| **Group Room Lifecycle & Moderation** | Create and leave rooms, list/add/remove members, restrict/moderate participants | `wechat.personal`, `telegram.mtproto`, `telegram.bot` |
-| **Multi-Platform Content Publishing** | Publish text, image, gallery, video, and HTML articles; sync remote drafts and remote schedules; schedule locally | `wechat.oa`, `telegram.mtproto`, `telegram.bot`, `douyin.personal_web`, `douyin.open_api`, `xiaohongshu.personal_web`, `xueqiu.personal_web`, `tiktok.api`, `x.api_v2`, `x.web` |
-| **Comments, Reactions, Pinning & Deletion** | Read and post comments or shop reviews; react, pin, recall, and delete publications, messages, comments, or collections | `wechat.personal`, `wechat.oa`, `telegram.mtproto`, `telegram.bot`, `douyin.personal_web`, `douyin.open_api`, `xiaohongshu.personal_web`, `xueqiu.personal_web`, `dianping.personal_web`, `x.api_v2`, `x.web` |
-| **Watch Rules & Local Scheduling** | Persist engine-managed watch rules (`watch.local`) for users, shops, or tickers and durable local drafts/schedules (`draft.local`, `schedule.local`) | Available automatically whenever a provider supports the underlying read/publish capability |
-| **Collections & Taxonomy Tags** | Bookmark/save items, attach notes, and list/create/delete/assign contact labels, subscriber tags, and collection folders | `wechat.personal`, `wechat.oa`, `douyin.personal_web`, `xiaohongshu.personal_web`, `xueqiu.personal_web`, `dianping.personal_web`, `x.api_v2`, `x.web` |
-| **Media, Analytics & Article Extraction** | Stream media upload/download, fetch account/content/shop metrics, extract full-text articles, and handle inbound webhooks | All providers (scoped to each platform's real protocol) |
+| 💬 **Direct & Group Messaging** | Send, edit, forward, recall, pin, search, and read history; mark conversations read | WeChat (Personal / OA), Telegram (User / Bot), Douyin Personal, X (API / Web) |
+| 👤 **Profiles, Shops & Stock Tickers** | Look up self, users, rooms, shops, and stock symbols; fetch QR codes; update profiles; sync directories | WeChat, Telegram, Douyin Personal, Xiaohongshu, Xueqiu, Dianping, X, TikTok |
+| 🤝 **Social Graph & Following** | List friends/followers; follow or unfollow users and shops; handle friend requests | WeChat Personal, Douyin Personal, Xiaohongshu, Xueqiu, Dianping, X |
+| 🏠 **Group Room Administration** | Create and leave rooms; list, add, remove, and moderate members | WeChat Personal, Telegram (User / Bot) |
+| ✍️ **Content Publishing & Scheduling** | Publish text, images, galleries, videos, and HTML articles; manage remote drafts & schedules | WeChat OA, Telegram, Douyin (Personal / Open), Xiaohongshu, Xueqiu, TikTok, X |
+| ❤️ **Comments, Reviews & Reactions** | Browse and reply to comments or shop reviews; react, pin, recall, and delete items | WeChat, Telegram, Douyin, Xiaohongshu, Xueqiu, Dianping, X |
+| 📡 **Watch Rules & Local Scheduling** | Automatically monitor users, shops, or tickers for new posts and run durable local drafts/schedules | Available whenever a channel exposes the underlying read or publish capability |
+| 🔖 **Collections & Tags** | Bookmark items, attach personal notes, and manage contact labels, subscriber tags, or folders | WeChat, Douyin Personal, Xiaohongshu, Xueqiu, Dianping, X |
+| 📊 **Media, Metrics & Articles** | Upload/download media, read account/content/shop metrics, extract full-text articles, receive webhooks | All platforms (scoped to real upstream capabilities) |
 
 ---
 
-## Supported Providers (13 Flat Single-`NewFactory()` Providers)
+## Platforms & Channels
 
-| Platform | Provider ID | Package | Access Channel | Account Kind | Static Caps | Ports | Auth / Fallback Tier |
-|---|---|---|---|---|---:|---:|---|
-| **WeChat** | `wechat.personal` | `provider/wechat_personal` (isolated `go.mod`) | `private` | `personal` | 27 | 8 | QR login; pure-Go native Linux PC MMTLS protocol (no daemon, no CGO) |
-| **WeChat** | `wechat.oa` | `provider/wechat_oa` | `official` | `official_account` | 21 | 8 | AppID/Secret token config + XML/AES webhook |
-| **Telegram** | `telegram.mtproto` | `provider/telegram_mtproto` | `official` | `personal` | 30 | 8 | Auth code + `bridge_url` |
-| **Telegram** | `telegram.bot` | `provider/telegram_bot` | `official` | `bot` | 21 | 7 | Bot token + Secret Header webhook |
-| **Douyin** | `douyin.personal_web` | `provider/douyin_personal` | `private` | `personal` | 36 | 11 | QR / Cookie hot-auth (`SM3`, `a_bogus`, `X-Bogus`, Volcengine SigV4) |
-| **Douyin** | `douyin.open_api` | `provider/douyin_open` | `official` | `open_authorized` | 15 | 6 | OAuth2 + `X-Douyin-Signature` webhook |
-| **Xiaohongshu** | `xiaohongshu.personal_web` | `provider/xiaohongshu_personal` | `private` | `personal` | 32 | 9 | QR / SMS / Cookie; optional `data_gateway_url` read-only fallback (10 caps) |
-| **Xueqiu** | `xueqiu.personal_web` | `provider/xueqiu_personal` | `private` | `personal` | 29 | 8 | Cookie; automatic anonymous read-only fallback (10 caps) |
-| **Dianping** | `dianping.personal_web` | `provider/dianping_personal` | `private` | `personal` | 23 | 9 | Cookie; optional `data_gateway_url` read-only fallback (10–13 caps by `member_id`) |
-| **X (Twitter)** | `x.api_v2` | `provider/x_api` | `official` | `open_authorized` | 27 | 9 | OAuth2 (plan-tier capability gating) |
-| **X (Twitter)** | `x.web` | `provider/x_web` | `private` | `personal` | 33 | 10 | Cookie/ticket; guest fallback default & `guest_only: true` lock-down |
-| **TikTok** | `tiktok.api` | `provider/tiktok_api` | `official` | `creator` | 9 | 6 | OAuth2 + HMAC webhook |
-| **Mock** | `mock.memory` | `provider/mock` | `mock` | `mock` | 83 | 13 | In-memory TCK reference provider (full 83 canonical caps) |
+> Dual-channel platforms (WeChat, Telegram, Douyin, and X) are completely independent—pick official APIs, private protocols, or run both together.
+
+| Platform | Provider ID | Channel | Account Kind | Sign-In & Fallback | Primary Use Cases |
+|---|---|---|---|---|---|
+| **WeChat** | `wechat.personal` | `private` | `personal` | QR code (native protocol, no daemon) | Direct & group chat, room QR, friend requests, contact labels, media |
+| **WeChat** | `wechat.oa` | `official` | `official_account` | App credentials + webhook | Customer service messaging, HTML articles, remote drafts, subscriber tags, metrics |
+| **Telegram** | `telegram.mtproto` | `official` | `personal` | Auth code + `bridge_url` | Full message history, directory sync, room moderation, channel publishing, metrics |
+| **Telegram** | `telegram.bot` | `official` | `bot` | Bot token + webhook | Group automation, messaging & editing, channel publishing, reactions |
+| **Douyin** | `douyin.personal_web` | `private` | `personal` | QR code or Cookie | DMs, image/video publishing, drafts & schedules, comments, collections, metrics |
+| **Douyin** | `douyin.open_api` | `official` | `open_authorized` | OAuth2 + webhook | Image/gallery/video publishing, comment replies & pinning, metrics |
+| **Xiaohongshu** | `xiaohongshu.personal_web` | `private` | `personal` | QR, SMS, or Cookie · _gateway read-only (10 caps)_ | Notes & videos, private-note drafts, scheduling, comments, collections, metrics |
+| **Xueqiu** | `xueqiu.personal_web` | `private` | `personal` | Cookie · _anonymous read-only (10 caps)_ | User & stock-ticker feeds (e.g. `SH600519`), articles, publishing, bookmarks, metrics |
+| **Dianping** | `dianping.personal_web` | `private` | `personal` | Cookie · _gateway read-only (10–13 caps)_ | Shop profiles & reviews, user feeds, follow users/shops, saved shops & notes, metrics |
+| **X (Twitter)** | `x.api_v2` | `official` | `open_authorized` | OAuth2 (plan-tier aware) | Tweets & threads, media, DMs, search, bookmarks, official metrics |
+| **X (Twitter)** | `x.web` | `private` | `personal` | Cookie/ticket · _guest fallback or `guest_only`_ | Zero-account user monitoring, DMs, threads, schedules, bookmark folders, articles |
+| **TikTok** | `tiktok.api` | `official` | `creator` | OAuth2 + webhook | Video publishing, remote drafts, account & video metrics |
+| **Local Mock** | `mock.memory` | `mock` | `mock` | None | Local development, demos, and testing across all 83 capabilities |
 
 ---
 
-## Orthogonal Domain Port Matrix (13 Providers × 13 Ports)
+## Capability Matrix
 
-Legend: `●` Supported | `◐` Partial / fallback-gated | `○` Not supported
+### Domain Overview (13 Channels × 13 Domains)
 
-| Provider ID | Auth | Entity | Relation | Room | Messaging | Content | RemoteDraft | Interaction | Collection | Taxonomy | Media | Insight | Webhook |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+Legend: `●` Full support &nbsp;·&nbsp; `◐` Partial or fallback-gated &nbsp;·&nbsp; `○` Not supported
+
+| Provider ID | Auth | Entity | Relation | Room | Messaging | Content | Drafts | Interact | Collect | Tags | Media | Insight | Webhook |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
 | `wechat.personal` | ◐ | ● | ◐ | ● | ● | ○ | ○ | ◐ | ○ | ● | ● | ○ | ○ |
 | `wechat.oa` | ○ | ◐ | ○ | ○ | ◐ | ◐ | ● | ◐ | ○ | ● | ● | ◐ | ● |
 | `telegram.mtproto` | ◐ | ◐ | ○ | ● | ● | ● | ○ | ◐ | ○ | ○ | ● | ◐ | ○ |
@@ -60,30 +116,123 @@ Legend: `●` Supported | `◐` Partial / fallback-gated | `○` Not supported
 | `tiktok.api` | ◐ | ◐ | ○ | ○ | ○ | ◐ | ● | ○ | ○ | ○ | ○ | ◐ | ● |
 | `mock.memory` | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 
-> Every provider listed above is backed strictly by real upstream protocol endpoints—zero production memory simulators and zero hardcoded background polling loops. See [docs/capability-model.md](docs/capability-model.md) for the complete 83-capability reference.
+<details>
+<summary><b>Expand Full Capability Matrix (83 Capabilities × 13 Channels)</b></summary>
+
+<br>
+
+Legend: `✓` Supported &nbsp;·&nbsp; `✓*` Available in read-only fallback mode (guest on `x.web`, anonymous on `xueqiu.personal_web`, gateway on `xiaohongshu.personal_web` / `dianping.personal_web`; on `dianping.personal_web`, `entity.read.self`, `collection.read`, and `insight.metrics.account` require `member_id`) &nbsp;·&nbsp; `—` Not supported
+
+> `draft.local`, `schedule.local`, and `watch.local` are provided automatically by the SDK whenever a channel supports the underlying read or publish capability.
+
+| Capability | wechat.<br>personal | wechat.<br>oa | telegram.<br>mtproto | telegram.<br>bot | douyin.<br>personal | douyin.<br>open | xhs.<br>personal | xueqiu.<br>personal | dianping.<br>personal | x.<br>api_v2 | x.<br>web | tiktok.<br>api | mock.<br>memory |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| `runtime.official_api` | — | ✓ | — | — | — | ✓ | — | — | — | ✓ | — | ✓ | ✓ |
+| `runtime.bot_api` | — | — | — | ✓ | — | — | — | — | — | — | — | — | ✓ |
+| `runtime.mtproto` | — | — | ✓ | — | — | — | — | — | — | — | — | — | ✓ |
+| `runtime.native_protocol` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| `runtime.private_web` | — | — | — | — | ✓ | — | ✓* | ✓* | ✓* | — | ✓* | — | ✓ |
+| `auth.qr` | ✓ | — | — | — | ✓ | — | ✓* | — | — | — | — | — | ✓ |
+| `auth.code` | — | — | ✓ | — | — | — | ✓* | — | — | — | — | — | ✓ |
+| `auth.oauth` | — | — | — | — | — | ✓ | — | — | — | ✓ | — | ✓ | ✓ |
+| `auth.cookie` | — | — | — | — | ✓ | — | ✓* | ✓* | ✓* | — | ✓* | — | ✓ |
+| `entity.read.self` | ✓ | — | — | — | ✓ | — | ✓ | ✓ | ✓* | ✓ | ✓ | ✓ | ✓ |
+| `entity.read.user` | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓* | ✓* | ✓* | ✓ | ✓* | — | ✓ |
+| `entity.read.conversation` | ✓ | — | ✓ | ✓ | ✓ | — | — | — | — | ✓ | ✓ | — | ✓ |
+| `entity.read.room` | ✓ | — | ✓ | ✓ | — | — | — | — | — | — | — | — | ✓ |
+| `entity.read.official_account` | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| `entity.read.shop` | — | — | — | — | — | — | — | — | ✓* | — | — | — | ✓ |
+| `entity.read.symbol` | — | — | — | — | — | — | — | ✓* | — | — | — | — | ✓ |
+| `entity.qr.self` | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| `entity.qr.room` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| `entity.sync` | ✓ | ✓ | ✓ | — | ✓ | — | ✓ | ✓ | — | — | — | — | ✓ |
+| `entity.write.self` | — | — | — | — | ✓ | — | ✓ | ✓ | ✓ | — | ✓ | — | ✓ |
+| `entity.write.user` | ✓ | ✓ | — | — | — | — | — | — | — | — | — | — | ✓ |
+| `entity.write.conversation` | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| `entity.write.room` | ✓ | — | ✓ | ✓ | — | — | — | — | — | — | — | — | ✓ |
+| `relation.read.follow` | — | — | — | — | ✓ | — | ✓ | ✓ | — | ✓ | ✓ | — | ✓ |
+| `relation.read.friend` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| `relation.read.block` | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| `relation.act.user` | — | — | — | — | ✓ | — | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ |
+| `relation.act.official_account` | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| `relation.act.shop` | — | — | — | — | — | — | — | — | ✓ | — | — | — | ✓ |
+| `relation.act.symbol` | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| `relation.act.friend` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| `room.members_read` | ✓ | — | ✓ | ✓ | — | — | — | — | — | — | — | — | ✓ |
+| `room.create` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| `room.leave` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| `room.members_add` | ✓ | — | ✓ | — | — | — | — | — | — | — | — | — | ✓ |
+| `room.members_remove` | ✓ | — | ✓ | ✓ | — | — | — | — | — | — | — | — | ✓ |
+| `room.moderate` | — | — | ✓ | ✓ | — | — | — | — | — | — | — | — | ✓ |
+| `messaging.history` | ✓ | — | ✓ | — | ✓ | — | — | — | — | ✓ | ✓ | — | ✓ |
+| `messaging.search` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| `messaging.mark_read` | — | — | ✓ | — | ✓ | — | — | — | — | — | ✓ | — | ✓ |
+| `messaging.typing` | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| `messaging.send` | ✓ | ✓ | ✓ | ✓ | ✓ | — | — | — | — | ✓ | ✓ | — | ✓ |
+| `messaging.edit` | — | — | ✓ | ✓ | — | — | — | — | — | — | — | — | ✓ |
+| `messaging.forward` | ✓ | — | ✓ | ✓ | — | — | — | — | — | — | — | — | ✓ |
+| `content.read` | — | ✓ | — | — | ✓ | ✓ | ✓* | ✓* | ✓* | ✓ | ✓* | ✓ | ✓ |
+| `content.search` | — | — | — | — | ✓ | — | ✓* | ✓* | — | ✓ | ✓* | — | ✓ |
+| `comment.read` | — | ✓ | ✓ | — | ✓ | ✓ | ✓* | ✓* | ✓* | ✓ | ✓* | — | ✓ |
+| `publish.remote_draft` | — | ✓ | — | — | ✓ | — | ✓ | — | — | — | — | ✓ | ✓ |
+| `publish.text` | — | — | ✓ | ✓ | — | — | — | ✓ | — | ✓ | ✓ | — | ✓ |
+| `publish.image` | — | — | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓ | — | ✓ |
+| `publish.gallery` | — | — | — | — | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓ | — | ✓ |
+| `publish.video` | — | — | ✓ | ✓ | ✓ | ✓ | ✓ | — | — | ✓ | ✓ | ✓ | ✓ |
+| `publish.article_html` | — | ✓ | — | — | — | — | — | ✓ | — | — | — | — | ✓ |
+| `publish.review_shop` | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| `publish.remote_schedule` | — | — | — | — | ✓ | — | ✓ | — | — | — | ✓ | — | ✓ |
+| `comment.write` | — | ✓ | ✓ | — | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ |
+| `draft.local` | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| `schedule.local` | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| `watch.local` | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| `react.message` | — | — | ✓ | ✓ | — | — | — | — | — | — | — | — | ✓ |
+| `react.publication` | — | — | — | — | ✓ | — | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ |
+| `react.comment` | — | — | — | — | ✓ | — | ✓ | — | ✓ | — | — | — | ✓ |
+| `pin.conversation` | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| `pin.message` | — | — | ✓ | ✓ | — | — | — | — | — | — | — | — | ✓ |
+| `pin.publication` | — | — | — | — | ✓ | — | ✓ | ✓ | — | — | ✓ | — | ✓ |
+| `pin.comment` | — | ✓ | — | — | ✓ | ✓ | ✓ | — | — | — | — | — | ✓ |
+| `delete.message` | ✓ | — | ✓ | ✓ | — | — | — | — | — | — | — | — | ✓ |
+| `delete.publication` | — | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓ | — | ✓ |
+| `delete.comment` | — | ✓ | ✓ | — | ✓ | — | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ |
+| `delete.collection` | — | — | — | — | ✓ | — | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ |
+| `collection.read` | — | — | — | — | ✓ | — | ✓ | ✓ | ✓* | ✓ | ✓ | — | ✓ |
+| `collection.bookmark` | — | — | — | — | ✓ | — | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ |
+| `collection.note` | — | — | — | — | — | — | — | — | ✓ | — | — | — | ✓ |
+| `tag.read` | ✓ | ✓ | — | — | ✓ | — | — | — | ✓* | — | ✓ | — | ✓ |
+| `tag.manage` | ✓ | ✓ | — | — | — | — | — | — | — | — | — | — | ✓ |
+| `tag.assign` | ✓ | ✓ | — | — | — | — | — | — | — | — | — | — | ✓ |
+| `media.upload` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓ | — | ✓ |
+| `media.download` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓* | ✓* | ✓* | ✓ | ✓* | — | ✓ |
+| `insight.metrics.account` | — | ✓ | ✓ | — | ✓ | ✓ | ✓ | ✓ | ✓* | ✓ | ✓ | ✓ | ✓ |
+| `insight.metrics.content` | — | ✓ | ✓ | — | ✓ | ✓ | ✓* | ✓* | — | ✓ | ✓* | ✓ | ✓ |
+| `insight.metrics.entity` | — | — | — | — | — | — | — | — | ✓* | — | — | — | ✓ |
+| `insight.article_extract` | — | — | — | — | — | — | — | ✓* | ✓* | — | ✓* | — | ✓ |
+| `webhook.inbound` | — | ✓ | — | ✓ | — | ✓ | — | — | — | — | — | ✓ | ✓ |
+
+</details>
 
 ---
 
-## Installation
+## Quick Start
+
+### Installation
 
 ```bash
 go get github.com/eslizn/society@v0.1.0
 go get github.com/eslizn/society/provider@v0.1.0
 ```
 
-Add the isolated native WeChat module only when needed:
+Add the standalone native WeChat module only when needed:
 
 ```bash
 go get github.com/eslizn/society/provider/wechat_personal@v0.1.0
 ```
 
-> While consuming from a private repository or mirror, set `GOPRIVATE=github.com/eslizn/society*`.
+> When consuming from a private repository or mirror, set `GOPRIVATE=github.com/eslizn/society*`.
 
----
-
-## Quick Start
-
-### Scenario 1: Send a Message and Publish Content (Single-Value SDK Sub-Clients)
+### 1. Send a Message & Publish Content
 
 ```go
 client, err := society.New(society.WithProvider(mock.NewFactory()))
@@ -107,7 +256,7 @@ _, _ = acc.Content().Publish(ctx, provider.PublishContentRequest{
 })
 ```
 
-### Scenario 2: Monitor an X User Without an Account (`x.web` Guest-Only Mode + `WatchScheduler`)
+### 2. Monitor an X User Without an Account
 
 ```go
 client, err := society.New(society.WithProvider(xweb.NewFactory()))
@@ -129,45 +278,67 @@ _, _ = client.Accounts().Create(ctx, engine.CreateAccountRequest{
 acc, _ := client.Account(ctx, "watch-nasa")
 _ = acc.Start(ctx)
 
-_, _ = acc.Watches().Put(ctx, domain.WatchRule{
+_, _ = acc.Watches().Add(ctx, engine.AddWatchRequest{
 	RuleID:   "nasa-posts",
 	Target:   domain.UserSubject("NASA"),
 	Interval: time.Minute,
-	Enabled:  true,
 })
+```
+
+### 3. Track a Stock Ticker & Extract Articles on Xueqiu (Anonymous)
+
+```go
+client, err := society.New(society.WithProvider(xueqiupersonal.NewFactory()))
+if err != nil {
+	log.Fatal(err)
+}
+defer client.Close(ctx)
+
+_, _ = client.Accounts().Create(ctx, engine.CreateAccountRequest{
+	AccountID:  "xq-public",
+	ProviderID: "xueqiu.personal_web",
+})
+acc, _ := client.Account(ctx, "xq-public")
+_ = acc.Start(ctx)
+
+feed, _ := acc.Content().List(ctx, provider.ListContentRequest{
+	Target:   domain.SymbolSubject("SH600519"),
+	PageSize: 10,
+})
+if len(feed.Items) > 0 {
+	article, _ := acc.Insights().ExtractArticle(ctx, provider.ExtractArticleRequest{
+		Subject: feed.Items[0].Subject,
+	})
+	fmt.Println(article.Title)
+}
 ```
 
 ---
 
-## Event Delivery, Watch Rules & Local Scheduling
+## Built-in Safety
 
-- **Ordered Event Streaming**: `SubscribeEvents` replays retained history and live events in monotonic store `cursor` order. Persist the cursor of the last successfully processed event; `cursor_expired` signals retention gaps.
-- **Engine-Managed Watch Rules**: `WatchScheduler` polls enabled `domain.WatchRule` entries persisted in `WatchStore`, deduplicates via persisted cursors, and auto-resumes on restart without provider-specific `poller.go` loops.
-- **Local Drafts & Schedules**: `DraftScheduleRunner` manages durable `DraftModeLocal` drafts and scheduled sends/publications persisted in `DraftStore`, enforcing account guardrails when due.
-
----
-
-## Built-in Safety & Shutdown
-
-- **Controlled Writes & Bucketed Cooldowns**: Accounts can run in read-only mode (`WriteEnabled: false`). Writes are classified into cooldown buckets (`interactive`, `public`, `none`), protected by 24-hour atomic `CompareAndSwapIdempotency` records. Unknown outcomes block retries until manually reconciled via `ResolveIdempotency`.
-- **Encrypted Credentials**: `core/security.SecretBox` (AES-256-GCM + HKDF-SHA256) encrypts sensitive config fields at rest and masks them as `***` on read. Default HTTP transports set `Proxy: nil` and read zero environment variables.
-- **Graceful Drain**: Listener stop functions cancel without blocking callbacks. `client.Close(ctx)` drains admitted work, stops drivers with bounded cleanup contexts, disposes `core/scope` hooks in LIFO order, and closes owned stores.
+- **Read-Only Mode & Cooldowns**: Keep accounts read-only until ready, and throttle interactive and public writes independently to protect account health.
+- **Duplicate Protection**: Pass an idempotency key on supported writes to prevent accidental double sends or reposts within a 24-hour window; uncertain outcomes pause retries until reconciled.
+- **Encrypted Credentials**: Sensitive account fields are encrypted at rest, masked on read, and never pulled from environment variables.
+- **Transparent Errors**: Expired sessions, rate limits, verification challenges, and missing items surface as clear errors with actionable hints—never silently swallowed or bypassed.
 
 ---
 
-## Legal & Compliance Disclaimer
-
-Private-protocol and guest adapters (`wechat.personal`, `douyin.personal_web`, `xiaohongshu.personal_web`, `xueqiu.personal_web`, `dianping.personal_web`, and `x.web`) are provided for authorized personal accounts, integration testing, and compliant research only. You are solely responsible for complying with each platform's Terms of Service, applicable laws, and privacy regulations. Society does not bypass CAPTCHAs, WAFs, or platform access controls.
+> [!NOTE]
+> **Legal & Compliance**  
+> Private-protocol and guest adapters (`wechat.personal`, `douyin.personal_web`, `xiaohongshu.personal_web`, `xueqiu.personal_web`, `dianping.personal_web`, and `x.web`) are provided for authorized personal accounts, integration testing, and compliant research only. You are solely responsible for complying with each platform's Terms of Service, applicable laws, and privacy regulations. Society does not bypass CAPTCHAs, WAFs, or platform access controls.
 
 ---
 
-## Further Reading
+## Documentation
 
-- End-to-end runnable demo: [examples/sdk-demo/main.go](examples/sdk-demo/main.go)
-- Capability model and 13-port catalog: [docs/capability-model.md](docs/capability-model.md)
-- System architecture and 7-module topology: [docs/architecture.md](docs/architecture.md)
-- Engineering specification and contributor rules: [AGENTS.md](AGENTS.md)
-- Contributing & release workflow: [CONTRIBUTING.md](CONTRIBUTING.md)
-- Changelog: [CHANGELOG.md](CHANGELOG.md)
-- Security policy: [SECURITY.md](SECURITY.md)
-- License (MIT): [LICENSE](LICENSE)
+| Guide | What's Inside |
+|---|---|
+| [examples/sdk-demo/main.go](examples/sdk-demo/main.go) | End-to-end runnable local SDK demo |
+| [docs/capability-model.md](docs/capability-model.md) | Detailed 13-port contract, 83 capabilities, and per-provider notes |
+| [docs/architecture.md](docs/architecture.md) | 7-module architecture, storage seams, event replay, and shutdown model |
+| [AGENTS.md](AGENTS.md) | Engineering specification and contributor guardrails |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Development workflow and release guide |
+| [CHANGELOG.md](CHANGELOG.md) | Release history and migration notes |
+| [SECURITY.md](SECURITY.md) | Vulnerability reporting policy |
+| [LICENSE](LICENSE) | MIT License |
