@@ -50,6 +50,14 @@ var extraSchemas = []provider.ExtraSchema{
 	{Key: "xueqiu.followers_count", Scope: "entity", Type: "integer", Title: i18n.Text{Key: "xueqiu.extra.followers_count.title", Literal: "Followers Count"}},
 	{Key: "xueqiu.friends_count", Scope: "entity", Type: "integer", Title: i18n.Text{Key: "xueqiu.extra.friends_count.title", Literal: "Following Count"}},
 	{Key: "xueqiu.verified", Scope: "entity", Type: "boolean", Title: i18n.Text{Key: "xueqiu.extra.verified.title", Literal: "Verified User"}},
+	{Key: "xueqiu.cube_symbol", Scope: "publication", Type: "string", Title: i18n.Text{Key: "xueqiu.extra.cube_symbol.title", Literal: "Cube Symbol"}},
+	{Key: "xueqiu.rebalancing_id", Scope: "publication", Type: "string", Title: i18n.Text{Key: "xueqiu.extra.rebalancing_id.title", Literal: "Rebalancing ID"}},
+	{Key: "xueqiu.rebalancing_status", Scope: "publication", Type: "string", Title: i18n.Text{Key: "xueqiu.extra.rebalancing_status.title", Literal: "Rebalancing Status"}},
+	{Key: "xueqiu.cash_value", Scope: "publication", Type: "number", Title: i18n.Text{Key: "xueqiu.extra.cash_value.title", Literal: "Cash Weight"}},
+	{Key: "xueqiu.rebalancing_items", Scope: "publication", Type: "array", Title: i18n.Text{Key: "xueqiu.extra.rebalancing_items.title", Literal: "Rebalancing Items"}},
+	{Key: "xueqiu.is_cube", Scope: "entity", Type: "boolean", Title: i18n.Text{Key: "xueqiu.extra.is_cube.title", Literal: "Is Portfolio Cube"}},
+	{Key: "xueqiu.total_gain", Scope: "entity", Type: "number", Title: i18n.Text{Key: "xueqiu.extra.total_gain.title", Literal: "Total Gain (%)"}},
+	{Key: "xueqiu.follower_count", Scope: "entity", Type: "integer", Title: i18n.Text{Key: "xueqiu.extra.follower_count.title", Literal: "Cube Followers"}},
 }
 
 // StaticCaps returns the 29 canonical capabilities declared by xueqiu.personal_web

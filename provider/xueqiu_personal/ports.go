@@ -135,6 +135,10 @@ func inferSymbolFacet(sym string) *domain.SymbolFacet {
 	u := strings.ToUpper(strings.TrimSpace(sym))
 	facet := &domain.SymbolFacet{}
 	switch {
+	case isCubeSymbol(u):
+		facet.Market = "CUBE"
+		facet.Exchange = "XUEQIU_CUBE"
+		facet.Currency = "CNY"
 	case strings.HasPrefix(u, "SH"):
 		facet.Market = "CN"
 		facet.Exchange = "SSE"
@@ -197,6 +201,13 @@ func (d *Driver) GetEntity(ctx context.Context, req provider.GetEntityRequest) (
 		if sym == "" {
 			return domain.Entity{}, domain.WrapError(domain.ErrInvalidArgument, "symbol id is required")
 		}
+		if isCubeSymbol(sym) {
+			ent, err := d.transport.GetCube(ctx, sym)
+			if err != nil {
+				return domain.Entity{}, err
+			}
+			return d.stampEntity(ent), nil
+		}
 		_, _, err := d.transport.ListStockTimeline(ctx, sym, 1, "")
 		if err != nil {
 			return domain.Entity{}, err
@@ -216,8 +227,52 @@ func (d *Driver) ListEntities(ctx context.Context, req provider.ListEntitiesRequ
 	if err := d.requireReadable(); err != nil {
 		return provider.ListEntitiesResult{}, err
 	}
+	if req.Kind == domain.SubjectSymbol {
+		q := strings.TrimSpace(req.Query)
+		if q == "" {
+			if err := d.RequireAuthenticated(); err != nil {
+				return provider.ListEntitiesResult{}, err
+			}
+			ents, err := d.transport.ListFollowedSymbols(ctx, "")
+			if err != nil {
+				return provider.ListEntitiesResult{}, err
+			}
+			out := make([]domain.Entity, 0, len(ents))
+			for _, ent := range ents {
+				out = append(out, d.stampEntity(ent))
+			}
+			return provider.ListEntitiesResult{Entities: out}, nil
+		}
+		page, _ := strconv.Atoi(req.PageToken)
+		ents, next, err := d.transport.SearchCubes(ctx, q, int32(page), req.PageSize)
+		if isCubeSymbol(q) {
+			sym := strings.ToUpper(q)
+			foundExact := false
+			for _, ent := range ents {
+				if strings.EqualFold(ent.Subject.ID, sym) {
+					foundExact = true
+					break
+				}
+			}
+			if !foundExact {
+				if exact, gerr := d.transport.GetCube(ctx, sym); gerr == nil {
+					ents = append([]domain.Entity{exact}, ents...)
+					err = nil
+				} else if err != nil && len(ents) == 0 {
+					return provider.ListEntitiesResult{}, err
+				}
+			}
+		} else if err != nil {
+			return provider.ListEntitiesResult{}, err
+		}
+		out := make([]domain.Entity, 0, len(ents))
+		for _, ent := range ents {
+			out = append(out, d.stampEntity(ent))
+		}
+		return provider.ListEntitiesResult{Entities: out, NextPageToken: next}, nil
+	}
 	if req.Kind != domain.SubjectUser && req.Kind != domain.SubjectUnspecified {
-		return provider.ListEntitiesResult{}, domain.WrapError(domain.ErrUnsupportedCapability, "xueqiu.personal_web only lists user entities")
+		return provider.ListEntitiesResult{}, domain.WrapError(domain.ErrUnsupportedCapability, "xueqiu.personal_web only lists user and symbol entities")
 	}
 	if strings.TrimSpace(req.Query) == "" {
 		if err := d.RequireAuthenticated(); err != nil {
@@ -383,7 +438,11 @@ func (d *Driver) ListContent(ctx context.Context, req provider.ListContentReques
 	case req.Query != "":
 		pubs, next, err = d.transport.SearchPosts(ctx, req.Query, sym, req.PageSize, req.PageToken)
 	case req.Target.Kind == domain.SubjectSymbol:
-		pubs, next, err = d.transport.ListStockTimeline(ctx, req.Target.ID, req.PageSize, req.PageToken)
+		if isCubeSymbol(req.Target.ID) && !strings.EqualFold(req.FeedKind, "comments") && !strings.EqualFold(req.FeedKind, "timeline") {
+			pubs, next, err = d.transport.ListCubeRebalancings(ctx, req.Target.ID, req.PageSize, req.PageToken)
+		} else {
+			pubs, next, err = d.transport.ListStockTimeline(ctx, req.Target.ID, req.PageSize, req.PageToken)
+		}
 	case req.Target.Kind == domain.SubjectUser:
 		pubs, next, err = d.transport.ListUserTimeline(ctx, req.Target.ID, req.FeedKind, req.PageSize, req.PageToken)
 	case strings.EqualFold(req.FeedKind, "home") || strings.EqualFold(req.FeedKind, "following"):

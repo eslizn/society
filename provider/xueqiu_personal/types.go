@@ -131,9 +131,14 @@ func isValidHTTPURL(raw string) bool {
 }
 
 var (
-	htmlBreakRe = regexp.MustCompile(`(?i)<br\s*/?>|</p>|</div>|</li>`)
-	htmlTagRe   = regexp.MustCompile(`<[^>]+>`)
+	htmlBreakRe  = regexp.MustCompile(`(?i)<br\s*/?>|</p>|</div>|</li>`)
+	htmlTagRe    = regexp.MustCompile(`<[^>]+>`)
+	cubeSymbolRe = regexp.MustCompile(`^(ZH|SP)[0-9]{4,}$`)
 )
+
+func isCubeSymbol(sym string) bool {
+	return cubeSymbolRe.MatchString(strings.ToUpper(strings.TrimSpace(sym)))
+}
 
 func stripHTML(raw string) string {
 	if raw == "" {

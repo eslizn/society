@@ -249,3 +249,118 @@ func TestXueqiuConfigAndSubscriptionsFixes(t *testing.T) {
 		t.Fatalf("expected DomainError reason=waf_challenge, got %#v", err)
 	}
 }
+
+func TestXueqiuCubeAsSubjectSymbol(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. isCubeSymbol & inferSymbolFacet classify ZH/SP cubes distinctly from stocks.
+	for _, sym := range []string{"ZH000881", "sp1000001"} {
+		if !isCubeSymbol(sym) {
+			t.Fatalf("expected isCubeSymbol(%q) = true", sym)
+		}
+		f := inferSymbolFacet(sym)
+		if f.Market != "CUBE" || f.Exchange != "XUEQIU_CUBE" || f.Currency != "CNY" {
+			t.Fatalf("unexpected cube facet for %q: %+v", sym, f)
+		}
+	}
+	for _, sym := range []string{"SH600519", "AAPL", "ZH12"} {
+		if isCubeSymbol(sym) {
+			t.Fatalf("expected isCubeSymbol(%q) = false", sym)
+		}
+	}
+
+	var hitTimeline bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/cubes/quote.json":
+			_, _ = w.Write([]byte(`{"ZH000881":{"symbol":"ZH000881","name":"稳健红利","description":"<b>高股息</b>","market":"cn","net_value":2.3456,"daily_gain":1.25,"total_gain":134.56,"follower_count":8888}}`))
+		case "/cubes/rebalancing/history.json":
+			_, _ = w.Write([]byte(`{
+				"maxPage": 1,
+				"list": [
+					{"id": 9003, "status": "pending", "updated_at": 1735500003000, "rebalancing_histories": [{"stock_symbol":"SH600519","stock_name":"贵州茅台","prev_weight":10,"target_weight":20,"price":1500}]},
+					{"id": 9002, "status": "failed", "updated_at": 1735500002000, "rebalancing_histories": [{"stock_symbol":"SZ000858","stock_name":"五粮液","prev_weight":5,"target_weight":0,"price":140}]},
+					{"id": 9001, "status": "success", "cash_value": 15.5, "comment": "逢低加仓", "updated_at": 1735500001000, "rebalancing_histories": [{"stock_symbol":"SH600519","stock_name":"贵州茅台","prev_weight_adjusted":10,"target_weight":15.5,"price":1520}]}
+				]
+			}`))
+		case "/statuses/stock_timeline.json":
+			hitTimeline = true
+			_, _ = w.Write([]byte(`{"list":[{"id":7001,"user_id":123,"text":"cube discussion"}]}`))
+		case "/cubes/search.json":
+			_, _ = w.Write([]byte(`{"list":[{"symbol":"ZH111222","name":"价值精选","market":"cn","net_value":1.8,"daily_gain":-0.4}],"maxPage":1}`))
+		case "/cubes/list/v2.json":
+			_, _ = w.Write([]byte(`{"list":[{"symbol":"ZH000881","name":"稳健红利","market":"cn","net_value":2.3456,"daily_gain":1.25}]}`))
+		case "/stock/portfolio/stocks.json":
+			_, _ = w.Write([]byte(`{"stocks":[{"code":"ZH000881","stockName":"忽略旧名"},{"code":"SH600519","stockName":"贵州茅台"},{"code":"SP1000001","stockName":"实盘一号"}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	drv, err := NewFactory(WithHTTPClient(srv.Client())).NewDriver(ctx, provider.AccountConfig{
+		AccountID: "xq-cube-1",
+		Config: map[string]any{
+			"cookie":       "xq_a_token=tok; xq_id_token=idtok; u=1001",
+			"api_base_url": srv.URL,
+			"web_base_url": srv.URL,
+		},
+	}, provider.HostServices{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := drv.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = drv.Stop(ctx) }()
+
+	// 2. GetEntity(SubjectSymbol) fetches cube quote and caches cube name.
+	ent, err := drv.(provider.EntityPort).GetEntity(ctx, provider.GetEntityRequest{Subject: domain.SymbolSubject("zh000881")})
+	if err != nil {
+		t.Fatalf("GetEntity(cube) failed: %v", err)
+	}
+	if ent.Subject.ID != "ZH000881" || ent.Name != "稳健红利" || ent.Symbol == nil || ent.Symbol.Market != "CUBE" || ent.Symbol.Price != 2.3456 || ent.Extras["xueqiu.is_cube"] != true {
+		t.Fatalf("unexpected cube entity: %+v", ent)
+	}
+
+	// 3. ListContent(SubjectSymbol) emits ONLY status=="success" rebalancings with formatted body & extras.
+	res, err := drv.(provider.ContentPort).ListContent(ctx, provider.ListContentRequest{Target: domain.SymbolSubject("ZH000881")})
+	if err != nil {
+		t.Fatalf("ListContent(cube) failed: %v", err)
+	}
+	if len(res.Items) != 1 || res.Items[0].PublicationID != "9001" {
+		t.Fatalf("expected only success rebalancing 9001, got %+v", res.Items)
+	}
+	pub := res.Items[0]
+	if !strings.Contains(pub.Title, "稳健红利(ZH000881)") || !strings.Contains(pub.Body, "贵州茅台(SH600519): 10.00% ↑ 15.50%") || !strings.Contains(pub.Body, "现金仓位: 15.50%") || !strings.Contains(pub.Body, "备注: 逢低加仓") {
+		t.Fatalf("unexpected rebalancing publication: title=%q body=%q", pub.Title, pub.Body)
+	}
+	if pub.Extras["xueqiu.cube_symbol"] != "ZH000881" || pub.Extras["xueqiu.rebalancing_status"] != "success" || pub.Extras["xueqiu.rebalancing_id"] != "9001" {
+		t.Fatalf("unexpected rebalancing extras: %+v", pub.Extras)
+	}
+
+	// FeedKind=comments falls back to stock timeline.
+	tlRes, err := drv.(provider.ContentPort).ListContent(ctx, provider.ListContentRequest{Target: domain.SymbolSubject("ZH000881"), FeedKind: "comments"})
+	if err != nil || !hitTimeline || len(tlRes.Items) != 1 {
+		t.Fatalf("expected comments fallback to stock_timeline, hit=%v items=%d err=%v", hitTimeline, len(tlRes.Items), err)
+	}
+
+	// 4. ListEntities(SubjectSymbol) empty query merges cubes first + dedupes richer cube quote.
+	followed, err := drv.(provider.EntityPort).ListEntities(ctx, provider.ListEntitiesRequest{Kind: domain.SubjectSymbol})
+	if err != nil {
+		t.Fatalf("ListEntities(SubjectSymbol, '') failed: %v", err)
+	}
+	if len(followed.Entities) != 3 {
+		t.Fatalf("expected 3 deduped symbols, got %d: %+v", len(followed.Entities), followed.Entities)
+	}
+	if followed.Entities[0].Subject.ID != "ZH000881" || followed.Entities[0].Name != "稳健红利" || followed.Entities[1].Subject.ID != "SP1000001" || followed.Entities[2].Subject.ID != "SH600519" {
+		t.Fatalf("unexpected followed symbol order/dedupe: %+v", followed.Entities)
+	}
+
+	// Keyword query hits /cubes/search.json.
+	searched, err := drv.(provider.EntityPort).ListEntities(ctx, provider.ListEntitiesRequest{Kind: domain.SubjectSymbol, Query: "价值"})
+	if err != nil || len(searched.Entities) != 1 || searched.Entities[0].Subject.ID != "ZH111222" {
+		t.Fatalf("unexpected cube search result: %+v err=%v", searched, err)
+	}
+}

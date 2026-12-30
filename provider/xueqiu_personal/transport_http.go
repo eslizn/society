@@ -38,6 +38,7 @@ type HTTPTransport struct {
 	anonToken     string
 	lastAnonFetch time.Time
 	selfID        string
+	cubeNames     map[string]string
 }
 
 // NewHTTPTransport creates a live HTTP Xueqiu transport using Proxy: nil when
@@ -1412,4 +1413,472 @@ func (t *HTTPTransport) ResolveMediaRef(_ context.Context, ref domain.MediaRef) 
 		return domain.MediaRef{}, domain.WrapError(domain.ErrInvalidArgument, "invalid remote_url scheme")
 	}
 	return ref, nil
+}
+
+func (t *HTTPTransport) cacheCubeName(sym, name string) {
+	key := strings.ToUpper(strings.TrimSpace(sym))
+	val := strings.TrimSpace(name)
+	if key == "" || val == "" || strings.EqualFold(key, val) {
+		return
+	}
+	t.mu.Lock()
+	if t.cubeNames == nil {
+		t.cubeNames = make(map[string]string)
+	}
+	t.cubeNames[key] = val
+	t.mu.Unlock()
+}
+
+func (t *HTTPTransport) cachedCubeName(sym string) string {
+	key := strings.ToUpper(strings.TrimSpace(sym))
+	if key == "" {
+		return ""
+	}
+	t.mu.Lock()
+	name := t.cubeNames[key]
+	t.mu.Unlock()
+	return name
+}
+
+type xqCube struct {
+	Symbol             string          `json:"symbol"`
+	Code               string          `json:"code"`
+	Name               string          `json:"name"`
+	StockName          string          `json:"stockName"`
+	Description        string          `json:"description"`
+	Market             string          `json:"market"`
+	NetValue           float64         `json:"net_value"`
+	DailyGain          float64         `json:"daily_gain"`
+	MonthlyGain        float64         `json:"monthly_gain"`
+	TotalGain          float64         `json:"total_gain"`
+	AnnualizedGainRate float64         `json:"annualized_gain_rate"`
+	AnnualizedGain     float64         `json:"annualized_gain"`
+	FollowerCount      int64           `json:"follower_count"`
+	OwnerID            json.RawMessage `json:"owner_id"`
+	Owner              *xqUser         `json:"owner"`
+}
+
+func (c xqCube) sym() string {
+	return strings.ToUpper(strings.TrimSpace(defaultStr(c.Symbol, c.Code)))
+}
+
+func (c xqCube) displayName() string {
+	return strings.TrimSpace(defaultStr(c.Name, c.StockName))
+}
+
+func cubeCurrency(market string) string {
+	switch strings.ToLower(strings.TrimSpace(market)) {
+	case "hk":
+		return "HKD"
+	case "us":
+		return "USD"
+	default:
+		return "CNY"
+	}
+}
+
+func (c xqCube) toEntity(fallbackSym string, now time.Time) domain.Entity {
+	sym := c.sym()
+	if sym == "" {
+		sym = strings.ToUpper(strings.TrimSpace(fallbackSym))
+	}
+	name := c.displayName()
+	if name == "" {
+		name = sym
+	}
+	extras := domain.Extras{
+		"xueqiu.is_cube":        true,
+		"xueqiu.symbol":         sym,
+		"xueqiu.total_gain":     c.TotalGain,
+		"xueqiu.follower_count": c.FollowerCount,
+	}
+	if m := strings.TrimSpace(c.Market); m != "" {
+		extras["xueqiu.market"] = m
+	}
+	return domain.Entity{
+		Subject:  domain.SymbolSubject(sym),
+		Platform: Platform,
+		Handle:   sym,
+		Name:     name,
+		Bio:      stripHTML(c.Description),
+		Symbol: &domain.SymbolFacet{
+			Market:   "CUBE",
+			Exchange: "XUEQIU_CUBE",
+			Currency: cubeCurrency(c.Market),
+			Price:    c.NetValue,
+			Pct:      c.DailyGain,
+		},
+		UpdatedAt: now,
+		Extras:    extras,
+	}
+}
+
+func decodeCubeQuote(raw json.RawMessage, sym string) (xqCube, bool) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return xqCube{}, false
+	}
+	var asSlice []xqCube
+	if json.Unmarshal(raw, &asSlice) == nil && len(asSlice) > 0 {
+		if asSlice[0].sym() != "" || asSlice[0].displayName() != "" || asSlice[0].NetValue != 0 {
+			return asSlice[0], true
+		}
+	}
+	var asMap map[string]json.RawMessage
+	if json.Unmarshal(raw, &asMap) == nil {
+		for k, v := range asMap {
+			if strings.EqualFold(k, sym) {
+				if c, ok := decodeCubeQuote(v, sym); ok {
+					return c, true
+				}
+			}
+		}
+		for _, k := range []string{"data", "quote"} {
+			if v, ok := asMap[k]; ok {
+				if c, ok := decodeCubeQuote(v, sym); ok {
+					return c, true
+				}
+			}
+		}
+	}
+	var c xqCube
+	if json.Unmarshal(raw, &c) == nil && (c.sym() != "" || c.displayName() != "" || c.NetValue != 0) {
+		return c, true
+	}
+	return xqCube{}, false
+}
+
+func (t *HTTPTransport) GetCube(ctx context.Context, symbol string) (domain.Entity, error) {
+	sym := strings.ToUpper(strings.TrimSpace(symbol))
+	if !isCubeSymbol(sym) {
+		return domain.Entity{}, domain.WrapError(domain.ErrInvalidArgument, "valid Xueqiu cube symbol (ZH/SP + digits) is required")
+	}
+	q := url.Values{"code": {sym}}
+	var raw json.RawMessage
+	if err := t.doJSON(ctx, http.MethodGet, t.apiBaseURL+"/cubes/quote.json?"+q.Encode(), nil, false, &raw); err != nil {
+		return domain.Entity{}, err
+	}
+	cube, ok := decodeCubeQuote(raw, sym)
+	if !ok {
+		return domain.Entity{}, domain.WrapError(domain.ErrNotFound, fmt.Sprintf("xueqiu cube %q not found", sym))
+	}
+	if name := cube.displayName(); name != "" {
+		t.cacheCubeName(sym, name)
+	}
+	return cube.toEntity(sym, t.now().UTC()), nil
+}
+
+func (t *HTTPTransport) ListCubeRebalancings(ctx context.Context, symbol string, pageSize int32, pageToken string) ([]domain.Publication, string, error) {
+	sym := strings.ToUpper(strings.TrimSpace(symbol))
+	if !isCubeSymbol(sym) {
+		return nil, "", domain.WrapError(domain.ErrInvalidArgument, "valid Xueqiu cube symbol (ZH/SP + digits) is required")
+	}
+	if pageSize <= 0 {
+		pageSize = 20
+	}
+	page, _ := strconv.Atoi(pageToken)
+	if page <= 0 {
+		page = 1
+	}
+	q := url.Values{
+		"cube_symbol": {sym},
+		"count":       {strconv.Itoa(int(pageSize))},
+		"page":        {strconv.Itoa(page)},
+	}
+	var resp struct {
+		List []struct {
+			ID                   json.RawMessage `json:"id"`
+			Status               string          `json:"status"`
+			CashValue            *float64        `json:"cash_value"`
+			Cash                 *float64        `json:"cash"`
+			Comment              string          `json:"comment"`
+			UpdatedAt            int64           `json:"updated_at"`
+			CreatedAt            int64           `json:"created_at"`
+			RebalancingHistories []struct {
+				StockSymbol        string   `json:"stock_symbol"`
+				StockName          string   `json:"stock_name"`
+				PrevWeightAdjusted *float64 `json:"prev_weight_adjusted"`
+				PrevWeight         *float64 `json:"prev_weight"`
+				TargetWeight       *float64 `json:"target_weight"`
+				Weight             *float64 `json:"weight"`
+				Price              float64  `json:"price"`
+			} `json:"rebalancing_histories"`
+		} `json:"list"`
+		MaxPage int `json:"maxPage"`
+	}
+	if err := t.doJSON(ctx, http.MethodGet, t.apiBaseURL+"/cubes/rebalancing/history.json?"+q.Encode(), nil, false, &resp); err != nil {
+		return nil, "", err
+	}
+	cubeName := t.cachedCubeName(sym)
+	authorName := sym
+	title := "[调仓] " + sym
+	if cubeName != "" {
+		authorName = cubeName
+		title = fmt.Sprintf("[调仓] %s(%s)", cubeName, sym)
+	}
+	remoteURL := fmt.Sprintf("%s/P/%s", t.webBaseURL, sym)
+
+	out := make([]domain.Publication, 0, len(resp.List))
+	for _, rec := range resp.List {
+		if !strings.EqualFold(strings.TrimSpace(rec.Status), "success") {
+			continue
+		}
+		rbID := strings.Trim(strings.TrimSpace(string(rec.ID)), `"`)
+		if rbID == "" || rbID == "null" {
+			continue
+		}
+		var lines []string
+		itemsSlice := make([]any, 0, len(rec.RebalancingHistories))
+		for _, h := range rec.RebalancingHistories {
+			var prevW, newW float64
+			if h.PrevWeightAdjusted != nil {
+				prevW = *h.PrevWeightAdjusted
+			} else if h.PrevWeight != nil {
+				prevW = *h.PrevWeight
+			}
+			if h.TargetWeight != nil {
+				newW = *h.TargetWeight
+			} else if h.Weight != nil {
+				newW = *h.Weight
+			}
+			arrow := "→"
+			if newW > prevW {
+				arrow = "↑"
+			} else if newW < prevW {
+				arrow = "↓"
+			}
+			stockSym := strings.ToUpper(strings.TrimSpace(h.StockSymbol))
+			stockName := defaultStr(strings.TrimSpace(h.StockName), stockSym)
+			line := fmt.Sprintf("- %s(%s): %.2f%% %s %.2f%%", stockName, stockSym, prevW, arrow, newW)
+			if h.Price > 0 {
+				line += fmt.Sprintf("（参考价 %.2f）", h.Price)
+			}
+			lines = append(lines, line)
+			itemsSlice = append(itemsSlice, map[string]any{
+				"stock_symbol":  stockSym,
+				"stock_name":    stockName,
+				"prev_weight":   prevW,
+				"target_weight": newW,
+				"price":         h.Price,
+			})
+		}
+		extras := domain.Extras{
+			"xueqiu.symbol":             sym,
+			"xueqiu.cube_symbol":        sym,
+			"xueqiu.rebalancing_id":     rbID,
+			"xueqiu.rebalancing_status": "success",
+			"xueqiu.rebalancing_items":  itemsSlice,
+		}
+		cashPtr := rec.CashValue
+		if cashPtr == nil {
+			cashPtr = rec.Cash
+		}
+		if cashPtr != nil {
+			extras["xueqiu.cash_value"] = *cashPtr
+			lines = append(lines, fmt.Sprintf("现金仓位: %.2f%%", *cashPtr))
+		}
+		if cmt := strings.TrimSpace(rec.Comment); cmt != "" {
+			lines = append(lines, "备注: "+cmt)
+		}
+		ts := timeFromMillis(rec.UpdatedAt)
+		if ts.IsZero() {
+			ts = timeFromMillis(rec.CreatedAt)
+		}
+		out = append(out, domain.Publication{
+			Subject:       domain.PublicationSubject(rbID, ""),
+			PublicationID: rbID,
+			RemoteID:      rbID,
+			Platform:      Platform,
+			Kind:          domain.ContentKindPost,
+			Status:        domain.PublishStatusPublished,
+			AuthorID:      sym,
+			AuthorHandle:  sym,
+			AuthorName:    authorName,
+			Title:         title,
+			Body:          strings.Join(lines, "\n"),
+			Tags:          []string{"xueqiu", "cube", "rebalancing", sym},
+			RemoteURL:     remoteURL,
+			PublishedAt:   ts,
+			UpdatedAt:     ts,
+			Extras:        extras,
+		})
+	}
+	next := ""
+	if len(resp.List) > 0 && page < resp.MaxPage {
+		next = strconv.Itoa(page + 1)
+	}
+	return out, next, nil
+}
+
+func (t *HTTPTransport) SearchCubes(ctx context.Context, query string, page, size int32) ([]domain.Entity, string, error) {
+	if page <= 0 {
+		page = 1
+	}
+	if size <= 0 {
+		size = 20
+	}
+	q := url.Values{
+		"q":     {strings.TrimSpace(query)},
+		"page":  {strconv.Itoa(int(page))},
+		"count": {strconv.Itoa(int(size))},
+	}
+	var resp struct {
+		List    []xqCube `json:"list"`
+		Cubes   []xqCube `json:"cubes"`
+		MaxPage int      `json:"maxPage"`
+	}
+	if err := t.doJSON(ctx, http.MethodGet, t.apiBaseURL+"/cubes/search.json?"+q.Encode(), nil, false, &resp); err != nil {
+		return nil, "", err
+	}
+	items := resp.List
+	if len(items) == 0 {
+		items = resp.Cubes
+	}
+	now := t.now().UTC()
+	out := make([]domain.Entity, 0, len(items))
+	for _, c := range items {
+		sym := c.sym()
+		if sym == "" {
+			continue
+		}
+		if name := c.displayName(); name != "" {
+			t.cacheCubeName(sym, name)
+		}
+		out = append(out, c.toEntity(sym, now))
+	}
+	next := ""
+	if len(out) > 0 && int(page) < resp.MaxPage {
+		next = strconv.Itoa(int(page + 1))
+	}
+	return out, next, nil
+}
+
+func (t *HTTPTransport) ListFollowedSymbols(ctx context.Context, query string) ([]domain.Entity, error) {
+	if !t.HasLoginSession() {
+		return nil, domain.WrapError(domain.ErrAuthRequired, "xueqiu followed symbols require login")
+	}
+	uid, err := t.resolveSelfUserID(ctx)
+	if err != nil {
+		return nil, err
+	}
+	now := t.now().UTC()
+	seen := make(map[string]int)
+	var cubes, stocks []domain.Entity
+	addEntity := func(ent domain.Entity, isCube bool) {
+		key := strings.ToUpper(strings.TrimSpace(ent.Subject.ID))
+		if key == "" {
+			return
+		}
+		if idx, exists := seen[key]; exists {
+			if isCube && idx < len(cubes) && cubes[idx].Extras["xueqiu.is_cube"] != true {
+				cubes[idx] = ent
+			}
+			return
+		}
+		if isCube {
+			seen[key] = len(cubes)
+			cubes = append(cubes, ent)
+		} else {
+			seen[key] = len(cubes) + len(stocks) + 1000000
+			stocks = append(stocks, ent)
+		}
+	}
+
+	var cubeErr, stockErr error
+	var cubeResp struct {
+		List  []xqCube `json:"list"`
+		Cubes []xqCube `json:"cubes"`
+	}
+	cubeQ := url.Values{"uid": {uid}, "count": {"50"}}
+	cubeErr = t.doJSON(ctx, http.MethodGet, t.apiBaseURL+"/cubes/list/v2.json?"+cubeQ.Encode(), nil, true, &cubeResp)
+	if errors.Is(cubeErr, domain.ErrNotFound) {
+		cubeErr = t.doJSON(ctx, http.MethodGet, t.apiBaseURL+"/cubes/list.json?"+cubeQ.Encode(), nil, true, &cubeResp)
+	}
+	if cubeErr == nil {
+		items := cubeResp.List
+		if len(items) == 0 {
+			items = cubeResp.Cubes
+		}
+		for _, c := range items {
+			sym := c.sym()
+			if sym == "" {
+				continue
+			}
+			if name := c.displayName(); name != "" {
+				t.cacheCubeName(sym, name)
+			}
+			addEntity(c.toEntity(sym, now), true)
+		}
+	}
+
+	var stockResp struct {
+		Stocks []struct {
+			Code      string `json:"code"`
+			Symbol    string `json:"symbol"`
+			StockName string `json:"stockName"`
+			Name      string `json:"name"`
+		} `json:"stocks"`
+	}
+	stockQ := url.Values{"size": {"200"}, "pid": {"-1"}, "tuid": {uid}}
+	stockErr = t.doJSON(ctx, http.MethodGet, t.apiBaseURL+"/stock/portfolio/stocks.json?"+stockQ.Encode(), nil, true, &stockResp)
+	if stockErr == nil {
+		for _, s := range stockResp.Stocks {
+			sym := strings.ToUpper(strings.TrimSpace(defaultStr(s.Code, s.Symbol)))
+			if sym == "" {
+				continue
+			}
+			name := defaultStr(strings.TrimSpace(defaultStr(s.StockName, s.Name)), sym)
+			if isCubeSymbol(sym) {
+				if name != sym {
+					t.cacheCubeName(sym, name)
+				}
+				addEntity(domain.Entity{
+					Subject:   domain.SymbolSubject(sym),
+					Platform:  Platform,
+					Handle:    sym,
+					Name:      name,
+					Symbol:    inferSymbolFacet(sym),
+					UpdatedAt: now,
+					Extras: domain.Extras{
+						"xueqiu.is_cube": true,
+						"xueqiu.symbol":  sym,
+					},
+				}, true)
+			} else {
+				addEntity(domain.Entity{
+					Subject:   domain.SymbolSubject(sym),
+					Platform:  Platform,
+					Handle:    sym,
+					Name:      name,
+					Symbol:    inferSymbolFacet(sym),
+					UpdatedAt: now,
+					Extras: domain.Extras{
+						"xueqiu.symbol": sym,
+					},
+				}, false)
+			}
+		}
+	}
+
+	if cubeErr != nil && stockErr != nil {
+		if errors.Is(cubeErr, domain.ErrAuthRequired) || errors.Is(cubeErr, domain.ErrRateLimited) {
+			return nil, cubeErr
+		}
+		if errors.Is(stockErr, domain.ErrAuthRequired) || errors.Is(stockErr, domain.ErrRateLimited) {
+			return nil, stockErr
+		}
+		if !errors.Is(cubeErr, domain.ErrNotFound) {
+			return nil, cubeErr
+		}
+		return nil, stockErr
+	}
+
+	merged := make([]domain.Entity, 0, len(cubes)+len(stocks))
+	needle := strings.ToLower(strings.TrimSpace(query))
+	for _, ent := range append(cubes, stocks...) {
+		if needle != "" && !strings.Contains(strings.ToLower(ent.Subject.ID+" "+ent.Name), needle) {
+			continue
+		}
+		merged = append(merged, ent)
+	}
+	return merged, nil
 }
