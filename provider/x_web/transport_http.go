@@ -17,11 +17,13 @@ import (
 )
 
 var (
-	userFeaturesJSON = `{"hidden_profile_subscriptions_enabled":true,"profile_label_improvements_pcf_label_in_post_enabled":true,"responsive_web_profile_redirect_enabled":true,"rweb_tipjar_consumption_enabled":false,"responsive_web_graphql_exclude_directive_enabled":true,"verified_phone_label_enabled":false,"subscriptions_verification_info_is_identity_verified_enabled":true,"subscriptions_verification_info_verified_since_enabled":true,"highlights_tweets_tab_ui_enabled":true,"responsive_web_twitter_article_notes_tab_enabled":true,"subscriptions_feature_can_gift_premium":false,"creator_subscriptions_tweet_preview_api_enabled":true,"responsive_web_graphql_skip_user_profile_image_extensions_enabled":false,"responsive_web_graphql_timeline_navigation_enabled":true}`
-	feedFeaturesJSON = `{"rweb_video_screen_enabled":false,"rweb_cashtags_enabled":true,"responsive_web_jetfuel_supplementary_frame_enabled":false,"profile_label_improvements_pcf_label_in_post_enabled":true,"responsive_web_profile_redirect_enabled":true,"rweb_tipjar_consumption_enabled":false,"verified_phone_label_enabled":false,"creator_subscriptions_tweet_preview_api_enabled":true,"responsive_web_graphql_timeline_navigation_enabled":true,"responsive_web_graphql_skip_user_profile_image_extensions_enabled":false,"premium_content_api_read_enabled":false,"communities_web_enable_tweet_community_results_fetch":true,"c9s_tweet_anatomy_moderator_badge_enabled":true,"responsive_web_grok_analyze_button_fetch_trends_enabled":false,"responsive_web_grok_analyze_post_followups_enabled":true,"rweb_cashtags_composer_attachment_enabled":true,"responsive_web_jetfuel_frame":true,"rweb_sports_post_context_enabled":true,"x_elections_post_context_enabled":true,"responsive_web_grok_share_attachment_enabled":true,"responsive_web_grok_annotations_enabled":true,"articles_preview_enabled":true,"responsive_web_edit_tweet_api_enabled":true,"rweb_conversational_replies_downvote_enabled":false,"graphql_is_translatable_rweb_tweet_is_translatable_enabled":true,"view_counts_everywhere_api_enabled":true,"longform_notetweets_consumption_enabled":true,"responsive_web_twitter_article_tweet_consumption_enabled":true,"content_disclosure_indicator_enabled":true,"content_disclosure_ai_generated_indicator_enabled":true,"tweet_awards_web_tipping_enabled":false,"responsive_web_grok_show_grok_translated_post":true,"responsive_web_grok_analysis_button_from_backend":true,"post_ctas_fetch_enabled":true,"freedom_of_speech_not_reach_fetch_enabled":true,"standardized_nudges_misinfo":true,"tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled":true,"longform_notetweets_rich_text_read_enabled":true,"longform_notetweets_inline_media_enabled":false,"responsive_web_nested_quote_preview_enabled":true,"responsive_web_grok_image_annotation_enabled":true,"responsive_web_grok_imagine_annotation_enabled":true,"responsive_web_grok_community_note_auto_translation_is_enabled":true,"responsive_web_enhance_cards_enabled":false}`
-	noteFeaturesJSON = `{"longform_notetweets_creation_enabled":true,"longform_notetweets_richtext_consumption_enabled":true,"articles_preview_enabled":true,"tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled":true,"responsive_web_graphql_timeline_navigation_enabled":true,"responsive_web_edit_tweet_api_enabled":true,"longform_notetweets_consumption_enabled":true,"longform_notetweets_rich_text_read_enabled":true,"longform_notetweets_inline_media_enabled":true,"view_counts_everywhere_api_enabled":true}`
-	userFieldToggles = `{"withAuxiliaryUserLabels":false}`
-	feedFieldToggles = `{"withArticlePlainText":true}`
+	userFeaturesJSON   = `{"hidden_profile_subscriptions_enabled":true,"profile_label_improvements_pcf_label_in_post_enabled":true,"responsive_web_profile_redirect_enabled":true,"rweb_tipjar_consumption_enabled":false,"responsive_web_graphql_exclude_directive_enabled":true,"verified_phone_label_enabled":false,"subscriptions_verification_info_is_identity_verified_enabled":true,"subscriptions_verification_info_verified_since_enabled":true,"highlights_tweets_tab_ui_enabled":true,"responsive_web_twitter_article_notes_tab_enabled":true,"subscriptions_feature_can_gift_premium":false,"creator_subscriptions_tweet_preview_api_enabled":true,"responsive_web_graphql_skip_user_profile_image_extensions_enabled":false,"responsive_web_graphql_timeline_navigation_enabled":true}`
+	viewerFeaturesJSON = `{"subscriptions_upsells_api_enabled":false,"profile_label_improvements_pcf_label_in_post_enabled":true,"responsive_web_profile_redirect_enabled":true,"rweb_tipjar_consumption_enabled":false,"verified_phone_label_enabled":false,"creator_subscriptions_tweet_preview_api_enabled":true,"responsive_web_graphql_timeline_navigation_enabled":true}`
+	feedFeaturesJSON   = `{"rweb_video_screen_enabled":false,"rweb_cashtags_enabled":true,"responsive_web_jetfuel_supplementary_frame_enabled":false,"profile_label_improvements_pcf_label_in_post_enabled":true,"responsive_web_profile_redirect_enabled":true,"rweb_tipjar_consumption_enabled":false,"verified_phone_label_enabled":false,"creator_subscriptions_tweet_preview_api_enabled":true,"responsive_web_graphql_timeline_navigation_enabled":true,"responsive_web_graphql_skip_user_profile_image_extensions_enabled":false,"premium_content_api_read_enabled":false,"communities_web_enable_tweet_community_results_fetch":true,"c9s_tweet_anatomy_moderator_badge_enabled":true,"responsive_web_grok_analyze_button_fetch_trends_enabled":false,"responsive_web_grok_analyze_post_followups_enabled":true,"rweb_cashtags_composer_attachment_enabled":true,"responsive_web_jetfuel_frame":true,"rweb_sports_post_context_enabled":true,"x_elections_post_context_enabled":true,"responsive_web_grok_share_attachment_enabled":true,"responsive_web_grok_annotations_enabled":true,"articles_preview_enabled":true,"responsive_web_edit_tweet_api_enabled":true,"rweb_conversational_replies_downvote_enabled":false,"graphql_is_translatable_rweb_tweet_is_translatable_enabled":true,"view_counts_everywhere_api_enabled":true,"longform_notetweets_consumption_enabled":true,"responsive_web_twitter_article_tweet_consumption_enabled":true,"content_disclosure_indicator_enabled":true,"content_disclosure_ai_generated_indicator_enabled":true,"tweet_awards_web_tipping_enabled":false,"responsive_web_grok_show_grok_translated_post":true,"responsive_web_grok_analysis_button_from_backend":true,"post_ctas_fetch_enabled":true,"freedom_of_speech_not_reach_fetch_enabled":true,"standardized_nudges_misinfo":true,"tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled":true,"longform_notetweets_rich_text_read_enabled":true,"longform_notetweets_inline_media_enabled":false,"responsive_web_nested_quote_preview_enabled":true,"responsive_web_grok_image_annotation_enabled":true,"responsive_web_grok_imagine_annotation_enabled":true,"responsive_web_grok_community_note_auto_translation_is_enabled":true,"responsive_web_enhance_cards_enabled":false}`
+	noteFeaturesJSON   = `{"longform_notetweets_creation_enabled":true,"longform_notetweets_richtext_consumption_enabled":true,"articles_preview_enabled":true,"tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled":true,"responsive_web_graphql_timeline_navigation_enabled":true,"responsive_web_edit_tweet_api_enabled":true,"longform_notetweets_consumption_enabled":true,"longform_notetweets_rich_text_read_enabled":true,"longform_notetweets_inline_media_enabled":true,"view_counts_everywhere_api_enabled":true}`
+	userFieldToggles   = `{"withAuxiliaryUserLabels":false}`
+	viewerFieldToggles = `{"isDelegate":false,"withPayments":false,"withDmBlocks":false,"withAuxiliaryUserLabels":false}`
+	feedFieldToggles   = `{"withArticlePlainText":true}`
 )
 
 type httpTransport struct {
@@ -313,7 +315,10 @@ func (t *httpTransport) inspectGraphQLErrors(body []byte, opName string, hdr htt
 
 func (t *httpTransport) doGraphQLGET(ctx context.Context, opName, variablesJSON, featuresJSON, togglesJSON string, requireAuth bool) ([]byte, error) {
 	t.maybeRefreshManifest(ctx)
-	qid := t.queryID(opName)
+	qid := strings.TrimSpace(t.queryID(opName))
+	if qid == "" {
+		return nil, domain.WrapError(domain.ErrNotFound, fmt.Sprintf("x %s queryId is not configured", opName))
+	}
 	q := url.Values{"variables": {variablesJSON}, "features": {featuresJSON}}
 	if togglesJSON != "" {
 		q.Set("fieldToggles", togglesJSON)
@@ -344,6 +349,12 @@ func (t *httpTransport) doGraphQLGET(ctx context.Context, opName, variablesJSON,
 			return nil, readErr
 		}
 		if resp.StatusCode >= 400 {
+			var check map[string]any
+			if json.Unmarshal(body, &check) == nil {
+				if _, _, gqlErr := t.inspectGraphQLErrors(body, opName, resp.Header, t.now().UTC(), true); gqlErr != nil {
+					return nil, gqlErr
+				}
+			}
 			return nil, mapHTTPError(resp.StatusCode, fmt.Sprintf("x %s failed", opName), resp.Header, t.now().UTC(), true)
 		}
 		if hasData, _, gqlErr := t.inspectGraphQLErrors(body, opName, resp.Header, t.now().UTC(), true); !hasData && gqlErr != nil {
@@ -512,4 +523,73 @@ func (t *httpTransport) doREST(ctx context.Context, baseURL, method, path string
 		return nil, domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("x REST %s returned unexpected HTML response", path), domain.WithRetryable(true, 0))
 	}
 	return body, nil
+}
+
+func (t *httpTransport) doWebPageGET(ctx context.Context, path string) ([]byte, error) {
+	if !t.HasAuthTicket() {
+		return nil, domain.WrapError(domain.ErrAuthRequired, "operation requires authenticated X session credentials",
+			domain.WithRemediation("submit auth_token and ct0 via SubmitAuth"))
+	}
+	startRaw := strings.TrimRight(t.webBaseURL, "/") + path
+	curURL, err := url.Parse(startRaw)
+	if err != nil {
+		return nil, wrapTransportError(err)
+	}
+	clientCopy := *t.client
+	clientCopy.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	for hop := 0; hop < 3; hop++ {
+		creds := t.CredentialsSnapshot()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, curURL.String(), nil)
+		if err != nil {
+			return nil, wrapTransportError(err)
+		}
+		// Browser navigation headers only: X rejects navigation URLs carrying Authorization: Bearer with HTTP 401.
+		req.Header.Set("cookie", creds.Cookie)
+		req.Header.Set("user-agent", t.userAgent)
+		req.Header.Set("accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+		resp, err := clientCopy.Do(req)
+		if err != nil {
+			return nil, wrapTransportError(err)
+		}
+		t.mergeSetCookies(resp.Header)
+		if resp.StatusCode == http.StatusMovedPermanently ||
+			resp.StatusCode == http.StatusFound ||
+			resp.StatusCode == http.StatusSeeOther ||
+			resp.StatusCode == http.StatusTemporaryRedirect ||
+			resp.StatusCode == http.StatusPermanentRedirect {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 16<<10))
+			_ = resp.Body.Close()
+			loc := strings.TrimSpace(resp.Header.Get("Location"))
+			if loc == "" {
+				return nil, mapHTTPError(resp.StatusCode, fmt.Sprintf("x web %s redirected without location", path), resp.Header, t.now().UTC(), true)
+			}
+			locURL, perr := url.Parse(loc)
+			if perr != nil {
+				return nil, mapHTTPError(resp.StatusCode, fmt.Sprintf("x web %s redirected to invalid location", path), resp.Header, t.now().UTC(), true)
+			}
+			nextURL := curURL.ResolveReference(locURL)
+			lowPath := strings.ToLower(nextURL.Path)
+			if strings.Contains(lowPath, "/login") || strings.Contains(lowPath, "/i/flow/login") {
+				return nil, domain.WrapError(domain.ErrAuthRequired, "X web session redirected to login",
+					domain.WithRemediation("submit fresh auth_token and ct0 cookies via SubmitAuth"))
+			}
+			if hop < 2 && strings.EqualFold(nextURL.Scheme, curURL.Scheme) && strings.EqualFold(nextURL.Host, curURL.Host) {
+				curURL = nextURL
+				continue
+			}
+			return nil, mapHTTPError(resp.StatusCode, fmt.Sprintf("x web %s redirected", path), resp.Header, t.now().UTC(), true)
+		}
+		body, readErr := providerkit.ReadBounded(resp.Body, 2<<20)
+		_ = resp.Body.Close()
+		if readErr != nil {
+			return nil, readErr
+		}
+		if resp.StatusCode >= 400 {
+			return nil, mapHTTPError(resp.StatusCode, fmt.Sprintf("x web %s failed", path), resp.Header, t.now().UTC(), true)
+		}
+		return body, nil
+	}
+	return nil, domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("x web %s exceeded redirect limit", path))
 }

@@ -252,7 +252,20 @@ func TestXWebSelfProfileViaAccountSettingsWhenVerifyCredentialsReturns404(t *tes
 			}
 			_, _ = w.Write([]byte(`{"screen_name":"alice"}`))
 		case r.URL.Path == "/1.1/account/multi/list.json":
+			if !hasValidTok {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"errors":[{"code":32,"message":"Could not authenticate you."}]}`))
+				return
+			}
+			if !userFail {
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"errors":[{"message":"Sorry, that page does not exist","code":34}]}`))
+				return
+			}
 			_, _ = w.Write([]byte(`{"users":[{"user_id":100,"user_id_str":"100","screen_name":"alice","name":"Alice Multi","avatar_image_url":"https://pbs.twimg.com/profile_images/alice.png"}]}`))
+		case strings.Contains(r.URL.Path, "/Viewer"):
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"errors":[{"message":"Sorry, that page does not exist","code":34}]}`))
 		case strings.Contains(r.URL.Path, "/UserByScreenName"):
 			if userFail {
 				w.WriteHeader(http.StatusForbidden)
@@ -326,10 +339,208 @@ func TestXWebSelfProfileViaAccountSettingsWhenVerifyCredentialsReturns404(t *tes
 		t.Fatalf("unexpected fallback self entity: %+v", entFB)
 	}
 
-	// When settings.json returns 401, GetEntity(Self) must return ErrAuthRequired.
+	// When multi/list.json returns 401, GetEntity(Self) must return ErrAuthRequired.
 	drvBad := newDrv("x-web-settings-bad", "tok-bad")
 	epBad, _ := provider.As[provider.EntityPort](drvBad)
 	if _, err := epBad.GetEntity(context.Background(), provider.GetEntityRequest{Subject: domain.SelfSubject()}); !errors.Is(err, domain.ErrAuthRequired) {
-		t.Fatalf("expected ErrAuthRequired for 401 settings.json, got %v", err)
+		t.Fatalf("expected ErrAuthRequired for 401 multi/list.json, got %v", err)
 	}
+}
+
+func TestXWebSelfProfileCascadeWhenLegacyV11EndpointsReturn404(t *testing.T) {
+	notFound34 := func(w http.ResponseWriter) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"errors":[{"message":"Sorry, that page does not exist","code":34}]}`))
+	}
+	newDrv := func(t *testing.T, srv *httptest.Server, id string) provider.AccountDriver {
+		t.Helper()
+		drv, err := xweb.NewFactory(xweb.WithHTTPClient(srv.Client())).NewDriver(context.Background(), provider.AccountConfig{
+			AccountID: id,
+			Config: map[string]any{
+				"auth_token":         "tok-ok",
+				"ct0":                "csrf-ok",
+				"api_base_url":       srv.URL,
+				"guest_api_base_url": srv.URL,
+				"upload_base_url":    srv.URL,
+				"web_base_url":       srv.URL,
+			},
+		}, provider.HostServices{})
+		if err != nil {
+			t.Fatalf("NewDriver(%s): %v", id, err)
+		}
+		if err := drv.Start(context.Background()); err != nil {
+			t.Fatalf("Start(%s): %v", id, err)
+		}
+		t.Cleanup(func() { _ = drv.Stop(context.Background()) })
+		return drv
+	}
+
+	t.Run("multi_list_string_user_id_and_following", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.URL.Path == "/1.1/account/settings.json", r.URL.Path == "/1.1/account/verify_credentials.json":
+				notFound34(w)
+			case r.URL.Path == "/1.1/account/multi/list.json":
+				_, _ = w.Write([]byte(`{"users":[{"user_id":"100","screen_name":"alice","name":"Alice StringID","is_auth_valid":true,"avatar_image_url":"https://pbs.twimg.com/a.png"}]}`))
+			case strings.Contains(r.URL.Path, "/UserByScreenName"):
+				_, _ = w.Write([]byte(`{"data":{"user":{"result":{"rest_id":"100","core":{"name":"Alice Full","screen_name":"alice"}}}}}`))
+			case strings.Contains(r.URL.Path, "/Following"):
+				_, _ = w.Write([]byte(`{"data":{"user":{"result":{"timeline":{"timeline":{"instructions":[{"entries":[{"user_results":{"result":{"rest_id":"200","core":{"name":"Bob","screen_name":"bob"}}}}]}]}}}}}}`))
+			default:
+				notFound34(w)
+			}
+		}))
+		defer srv.Close()
+
+		drv := newDrv(t, srv, "x-web-ml-ok")
+		ep, _ := provider.As[provider.EntityPort](drv)
+		ent, err := ep.GetEntity(context.Background(), provider.GetEntityRequest{Subject: domain.SelfSubject()})
+		if err != nil {
+			t.Fatalf("GetEntity(Self) failed: %v", err)
+		}
+		if ent.Handle != "alice" || ent.Name != "Alice Full" || ent.Extras["x.rest_id"] != "100" {
+			t.Fatalf("unexpected entity: %+v", ent)
+		}
+		rp, _ := provider.As[provider.RelationPort](drv)
+		rels, err := rp.ListRelations(context.Background(), provider.ListRelationsRequest{Kind: domain.RelationKindFollowing})
+		if err != nil || len(rels.Edges) != 1 || rels.Edges[0].Entity.Handle != "bob" {
+			t.Fatalf("ListRelations(Following) failed: edges=%+v err=%v", rels.Edges, err)
+		}
+	})
+
+	t.Run("multi_list_is_auth_valid_false", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Path == "/1.1/account/multi/list.json" {
+				_, _ = w.Write([]byte(`{"users":[{"user_id":"100","screen_name":"alice","is_auth_valid":false}]}`))
+				return
+			}
+			t.Fatalf("unexpected fallback request to %s after is_auth_valid=false", r.URL.Path)
+		}))
+		defer srv.Close()
+
+		drv := newDrv(t, srv, "x-web-ml-invalid")
+		ep, _ := provider.As[provider.EntityPort](drv)
+		if _, err := ep.GetEntity(context.Background(), provider.GetEntityRequest{Subject: domain.SelfSubject()}); !errors.Is(err, domain.ErrAuthRequired) {
+			t.Fatalf("expected ErrAuthRequired, got %v", err)
+		}
+	})
+
+	t.Run("multi_list_is_suspended", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Path == "/1.1/account/multi/list.json" {
+				_, _ = w.Write([]byte(`{"users":[{"user_id":"100","screen_name":"alice","is_auth_valid":true,"is_suspended":true}]}`))
+				return
+			}
+			t.Fatalf("unexpected fallback request to %s after is_suspended=true", r.URL.Path)
+		}))
+		defer srv.Close()
+
+		drv := newDrv(t, srv, "x-web-ml-suspended")
+		ep, _ := provider.As[provider.EntityPort](drv)
+		if _, err := ep.GetEntity(context.Background(), provider.GetEntityRequest{Subject: domain.SelfSubject()}); !errors.Is(err, domain.ErrAuthRequired) {
+			t.Fatalf("expected ErrAuthRequired, got %v", err)
+		}
+	})
+
+	t.Run("graphql_viewer_fallback", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/graphql/TpQxQtWMTMnIAMPlMGMqNw/Viewer" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"data":{"viewer":{"user_results":{"result":{"rest_id":"783214","core":{"name":"Alice Viewer","screen_name":"alice_v"},"relationship_counts":{"followers":42,"following":7},"tweet_counts":{"tweets":15}}}}}}`))
+				return
+			}
+			notFound34(w)
+		}))
+		defer srv.Close()
+
+		drv := newDrv(t, srv, "x-web-viewer")
+		ep, _ := provider.As[provider.EntityPort](drv)
+		ent, err := ep.GetEntity(context.Background(), provider.GetEntityRequest{Subject: domain.SelfSubject()})
+		if err != nil {
+			t.Fatalf("GetEntity(Self) via Viewer failed: %v", err)
+		}
+		if ent.Handle != "alice_v" || ent.Name != "Alice Viewer" || ent.Extras["x.rest_id"] != "783214" || ent.Extras["x.followers_count"] != int64(42) {
+			t.Fatalf("unexpected Viewer entity: %+v", ent)
+		}
+		rp, _ := provider.As[provider.RelationPort](drv)
+		// Calling ensureSelfUserID must reuse recorded TWID without re-failing.
+		_, err = rp.ListRelations(context.Background(), provider.ListRelationsRequest{Kind: domain.RelationKindFollowing})
+		// Expect Following 404 (not auth error) because TWID was already populated by Viewer.
+		if !errors.Is(err, domain.ErrNotFound) {
+			t.Fatalf("expected Following ErrNotFound using Viewer TWID, got %v", err)
+		}
+	})
+
+	t.Run("settings_account_html_fallback_without_auth_header", func(t *testing.T) {
+		sawAuthHeader := false
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/settings/account" {
+				if r.Header.Get("Authorization") != "" {
+					sawAuthHeader = true
+				}
+				w.Header().Set("Content-Type", "text/html")
+				_, _ = w.Write([]byte(`<html><script>self.__next_f.push("{\"name\":\"Alice HTML\",\"screen_name\":\"alice_html\"}")</script><a href="/settings?user_id=100">id</a></html>`))
+				return
+			}
+			notFound34(w)
+		}))
+		defer srv.Close()
+
+		drv := newDrv(t, srv, "x-web-html")
+		ep, _ := provider.As[provider.EntityPort](drv)
+		ent, err := ep.GetEntity(context.Background(), provider.GetEntityRequest{Subject: domain.SelfSubject()})
+		if err != nil {
+			t.Fatalf("GetEntity(Self) via HTML failed: %v", err)
+		}
+		if sawAuthHeader {
+			t.Fatal("settings/account navigation request must not send Authorization header")
+		}
+		if ent.Handle != "alice_html" || ent.Name != "Alice HTML" || ent.Extras["x.rest_id"] != "100" {
+			t.Fatalf("unexpected HTML self entity: %+v", ent)
+		}
+	})
+
+	t.Run("settings_account_redirect_to_login", func(t *testing.T) {
+		var srv *httptest.Server
+		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/settings/account" {
+				w.Header().Set("Location", srv.URL+"/i/flow/login")
+				w.WriteHeader(http.StatusFound)
+				return
+			}
+			notFound34(w)
+		}))
+		defer srv.Close()
+
+		drv := newDrv(t, srv, "x-web-login-redir")
+		ep, _ := provider.As[provider.EntityPort](drv)
+		if _, err := ep.GetEntity(context.Background(), provider.GetEntityRequest{Subject: domain.SelfSubject()}); !errors.Is(err, domain.ErrAuthRequired) {
+			t.Fatalf("expected ErrAuthRequired on login redirect, got %v", err)
+		}
+	})
+
+	t.Run("empty_multi_list_and_viewer_returns_auth_required", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.URL.Path == "/1.1/account/multi/list.json":
+				_, _ = w.Write([]byte(`{"users":[]}`))
+			case strings.Contains(r.URL.Path, "/Viewer"):
+				_, _ = w.Write([]byte(`{"data":{"viewer":{}}}`))
+			default:
+				notFound34(w)
+			}
+		}))
+		defer srv.Close()
+
+		drv := newDrv(t, srv, "x-web-empty-auth")
+		ep, _ := provider.As[provider.EntityPort](drv)
+		if _, err := ep.GetEntity(context.Background(), provider.GetEntityRequest{Subject: domain.SelfSubject()}); !errors.Is(err, domain.ErrAuthRequired) {
+			t.Fatalf("expected ErrAuthRequired for empty multi/list and Viewer, got %v", err)
+		}
+	})
 }

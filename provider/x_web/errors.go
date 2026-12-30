@@ -94,7 +94,7 @@ func classifyGraphQLError(code int, msg, opName string, hdr http.Header, now tim
 	case code == 187 || strings.Contains(low, "duplicate"):
 		return false, domain.WrapError(domain.ErrAlreadyExists, fmt.Sprintf("x %s duplicate content: %s", opName, clean),
 			domain.WithDetail("graphql_code", code))
-	case code == 32 || code == 64 || code == 215 || code == 239 || code == 353 ||
+	case code == 32 || code == 64 || code == 89 || code == 215 || code == 239 || code == 326 || code == 353 ||
 		strings.Contains(low, "bad guest token") || strings.Contains(low, "authenticate") ||
 		strings.Contains(low, "csrf") || strings.Contains(low, "invalid token"):
 		return !authed, domain.WrapError(domain.ErrAuthRequired, fmt.Sprintf("x %s authentication rejected: %s", opName, clean),

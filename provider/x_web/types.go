@@ -23,6 +23,7 @@ const (
 	maxMediaBytes           = 64 << 20
 	defaultUploadChunkBytes = 2 << 20
 
+	defaultQueryViewer                   = "TpQxQtWMTMnIAMPlMGMqNw"
 	defaultQueryUserByScreenName         = "AMIBMjtxEEATh4z8V9GtRg"
 	defaultQueryUserByRestID             = "mxaYWwt52eAb6OAzYHMVzg"
 	defaultQueryUserTweets               = "mN2hRhHZqFTDnh7vOo1O7A"
@@ -52,6 +53,7 @@ const (
 
 func defaultQueryIDs() map[string]string {
 	return map[string]string{
+		"Viewer":                   defaultQueryViewer,
 		"UserByScreenName":         defaultQueryUserByScreenName,
 		"UserByRestId":             defaultQueryUserByRestID,
 		"UserTweets":               defaultQueryUserTweets,

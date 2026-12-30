@@ -22,6 +22,13 @@ type gqlUser struct {
 	ProfileBio *struct {
 		Description string `json:"description"`
 	} `json:"profile_bio"`
+	RelationshipCounts *struct {
+		Followers *int64 `json:"followers"`
+		Following *int64 `json:"following"`
+	} `json:"relationship_counts"`
+	TweetCounts *struct {
+		Tweets *int64 `json:"tweets"`
+	} `json:"tweet_counts"`
 	Legacy *struct {
 		Name            string `json:"name"`
 		ScreenName      string `json:"screen_name"`
@@ -73,6 +80,17 @@ func (u gqlUser) toEntity(accountID string, now time.Time) domain.Entity {
 		if u.Legacy.Verified {
 			verified = true
 		}
+	}
+	if u.RelationshipCounts != nil {
+		if followers == 0 && u.RelationshipCounts.Followers != nil {
+			followers = *u.RelationshipCounts.Followers
+		}
+		if friends == 0 && u.RelationshipCounts.Following != nil {
+			friends = *u.RelationshipCounts.Following
+		}
+	}
+	if u.TweetCounts != nil && statuses == 0 && u.TweetCounts.Tweets != nil {
+		statuses = *u.TweetCounts.Tweets
 	}
 	return domain.Entity{
 		Subject:   domain.UserSubject(u.RestID),

@@ -11,6 +11,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -242,106 +243,391 @@ func (d *Driver) resolveRestID(ctx context.Context, userRef string) (string, err
 	return ent.Subject.ID, nil
 }
 
+type flexibleID string
+
+func (f *flexibleID) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		*f = ""
+		return nil
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return err
+		}
+		*f = flexibleID(strings.TrimSpace(s))
+		return nil
+	}
+	var n json.Number
+	if err := json.Unmarshal(trimmed, &n); err != nil {
+		return err
+	}
+	if _, err := strconv.ParseUint(n.String(), 10, 64); err != nil {
+		*f = ""
+		return nil
+	}
+	*f = flexibleID(n.String())
+	return nil
+}
+
+var (
+	reHTMLScreenName  = regexp.MustCompile(`\\?"screen_name\\?"\s*:\s*\\?"([A-Za-z0-9_]{1,32})\\?"`)
+	reHTMLUserID      = regexp.MustCompile(`\\?"(?:user_id|id_str)\\?"\s*:\s*\\?"(\d{1,30})\\?"`)
+	reHTMLUserIDHref  = regexp.MustCompile(`user_id=(\d{1,30})`)
+	reHTMLNamePlain   = regexp.MustCompile(`"name"\s*:\s*"([^"\\]{1,128}(?:\\.[^"\\]{0,128})*)"`)
+	reHTMLNameEscaped = regexp.MustCompile(`\\"name\\"\s*:\s*\\"([^"\\]{1,128}(?:\\\\.[^"\\]{0,128})*)\\"`)
+)
+
+func (d *Driver) recordSelfTWID(restID string) {
+	restID = strings.TrimSpace(restID)
+	if restID == "" {
+		return
+	}
+	d.tr.mu.Lock()
+	if d.tr.creds.TWID == "" {
+		d.tr.creds.TWID = restID
+	}
+	d.tr.mu.Unlock()
+}
+
+func isFatalSelfProfileErr(err error) bool {
+	return errors.Is(err, domain.ErrAuthRequired) ||
+		errors.Is(err, domain.ErrPermissionDenied) ||
+		errors.Is(err, domain.ErrRateLimited) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded)
+}
+
+func (d *Driver) finalizeSelfEntity(ctx context.Context, screenName, restID, displayName, avatarURL string, verified bool) domain.Entity {
+	screenName = normalizeHandle(screenName)
+	restID = strings.TrimSpace(restID)
+	displayName = strings.TrimSpace(displayName)
+	avatarURL = strings.TrimSpace(avatarURL)
+
+	var enriched domain.Entity
+	var enrichErr error
+	if screenName != "" {
+		enriched, enrichErr = d.getUserByScreenName(ctx, screenName)
+	} else if restID != "" {
+		enriched, enrichErr = d.getUserByRestID(ctx, restID)
+	} else {
+		enrichErr = errors.New("missing self identifier")
+	}
+
+	if enrichErr == nil {
+		finalID := defaultStr(extraString(enriched.Extras, "x.rest_id"), defaultStr(enriched.Subject.ID, restID))
+		d.recordSelfTWID(finalID)
+		extras := enriched.Extras.Clone()
+		if extras == nil {
+			extras = domain.Extras{}
+		}
+		extras["x.rest_id"] = finalID
+		return domain.Entity{
+			Subject:   domain.SelfSubject(),
+			AccountID: d.Config().AccountID,
+			Platform:  Platform,
+			Handle:    defaultStr(enriched.Handle, screenName),
+			Name:      defaultStr(enriched.Name, defaultStr(displayName, screenName)),
+			Bio:       enriched.Bio,
+			AvatarURL: defaultStr(enriched.AvatarURL, avatarURL),
+			Verified:  enriched.Verified || verified,
+			UpdatedAt: d.Now(),
+			Extras:    extras,
+		}
+	}
+
+	restID = defaultStr(restID, d.tr.SelfUserID())
+	d.recordSelfTWID(restID)
+	return domain.Entity{
+		Subject:   domain.SelfSubject(),
+		AccountID: d.Config().AccountID,
+		Platform:  Platform,
+		Handle:    screenName,
+		Name:      defaultStr(displayName, screenName),
+		AvatarURL: avatarURL,
+		Verified:  verified,
+		UpdatedAt: d.Now(),
+		Extras: domain.Extras{
+			"x.rest_id": restID,
+		},
+	}
+}
+
 func (d *Driver) getOwnProfile(ctx context.Context) (domain.Entity, error) {
-	body, err := d.tr.doREST(ctx, d.tr.apiBaseURL, http.MethodGet, "/1.1/account/settings.json", nil, nil, nil)
-	if err == nil {
-		var settings struct {
-			ScreenName string `json:"screen_name"`
+	var lastErr error
+	sawEmptyAuthPayload := false
+
+	// Strategy 1: GET /1.1/account/multi/list.json
+	if ent, emptyAuth, err := d.getOwnProfileViaMultiList(ctx); err == nil && !emptyAuth {
+		return ent, nil
+	} else if err != nil {
+		if isFatalSelfProfileErr(err) {
+			return domain.Entity{}, err
 		}
-		if uerr := json.Unmarshal(body, &settings); uerr != nil {
-			return domain.Entity{}, domain.WrapError(domain.ErrUpstreamTemporary, "failed to decode account/settings", domain.WithRetryable(true, 0))
+		lastErr = err
+	} else if emptyAuth {
+		sawEmptyAuthPayload = true
+	}
+
+	// Strategy 2: GraphQL Viewer
+	if ent, emptyAuth, err := d.getOwnProfileViaViewer(ctx); err == nil && !emptyAuth {
+		return ent, nil
+	} else if err != nil {
+		if isFatalSelfProfileErr(err) {
+			return domain.Entity{}, err
 		}
-		if screenName := normalizeHandle(settings.ScreenName); screenName != "" {
-			if ent, uerr := d.getUserByScreenName(ctx, screenName); uerr == nil {
-				restID := defaultStr(extraString(ent.Extras, "x.rest_id"), ent.Subject.ID)
-				if restID != "" {
-					d.tr.mu.Lock()
-					if d.tr.creds.TWID == "" {
-						d.tr.creds.TWID = restID
-					}
-					d.tr.mu.Unlock()
-				}
-				extras := ent.Extras.Clone()
-				if extras == nil {
-					extras = domain.Extras{}
-				}
-				extras["x.rest_id"] = restID
+		lastErr = err
+	} else if emptyAuth {
+		sawEmptyAuthPayload = true
+	}
+
+	// Strategy 3: GET /1.1/account/settings.json
+	if ent, err := d.getOwnProfileViaSettings(ctx); err == nil {
+		return ent, nil
+	} else {
+		if isFatalSelfProfileErr(err) {
+			return domain.Entity{}, err
+		}
+		lastErr = err
+	}
+
+	// Strategy 4: GET /1.1/account/verify_credentials.json?skip_status=true
+	if ent, err := d.getOwnProfileViaVerifyCredentials(ctx); err == nil {
+		return ent, nil
+	} else {
+		if isFatalSelfProfileErr(err) {
+			return domain.Entity{}, err
+		}
+		lastErr = err
+	}
+
+	// Strategy 5: GET <webBaseURL>/settings/account (navigation headers only)
+	if ent, err := d.getOwnProfileViaSettingsPage(ctx); err == nil {
+		return ent, nil
+	} else {
+		if isFatalSelfProfileErr(err) {
+			return domain.Entity{}, err
+		}
+		if lastErr == nil {
+			lastErr = err
+		}
+	}
+
+	if sawEmptyAuthPayload {
+		return domain.Entity{}, domain.WrapError(domain.ErrAuthRequired, "X session cookie is not authenticated",
+			domain.WithRemediation("provide valid auth_token and ct0 cookies from a logged-in x.com browser session"))
+	}
+	if lastErr != nil {
+		return domain.Entity{}, lastErr
+	}
+	return domain.Entity{}, domain.WrapError(domain.ErrNotFound, "unable to resolve authenticated X profile")
+}
+
+func (d *Driver) getOwnProfileViaMultiList(ctx context.Context) (domain.Entity, bool, error) {
+	body, err := d.tr.doREST(ctx, d.tr.apiBaseURL, http.MethodGet, "/1.1/account/multi/list.json", nil, nil, nil)
+	if err != nil {
+		return domain.Entity{}, false, err
+	}
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return domain.Entity{}, false, domain.WrapError(domain.ErrUpstreamTemporary, "empty multi/list response", domain.WithRetryable(true, 0))
+	}
+
+	if trimmed[0] == '[' {
+		var legacyList []struct {
+			User *struct {
+				IDStr          string `json:"id_str"`
+				ScreenName     string `json:"screen_name"`
+				Name           string `json:"name"`
+				Description    string `json:"description"`
+				AvatarURL      string `json:"profile_image_url_https"`
+				FollowersCount *int64 `json:"followers_count"`
+				FriendsCount   int64  `json:"friends_count"`
+				StatusesCount  int64  `json:"statuses_count"`
+				Favourites     int64  `json:"favourites_count"`
+				ListedCount    int64  `json:"listed_count"`
+				Verified       bool   `json:"verified"`
+			} `json:"user"`
+		}
+		if err := json.Unmarshal(trimmed, &legacyList); err != nil {
+			return domain.Entity{}, false, domain.WrapError(domain.ErrUpstreamTemporary, "failed to decode legacy multi/list", domain.WithRetryable(true, 0))
+		}
+		if len(legacyList) == 0 {
+			return domain.Entity{}, true, nil
+		}
+		for _, item := range legacyList {
+			u := item.User
+			if u == nil {
+				continue
+			}
+			screenName := normalizeHandle(u.ScreenName)
+			restID := strings.TrimSpace(u.IDStr)
+			if screenName == "" && restID == "" {
+				continue
+			}
+			if u.FollowersCount != nil {
+				d.recordSelfTWID(restID)
 				return domain.Entity{
 					Subject:   domain.SelfSubject(),
 					AccountID: d.Config().AccountID,
 					Platform:  Platform,
-					Handle:    defaultStr(ent.Handle, screenName),
-					Name:      defaultStr(ent.Name, screenName),
-					Bio:       ent.Bio,
-					AvatarURL: ent.AvatarURL,
-					Verified:  ent.Verified,
+					Handle:    screenName,
+					Name:      defaultStr(u.Name, screenName),
+					Bio:       u.Description,
+					AvatarURL: u.AvatarURL,
+					Verified:  u.Verified,
 					UpdatedAt: d.Now(),
-					Extras:    extras,
-				}, nil
+					Extras: domain.Extras{
+						"x.rest_id":         restID,
+						"x.followers_count": *u.FollowersCount,
+						"x.friends_count":   u.FriendsCount,
+						"x.statuses_count":  u.StatusesCount,
+						"x.likes_count":     u.Favourites,
+						"x.listed_count":    u.ListedCount,
+					},
+				}, false, nil
 			}
-			// Do not fail valid settings.json auth if GraphQL user hydration fails.
-			restID := d.tr.SelfUserID()
-			displayName := screenName
-			avatarURL := ""
-			if restID == "" {
-				if mlBody, merr := d.tr.doREST(ctx, d.tr.apiBaseURL, http.MethodGet, "/1.1/account/multi/list.json", nil, nil, nil); merr == nil {
-					var ml struct {
-						Users []struct {
-							UserID     int64  `json:"user_id"`
-							UserIDStr  string `json:"user_id_str"`
-							IDStr      string `json:"id_str"`
-							ScreenName string `json:"screen_name"`
-							Name       string `json:"name"`
-							AvatarURL  string `json:"avatar_image_url"`
-						} `json:"users"`
-					}
-					if json.Unmarshal(mlBody, &ml) == nil {
-						for _, u := range ml.Users {
-							if strings.EqualFold(normalizeHandle(u.ScreenName), screenName) || len(ml.Users) == 1 {
-								if u.UserIDStr != "" {
-									restID = u.UserIDStr
-								} else if u.IDStr != "" {
-									restID = u.IDStr
-								} else if u.UserID > 0 {
-									restID = strconv.FormatInt(u.UserID, 10)
-								}
-								if strings.TrimSpace(u.Name) != "" {
-									displayName = strings.TrimSpace(u.Name)
-								}
-								if strings.TrimSpace(u.AvatarURL) != "" {
-									avatarURL = strings.TrimSpace(u.AvatarURL)
-								}
-								break
-							}
-						}
-					}
-				}
-			}
-			if restID != "" {
-				d.tr.mu.Lock()
-				if d.tr.creds.TWID == "" {
-					d.tr.creds.TWID = restID
-				}
-				d.tr.mu.Unlock()
-			}
-			return domain.Entity{
-				Subject:   domain.SelfSubject(),
-				AccountID: d.Config().AccountID,
-				Platform:  Platform,
-				Handle:    screenName,
-				Name:      displayName,
-				AvatarURL: avatarURL,
-				UpdatedAt: d.Now(),
-				Extras: domain.Extras{
-					"x.rest_id": restID,
-				},
-			}, nil
+			return d.finalizeSelfEntity(ctx, screenName, restID, u.Name, u.AvatarURL, u.Verified), false, nil
 		}
-	} else if !errors.Is(err, domain.ErrNotFound) {
-		return domain.Entity{}, err
+		return domain.Entity{}, true, nil
 	}
 
-	body, err = d.tr.doREST(ctx, d.tr.apiBaseURL, http.MethodGet, "/1.1/account/verify_credentials.json", url.Values{"skip_status": {"true"}}, nil, nil)
+	var errCheck struct {
+		Users  json.RawMessage `json:"users"`
+		Errors []struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		} `json:"errors"`
+	}
+	if err := json.Unmarshal(trimmed, &errCheck); err != nil {
+		return domain.Entity{}, false, domain.WrapError(domain.ErrUpstreamTemporary, "failed to decode account/multi/list", domain.WithRetryable(true, 0))
+	}
+	usersRaw := bytes.TrimSpace(errCheck.Users)
+	hasUsersField := len(usersRaw) > 0 && string(usersRaw) != "null"
+	if len(errCheck.Errors) > 0 && !hasUsersField {
+		first := errCheck.Errors[0]
+		_, gqlErr := classifyGraphQLError(first.Code, first.Message, "account/multi/list", nil, d.Now().UTC(), true)
+		return domain.Entity{}, false, gqlErr
+	}
+	if !hasUsersField {
+		return domain.Entity{}, false, domain.WrapError(domain.ErrNotFound, "account/multi/list response missing users")
+	}
+
+	type multiListUser struct {
+		UserID      flexibleID `json:"user_id"`
+		UserIDStr   string     `json:"user_id_str"`
+		IDStr       string     `json:"id_str"`
+		ScreenName  string     `json:"screen_name"`
+		Name        string     `json:"name"`
+		AvatarURL   string     `json:"avatar_image_url"`
+		IsVerified  bool       `json:"is_verified"`
+		IsAuthValid *bool      `json:"is_auth_valid"`
+		IsSuspended bool       `json:"is_suspended"`
+	}
+	var users []multiListUser
+	if err := json.Unmarshal(usersRaw, &users); err != nil {
+		return domain.Entity{}, false, domain.WrapError(domain.ErrUpstreamTemporary, "failed to decode multi/list users", domain.WithRetryable(true, 0))
+	}
+	if len(users) == 0 {
+		return domain.Entity{}, true, nil
+	}
+
+	selfID := d.tr.SelfUserID()
+	sawInvalidAuth := false
+	var chosen *multiListUser
+	for i := range users {
+		u := &users[i]
+		if u.IsAuthValid != nil && !*u.IsAuthValid {
+			sawInvalidAuth = true
+			continue
+		}
+		uid := defaultStr(strings.TrimSpace(u.UserIDStr), defaultStr(strings.TrimSpace(u.IDStr), string(u.UserID)))
+		if chosen == nil {
+			chosen = u
+		}
+		if selfID != "" && uid == selfID {
+			chosen = u
+			break
+		}
+	}
+	if chosen == nil {
+		if sawInvalidAuth {
+			return domain.Entity{}, false, domain.WrapError(domain.ErrAuthRequired, "X session cookie is not authenticated (multi/list is_auth_valid=false)",
+				domain.WithRemediation("submit fresh auth_token and ct0 cookies via SubmitAuth"))
+		}
+		return domain.Entity{}, true, nil
+	}
+	if chosen.IsSuspended {
+		return domain.Entity{}, false, domain.WrapError(domain.ErrAuthRequired, "X account is suspended",
+			domain.WithRemediation("verify account status on x.com"))
+	}
+	restID := defaultStr(strings.TrimSpace(chosen.UserIDStr), defaultStr(strings.TrimSpace(chosen.IDStr), string(chosen.UserID)))
+	screenName := normalizeHandle(chosen.ScreenName)
+	if screenName == "" && restID == "" {
+		return domain.Entity{}, true, nil
+	}
+	return d.finalizeSelfEntity(ctx, screenName, restID, chosen.Name, chosen.AvatarURL, chosen.IsVerified), false, nil
+}
+
+func (d *Driver) getOwnProfileViaViewer(ctx context.Context) (domain.Entity, bool, error) {
+	body, err := d.tr.doGraphQLGET(ctx, "Viewer", "{}", viewerFeaturesJSON, viewerFieldToggles, true)
+	if err != nil {
+		return domain.Entity{}, false, err
+	}
+	var resp struct {
+		Data struct {
+			Viewer struct {
+				UserResults struct {
+					Result *gqlUser `json:"result"`
+				} `json:"user_results"`
+			} `json:"viewer"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return domain.Entity{}, false, domain.WrapError(domain.ErrUpstreamTemporary, "failed to decode Viewer", domain.WithRetryable(true, 0))
+	}
+	u := resp.Data.Viewer.UserResults.Result
+	if u == nil {
+		return domain.Entity{}, true, nil
+	}
+	ent := u.toEntity(d.Config().AccountID, d.Now())
+	if ent.Subject.ID == "" && ent.Handle == "" {
+		return domain.Entity{}, true, nil
+	}
+	d.cacheEntity(ent)
+	restID := defaultStr(extraString(ent.Extras, "x.rest_id"), ent.Subject.ID)
+	d.recordSelfTWID(restID)
+	extras := ent.Extras.Clone()
+	if extras == nil {
+		extras = domain.Extras{}
+	}
+	extras["x.rest_id"] = restID
+	ent.Subject = domain.SelfSubject()
+	ent.Extras = extras
+	return ent, false, nil
+}
+
+func (d *Driver) getOwnProfileViaSettings(ctx context.Context) (domain.Entity, error) {
+	body, err := d.tr.doREST(ctx, d.tr.apiBaseURL, http.MethodGet, "/1.1/account/settings.json", nil, nil, nil)
+	if err != nil {
+		return domain.Entity{}, err
+	}
+	var settings struct {
+		ScreenName string `json:"screen_name"`
+	}
+	if err := json.Unmarshal(body, &settings); err != nil {
+		return domain.Entity{}, domain.WrapError(domain.ErrUpstreamTemporary, "failed to decode account/settings", domain.WithRetryable(true, 0))
+	}
+	screenName := normalizeHandle(settings.ScreenName)
+	if screenName == "" {
+		return domain.Entity{}, domain.WrapError(domain.ErrNotFound, "account/settings missing screen_name")
+	}
+	return d.finalizeSelfEntity(ctx, screenName, d.tr.SelfUserID(), screenName, "", false), nil
+}
+
+func (d *Driver) getOwnProfileViaVerifyCredentials(ctx context.Context) (domain.Entity, error) {
+	body, err := d.tr.doREST(ctx, d.tr.apiBaseURL, http.MethodGet, "/1.1/account/verify_credentials.json", url.Values{"skip_status": {"true"}}, nil, nil)
 	if err != nil {
 		return domain.Entity{}, err
 	}
@@ -360,13 +646,7 @@ func (d *Driver) getOwnProfile(ctx context.Context) (domain.Entity, error) {
 	if err := json.Unmarshal(body, &resp); err != nil {
 		return domain.Entity{}, domain.WrapError(domain.ErrUpstreamTemporary, "failed to decode verify_credentials", domain.WithRetryable(true, 0))
 	}
-	if resp.IDStr != "" {
-		d.tr.mu.Lock()
-		if d.tr.creds.TWID == "" {
-			d.tr.creds.TWID = resp.IDStr
-		}
-		d.tr.mu.Unlock()
-	}
+	d.recordSelfTWID(resp.IDStr)
 	return domain.Entity{
 		Subject:   domain.SelfSubject(),
 		AccountID: d.Config().AccountID,
@@ -385,6 +665,38 @@ func (d *Driver) getOwnProfile(ctx context.Context) (domain.Entity, error) {
 			"x.listed_count":    resp.ListedCount,
 		},
 	}, nil
+}
+
+func (d *Driver) getOwnProfileViaSettingsPage(ctx context.Context) (domain.Entity, error) {
+	body, err := d.tr.doWebPageGET(ctx, "/settings/account")
+	if err != nil {
+		return domain.Entity{}, err
+	}
+	html := string(body)
+	var screenName string
+	if m := reHTMLScreenName.FindStringSubmatch(html); len(m) > 1 {
+		screenName = normalizeHandle(m[1])
+	}
+	if screenName == "" {
+		return domain.Entity{}, domain.WrapError(domain.ErrNotFound, "settings/account HTML missing screen_name")
+	}
+	var restID string
+	if m := reHTMLUserID.FindStringSubmatch(html); len(m) > 1 {
+		restID = m[1]
+	} else if m := reHTMLUserIDHref.FindStringSubmatch(html); len(m) > 1 {
+		restID = m[1]
+	} else {
+		restID = d.tr.SelfUserID()
+	}
+	var displayName string
+	if m := reHTMLNameEscaped.FindStringSubmatch(html); len(m) > 1 {
+		raw := strings.ReplaceAll(strings.ReplaceAll(m[1], `\"`, `"`), `\\`, `\`)
+		displayName = strings.TrimSpace(raw)
+	} else if m := reHTMLNamePlain.FindStringSubmatch(html); len(m) > 1 {
+		raw := strings.ReplaceAll(strings.ReplaceAll(m[1], `\"`, `"`), `\\`, `\`)
+		displayName = strings.TrimSpace(raw)
+	}
+	return d.finalizeSelfEntity(ctx, screenName, restID, displayName, "", false), nil
 }
 
 func (d *Driver) ensureSelfUserID(ctx context.Context) (string, error) {
