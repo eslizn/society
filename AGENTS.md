@@ -6,7 +6,7 @@
 
 ## 1. Project Positioning
 
-**Society v2** is a **pure Go in-process capability abstraction SDK** for integrating **instant messaging (IM) and social/content platform protocols (official public APIs and private protocols)**. Its core responsibility is to normalize heterogeneous platforms, access channels (`official` / `private` / `mock`), and account kinds (`AccountKind`) into unified `SubjectRef`-addressed domain contracts, 13 real-protocol-backed orthogonal optional ports (48 methods), and a dual-layer flat capability model, implemented via 13 flat single-`NewFactory()` providers.
+**Society v2** is a **pure Go in-process capability abstraction SDK** for integrating **instant messaging (IM) and social/content platform protocols (official public APIs and private protocols)**. Its core responsibility is to normalize heterogeneous platforms, access channels (`official` / `private` / `mock`), and account kinds (`AccountKind`) into unified `SubjectRef`-addressed domain contracts, 13 real-protocol-backed orthogonal optional ports (48 methods), and a dual-layer flat capability model, implemented via 14 flat single-`NewFactory()` providers.
 
 This repository does not ship an admin panel, Web UI, CLI server binary, RPC/MCP protocol layer, script sandbox, or external daemon runtime.
 
@@ -22,7 +22,7 @@ The repository uses a 7-module Go workspace (`go.work`). Module dependency bound
 |---|---|---|---|
 | `.` | `github.com/eslizn/society` | Only `society/core`, `society/sdk` | Root facade: `society.New`, `NewFromEngine`, `NewMemoryStore`, functional `Option`s |
 | `core/` | `github.com/eslizn/society/core` | **0 external deps** (Go stdlib only) | `scope`, `event`, `i18n`, `capability`, `domain`, `security`, `engine`, `providerkit`, `seam/{provider,storage,webhook}`, `storage/memory` |
-| `provider/` | `github.com/eslizn/society/provider` | Only `society/core` (`societytest` for tests) | 12 flat single-`NewFactory()` providers (`mock`, `telegram_bot`, `telegram_mtproto`, `wechat_oa`, `x_api`, `x_web`, `tiktok_api`, `douyin_open`, `douyin_personal`, `xiaohongshu_personal`, `xueqiu_personal`, `dianping_personal`) + `internal/{telegramcommon,xcommon}` |
+| `provider/` | `github.com/eslizn/society/provider` | Only `society/core` (`societytest` for tests) | 13 flat single-`NewFactory()` providers (`mock`, `telegram_bot`, `telegram_mtproto`, `wechat_oa`, `x_api`, `x_web`, `tiktok_api`, `douyin_open`, `douyin_personal`, `xiaohongshu_personal`, `xueqiu_personal`, `dianping_personal`, `weibo_personal`) + `internal/{telegramcommon,xcommon}` |
 | `provider/wechat_personal/` | `github.com/eslizn/society/provider/wechat_personal` | Isolated `go.mod` (forbids `society`, `society/sdk`, `society/provider`, `society/tools/dev`) | `wechat.personal` (`private` / `personal`, `runtime.native_protocol`) pure-Go native Linux PC WeChat MMTLS protocol (27 caps, 8 ports) |
 | `sdk/` | `github.com/eslizn/society/sdk` | Only `society/core` | Unified `*sdk.Client`, `Backend`, `NewLocal`, 12 live single-value sub-clients |
 | `testing/societytest/` | `github.com/eslizn/society/testing/societytest` | Only `society/core` | `CoreSuite`, `CapabilityParitySuite`, and 13 auto-discovered `PortSuites` TCKs |
@@ -51,7 +51,7 @@ Sensitive fields are encrypted at rest via `core/security.SecretBox` (AES-256-GC
 
 ### Guardrail 5: Provider Naming, Structured Metadata & Interface Symmetry
 
-- Every provider directory exposes a single `NewFactory()` function and canonical `<platform>.<runtime>` or `<platform>.<account>_<channel>` type (`mock.memory`, `telegram.bot`, `telegram.mtproto`, `wechat.oa`, `wechat.personal`, `x.api_v2`, `x.web`, `tiktok.api`, `douyin.open_api`, `douyin.personal_web`, `xiaohongshu.personal_web`, `xueqiu.personal_web`, `dianping.personal_web`).
+- Every provider directory exposes a single `NewFactory()` function and canonical `<platform>.<runtime>` or `<platform>.<account>_<channel>` type (`mock.memory`, `telegram.bot`, `telegram.mtproto`, `wechat.oa`, `wechat.personal`, `x.api_v2`, `x.web`, `tiktok.api`, `douyin.open_api`, `douyin.personal_web`, `xiaohongshu.personal_web`, `xueqiu.personal_web`, `dianping.personal_web`, `weibo.personal_web`).
 - Every `ProviderDescriptor` must explicitly declare `AccessChannel` (`official` / `private` / `mock`), `AccountKind` (`personal` / `creator` / `official_account` / `bot` / `enterprise` / `merchant` / `open_authorized` / `guest` / `mock`), `MediaPolicy`, and `ExtraSchemas` using canonical scopes (`account`, `entity`, `relation`, `room`, `message`, `publication`, `draft`, `comment`, `interaction`, `collection`, `tag`, `media`, `event`).
 - Never declare a static capability not backed by a real protocol endpoint and its corresponding Go domain port interface.
 - `AccountDriver`, all 13 optional ports, and SDK methods must use explicit symmetrical verbs (`Get*` / `List*` / `Update*` / `Sync*` / `Act*` / `Send*` / `Edit*` / `Forward*` / `Publish*` / `Post*` / `Save*` / `Delete*` / `Set*`).
@@ -79,7 +79,7 @@ society/
 │   ├── seam/                   # 3 hexagonal seams: provider/, storage/, webhook/
 │   ├── security/               # SecretBox (AES-256-GCM/HKDF) + MediaSigner
 │   └── storage/memory/         # Built-in zero-dependency 7-interface storage.Store
-├── provider/                   # Shared zero-dep module hosting 12 flat providers + internal/
+├── provider/                   # Shared zero-dep module hosting 13 flat providers + internal/
 │   ├── wechat_personal/        # Isolated nested go.mod (pure-Go native Linux PC WeChat protocol)
 │   └── internal/               # Shared helpers (telegramcommon, xcommon)
 ├── sdk/                        # Only society/core: *sdk.Client and 12 live single-value sub-clients
@@ -95,7 +95,7 @@ society/
 
 1. **Full check suite**: Run `make fmt && make check` (`fmt-check`, `vet`, `test-race`, `doctor`, `demo`) and ensure all 7 modules pass.
 2. **Dependency & purity guard**: Confirm `make doctor` passes (`go.work` matches all on-disk `go.mod` files, zero forbidden dependencies, zero `os.Getenv`/`os.LookupEnv` in non-test code, zero UI/admin imports).
-3. **External consumer smoke check**: Confirm `go -C tools/dev run . smoke-consumer` passes under `GOWORK=off` loading all 13 providers.
+3. **External consumer smoke check**: Confirm `go -C tools/dev run . smoke-consumer` passes under `GOWORK=off` loading all 14 providers.
 4. **TCK verification**: When modifying a provider or `core/seam/provider`, verify all matching `testing/societytest` suites pass.
 5. **Documentation sync**: Keep `README.md`, `AGENTS.md`, `CHANGELOG.md`, and `docs/` aligned in 100% English whenever public APIs, module boundaries, capability ports, or security primitives change.
 

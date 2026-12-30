@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Weibo Personal Web & WebIM provider (`provider/weibo_personal`, `weibo.personal_web`)**
+  - Added pure-Go `weibo.personal_web` provider (31 caps, 9 ports) with Sina SSO QR login (`AuthQR`), background polling, auto-renewal, cross-domain cookie exchange, `XSRF-TOKEN` capture, and `AuthTicket` Cookie fallback.
+  - Added WebIM 1-on-1 direct-message and group-chat (`group:<gid>`) support (`MessagingPort` + non-destructive inbound polling without calling `clear_unread`) plus rolling-session keepalive to prevent 24-hour WebIM session expiry.
+  - Added Weibo PC Web AJAX support for profiles, user search, relations, feeds, publishing (text/image/gallery), comments, reactions, collections, media upload/download, and metrics.
+
 ### Changed
 
 - **Universal multi-method authentication, QR session lifecycle & pure-Go QR PNG encoding**

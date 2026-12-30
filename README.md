@@ -87,6 +87,7 @@ Read-only toggles, bucketed cooldowns, 24-hour duplicate protection, encrypted c
 | **Xiaohongshu** | `xiaohongshu.personal_web` | `private` | `personal` | QR, SMS, or Ticket · _gateway read-only (10 caps)_ | Notes & videos, private-note drafts, scheduling, comments, collections, metrics |
 | **Xueqiu** | `xueqiu.personal_web` | `private` | `personal` | Ticket · _anonymous read-only (10 caps)_ | User & stock-ticker feeds (e.g. `SH600519`), articles, publishing, bookmarks, metrics |
 | **Dianping** | `dianping.personal_web` | `private` | `personal` | Ticket · _gateway read-only (10–13 caps)_ | Shop profiles & reviews, user feeds, follow users/shops, saved shops & notes, metrics |
+| **Weibo** | `weibo.personal_web` | `private` | `personal` | QR code or Ticket | WebIM 1-on-1 DMs & group chats (`group:<gid>`), inbound polling, keepalive, feeds, publishing, comments, collections, metrics |
 | **X (Twitter)** | `x.api_v2` | `official` | `open_authorized` | OAuth2 or Ticket (plan-tier aware) | Tweets & threads, media, DMs, search, bookmarks, official metrics |
 | **X (Twitter)** | `x.web` | `private` | `personal` | Ticket · _guest fallback or `guest_only`_ | Zero-account user monitoring, DMs, threads, schedules, bookmark folders, articles |
 | **TikTok** | `tiktok.api` | `official` | `creator` | OAuth2 or Ticket + webhook | Video publishing, remote drafts, account & video metrics |
@@ -96,7 +97,7 @@ Read-only toggles, bucketed cooldowns, 24-hour duplicate protection, encrypted c
 
 ## Capability Matrix
 
-### Domain Overview (13 Channels × 13 Domains)
+### Domain Overview (14 Channels × 13 Domains)
 
 Legend: `●` Full support &nbsp;·&nbsp; `◐` Partial or fallback-gated &nbsp;·&nbsp; `○` Not supported
 
@@ -111,6 +112,7 @@ Legend: `●` Full support &nbsp;·&nbsp; `◐` Partial or fallback-gated &nbsp;
 | `xiaohongshu.personal_web` | ● | ◐ | ● | ○ | ○ | ● | ● | ● | ◐ | ○ | ● | ◐ | ○ |
 | `xueqiu.personal_web` | ◐ | ● | ● | ○ | ○ | ● | ○ | ◐ | ◐ | ○ | ● | ● | ○ |
 | `dianping.personal_web` | ◐ | ◐ | ◐ | ○ | ○ | ◐ | ○ | ◐ | ● | ◐ | ◐ | ● | ○ |
+| `weibo.personal_web` | ◐ | ● | ● | ○ | ● | ● | ○ | ◐ | ◐ | ○ | ● | ◐ | ○ |
 | `x.api_v2` | ◐ | ◐ | ● | ○ | ◐ | ● | ○ | ◐ | ◐ | ○ | ● | ◐ | ○ |
 | `x.web` | ◐ | ◐ | ● | ○ | ◐ | ● | ○ | ◐ | ◐ | ◐ | ● | ● | ○ |
 | `tiktok.api` | ◐ | ◐ | ○ | ○ | ○ | ◐ | ● | ○ | ○ | ○ | ○ | ◐ | ● |
@@ -326,7 +328,7 @@ if len(feed.Items) > 0 {
 
 > [!NOTE]
 > **Legal & Compliance**  
-> Private-protocol and guest adapters (`wechat.personal`, `douyin.personal_web`, `xiaohongshu.personal_web`, `xueqiu.personal_web`, `dianping.personal_web`, and `x.web`) are provided for authorized personal accounts, integration testing, and compliant research only. You are solely responsible for complying with each platform's Terms of Service, applicable laws, and privacy regulations. Society does not bypass CAPTCHAs, WAFs, or platform access controls.
+> Private-protocol and guest adapters (`wechat.personal`, `douyin.personal_web`, `xiaohongshu.personal_web`, `xueqiu.personal_web`, `dianping.personal_web`, `weibo.personal_web`, and `x.web`) are provided for authorized personal accounts, integration testing, and compliant research only. You are solely responsible for complying with each platform's Terms of Service, applicable laws, and privacy regulations. Society does not bypass CAPTCHAs, WAFs, or platform access controls.
 
 ---
 

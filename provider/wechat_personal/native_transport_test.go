@@ -1285,4 +1285,3 @@ func TestNativeSyncPopulatesSenderName(t *testing.T) {
 		t.Fatalf("unknown contact should not leak raw wxid as SenderName: ok=%v senderID=%q senderName=%q", ok, unknown.SenderID, unknown.SenderName)
 	}
 }
-

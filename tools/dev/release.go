@@ -424,6 +424,7 @@ import (
 	tiktokapi "github.com/eslizn/society/provider/tiktok_api"
 	wechatoa "github.com/eslizn/society/provider/wechat_oa"
 	wechatpersonal "github.com/eslizn/society/provider/wechat_personal"
+	weibopersonal "github.com/eslizn/society/provider/weibo_personal"
 	xapi "github.com/eslizn/society/provider/x_api"
 	xweb "github.com/eslizn/society/provider/x_web"
 	xiaohongshupersonal "github.com/eslizn/society/provider/xiaohongshu_personal"
@@ -446,6 +447,7 @@ func main() {
 		xiaohongshupersonal.NewFactory(),
 		xueqiupersonal.NewFactory(),
 		dianpingpersonal.NewFactory(),
+		weibopersonal.NewFactory(),
 	))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "society.New: %v\n", err)
@@ -458,8 +460,8 @@ func main() {
 		fmt.Fprintf(os.Stderr, "Providers.List: %v\n", err)
 		os.Exit(1)
 	}
-	if len(provs) != 13 {
-		fmt.Fprintf(os.Stderr, "expected 13 providers, got %d\n", len(provs))
+	if len(provs) != 14 {
+		fmt.Fprintf(os.Stderr, "expected 14 providers, got %d\n", len(provs))
 		os.Exit(1)
 	}
 	if _, err := client.Accounts().Create(ctx, engine.CreateAccountRequest{

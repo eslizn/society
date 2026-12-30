@@ -25,7 +25,7 @@ type AccountDriver interface {
 ```
 
 Every `ProviderDescriptor` declares:
-- `Type`: `<platform>.<runtime>` or `<platform>.<account>_<channel>` (13 providers).
+- `Type`: `<platform>.<runtime>` or `<platform>.<account>_<channel>` (14 providers).
 - `AccessChannel`: `official` | `private` | `mock`.
 - `AccountKind`: `personal` | `creator` | `official_account` | `bot` | `enterprise` | `merchant` | `open_authorized` | `guest` | `mock`.
 - `StaticCaps`: Theoretical flat capability set backed by real protocol endpoints.
@@ -85,6 +85,7 @@ All 12 live single-value SDK sub-clients on `*sdk.AccountHandle` (`Auth()`, `Ent
 | `xiaohongshu.personal_web` | `provider/xiaohongshu_personal` | 32 | 9 | Pure-Go `xhshow` signing (`XYS_`, `XYW_`, `x-s-common`, `x-rap-param`); polled QR (`AuthSessionManager` + `EncodeQRPNG` + risk-control `FallbackMethods: [ticket]`), SMS code, and validated Ticket auth; `xsec_token` round-trips via `SubjectRef.Token` & `Extras`; `RemoteDraftPort` stores private notes (`draft_mode="private_note"`); optional `data_gateway_url` fallback exposes 10 read-only caps under `SessionTierGuestReadOnly`. |
 | `xueqiu.personal_web` | `provider/xueqiu_personal` | 29 | 8 | First-class `SubjectSymbol` entity & stock timeline reads; HTML article publish & `ExtractArticle`; anonymous fallback (`allow_anonymous_fallback: true`) exposes 10 read-only caps under `SessionTierGuestReadOnly` with live ticket upgrade. |
 | `dianping.personal_web` | `provider/dianping_personal` | 23 | 9 | First-class `SubjectShop` entity, shop reviews, `RelationActUser` & `RelationActShop`, `CollectionNote`, `TagRead` (`TagScopeCollection`), `ExtractArticle`, PUA obfuscation flag (`ShopFacet.Obfuscated`, `dianping.text_obfuscated`); `data_gateway_url` fallback exposes 10 caps (13 when `member_id` is configured). |
+| `weibo.personal_web` | `provider/weibo_personal` | 31 | 9 | Sina SSO QR login (`AuthQR`) with cross-domain cookie exchange + `XSRF-TOKEN` capture and `AuthTicket` fallback; WebIM 1-on-1 DM & group chat (`group:<gid>`) messaging, inbound polling (without clearing native unread state), and rolling-session keepalive; Weibo AJAX social feeds, publishing, comments, reactions, collections, media upload/download, and metrics. |
 | `x.api_v2` | `provider/x_api` | 28 | 9 | Official X API v2 with OAuth2 (callback URL parsing) & verified one-shot `access_token` ticket injection, `plan_tier` gating, DMs, search, threads, media chunked upload, bookmarks, and metrics. |
 | `x.web` | `provider/x_web` | 33 | 10 | Unified X Web GraphQL/REST adapter merging former `x_guest` + `x_personal`: `guest_only: true` lock-down, `allow_guest_fallback: true` default (`SessionTierGuestReadOnly`), live `SubmitAuth` ticket hot-upgrade, bookmark folders (`TaxonomyPort`), scheduled posts, chunked media upload, and `ExtractArticle`. |
 | `tiktok.api` | `provider/tiktok_api` | 10 | 6 | Official Content Posting API v2 with OAuth2 (callback URL parsing) & verified one-shot `access_token` ticket injection, video publishing, remote drafts (`SkipDeleteRemoteDraft`), metrics, and HMAC webhooks. |
