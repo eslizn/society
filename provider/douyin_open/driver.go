@@ -39,7 +39,7 @@ type Driver struct {
 
 	mu       sync.RWMutex
 	oauth    *providerkit.OAuth2Manager
-	authHub  *providerkit.AuthWatcherHub
+	authMgr  *providerkit.AuthSessionManager
 	openID   string
 	eventSeq uint64
 }
@@ -64,8 +64,9 @@ func newDriver(desc provider.ProviderDescriptor, cfg provider.AccountConfig, hos
 	if cfg.Platform == "" {
 		cfg.Platform = Platform
 	}
+	base := providerkit.NewDriverBase(cfg, host, desc, 64)
 	d := &Driver{
-		DriverBase:   providerkit.NewDriverBase(cfg, host, desc, 64),
+		DriverBase:   base,
 		client:       client,
 		clientKey:    configString(cfg.Config, "client_key"),
 		clientSecret: configString(cfg.Config, "client_secret"),
@@ -74,7 +75,7 @@ func newDriver(desc provider.ProviderDescriptor, cfg provider.AccountConfig, hos
 		webhookSec:   configString(cfg.Config, "webhook_secret"),
 		apiBaseURL:   strings.TrimRight(defaultStr(configString(cfg.Config, "api_base_url"), defaultOpenAPIBaseURL), "/"),
 		authorizeURL: defaultStr(configString(cfg.Config, "authorize_url"), defaultOpenAPIAuthorize),
-		authHub:      providerkit.NewAuthWatcherHub(),
+		authMgr:      providerkit.NewAuthSessionManager(cfg.AccountID, base.Now),
 	}
 	initial := providerkit.OAuthTokens{
 		AccessToken:  configString(cfg.Config, "access_token"),
@@ -116,13 +117,13 @@ func (d *Driver) Stop(ctx context.Context) error {
 	if ctx != nil && ctx.Err() != nil {
 		return wrapTransportError("stop", ctx.Err())
 	}
-	d.authHub.Reset()
+	d.authMgr.Reset()
 	d.MarkStopped("stopped")
 	return nil
 }
 
 func (d *Driver) ResolveCapabilities(_ context.Context) capability.Report {
-	return d.BaseCapabilities(capability.AuthOAuth, capability.WebhookInbound)
+	return d.BaseCapabilities(capability.AuthOAuth, capability.AuthTicket, capability.WebhookInbound)
 }
 
 func (d *Driver) nextEventID() (uint64, string) {
@@ -134,6 +135,9 @@ func (d *Driver) nextEventID() (uint64, string) {
 }
 
 func (d *Driver) refreshOAuthTokens(ctx context.Context, refreshToken string) (providerkit.OAuthTokens, error) {
+	if d.clientKey == "" {
+		return providerkit.OAuthTokens{}, domain.WrapError(domain.ErrAuthRequired, "douyin.open_api client_key is required to refresh OAuth2 tokens")
+	}
 	form := url.Values{
 		"client_key":    {d.clientKey},
 		"grant_type":    {"refresh_token"},

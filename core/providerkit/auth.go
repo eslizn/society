@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"maps"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -315,12 +316,7 @@ func (m *OAuth2Manager) AccessToken(ctx context.Context) (string, error) {
 			}
 			m.tokens = newTok
 		}
-		call.tokens = newTok
-		call.err = err
-		m.refreshInFlt = nil
-		close(call.done)
 		m.mu.Unlock()
-
 		if err == nil && persistFn != nil {
 			patch := map[string]any{
 				"access_token":  newTok.AccessToken,
@@ -328,6 +324,12 @@ func (m *OAuth2Manager) AccessToken(ctx context.Context) (string, error) {
 			}
 			_ = persistFn(refreshCtx, patch, nil)
 		}
+		m.mu.Lock()
+		call.tokens = newTok
+		call.err = err
+		m.refreshInFlt = nil
+		close(call.done)
+		m.mu.Unlock()
 	}()
 
 	select {
@@ -339,4 +341,57 @@ func (m *OAuth2Manager) AccessToken(ctx context.Context) (string, error) {
 	case <-ctx.Done():
 		return "", ctx.Err()
 	}
+}
+
+// ParseOAuthCallbackInput extracts an OAuth 2.0 authorization code and state from
+// either a raw authorization code or a full redirect callback URL (e.g.
+// https://example.com/cb?code=...&state=...). It returns ErrPermissionDenied on
+// upstream OAuth errors or state mismatches.
+func ParseOAuthCallbackInput(codeOrURL, explicitState, fallbackSessionID string) (code, state string, err error) {
+	raw := strings.TrimSpace(codeOrURL)
+	state = strings.TrimSpace(explicitState)
+	fallback := strings.TrimSpace(fallbackSessionID)
+	urlState := ""
+
+	if strings.Contains(raw, "://") || strings.HasPrefix(raw, "?") || strings.Contains(raw, "code=") || strings.Contains(raw, "error=") {
+		parseTarget := raw
+		if strings.HasPrefix(parseTarget, "?") {
+			parseTarget = "https://oauth.local/cb" + parseTarget
+		} else if !strings.Contains(parseTarget, "://") {
+			parseTarget = "https://oauth.local/cb?" + parseTarget
+		}
+		u, parseErr := url.Parse(parseTarget)
+		if parseErr != nil {
+			return "", "", domain.WrapError(domain.ErrInvalidArgument, "invalid OAuth callback URL")
+		}
+		q := u.Query()
+		if oauthErr := strings.TrimSpace(q.Get("error")); oauthErr != "" {
+			desc := strings.TrimSpace(q.Get("error_description"))
+			if desc != "" {
+				return "", "", domain.WrapError(domain.ErrPermissionDenied, "OAuth authorization failed: "+oauthErr+": "+desc)
+			}
+			return "", "", domain.WrapError(domain.ErrPermissionDenied, "OAuth authorization failed: "+oauthErr)
+		}
+		if c := strings.TrimSpace(q.Get("code")); c != "" {
+			raw = c
+		}
+		urlState = strings.TrimSpace(q.Get("state"))
+	}
+
+	if urlState != "" && state != "" && urlState != state {
+		return "", "", domain.WrapError(domain.ErrPermissionDenied, "OAuth 2.0 state mismatch")
+	}
+	if state == "" {
+		state = urlState
+	}
+	if fallback != "" && state != "" && fallback != state {
+		return "", "", domain.WrapError(domain.ErrPermissionDenied, "OAuth 2.0 state mismatch")
+	}
+	if state == "" {
+		state = fallback
+	}
+	if raw == "" {
+		return "", "", domain.WrapError(domain.ErrInvalidArgument, "OAuth authorization code is required")
+	}
+	return raw, state, nil
 }

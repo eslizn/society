@@ -48,7 +48,7 @@ type Driver struct {
 	audited       bool
 
 	oauth       *providerkit.OAuth2Manager
-	authHub     *providerkit.AuthWatcherHub
+	authMgr     *providerkit.AuthSessionManager
 	redirectMap map[string]string
 	me          *ttUserInfo
 	openID      string
@@ -83,8 +83,9 @@ func newDriver(desc provider.ProviderDescriptor, cfg provider.AccountConfig, hos
 	if authURL == "" {
 		authURL = DefaultAuthorizeURL
 	}
+	base := providerkit.NewDriverBase(cfg, host, desc, 128)
 	d := &Driver{
-		DriverBase:    providerkit.NewDriverBase(cfg, host, desc, 128),
+		DriverBase:    base,
 		httpClient:    client,
 		clientKey:     configString(cfg.Config, "client_key"),
 		clientSecret:  configString(cfg.Config, "client_secret"),
@@ -93,7 +94,7 @@ func newDriver(desc provider.ProviderDescriptor, cfg provider.AccountConfig, hos
 		authorizeURL:  authURL,
 		webhookSecret: configString(cfg.Config, "webhook_secret"),
 		audited:       configBool(cfg.Config, "audited", true),
-		authHub:       providerkit.NewAuthWatcherHub(),
+		authMgr:       providerkit.NewAuthSessionManager(cfg.AccountID, base.Now),
 		redirectMap:   make(map[string]string),
 		openID:        configString(cfg.Config, "open_id"),
 	}
@@ -154,7 +155,7 @@ func (d *Driver) Stop(ctx context.Context) error {
 	if ctx != nil && ctx.Err() != nil {
 		return wrapTransportError(ctx.Err())
 	}
-	d.authHub.Reset()
+	d.authMgr.Reset()
 	d.MarkStopped("stopped")
 	return nil
 }
@@ -177,7 +178,7 @@ func (d *Driver) Health(ctx context.Context) provider.HealthReport {
 }
 
 func (d *Driver) ResolveCapabilities(_ context.Context) capability.Report {
-	rep := d.BaseCapabilities(capability.AuthOAuth, capability.WebhookInbound)
+	rep := d.BaseCapabilities(capability.AuthOAuth, capability.AuthTicket, capability.WebhookInbound)
 	d.mu.RLock()
 	audited := d.audited
 	d.mu.RUnlock()
@@ -199,6 +200,9 @@ func (d *Driver) nextID(prefix string) string {
 }
 
 func (d *Driver) refreshOAuthTokens(ctx context.Context, refreshToken string) (providerkit.OAuthTokens, error) {
+	if d.clientKey == "" {
+		return providerkit.OAuthTokens{}, domain.WrapError(domain.ErrAuthRequired, "tiktok.api client_key is required to refresh OAuth2 tokens")
+	}
 	form := url.Values{
 		"client_key":    {d.clientKey},
 		"client_secret": {d.clientSecret},

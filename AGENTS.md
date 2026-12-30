@@ -6,7 +6,7 @@
 
 ## 1. Project Positioning
 
-**Society v2** is a **pure Go in-process capability abstraction SDK** for integrating **instant messaging (IM) and social/content platform protocols (official public APIs and private protocols)**. Its core responsibility is to normalize heterogeneous platforms, access channels (`official` / `private` / `mock`), and account kinds (`AccountKind`) into unified `SubjectRef`-addressed domain contracts, 13 real-protocol-backed orthogonal optional ports (46 methods), and a dual-layer flat capability model, implemented via 13 flat single-`NewFactory()` providers.
+**Society v2** is a **pure Go in-process capability abstraction SDK** for integrating **instant messaging (IM) and social/content platform protocols (official public APIs and private protocols)**. Its core responsibility is to normalize heterogeneous platforms, access channels (`official` / `private` / `mock`), and account kinds (`AccountKind`) into unified `SubjectRef`-addressed domain contracts, 13 real-protocol-backed orthogonal optional ports (48 methods), and a dual-layer flat capability model, implemented via 13 flat single-`NewFactory()` providers.
 
 This repository does not ship an admin panel, Web UI, CLI server binary, RPC/MCP protocol layer, script sandbox, or external daemon runtime.
 
@@ -74,7 +74,7 @@ society/
 │   ├── engine/                 # Lifecycle, bucketed guardrails, WatchScheduler, DraftScheduleRunner
 │   ├── event/                  # EventBus, universal Waterfall hooks, ReentrancyGuard
 │   ├── i18n/                   # Multilingual text and Catalog
-│   ├── providerkit/            # DriverBase, OAuth2Manager, AuthWatcherHub, Media helpers, stubs
+│   ├── providerkit/            # DriverBase, OAuth2Manager, AuthSessionManager, EncodeQRPNG, Media helpers, stubs
 │   ├── scope/                  # Cordis-style LIFO reversible scopes
 │   ├── seam/                   # 3 hexagonal seams: provider/, storage/, webhook/
 │   ├── security/               # SecretBox (AES-256-GCM/HKDF) + MediaSigner

@@ -118,7 +118,7 @@ func TestXWebGuestFallbackAndHotUpgrade(t *testing.T) {
 		t.Fatalf("expected online guest_readonly fallback, got %+v", h)
 	}
 	rep := drv.ResolveCapabilities(context.Background())
-	if !rep.Has(capability.ContentRead) || !rep.Has(capability.InsightArticleExtract) || !rep.Has(capability.AuthCookie) {
+	if !rep.Has(capability.ContentRead) || !rep.Has(capability.InsightArticleExtract) || !rep.Has(capability.AuthTicket) {
 		t.Fatalf("missing guest caps: %v", rep.ActiveCaps.Slice())
 	}
 	if rep.Has(capability.PublishText) || rep.Has(capability.MessagingSend) {
@@ -175,8 +175,8 @@ func TestXWebGuestOnlyLockdown(t *testing.T) {
 	defer func() { _ = drv.Stop(context.Background()) }()
 
 	rep := drv.ResolveCapabilities(context.Background())
-	if rep.Has(capability.AuthCookie) || rep.Has(capability.PublishText) {
-		t.Fatalf("guest_only must disable AuthCookie and writes: %v", rep.ActiveCaps.Slice())
+	if rep.Has(capability.AuthTicket) || rep.Has(capability.PublishText) {
+		t.Fatalf("guest_only must disable AuthTicket and writes: %v", rep.ActiveCaps.Slice())
 	}
 	auth, _ := provider.As[provider.AuthPort](drv)
 	if _, err := auth.StartAuth(context.Background(), provider.StartAuthRequest{}); !errors.Is(err, domain.ErrPermissionDenied) {

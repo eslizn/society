@@ -22,7 +22,7 @@ type Driver struct {
 	mu        sync.RWMutex
 	webCfg    WebConfig
 	transport WebTransport
-	authHub   *providerkit.AuthWatcherHub
+	authMgr   *providerkit.AuthSessionManager
 	activeQR  string
 }
 
@@ -48,11 +48,12 @@ func newDriver(desc provider.ProviderDescriptor, cfg provider.AccountConfig, web
 	if cfg.Platform == "" {
 		cfg.Platform = Platform
 	}
+	base := providerkit.NewDriverBase(cfg, host, desc, 64)
 	return &Driver{
-		DriverBase: providerkit.NewDriverBase(cfg, host, desc, 64),
+		DriverBase: base,
 		webCfg:     webCfg,
 		transport:  tr,
-		authHub:    providerkit.NewAuthWatcherHub(),
+		authMgr:    providerkit.NewAuthSessionManager(cfg.AccountID, base.Now),
 	}
 }
 
@@ -80,7 +81,7 @@ func (d *Driver) Start(ctx context.Context) error {
 		d.SetState(domain.AccountStatusAuthRequired, domain.SessionTierAuthRequired, msg)
 		return nil
 	}
-	d.SetState(domain.AccountStatusAuthRequired, domain.SessionTierAuthRequired, "Douyin QR login or Cookie is required")
+	d.SetState(domain.AccountStatusAuthRequired, domain.SessionTierAuthRequired, "Douyin QR login or ticket is required")
 	return nil
 }
 
@@ -88,13 +89,13 @@ func (d *Driver) Stop(ctx context.Context) error {
 	if ctx != nil && ctx.Err() != nil {
 		return providerkit.MapTransportError(ctx.Err())
 	}
-	d.authHub.Reset()
+	d.authMgr.Reset()
 	d.MarkStopped("stopped")
 	return nil
 }
 
 func (d *Driver) ResolveCapabilities(_ context.Context) capability.Report {
-	return d.BaseCapabilities(capability.AuthQR, capability.AuthCookie)
+	return d.BaseCapabilities(capability.AuthQR, capability.AuthTicket)
 }
 
 func (d *Driver) persistSession(ctx context.Context, patch map[string]any, clearKeys []string) {

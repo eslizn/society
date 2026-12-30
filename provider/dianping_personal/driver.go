@@ -24,7 +24,7 @@ type Driver struct {
 	mu        sync.RWMutex
 	cfg       Config
 	transport Transport
-	authHub   *providerkit.AuthWatcherHub
+	authMgr   *providerkit.AuthSessionManager
 }
 
 var (
@@ -51,7 +51,7 @@ func newDriver(desc provider.ProviderDescriptor, acctCfg provider.AccountConfig,
 		DriverBase: providerkit.NewDriverBase(acctCfg, host, desc, 64),
 		cfg:        parsed,
 		transport:  tr,
-		authHub:    providerkit.NewAuthWatcherHub(),
+		authMgr:    providerkit.NewAuthSessionManager(acctCfg.AccountID, host.Now),
 	}
 }
 
@@ -78,13 +78,13 @@ func (d *Driver) Stop(ctx context.Context) error {
 	if ctx != nil && ctx.Err() != nil {
 		return wrapTransportError("stop dianping.personal_web", ctx.Err())
 	}
-	d.authHub.Reset()
+	d.authMgr.Reset()
 	d.MarkStopped("stopped")
 	return nil
 }
 
 func (d *Driver) ResolveCapabilities(_ context.Context) capability.Report {
-	rep := d.BaseCapabilities(capability.AuthCookie)
+	rep := d.BaseCapabilities(capability.AuthTicket)
 	if rep.ActiveCaps.Len() == 0 {
 		return rep
 	}

@@ -41,16 +41,27 @@ func (d *Driver) StartAuth(_ context.Context, req provider.StartAuthRequest) (do
 	if d.cfg.GuestOnly {
 		return domain.AuthChallenge{}, domain.WrapError(domain.ErrPermissionDenied, "x.web guest_only mode disables authentication")
 	}
+	method, err := provider.ResolveAuthMethod(d.Descriptor().AuthMethods, req.Method)
+	if err != nil {
+		return domain.AuthChallenge{}, err
+	}
 	sessionID := fmt.Sprintf("xweb-auth-%d", d.Now().UnixNano())
 	ch := domain.AuthChallenge{
 		SessionID: sessionID,
 		AccountID: d.Config().AccountID,
-		Kind:      domain.AuthStepKindCookie,
+		Method:    method,
+		Kind:      domain.AuthStepKindTicket,
 		Prompt:    "Submit X browser cookie (containing auth_token and ct0) or auth_token/ct0 fields",
 		ExpiresAt: d.Now().Add(15 * time.Minute),
 	}
-	d.authHub.Publish(ch)
-	return ch, nil
+	return d.authMgr.StartInteractive(ch), nil
+}
+
+func (d *Driver) GetAuth(ctx context.Context, sessionID string) (domain.AuthChallenge, error) {
+	if err := d.RequireStarted(); err != nil {
+		return domain.AuthChallenge{}, err
+	}
+	return d.authMgr.Get(ctx, sessionID)
 }
 
 func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (domain.AuthChallenge, error) {
@@ -82,11 +93,11 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 	done := domain.AuthChallenge{
 		SessionID: sub.SessionID,
 		AccountID: d.Config().AccountID,
+		Method:    domain.AuthMethodTicket,
 		Kind:      domain.AuthStepKindCompleted,
 		Prompt:    "X Web session authenticated",
 	}
-	d.authHub.Publish(done)
-	return done, nil
+	return d.authMgr.CompletePreempting(done), nil
 }
 
 func (d *Driver) WatchAuth(ctx context.Context, sessionID string) (<-chan domain.AuthChallenge, error) {
@@ -96,13 +107,21 @@ func (d *Driver) WatchAuth(ctx context.Context, sessionID string) (<-chan domain
 	if err := d.RequireStarted(); err != nil {
 		return nil, err
 	}
-	return d.authHub.Watch(ctx, d.Config().AccountID, sessionID)
+	return d.authMgr.Watch(ctx, sessionID)
+}
+
+func (d *Driver) CancelAuth(_ context.Context, sessionID string) error {
+	if err := d.RequireStarted(); err != nil {
+		return err
+	}
+	return d.authMgr.Cancel(sessionID)
 }
 
 func (d *Driver) Logout(ctx context.Context) error {
 	if err := d.RequireStarted(); err != nil {
 		return err
 	}
+	d.authMgr.Reset()
 	_ = d.tr.ClearCredentials(ctx)
 	d.persistSession(ctx, nil, []string{"cookie", "auth_token", "ct0", "twid"})
 	d.refreshTier("logged out")

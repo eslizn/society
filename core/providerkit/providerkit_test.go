@@ -95,22 +95,100 @@ func TestHTTPXFetchAndErrorMap(t *testing.T) {
 	}
 }
 
-func TestAuthWatcherHubFanOut(t *testing.T) {
-	hub := NewAuthWatcherHub()
+func TestAuthSessionManagerFanOutRefreshAndCancel(t *testing.T) {
+	mgr := NewAuthSessionManager("acc1", nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	ch1, err := hub.Watch(ctx, "acc1", "s1")
+
+	// Unstarted watch/get must fail with ErrNotFound.
+	if _, err := mgr.Watch(ctx, "missing"); err == nil {
+		t.Fatal("expected ErrNotFound for Watch before Start")
+	}
+
+	var polls atomic.Int32
+	initCh := mgr.StartPolled(domain.AuthChallenge{
+		SessionID:   "s1",
+		Method:      domain.AuthMethodQR,
+		Kind:        domain.AuthStepKindQRCode,
+		QRCodeURL:   "https://www.xiaohongshu.com/mobile/login?qrId=1&xhs_code=abc",
+		ChallengeID: "qr1",
+	}, AuthPollConfig{
+		Interval:     20 * time.Millisecond,
+		MaxRefreshes: 1,
+		PollFunc: func(_ context.Context, cur domain.AuthChallenge) (AuthPollOutcome, error) {
+			n := polls.Add(1)
+			if n == 1 {
+				return AuthPollOutcome{Expired: true}, nil
+			}
+			return AuthPollOutcome{Challenge: domain.AuthChallenge{Kind: domain.AuthStepKindCompleted}}, nil
+		},
+		RefreshFunc: func(_ context.Context, cur domain.AuthChallenge) (domain.AuthChallenge, error) {
+			return domain.AuthChallenge{
+				Kind:        domain.AuthStepKindQRCode,
+				QRCodeURL:   "https://www.xiaohongshu.com/mobile/login?qrId=2&xhs_code=def",
+				ChallengeID: "qr2",
+			}, nil
+		},
+	})
+	if len(initCh.QRCodePNG) < 8 || string(initCh.QRCodePNG[:8]) != "\x89PNG\r\n\x1a\n" {
+		t.Fatalf("expected auto-hydrated PNG bytes, got len=%d", len(initCh.QRCodePNG))
+	}
+
+	ch, err := mgr.Watch(ctx, "s1")
 	if err != nil {
-		t.Fatalf("Watch1: %v", err)
+		t.Fatalf("Watch(s1): %v", err)
 	}
-	<-ch1
-	hub.Publish(domain.AuthChallenge{SessionID: "s1", AccountID: "acc1", Kind: domain.AuthStepKindCompleted})
-	ev, ok := <-ch1
-	if !ok || ev.Kind != domain.AuthStepKindCompleted {
-		t.Fatalf("expected completed event, got ok=%v ev=%+v", ok, ev)
+	var gotRefresh, gotDone bool
+	for ev := range ch {
+		if ev.SessionID != "s1" {
+			t.Fatalf("SessionID drifted across refresh: %q", ev.SessionID)
+		}
+		if ev.RefreshCount == 1 && ev.ChallengeID == "qr2" {
+			gotRefresh = true
+		}
+		if ev.Kind == domain.AuthStepKindCompleted {
+			gotDone = true
+		}
 	}
-	if _, ok := <-ch1; ok {
-		t.Fatal("expected channel closed after terminal event")
+	if !gotRefresh || !gotDone {
+		t.Fatalf("expected refresh and completion events, gotRefresh=%v gotDone=%v", gotRefresh, gotDone)
+	}
+
+	// Cancel test.
+	mgr.StartPolled(domain.AuthChallenge{
+		SessionID: "s2",
+		Method:    domain.AuthMethodQR,
+		Kind:      domain.AuthStepKindQRCode,
+	}, AuthPollConfig{
+		Interval: time.Second,
+		PollFunc: func(_ context.Context, cur domain.AuthChallenge) (AuthPollOutcome, error) {
+			return AuthPollOutcome{Challenge: cur}, nil
+		},
+	})
+	cch, err := mgr.Watch(ctx, "s2")
+	if err != nil {
+		t.Fatalf("Watch(s2): %v", err)
+	}
+	<-cch
+	if err := mgr.Cancel("s2"); err != nil {
+		t.Fatalf("Cancel(s2): %v", err)
+	}
+	ev, ok := <-cch
+	if !ok || ev.Kind != domain.AuthStepKindCanceled {
+		t.Fatalf("expected canceled event, got ok=%v ev=%+v", ok, ev)
+	}
+}
+
+func TestParseOAuthCallbackInput(t *testing.T) {
+	code, state, err := ParseOAuthCallbackInput("https://example.com/cb?code=abc123&state=st1", "", "st1")
+	if err != nil || code != "abc123" || state != "st1" {
+		t.Fatalf("unexpected result: code=%q state=%q err=%v", code, state, err)
+	}
+	if _, _, err := ParseOAuthCallbackInput("https://example.com/cb?code=abc&state=bad", "", "expected"); err == nil {
+		t.Fatal("expected state mismatch error")
+	}
+	if _, _, err := ParseOAuthCallbackInput("https://example.com/cb?error=access_denied&error_description=nope", "", ""); err == nil {
+		t.Fatal("expected error for OAuth error parameter")
 	}
 }
 

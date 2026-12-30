@@ -15,6 +15,7 @@ type Transport interface {
 	SendSMSCode(ctx context.Context, phone string) error
 	LoginSMSCode(ctx context.Context, phone, code string) (UserProfile, error)
 	SetCredentials(ctx context.Context, creds Credentials) error
+	ExportCredentials() Credentials
 	CheckSession(ctx context.Context) (bool, error)
 	Logout(ctx context.Context) error
 

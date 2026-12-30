@@ -171,6 +171,9 @@ func (b *DriverBase) SetState(status domain.AccountStatus, tier domain.SessionTi
 	b.mu.Unlock()
 	if changed {
 		b.NotifyCapabilitiesChanged()
+		if b.host.NotifyStateChanged != nil {
+			b.host.NotifyStateChanged()
+		}
 	}
 }
 

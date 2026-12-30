@@ -32,7 +32,7 @@ type TCKOptions struct {
 	SymbolSubject domain.SubjectRef
 	MessageID     string
 
-	AuthMethod            string
+	AuthMethod            domain.AuthMethod
 	AuthCode              string
 	SkipLogout            bool
 	SkipDeleteRemoteDraft bool

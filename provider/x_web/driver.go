@@ -22,7 +22,7 @@ type Driver struct {
 
 	cfg     Config
 	tr      *httpTransport
-	authHub *providerkit.AuthWatcherHub
+	authMgr *providerkit.AuthSessionManager
 }
 
 var (
@@ -53,7 +53,7 @@ func newDriver(desc provider.ProviderDescriptor, acctCfg provider.AccountConfig,
 		DriverBase: providerkit.NewDriverBase(acctCfg, host, desc, 128),
 		cfg:        parsed,
 		tr:         tr,
-		authHub:    providerkit.NewAuthWatcherHub(),
+		authMgr:    providerkit.NewAuthSessionManager(acctCfg.AccountID, host.Now),
 	}
 }
 
@@ -70,7 +70,7 @@ func (d *Driver) Stop(ctx context.Context) error {
 	if ctx != nil && ctx.Err() != nil {
 		return wrapTransportError(ctx.Err())
 	}
-	d.authHub.Reset()
+	d.authMgr.Reset()
 	d.MarkStopped("stopped")
 	return nil
 }
@@ -89,7 +89,7 @@ func (d *Driver) desiredState() (domain.AccountStatus, domain.SessionTier, strin
 }
 
 func (d *Driver) ResolveCapabilities(_ context.Context) capability.Report {
-	rep := d.BaseCapabilities(capability.AuthCookie)
+	rep := d.BaseCapabilities(capability.AuthTicket)
 	if rep.ActiveCaps.Len() == 0 {
 		return rep
 	}

@@ -24,6 +24,7 @@ type Driver struct {
 	lastCursor      string
 	lastAuthSession string
 	pollInterval    time.Duration
+	authMgr         *providerkit.AuthSessionManager
 
 	pumpStop context.CancelFunc
 	pumpWG   sync.WaitGroup
@@ -42,9 +43,11 @@ var (
 )
 
 func newDriver(cfg provider.AccountConfig, host provider.HostServices, tr *NativeTransport, desc provider.ProviderDescriptor) *Driver {
+	base := providerkit.NewDriverBase(cfg, host, desc, 128)
 	return &Driver{
-		DriverBase: providerkit.NewDriverBase(cfg, host, desc, 128),
+		DriverBase: base,
 		transport:  tr,
+		authMgr:    providerkit.NewAuthSessionManager(cfg.AccountID, base.Now),
 	}
 }
 
@@ -115,6 +118,7 @@ func (d *Driver) ensureEventPump() {
 }
 
 func (d *Driver) Stop(ctx context.Context) error {
+	d.authMgr.Reset()
 	d.MarkStopped("stopped")
 	d.mu.Lock()
 	cancel := d.pumpStop

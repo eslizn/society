@@ -136,7 +136,7 @@ func TestXueqiuAnonymousFallbackAndLiveUpgrade(t *testing.T) {
 
 	// Live hot-upgrade via SubmitAuth.
 	if _, err := drv.(provider.AuthPort).SubmitAuth(ctx, domain.AuthSubmission{
-		Kind:   domain.AuthStepKindCookie,
+		Kind:   domain.AuthStepKindTicket,
 		Secret: "xq_a_token=live; xq_id_token=idt; u=12345",
 	}); err != nil {
 		t.Fatalf("SubmitAuth: %v", err)

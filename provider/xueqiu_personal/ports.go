@@ -16,19 +16,30 @@ import (
 // 1. AuthPort
 // -----------------------------------------------------------------------------
 
-func (d *Driver) StartAuth(_ context.Context, _ provider.StartAuthRequest) (domain.AuthChallenge, error) {
+func (d *Driver) StartAuth(_ context.Context, req provider.StartAuthRequest) (domain.AuthChallenge, error) {
 	if err := d.RequireStarted(); err != nil {
 		return domain.AuthChallenge{}, err
 	}
+	method, err := provider.ResolveAuthMethod(d.Descriptor().AuthMethods, req.Method)
+	if err != nil {
+		return domain.AuthChallenge{}, err
+	}
 	ch := domain.AuthChallenge{
-		SessionID: "xq-cookie-" + strconv.FormatInt(d.Now().UnixNano(), 10),
+		SessionID: "xq-ticket-" + strconv.FormatInt(d.Now().UnixNano(), 10),
 		AccountID: d.Config().AccountID,
-		Kind:      domain.AuthStepKindCookie,
+		Method:    method,
+		Kind:      domain.AuthStepKindTicket,
 		Prompt:    "Submit a logged-in Xueqiu Cookie header containing xq_a_token and xq_is_login=1 (or xq_id_token)",
 		ExpiresAt: d.Now().Add(10 * time.Minute),
 	}
-	d.authHub.Publish(ch)
-	return ch, nil
+	return d.authMgr.StartInteractive(ch), nil
+}
+
+func (d *Driver) GetAuth(ctx context.Context, sessionID string) (domain.AuthChallenge, error) {
+	if err := d.RequireStarted(); err != nil {
+		return domain.AuthChallenge{}, err
+	}
+	return d.authMgr.Get(ctx, sessionID)
 }
 
 func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (domain.AuthChallenge, error) {
@@ -62,24 +73,32 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 	ch := domain.AuthChallenge{
 		SessionID: sub.SessionID,
 		AccountID: d.Config().AccountID,
+		Method:    domain.AuthMethodTicket,
 		Kind:      domain.AuthStepKindCompleted,
 		Prompt:    "Xueqiu session cookie accepted",
 	}
-	d.authHub.Publish(ch)
-	return ch, nil
+	return d.authMgr.CompletePreempting(ch), nil
 }
 
 func (d *Driver) WatchAuth(ctx context.Context, sessionID string) (<-chan domain.AuthChallenge, error) {
 	if err := d.RequireStarted(); err != nil {
 		return nil, err
 	}
-	return d.authHub.Watch(ctx, sessionID, d.Config().AccountID)
+	return d.authMgr.Watch(ctx, sessionID)
+}
+
+func (d *Driver) CancelAuth(_ context.Context, sessionID string) error {
+	if err := d.RequireStarted(); err != nil {
+		return err
+	}
+	return d.authMgr.Cancel(sessionID)
 }
 
 func (d *Driver) Logout(ctx context.Context) error {
 	if err := d.RequireStarted(); err != nil {
 		return err
 	}
+	d.authMgr.Reset()
 	if err := d.transport.ClearCookie(ctx); err != nil {
 		return err
 	}

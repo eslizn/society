@@ -489,6 +489,7 @@ func newStartedNativeDriver(t *testing.T, sess *fakeNativeSession, opts NativeTr
 
 func TestNativeWeChatPersonalTCK(t *testing.T) {
 	sess := newFakeNativeSession()
+	tckQR, _ := qrcode.Encode("https://login.weixin.qq.com/l/tck-qr", qrcode.Medium, 256)
 	tr, err := NewNativeTransport(NativeTransportConfig{
 		AccountID: "wx-tck",
 		NativeTransportOptions: NativeTransportOptions{
@@ -496,7 +497,7 @@ func TestNativeWeChatPersonalTCK(t *testing.T) {
 			DisableSync:        true,
 		},
 		initialSession: sess,
-		loginService:   &fakeLoginService{attempts: []*fakeLoginAttempt{{session: sess}}},
+		loginService:   &fakeLoginService{attempts: []*fakeLoginAttempt{{qrPNG: tckQR, session: sess}}},
 	})
 	if err != nil {
 		t.Fatalf("NewNativeTransport: %v", err)
@@ -521,7 +522,7 @@ func TestNativeWeChatPersonalTCK(t *testing.T) {
 			AccountID:              "wx-tck",
 			NativeTransportOptions: NativeTransportOptions{DisablePersistence: true, DisableSync: true},
 			initialSession:         s,
-			loginService:           &fakeLoginService{attempts: []*fakeLoginAttempt{{session: s}}},
+			loginService:           &fakeLoginService{attempts: []*fakeLoginAttempt{{qrPNG: tckQR, session: s}}},
 		})
 		return nt
 	}))

@@ -50,6 +50,12 @@ func NewHTTPTransport(cfg Config, client *http.Client, signer RequestSigner, now
 		client = &cloned
 	}
 	cryptoCfg := DefaultCryptoConfig()
+	if cfg.SDKVersion != "" {
+		cryptoCfg.SDKVersion = cfg.SDKVersion
+	}
+	if cfg.WebBuild != "" {
+		cryptoCfg.WebBuild = cfg.WebBuild
+	}
 	if signer == nil {
 		signer = NewXhshowSigner(cryptoCfg)
 	}
@@ -147,6 +153,23 @@ func (h *HTTPTransport) SetCredentials(_ context.Context, creds Credentials) err
 		h.cookies["webId"] = GenerateWebID(h.cookies["a1"])
 	}
 	return nil
+}
+
+// ExportCredentials returns a snapshot of the current cookies, web_session, a1, and b1.
+func (h *HTTPTransport) ExportCredentials() Credentials {
+	snap := h.snapshotCookies()
+	h.mu.RLock()
+	b1 := h.b1
+	h.mu.RUnlock()
+	if b1 == "" {
+		b1 = snap["b1"]
+	}
+	return Credentials{
+		Cookie:     h.cookieString(snap),
+		WebSession: snap["web_session"],
+		A1:         snap["a1"],
+		B1:         b1,
+	}
 }
 
 func parseCookieHeader(raw string) map[string]string {
@@ -323,6 +346,16 @@ func (h *HTTPTransport) doSigned(ctx context.Context, method, baseURL, uri strin
 }
 
 func (h *HTTPTransport) CreateQRCode(ctx context.Context) (QRChallenge, error) {
+	// Purge stale auth-only cookies while keeping device identity (a1/webId/gid/b1),
+	// then bootstrap a clean guest session via login/activate before creating a QR code.
+	h.mu.Lock()
+	for _, k := range []string{"web_session", "secure_session", "id_token"} {
+		delete(h.cookies, k)
+	}
+	h.selfID = ""
+	h.mu.Unlock()
+	_ = h.doSigned(ctx, http.MethodPost, h.cfg.APIBaseURL, "/api/sns/web/v1/login/activate", nil, map[string]any{}, nil)
+
 	var resp struct {
 		Data struct {
 			QRID string `json:"qr_id"`
@@ -347,31 +380,54 @@ func (h *HTTPTransport) CheckQRCode(ctx context.Context, qrID, code string) (QRS
 		Data struct {
 			CodeStatus int `json:"code_status"`
 			LoginInfo  struct {
-				UserID  string `json:"user_id"`
-				Session string `json:"session"`
+				UserID        string `json:"user_id"`
+				Session       string `json:"session"`
+				SecureSession string `json:"secure_session"`
 			} `json:"login_info"`
 		} `json:"data"`
 	}
 	if err := h.doSigned(ctx, http.MethodGet, h.cfg.APIBaseURL, "/api/sns/web/v1/login/qrcode/status", params, nil, &resp); err != nil {
 		return QRStatus{}, err
 	}
+	userID := resp.Data.LoginInfo.UserID
+	nickname := ""
 	if resp.Data.CodeStatus == 2 {
 		h.mu.Lock()
 		if resp.Data.LoginInfo.Session != "" {
 			h.cookies["web_session"] = resp.Data.LoginInfo.Session
 		}
-		if resp.Data.LoginInfo.UserID != "" {
-			h.selfID = resp.Data.LoginInfo.UserID
+		if resp.Data.LoginInfo.SecureSession != "" {
+			h.cookies["secure_session"] = resp.Data.LoginInfo.SecureSession
+		}
+		if userID != "" {
+			h.selfID = userID
 		}
 		h.mu.Unlock()
-		// Trigger post-login activation endpoint best-effort.
+		// Trigger post-login activation and best-effort profile hydration.
 		_ = h.doSigned(ctx, http.MethodPost, h.cfg.APIBaseURL, "/api/sns/web/v1/login/activate", nil, map[string]any{}, nil)
+		if prof, err := h.GetSelfInfo(ctx); err == nil {
+			if prof.UserID != "" {
+				userID = prof.UserID
+			}
+			nickname = prof.Nickname
+		}
+	}
+	snap := h.snapshotCookies()
+	h.mu.RLock()
+	b1 := h.b1
+	h.mu.RUnlock()
+	if b1 == "" {
+		b1 = snap["b1"]
 	}
 	return QRStatus{
-		CodeStatus: resp.Data.CodeStatus,
-		WebSession: resp.Data.LoginInfo.Session,
-		UserID:     resp.Data.LoginInfo.UserID,
-		Cookie:     h.cookieString(h.snapshotCookies()),
+		CodeStatus:    resp.Data.CodeStatus,
+		WebSession:    defaultStr(resp.Data.LoginInfo.Session, snap["web_session"]),
+		SecureSession: defaultStr(resp.Data.LoginInfo.SecureSession, snap["secure_session"]),
+		A1:            snap["a1"],
+		B1:            b1,
+		UserID:        userID,
+		Nickname:      nickname,
+		Cookie:        h.cookieString(snap),
 	}, nil
 }
 

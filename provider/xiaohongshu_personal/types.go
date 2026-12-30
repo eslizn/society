@@ -12,17 +12,21 @@ type Credentials struct {
 
 // Config captures explicit settings for xiaohongshu.personal_web (zero env reads).
 type Config struct {
-	Cookie            string
-	A1                string
-	WebSession        string
-	B1                string
-	SignFormat        string // "auto" | "xys" | "xyw"
-	UserAgent         string
-	APIBaseURL        string
-	CreatorBaseURL    string
-	UploadBaseURL     string
-	DataGatewayURL    string
-	DataGatewayAPIKey string
+	Cookie             string
+	A1                 string
+	WebSession         string
+	B1                 string
+	SignFormat         string // "auto" | "xys" | "xyw"
+	UserAgent          string
+	SDKVersion         string
+	WebBuild           string
+	AuthPollIntervalMS int
+	MaxQRRefreshes     *int
+	APIBaseURL         string
+	CreatorBaseURL     string
+	UploadBaseURL      string
+	DataGatewayURL     string
+	DataGatewayAPIKey  string
 }
 
 const (
@@ -33,17 +37,26 @@ const (
 
 func parseConfig(raw map[string]any) Config {
 	cfg := Config{
-		Cookie:            configString(raw, "cookie"),
-		A1:                configString(raw, "a1"),
-		WebSession:        configString(raw, "web_session"),
-		B1:                configString(raw, "b1"),
-		SignFormat:        configString(raw, "sign_format"),
-		UserAgent:         configString(raw, "user_agent"),
-		APIBaseURL:        configString(raw, "api_base_url"),
-		CreatorBaseURL:    configString(raw, "creator_base_url"),
-		UploadBaseURL:     configString(raw, "upload_base_url"),
-		DataGatewayURL:    configString(raw, "data_gateway_url"),
-		DataGatewayAPIKey: configString(raw, "data_gateway_api_key"),
+		Cookie:             configString(raw, "cookie"),
+		A1:                 configString(raw, "a1"),
+		WebSession:         configString(raw, "web_session"),
+		B1:                 configString(raw, "b1"),
+		SignFormat:         configString(raw, "sign_format"),
+		UserAgent:          configString(raw, "user_agent"),
+		SDKVersion:         configString(raw, "sdk_version"),
+		WebBuild:           configString(raw, "web_build"),
+		AuthPollIntervalMS: configInt(raw, "auth_poll_interval_ms", 0),
+		APIBaseURL:         configString(raw, "api_base_url"),
+		CreatorBaseURL:     configString(raw, "creator_base_url"),
+		UploadBaseURL:      configString(raw, "upload_base_url"),
+		DataGatewayURL:     configString(raw, "data_gateway_url"),
+		DataGatewayAPIKey:  configString(raw, "data_gateway_api_key"),
+	}
+	if raw != nil {
+		if _, has := raw["max_qr_refreshes"]; has {
+			v := configInt(raw, "max_qr_refreshes", 3)
+			cfg.MaxQRRefreshes = &v
+		}
 	}
 	if cfg.SignFormat == "" {
 		cfg.SignFormat = "auto"
@@ -73,11 +86,14 @@ type QRChallenge struct {
 
 // QRStatus represents a poll result from /api/sns/web/v1/login/qrcode/status.
 type QRStatus struct {
-	CodeStatus int // 0 waiting, 1 scanned, 2 confirmed, 3 expired
-	WebSession string
-	UserID     string
-	Nickname   string
-	Cookie     string
+	CodeStatus    int // 0 waiting, 1 scanned, 2 confirmed, 3 expired
+	WebSession    string
+	SecureSession string
+	A1            string
+	B1            string
+	UserID        string
+	Nickname      string
+	Cookie        string
 }
 
 // UserProfile represents a Xiaohongshu user profile.

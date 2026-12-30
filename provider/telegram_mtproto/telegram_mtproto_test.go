@@ -90,3 +90,57 @@ func TestTelegramMTProtoTCK(t *testing.T) {
 		ContentSubj:   domain.PublicationSubject("-1001:2", ""),
 	})
 }
+
+func TestTelegramMTProtoTicketSessionAuth(t *testing.T) {
+	ctx := context.Background()
+	var authorized bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch strings.TrimPrefix(r.URL.Path, "/") {
+		case "connect":
+			var body struct {
+				SessionData string `json:"session_data"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			authorized = body.SessionData == "valid-sess"
+			_, _ = w.Write([]byte(`{}`))
+		case "is_authorized":
+			_ = json.NewEncoder(w).Encode(map[string]any{"authorized": authorized, "user": map[string]any{"id": "99", "username": "alice"}})
+		case "disconnect":
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	drv, err := telegrammtproto.NewFactory(telegrammtproto.WithHTTPClient(srv.Client())).NewDriver(ctx, provider.AccountConfig{
+		AccountID: "tg-mt-ticket",
+		Config:    map[string]any{"api_id": 12345, "api_hash": "hash", "bridge_url": srv.URL},
+	}, provider.HostServices{})
+	if err != nil {
+		t.Fatalf("NewDriver: %v", err)
+	}
+	if err := drv.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = drv.Stop(ctx) }()
+
+	auth, _ := provider.As[provider.AuthPort](drv)
+	if _, err := auth.SubmitAuth(ctx, domain.AuthSubmission{
+		Kind:   domain.AuthStepKindTicket,
+		Fields: map[string]string{"session_data": "bad-sess"},
+	}); !errors.Is(err, domain.ErrAuthRequired) {
+		t.Fatalf("expected ErrAuthRequired for unauthorized session_data, got %v", err)
+	}
+	done, err := auth.SubmitAuth(ctx, domain.AuthSubmission{
+		Kind:   domain.AuthStepKindTicket,
+		Fields: map[string]string{"session_data": "valid-sess"},
+	})
+	if err != nil || done.Kind != domain.AuthStepKindCompleted || done.Method != domain.AuthMethodTicket {
+		t.Fatalf("ticket SubmitAuth failed: %+v %v", done, err)
+	}
+	if h := drv.Health(ctx); h.SessionTier != domain.SessionTierAuthenticated {
+		t.Fatalf("expected authenticated tier after ticket auth, got %+v", h)
+	}
+}

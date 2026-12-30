@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"io"
 	"strconv"
 	"strings"
@@ -19,64 +20,212 @@ import (
 // 1. AuthPort
 // -----------------------------------------------------------------------------
 
+func isRiskControlError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, domain.ErrRateLimited) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "461") ||
+		strings.Contains(msg, "471") ||
+		strings.Contains(msg, "300011") ||
+		strings.Contains(msg, "300012") ||
+		strings.Contains(msg, "300015") ||
+		strings.Contains(msg, "captcha") ||
+		strings.Contains(msg, "security verification")
+}
+
+func (d *Driver) applyAuthenticatedSnapshot(ctx context.Context, userID string, fallbackCreds Credentials) {
+	exp := d.transport.ExportCredentials()
+	d.mu.Lock()
+	d.authed = true
+	if userID != "" {
+		d.selfID = userID
+	}
+	if exp.Cookie != "" {
+		d.xhsCfg.Cookie = exp.Cookie
+	} else if fallbackCreds.Cookie != "" {
+		d.xhsCfg.Cookie = fallbackCreds.Cookie
+	}
+	if exp.WebSession != "" {
+		d.xhsCfg.WebSession = exp.WebSession
+	} else if fallbackCreds.WebSession != "" {
+		d.xhsCfg.WebSession = fallbackCreds.WebSession
+	}
+	if exp.A1 != "" {
+		d.xhsCfg.A1 = exp.A1
+	} else if fallbackCreds.A1 != "" {
+		d.xhsCfg.A1 = fallbackCreds.A1
+	}
+	if exp.B1 != "" {
+		d.xhsCfg.B1 = exp.B1
+	} else if fallbackCreds.B1 != "" {
+		d.xhsCfg.B1 = fallbackCreds.B1
+	}
+	d.mu.Unlock()
+	d.refreshTier("authenticated")
+	if ss, err := d.SessionState(ctx); err == nil && len(ss.Patch) > 0 {
+		d.persistSession(ctx, ss.Patch, nil)
+	}
+}
+
 func (d *Driver) StartAuth(ctx context.Context, req provider.StartAuthRequest) (domain.AuthChallenge, error) {
 	if err := d.RequireStarted(); err != nil {
 		return domain.AuthChallenge{}, err
 	}
-	switch strings.ToLower(strings.TrimSpace(req.Method)) {
-	case "cookie":
+	method, err := provider.ResolveAuthMethod(d.Descriptor().AuthMethods, req.Method)
+	if err != nil {
+		return domain.AuthChallenge{}, err
+	}
+	switch method {
+	case domain.AuthMethodTicket:
 		ch := domain.AuthChallenge{
-			SessionID: "xhs-cookie-" + strconv.FormatInt(d.Now().UnixNano(), 10),
+			SessionID: "xhs-ticket-" + strconv.FormatInt(d.Now().UnixNano(), 10),
 			AccountID: d.Config().AccountID,
-			Kind:      domain.AuthStepKindCookie,
-			Prompt:    "Submit a logged-in Xiaohongshu Cookie header (or fields[cookie]/fields[web_session])",
+			Method:    domain.AuthMethodTicket,
+			Kind:      domain.AuthStepKindTicket,
+			Prompt:    "Submit a logged-in Xiaohongshu Cookie header (or fields[cookie]/fields[web_session] with optional a1/b1)",
 			ExpiresAt: d.Now().Add(10 * time.Minute),
 		}
-		d.authHub.Publish(ch)
-		return ch, nil
-	case "code", "sms":
+		return d.authMgr.StartInteractive(ch), nil
+	case domain.AuthMethodCode:
 		phone := ""
 		if req.Params != nil {
 			if p, ok := req.Params["phone"].(string); ok {
-				phone = p
+				phone = strings.TrimSpace(p)
 			}
 		}
 		if phone != "" {
 			if err := d.transport.SendSMSCode(ctx, phone); err != nil {
+				if isRiskControlError(err) {
+					return domain.AuthChallenge{}, domain.WrapError(domain.ErrAuthRequired, err.Error(),
+						domain.WithRemediation("SMS login hit risk control; fall back to ticket authentication with browser cookies and b1"))
+				}
 				return domain.AuthChallenge{}, err
 			}
 		}
 		ch := domain.AuthChallenge{
 			SessionID:   "xhs-sms-" + strconv.FormatInt(d.Now().UnixNano(), 10),
 			AccountID:   d.Config().AccountID,
+			Method:      domain.AuthMethodCode,
 			Kind:        domain.AuthStepKindSMSCode,
 			Prompt:      "Enter the SMS verification code sent to your phone",
 			ChallengeID: phone,
 			ExpiresAt:   d.Now().Add(5 * time.Minute),
 		}
-		d.authHub.Publish(ch)
-		return ch, nil
+		return d.authMgr.StartInteractive(ch), nil
 	default:
 		qr, err := d.transport.CreateQRCode(ctx)
 		if err != nil {
 			return domain.AuthChallenge{}, err
 		}
-		ch := domain.AuthChallenge{
-			SessionID:   qr.QRID,
-			AccountID:   d.Config().AccountID,
-			Kind:        domain.AuthStepKindQRCode,
-			Prompt:      "Scan the QR code with the Xiaohongshu app to sign in",
-			QRCodeURL:   qr.URL,
-			ChallengeID: qr.Code,
-			ExpiresAt:   qr.ExpiresAt,
-		}
+		sessionID := "xhs-qr-" + strconv.FormatInt(d.Now().UnixNano(), 10)
 		d.mu.Lock()
 		d.qrID = qr.QRID
 		d.qrCode = qr.Code
 		d.mu.Unlock()
-		d.authHub.Publish(ch)
-		return ch, nil
+
+		interval, maxRefreshes := providerkit.ParseQRParams(d.xhsCfg.AuthPollIntervalMS, d.xhsCfg.MaxQRRefreshes, req.Params)
+		initial := domain.AuthChallenge{
+			SessionID:    sessionID,
+			AccountID:    d.Config().AccountID,
+			Method:       domain.AuthMethodQR,
+			Kind:         domain.AuthStepKindQRCode,
+			Prompt:       "Scan the QR code with the Xiaohongshu app to sign in",
+			QRCodeURL:    qr.URL,
+			ChallengeID:  qr.Code,
+			PollInterval: interval,
+			ExpiresAt:    qr.ExpiresAt,
+		}
+		return d.authMgr.StartPolled(initial, providerkit.AuthPollConfig{
+			Interval:     interval,
+			MaxRefreshes: maxRefreshes,
+			PollFunc: func(pCtx context.Context, cur domain.AuthChallenge) (providerkit.AuthPollOutcome, error) {
+				d.mu.RLock()
+				qrID, qrCode := d.qrID, d.qrCode
+				d.mu.RUnlock()
+				st, pollErr := d.transport.CheckQRCode(pCtx, qrID, qrCode)
+				if pollErr != nil {
+					if isRiskControlError(pollErr) {
+						return providerkit.AuthPollOutcome{
+							Challenge: domain.AuthChallenge{
+								FallbackMethods: []domain.AuthMethod{domain.AuthMethodTicket},
+							},
+						}, pollErr
+					}
+					return providerkit.AuthPollOutcome{}, pollErr
+				}
+				switch st.CodeStatus {
+				case 1:
+					return providerkit.AuthPollOutcome{
+						Challenge: domain.AuthChallenge{
+							Kind:        domain.AuthStepKindConfirmDevice,
+							Prompt:      "QR code scanned; please confirm login in the Xiaohongshu app",
+							ChallengeID: qrCode,
+						},
+					}, nil
+				case 2:
+					pSaveCtx, cancel := context.WithTimeout(context.WithoutCancel(pCtx), 5*time.Second)
+					d.applyAuthenticatedSnapshot(pSaveCtx, st.UserID, Credentials{
+						Cookie:     st.Cookie,
+						WebSession: st.WebSession,
+						A1:         st.A1,
+						B1:         st.B1,
+					})
+					cancel()
+					return providerkit.AuthPollOutcome{
+						Challenge: domain.AuthChallenge{
+							Kind:        domain.AuthStepKindCompleted,
+							Prompt:      "Xiaohongshu QR login completed",
+							ChallengeID: qrCode,
+						},
+					}, nil
+				case 3:
+					return providerkit.AuthPollOutcome{
+						Expired: true,
+						Challenge: domain.AuthChallenge{
+							ErrorMessage:    "Xiaohongshu QR code expired",
+							FallbackMethods: []domain.AuthMethod{domain.AuthMethodTicket},
+						},
+					}, nil
+				default:
+					return providerkit.AuthPollOutcome{
+						Challenge: domain.AuthChallenge{
+							Kind:        domain.AuthStepKindQRCode,
+							Prompt:      "Scan the QR code with the Xiaohongshu app to sign in",
+							ChallengeID: qrCode,
+						},
+					}, nil
+				}
+			},
+			RefreshFunc: func(rCtx context.Context, _ domain.AuthChallenge) (domain.AuthChallenge, error) {
+				nextQR, refErr := d.transport.CreateQRCode(rCtx)
+				if refErr != nil {
+					return domain.AuthChallenge{}, refErr
+				}
+				d.mu.Lock()
+				d.qrID = nextQR.QRID
+				d.qrCode = nextQR.Code
+				d.mu.Unlock()
+				return domain.AuthChallenge{
+					Kind:        domain.AuthStepKindQRCode,
+					Prompt:      "QR code refreshed; scan the new QR code with the Xiaohongshu app",
+					QRCodeURL:   nextQR.URL,
+					ChallengeID: nextQR.Code,
+					ExpiresAt:   nextQR.ExpiresAt,
+				}, nil
+			},
+		}), nil
 	}
+}
+
+func (d *Driver) GetAuth(ctx context.Context, sessionID string) (domain.AuthChallenge, error) {
+	if err := d.RequireStarted(); err != nil {
+		return domain.AuthChallenge{}, err
+	}
+	return d.authMgr.Get(ctx, sessionID)
 }
 
 func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (domain.AuthChallenge, error) {
@@ -85,25 +234,29 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 	}
 	if sub.Kind == domain.AuthStepKindSMSCode {
 		phone := sub.ChallengeID
-		if sub.Fields != nil && sub.Fields["phone"] != "" {
-			phone = sub.Fields["phone"]
+		if sub.Fields != nil && strings.TrimSpace(sub.Fields["phone"]) != "" {
+			phone = strings.TrimSpace(sub.Fields["phone"])
 		}
-		prof, err := d.transport.LoginSMSCode(ctx, phone, sub.Code)
+		prof, err := d.transport.LoginSMSCode(ctx, phone, strings.TrimSpace(sub.Code))
 		if err != nil {
+			if isRiskControlError(err) {
+				return domain.AuthChallenge{}, domain.WrapError(domain.ErrAuthRequired, err.Error(),
+					domain.WithRemediation("SMS login hit risk control; fall back to ticket authentication with browser cookies and b1"))
+			}
 			return domain.AuthChallenge{}, err
 		}
-		d.mu.Lock()
-		d.authed = true
-		d.selfID = prof.UserID
-		d.mu.Unlock()
-		d.refreshTier("authenticated")
-		ch := domain.AuthChallenge{SessionID: sub.SessionID, AccountID: d.Config().AccountID, Kind: domain.AuthStepKindCompleted}
-		d.authHub.Publish(ch)
-		return ch, nil
+		d.applyAuthenticatedSnapshot(ctx, prof.UserID, Credentials{})
+		return d.authMgr.Advance(domain.AuthChallenge{
+			SessionID: sub.SessionID,
+			AccountID: d.Config().AccountID,
+			Method:    domain.AuthMethodCode,
+			Kind:      domain.AuthStepKindCompleted,
+			Prompt:    "Xiaohongshu SMS login completed",
+		}), nil
 	}
 
-	hasCookieFields := sub.Fields != nil && (strings.TrimSpace(sub.Fields["cookie"]) != "" || strings.TrimSpace(sub.Fields["web_session"]) != "")
-	if sub.Kind != domain.AuthStepKindQRCode && (sub.Kind == domain.AuthStepKindCookie || strings.TrimSpace(sub.Secret) != "" || hasCookieFields) {
+	hasTicketFields := sub.Fields != nil && (strings.TrimSpace(sub.Fields["cookie"]) != "" || strings.TrimSpace(sub.Fields["web_session"]) != "")
+	if sub.Kind == domain.AuthStepKindTicket || strings.TrimSpace(sub.Secret) != "" || hasTicketFields {
 		cookie := strings.TrimSpace(sub.Secret)
 		if cookie == "" && sub.Fields != nil {
 			cookie = strings.TrimSpace(sub.Fields["cookie"])
@@ -114,108 +267,60 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 			creds.A1 = strings.TrimSpace(sub.Fields["a1"])
 			creds.B1 = strings.TrimSpace(sub.Fields["b1"])
 		}
-		if creds.Cookie == "" && creds.WebSession == "" {
-			return domain.AuthChallenge{}, domain.WrapError(domain.ErrInvalidArgument, "cookie or web_session is required")
+		// Validate ticket BEFORE mutating transport cookies or preempting any active QR session.
+		parsed := parseCookieHeader(creds.Cookie)
+		ws := creds.WebSession
+		if ws == "" {
+			ws = strings.TrimSpace(parsed["web_session"])
+		}
+		if ws == "" {
+			return domain.AuthChallenge{}, domain.WrapError(domain.ErrInvalidArgument, "Xiaohongshu ticket requires a non-empty web_session (in cookie header or fields[web_session])")
 		}
 		if err := d.transport.SetCredentials(ctx, creds); err != nil {
 			return domain.AuthChallenge{}, err
 		}
 		d.mu.Lock()
-		if creds.Cookie != "" {
-			d.xhsCfg.Cookie = creds.Cookie
-		}
-		if creds.WebSession != "" {
-			d.xhsCfg.WebSession = creds.WebSession
-		}
-		if creds.A1 != "" {
-			d.xhsCfg.A1 = creds.A1
-		}
-		if creds.B1 != "" {
-			d.xhsCfg.B1 = creds.B1
-		}
 		d.selfID = ""
-		d.authed = true
 		d.mu.Unlock()
-		d.refreshTier("authenticated")
-		if st, err := d.SessionState(ctx); err == nil && len(st.Patch) > 0 {
-			d.persistSession(ctx, st.Patch, nil)
-		}
-		ch := domain.AuthChallenge{
+		d.applyAuthenticatedSnapshot(ctx, "", creds)
+		return d.authMgr.CompletePreempting(domain.AuthChallenge{
 			SessionID: sub.SessionID,
 			AccountID: d.Config().AccountID,
-			Kind:      domain.AuthStepKindCompleted,
-			Prompt:    "Xiaohongshu session credentials accepted",
-		}
-		d.authHub.Publish(ch)
-		return ch, nil
+			Method:    domain.AuthMethodTicket,
+			Prompt:    "Xiaohongshu session ticket accepted",
+		}), nil
 	}
 
-	qrID := sub.SessionID
-	code := sub.ChallengeID
-	d.mu.RLock()
-	if qrID == "" {
-		qrID = d.qrID
-	}
-	if code == "" {
-		code = d.qrCode
-	}
-	d.mu.RUnlock()
-	st, err := d.transport.CheckQRCode(ctx, qrID, code)
-	if err != nil {
-		return domain.AuthChallenge{}, err
-	}
-	kind := domain.AuthStepKindQRCode
-	switch st.CodeStatus {
-	case 2:
-		kind = domain.AuthStepKindCompleted
-	case 3:
-		kind = domain.AuthStepKindFailed
-	}
-	ch := domain.AuthChallenge{
-		SessionID:   qrID,
-		AccountID:   d.Config().AccountID,
-		Kind:        kind,
-		ChallengeID: code,
-	}
-	if st.CodeStatus == 2 {
-		d.mu.Lock()
-		d.authed = true
-		if st.UserID != "" {
-			d.selfID = st.UserID
-		}
-		if st.Cookie != "" {
-			d.xhsCfg.Cookie = st.Cookie
-		}
-		if st.WebSession != "" {
-			d.xhsCfg.WebSession = st.WebSession
-		}
-		d.mu.Unlock()
-		d.refreshTier("authenticated")
-		if ss, err := d.SessionState(ctx); err == nil && len(ss.Patch) > 0 {
-			d.persistSession(ctx, ss.Patch, nil)
-		}
-	}
-	d.authHub.Publish(ch)
-	return ch, nil
+	return domain.AuthChallenge{}, domain.WrapError(domain.ErrInvalidArgument, "use GetAuth to poll QR status or submit SMS/ticket credentials")
 }
 
 func (d *Driver) WatchAuth(ctx context.Context, sessionID string) (<-chan domain.AuthChallenge, error) {
 	if err := d.RequireStarted(); err != nil {
 		return nil, err
 	}
-	return d.authHub.Watch(ctx, sessionID, d.Config().AccountID)
+	return d.authMgr.Watch(ctx, sessionID)
+}
+
+func (d *Driver) CancelAuth(_ context.Context, sessionID string) error {
+	if err := d.RequireStarted(); err != nil {
+		return err
+	}
+	return d.authMgr.Cancel(sessionID)
 }
 
 func (d *Driver) Logout(ctx context.Context) error {
 	if err := d.RequireStarted(); err != nil {
 		return err
 	}
+	d.authMgr.Reset()
 	if err := d.transport.Logout(ctx); err != nil {
 		return err
 	}
 	d.mu.Lock()
 	d.authed = false
 	d.selfID = ""
+	d.qrID = ""
+	d.qrCode = ""
 	d.xhsCfg.Cookie = ""
 	d.xhsCfg.WebSession = ""
 	d.mu.Unlock()
@@ -233,6 +338,12 @@ func (d *Driver) SessionState(_ context.Context) (provider.SessionState, error) 
 			patch["cookie"] = d.xhsCfg.Cookie
 		} else if d.xhsCfg.WebSession != "" {
 			patch["web_session"] = d.xhsCfg.WebSession
+		}
+		if d.xhsCfg.A1 != "" {
+			patch["a1"] = d.xhsCfg.A1
+		}
+		if d.xhsCfg.B1 != "" {
+			patch["b1"] = d.xhsCfg.B1
 		}
 	}
 	return provider.SessionState{

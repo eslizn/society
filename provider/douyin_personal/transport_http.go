@@ -3,6 +3,7 @@ package douyinpersonal
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"hash/crc32"
@@ -367,6 +368,80 @@ func (h *HTTPWebTransport) doSigned(ctx context.Context, method, baseURL, path s
 	return nil
 }
 
+func decodeQRCodePNG(raw string) []byte {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://") {
+		return nil
+	}
+	if idx := strings.Index(s, "base64,"); idx >= 0 {
+		s = s[idx+len("base64,"):]
+	}
+	if b, err := base64.StdEncoding.DecodeString(s); err == nil && len(b) >= 8 && string(b[:8]) == "\x89PNG\r\n\x1a\n" {
+		return b
+	}
+	if b, err := base64.RawStdEncoding.DecodeString(s); err == nil && len(b) >= 8 && string(b[:8]) == "\x89PNG\r\n\x1a\n" {
+		return b
+	}
+	return nil
+}
+
+func (h *HTTPWebTransport) isAllowedSSORedirect(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Host == "" {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	// Allow exact configured API/Passport origin (including httptest loopback in tests).
+	for _, base := range []string{h.cfg.APIBaseURL, h.cfg.PassportBaseURL} {
+		if bu, bErr := url.Parse(base); bErr == nil && bu.Host != "" && strings.EqualFold(u.Scheme, bu.Scheme) && strings.EqualFold(host, bu.Hostname()) {
+			return true
+		}
+	}
+	if !strings.EqualFold(u.Scheme, "https") {
+		return false
+	}
+	return host == "douyin.com" || strings.HasSuffix(host, ".douyin.com") ||
+		host == "iesdouyin.com" || strings.HasSuffix(host, ".iesdouyin.com")
+}
+
+func (h *HTTPWebTransport) fetchSSOCookiesSafe(ctx context.Context, redirectURL string) {
+	if !h.isAllowedSSORedirect(redirectURL) {
+		return
+	}
+	noRedirect := *h.client
+	noRedirect.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, redirectURL, nil)
+	if err != nil {
+		return
+	}
+	req.Header.Set("User-Agent", h.cfg.UserAgent)
+	req.Header.Set("Cookie", h.cookieHeader())
+	resp, err := noRedirect.Do(req)
+	if err != nil {
+		return
+	}
+	defer func() { _ = resp.Body.Close() }()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
+	h.mergeSetCookies(resp.Header)
+}
+
+func normalizeDouyinQRStatus(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "new":
+		return "new"
+	case "2", "scanned":
+		return "scanned"
+	case "3", "confirmed":
+		return "confirmed"
+	case "4", "5", "expired", "canceled", "cancelled":
+		return "expired"
+	default:
+		return strings.ToLower(strings.TrimSpace(raw))
+	}
+}
+
 func (h *HTTPWebTransport) GetQRCode(ctx context.Context) (WebQRChallenge, error) {
 	q := url.Values{}
 	q.Set("next", h.cfg.APIBaseURL)
@@ -391,13 +466,15 @@ func (h *HTTPWebTransport) GetQRCode(ctx context.Context) (WebQRChallenge, error
 	if resp.Data.ErrorCode != 0 {
 		return WebQRChallenge{}, mapWebError(http.StatusOK, resp.Data.ErrorCode, resp.Data.Description, nil, h.now())
 	}
-	qrURL := resp.Data.QRCodeIndexURL
-	if qrURL == "" {
-		qrURL = resp.Data.QRCode
+	qrURL := strings.TrimSpace(resp.Data.QRCodeIndexURL)
+	qrPNG := decodeQRCodePNG(resp.Data.QRCode)
+	if qrURL == "" && len(qrPNG) == 0 && (strings.HasPrefix(resp.Data.QRCode, "http://") || strings.HasPrefix(resp.Data.QRCode, "https://")) {
+		qrURL = strings.TrimSpace(resp.Data.QRCode)
 	}
 	return WebQRChallenge{
 		Token:     resp.Data.Token,
 		QRCodeURL: qrURL,
+		QRCodePNG: qrPNG,
 		ExpiresAt: h.now().UTC().Add(5 * time.Minute),
 	}, nil
 }
@@ -414,28 +491,38 @@ func (h *HTTPWebTransport) CheckQRCode(ctx context.Context, token string) (WebQR
 	q := url.Values{"is_from_iesaccountsaas": {"1"}}
 	var resp struct {
 		Data struct {
-			Status      string `json:"status"`
+			Status      any    `json:"status"`
 			ErrorCode   int    `json:"error_code"`
 			Description string `json:"description"`
 			SecUID      string `json:"sec_uid"`
 			UserID      string `json:"user_id_str"`
 			ScreenName  string `json:"screen_name"`
 			AvatarURL   string `json:"avatar_url"`
+			RedirectURL string `json:"redirect_url"`
 		} `json:"data"`
 	}
 	if err := h.doSigned(ctx, http.MethodPost, h.cfg.PassportBaseURL, "/passport/web/check_qrconnect/", q, []byte(form.Encode()), "application/x-www-form-urlencoded", h.cfg.APIBaseURL+"/", false, true, &resp); err != nil {
 		return WebQRStatus{}, err
 	}
-	if resp.Data.ErrorCode != 0 && resp.Data.Status == "" {
+	status := normalizeDouyinQRStatus(fmt.Sprint(resp.Data.Status))
+	if resp.Data.Status == nil {
+		status = ""
+	}
+	if resp.Data.ErrorCode != 0 && status == "" {
 		return WebQRStatus{}, mapWebError(http.StatusOK, resp.Data.ErrorCode, resp.Data.Description, nil, h.now())
 	}
-	if resp.Data.Status == "confirmed" && resp.Data.SecUID != "" {
-		h.mu.Lock()
-		h.secUID = resp.Data.SecUID
-		h.mu.Unlock()
+	if status == "confirmed" {
+		if resp.Data.SecUID != "" {
+			h.mu.Lock()
+			h.secUID = resp.Data.SecUID
+			h.mu.Unlock()
+		}
+		if resp.Data.RedirectURL != "" {
+			h.fetchSSOCookiesSafe(ctx, resp.Data.RedirectURL)
+		}
 	}
 	return WebQRStatus{
-		Status:     resp.Data.Status,
+		Status:     status,
 		Cookie:     h.cookieHeader(),
 		SecUID:     resp.Data.SecUID,
 		UserID:     resp.Data.UserID,

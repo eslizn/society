@@ -23,7 +23,7 @@ type Driver struct {
 
 	mu               sync.RWMutex
 	transport        *JSONBridgeMTProtoTransport
-	authHub          *providerkit.AuthWatcherHub
+	authMgr          *providerkit.AuthSessionManager
 	apiID            int64
 	apiHash          string
 	phoneNumber      string
@@ -60,10 +60,11 @@ func newDriver(desc provider.ProviderDescriptor, cfg provider.AccountConfig, hos
 	if cfg.Platform == "" {
 		cfg.Platform = Platform
 	}
+	base := providerkit.NewDriverBase(cfg, host, desc, 128)
 	return &Driver{
-		DriverBase:       providerkit.NewDriverBase(cfg, host, desc, 128),
+		DriverBase:       base,
 		transport:        tr,
-		authHub:          providerkit.NewAuthWatcherHub(),
+		authMgr:          providerkit.NewAuthSessionManager(cfg.AccountID, base.Now),
 		apiID:            telegramcommon.ConfigInt64(cfg.Config, "api_id"),
 		apiHash:          telegramcommon.ConfigString(cfg.Config, "api_hash"),
 		phoneNumber:      telegramcommon.ConfigString(cfg.Config, "phone_number"),
@@ -124,7 +125,7 @@ func (d *Driver) Stop(ctx context.Context) error {
 	if ctx != nil && ctx.Err() != nil {
 		return providerkit.MapTransportError(ctx.Err())
 	}
-	d.authHub.Reset()
+	d.authMgr.Reset()
 	if !d.MarkStopped("stopped") {
 		return nil
 	}
@@ -132,7 +133,7 @@ func (d *Driver) Stop(ctx context.Context) error {
 }
 
 func (d *Driver) ResolveCapabilities(_ context.Context) capability.Report {
-	return d.BaseCapabilities(capability.AuthCode)
+	return d.BaseCapabilities(capability.AuthCode, capability.AuthTicket)
 }
 
 func (d *Driver) requireOnline() error {

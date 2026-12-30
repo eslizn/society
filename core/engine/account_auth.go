@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"time"
 
 	"github.com/eslizn/society/core/domain"
 	"github.com/eslizn/society/core/seam/provider"
@@ -38,6 +39,52 @@ func (e *Engine) StartAuth(ctx context.Context, accountID string, req provider.S
 	return ch, nil
 }
 
+// GetAuth retrieves (and for polled sessions, coalesces one status check of) the
+// current authentication challenge via the driver's AuthPort.
+func (e *Engine) GetAuth(ctx context.Context, accountID, sessionID string) (domain.AuthChallenge, error) {
+	release, rt, err := e.admitRuntime(ctx, accountID)
+	if err != nil {
+		return domain.AuthChallenge{}, err
+	}
+	defer release()
+	port, err := requirePort[provider.AuthPort](rt, "AuthPort")
+	if err != nil {
+		return domain.AuthChallenge{}, err
+	}
+	ch, err := port.GetAuth(ctx, sessionID)
+	if err != nil {
+		return domain.AuthChallenge{}, domain.NormalizeError(err)
+	}
+	if ch.AccountID == "" {
+		ch.AccountID = accountID
+	}
+	if ch.Kind == domain.AuthStepKindCompleted {
+		rt.capCache.Store(nil)
+		pCtx, pCancel := e.detachedPersistContext(ctx)
+		e.persistDriverSession(pCtx, accountID, rt)
+		e.syncRuntimeAccountStatus(pCtx, accountID, rt)
+		pCancel()
+	}
+	return ch, nil
+}
+
+// CancelAuth cancels an active authentication session and stops any background polling.
+func (e *Engine) CancelAuth(ctx context.Context, accountID, sessionID string) error {
+	release, rt, err := e.admitRuntime(ctx, accountID)
+	if err != nil {
+		return err
+	}
+	defer release()
+	port, err := requirePort[provider.AuthPort](rt, "AuthPort")
+	if err != nil {
+		return err
+	}
+	if err := port.CancelAuth(ctx, sessionID); err != nil {
+		return domain.NormalizeError(err)
+	}
+	return nil
+}
+
 // SubmitAuth submits user credentials, OTP, or challenge responses via AuthPort.
 func (e *Engine) SubmitAuth(ctx context.Context, accountID string, sub domain.AuthSubmission) (domain.AuthChallenge, error) {
 	if err := sub.Extras.Validate(); err != nil {
@@ -61,11 +108,13 @@ func (e *Engine) SubmitAuth(ctx context.Context, accountID string, sub domain.Au
 		ch.AccountID = accountID
 	}
 	rt.capCache.Store(nil)
-	if ch.Kind == domain.AuthStepKindCompleted || rt.driver.Health(ctx).Status == domain.AccountStatusOnline {
-		e.persistDriverSession(ctx, accountID, rt)
+	pCtx, pCancel := e.detachedPersistContext(ctx)
+	if ch.Kind == domain.AuthStepKindCompleted || rt.driver.Health(pCtx).Status == domain.AccountStatusOnline {
+		e.persistDriverSession(pCtx, accountID, rt)
 	}
-	e.emitAuthChallengeEvent(ctx, accountID, ch)
-	e.syncRuntimeAccountStatus(ctx, accountID, rt)
+	e.emitAuthChallengeEvent(pCtx, accountID, ch)
+	e.syncRuntimeAccountStatus(pCtx, accountID, rt)
+	pCancel()
 	return ch, nil
 }
 
@@ -131,11 +180,13 @@ func (e *Engine) WatchAuth(ctx context.Context, accountID, sessionID string) (<-
 				default:
 				}
 				rt.capCache.Store(nil)
+				pCtx, pCancel := e.detachedPersistContext(watchCtx)
 				if ch.Kind == domain.AuthStepKindCompleted {
-					e.persistDriverSession(watchCtx, accountID, rt)
+					e.persistDriverSession(pCtx, accountID, rt)
 				}
-				e.emitAuthChallengeEvent(watchCtx, accountID, ch)
-				e.syncRuntimeAccountStatus(watchCtx, accountID, rt)
+				e.emitAuthChallengeEvent(pCtx, accountID, ch)
+				e.syncRuntimeAccountStatus(pCtx, accountID, rt)
+				pCancel()
 				select {
 				case out <- ch:
 				case <-ctx.Done():
@@ -578,10 +629,27 @@ func (e *Engine) emitAccountStatusEvent(ctx context.Context, acc domain.Account)
 	_, _ = e.IngestEvent(ctx, ev)
 }
 
+func (e *Engine) detachedPersistContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+}
+
 func (e *Engine) emitAuthChallengeEvent(ctx context.Context, accountID string, ch domain.AuthChallenge) {
 	// Persist lifecycle metadata only. The direct auth API retains sensitive
-	// challenge fields, including provider session credentials.
-	raw, err := json.Marshal(domain.AuthChallenge{AccountID: accountID, SessionID: ch.SessionID, Kind: ch.Kind, ExpiresAt: ch.ExpiresAt})
+	// challenge fields, including QR/OAuth URLs, PNG bytes, and session credentials.
+	raw, err := json.Marshal(domain.AuthChallenge{
+		AccountID:       accountID,
+		SessionID:       ch.SessionID,
+		Method:          ch.Method,
+		Kind:            ch.Kind,
+		Prompt:          ch.Prompt,
+		RefreshCount:    ch.RefreshCount,
+		ExpiresAt:       ch.ExpiresAt,
+		ErrorMessage:    ch.ErrorMessage,
+		FallbackMethods: ch.FallbackMethods,
+	})
 	if err != nil {
 		return
 	}

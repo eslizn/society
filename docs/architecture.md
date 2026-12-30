@@ -6,7 +6,7 @@ This document describes the layered in-process Go SDK architecture of Society v2
 
 ## 1. Design Principles
 
-1. **Subject-Addressed Capability Abstraction**: `AccountDriver` defines only minimal lifecycle and event streaming. All platform interactions are modeled across 13 real-protocol-backed orthogonal optional ports (46 methods), unified `domain.SubjectRef` addressing, typed `domain.Entity` facets, namespaced `Extras`, and dual-layer capability resolution.
+1. **Subject-Addressed Capability Abstraction**: `AccountDriver` defines only minimal lifecycle and event streaming. All platform interactions are modeled across 13 real-protocol-backed orthogonal optional ports (48 methods), unified `domain.SubjectRef` addressing, typed `domain.Entity` facets, namespaced `Extras`, and dual-layer capability resolution.
 2. **7-Module Workspace with Zero-Dependency Core & Shared Provider Module**: The root facade, `core/` (including `core/providerkit`), `provider/` (12 flat single-`NewFactory()` providers + `internal/`), `sdk/`, `testing/societytest/`, and `tools/dev/` all maintain **0 third-party dependencies** (Go stdlib only). Only `provider/wechat_personal/` uses an isolated nested `go.mod` for its pure-Go native MMTLS protocol dependencies.
 3. **Safe-by-Default Guardrails**: Account `WriteEnabled`, bucketed cooldown windows (`interactive` / `public` / `none`), atomic 24-hour `CompareAndSwapIdempotency`, `SecretBox` encryption, HMAC `MediaSigner`, universal Waterfall hooks, and `ReentrancyGuard` live directly inside `core/engine`.
 4. **Zero Environment Variables & Explicit Wiring**: Zero `os.Getenv`/`os.LookupEnv` calls exist in non-test `.go` files. Default HTTP transports set `Proxy: nil`. All dependencies, credentials, clocks, and stores are injected explicitly.
@@ -31,7 +31,7 @@ flowchart TD
 
     subgraph Core["core/ (0 external deps: Go stdlib only)"]
         ENGINE["core/engine (lifecycle, guardrails, schedulers, drain)"]
-        PKIT["core/providerkit (DriverBase, OAuth2Manager, AuthWatcherHub)"]
+        PKIT["core/providerkit (DriverBase, OAuth2Manager, AuthSessionManager, EncodeQRPNG)"]
         DOMAIN["core/domain (SubjectRef, Entity facets, MediaRef, errors)"]
         CAP["core/capability (83 flat caps, buckets, dual-layer Report)"]
         SEC["core/security (SecretBox + MediaSigner)"]
@@ -73,11 +73,11 @@ flowchart TD
 | `core/event` | Typed event bus, priority-ordered synchronous Waterfall hooks (`TopicHookOutboundCommand`, `TopicHookInboundEvent`), and `context.Context`-based `ReentrancyGuard`. |
 | `core/i18n` | Lock-free multilingual text primitives (`i18n.Text`, `i18n.Catalog`) for capability disable reasons and notes. |
 | `core/capability` | 83 canonical target-dimensional flat capability constants, `CooldownBucket` (`none`, `interactive`, `public`), `BucketOf`, `IsWriteCap` (`watch.local` remains read-only), and dual-layer `Report` merger with bucketed guardrail overlays. |
-| `core/domain` | `SubjectRef` addressing (`self`, `user`, `conversation`, `room`, `official_account`, `shop`, `symbol`, `feed`, `message`, `publication`, `draft`, `comment`, `collection`), unified `Entity` with typed facets (`ProfileFacet`, `ConversationFacet`, `RelationFacet`, `RoomFacet`, `OfficialFacet`, `ShopFacet`, `SymbolFacet`), `RelationEdge`, `Message`, `ContentDraft`, `Publication`, `Comment`, `CollectionItem`, `Tag`, `ArticleContent`, `MetricSnapshot`, `WatchRule`, `SessionTier`, three-state `MediaRef`, `Extras`, and sentinel errors. |
-| `core/providerkit` | Reusable zero-dep adapter building blocks: `DriverBase`, `OAuth2Manager`, `AuthWatcherHub`, `NewHTTPClient` (`Proxy: nil`), `ReadBounded`, `FetchSafeURL`, `MapTransportError`, and `Unimplemented*Port` embeds. |
+| `core/domain` | `SubjectRef` addressing (`self`, `user`, `conversation`, `room`, `official_account`, `shop`, `symbol`, `feed`, `message`, `publication`, `draft`, `comment`, `collection`), unified `Entity` with typed facets (`ProfileFacet`, `ConversationFacet`, `RelationFacet`, `RoomFacet`, `OfficialFacet`, `ShopFacet`, `SymbolFacet`), `AuthMethod`, `AuthChallenge` (with `Method`, `RefreshCount`, `PollInterval`, `FallbackMethods`), `RelationEdge`, `Message`, `ContentDraft`, `Publication`, `Comment`, `CollectionItem`, `Tag`, `ArticleContent`, `MetricSnapshot`, `WatchRule`, `SessionTier`, three-state `MediaRef`, `Extras`, and sentinel errors. |
+| `core/providerkit` | Reusable zero-dep adapter building blocks: `DriverBase`, `OAuth2Manager`, `ParseOAuthCallbackInput`, `AuthSessionManager` (single-flight background QR polling, auto-renewal, preemption, deduplicated fan-out), `EncodeQRPNG` (pure-Go ISO/IEC 18004 Byte-mode Level-M QR PNG encoder), `NewHTTPClient` (`Proxy: nil`), `ReadBounded`, `FetchSafeURL`, `MapTransportError`, and `Unimplemented*Port` embeds. |
 | `core/security` | `SecretBox` (AES-256-GCM + HKDF-SHA256 with `***` masking and ciphertext preservation) and `MediaSigner` (HMAC-SHA256 expiry- and digest-bound URL tokens). |
 | `core/engine` | Account lifecycle, write/bucketed-cooldown/idempotency guardrails, session persistence hooks, `WatchScheduler`, `DraftScheduleRunner`, isolated `TopicInboundPublication` vs `TopicPublication` dispatch, and graceful shutdown drain. |
-| `core/seam/provider` | `ProviderFactory`, `AccountDriver`, `ProviderDescriptor` (with `AccessChannel`, `AccountKind`, `MediaPolicy`, `ConfigSchema`, `ExtraSchemas` using 13 canonical scopes), 13 optional domain ports (46 methods), and secret field helpers. |
+| `core/seam/provider` | `ProviderFactory`, `AccountDriver`, `ProviderDescriptor` (with `AccessChannel`, `AccountKind`, `AuthMethods`, `MediaPolicy`, `ConfigSchema`, `ExtraSchemas` using 13 canonical scopes), `HostServices.NotifyStateChanged`, 13 optional domain ports (48 methods), and secret field helpers. |
 | `core/seam/storage` | Composed 7-interface persistence seam (see Section 5). |
 | `core/seam/webhook` | Dynamic `Scope`-bound `webhook.Registry` (`http.Handler`) mounting `/webhooks/{provider}/{account}`. |
 | `core/storage/memory` | Built-in concurrency-safe, zero-dependency 7-interface `storage.Store`. |

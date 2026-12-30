@@ -32,6 +32,21 @@ func (d *Driver) StartAuth(ctx context.Context, req provider.StartAuthRequest) (
 	if err := d.RequireStarted(); err != nil {
 		return domain.AuthChallenge{}, err
 	}
+	method, err := provider.ResolveAuthMethod(d.Descriptor().AuthMethods, req.Method)
+	if err != nil {
+		return domain.AuthChallenge{}, err
+	}
+	if method == domain.AuthMethodTicket {
+		ch := domain.AuthChallenge{
+			SessionID: fmt.Sprintf("xapi-ticket-%d", d.Now().UnixNano()),
+			AccountID: d.Config().AccountID,
+			Method:    domain.AuthMethodTicket,
+			Kind:      domain.AuthStepKindTicket,
+			Prompt:    "Submit a pre-obtained X OAuth 2.0 access_token (and optional refresh_token)",
+			ExpiresAt: d.Now().Add(10 * time.Minute),
+		}
+		return d.authMgr.StartInteractive(ch), nil
+	}
 	if d.clientID == "" {
 		return domain.AuthChallenge{}, domain.WrapError(domain.ErrInvalidArgument, "x.api_v2 client_id is required for OAuth 2.0 PKCE")
 	}
@@ -71,8 +86,9 @@ func (d *Driver) StartAuth(ctx context.Context, req provider.StartAuthRequest) (
 	ch := domain.AuthChallenge{
 		SessionID:   state,
 		AccountID:   d.Config().AccountID,
+		Method:      domain.AuthMethodOAuth,
 		Kind:        domain.AuthStepKindOAuthURL,
-		Prompt:      "Authorize X account via OAuth 2.0 PKCE and submit the returned authorization code",
+		Prompt:      "Authorize X account via OAuth 2.0 PKCE and submit the returned authorization code or callback URL",
 		OAuthURL:    u.String(),
 		ChallengeID: state,
 		ExpiresAt:   d.Now().Add(10 * time.Minute),
@@ -82,8 +98,14 @@ func (d *Driver) StartAuth(ctx context.Context, req provider.StartAuthRequest) (
 			"x.state":                 state,
 		},
 	}
-	d.authHub.Publish(ch)
-	return ch, nil
+	return d.authMgr.StartInteractive(ch), nil
+}
+
+func (d *Driver) GetAuth(ctx context.Context, sessionID string) (domain.AuthChallenge, error) {
+	if err := d.RequireStarted(); err != nil {
+		return domain.AuthChallenge{}, err
+	}
+	return d.authMgr.Get(ctx, sessionID)
 }
 
 func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (domain.AuthChallenge, error) {
@@ -93,12 +115,69 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 	if err := d.RequireStarted(); err != nil {
 		return domain.AuthChallenge{}, err
 	}
-	state := strings.TrimSpace(sub.Fields["state"])
-	if state == "" {
-		state = strings.TrimSpace(sub.SessionID)
+	if sub.Kind == domain.AuthStepKindTicket || (sub.Fields != nil && strings.TrimSpace(sub.Fields["access_token"]) != "") || (strings.TrimSpace(sub.Secret) != "" && sub.SessionID == "") {
+		accessToken := strings.TrimSpace(sub.Secret)
+		refreshToken := ""
+		if sub.Fields != nil {
+			if t := strings.TrimSpace(sub.Fields["access_token"]); t != "" {
+				accessToken = t
+			}
+			refreshToken = strings.TrimSpace(sub.Fields["refresh_token"])
+		}
+		if accessToken == "" {
+			return domain.AuthChallenge{}, domain.WrapError(domain.ErrInvalidArgument, "access_token is required for X API ticket auth")
+		}
+		gen := d.Generation()
+		prev := d.oauth.Tokens()
+		cand := providerkit.OAuthTokens{AccessToken: accessToken, RefreshToken: refreshToken}
+		_ = d.oauth.SetTokens(ctx, cand, nil)
+		me, err := d.fetchMe(ctx)
+		if err != nil {
+			_ = d.oauth.SetTokens(ctx, prev, nil)
+			return domain.AuthChallenge{}, err
+		}
+		if !d.IsActiveGen(gen) {
+			return domain.AuthChallenge{}, domain.WrapError(domain.ErrAccountNotReady, "x.api_v2 driver stopped during SubmitAuth")
+		}
+		patch := map[string]any{"access_token": accessToken}
+		if refreshToken != "" {
+			patch["refresh_token"] = refreshToken
+		}
+		_ = d.oauth.SetTokens(ctx, cand, patch)
+		d.mu.Lock()
+		d.me = &me
+		d.mu.Unlock()
+		d.SetState(domain.AccountStatusOnline, domain.SessionTierAuthenticated, fmt.Sprintf("online as @%s", me.Username))
+		acc := domain.Account{
+			AccountID:   d.Config().AccountID,
+			ProviderID:  d.Descriptor().Type,
+			Platform:    Platform,
+			DisplayName: me.Name,
+			Handle:      "@" + me.Username,
+			AvatarURL:   me.ProfileImageURL,
+			Status:      domain.AccountStatusOnline,
+			SessionTier: domain.SessionTierAuthenticated,
+			UpdatedAt:   d.Now(),
+		}
+		return d.authMgr.CompletePreempting(domain.AuthChallenge{
+			SessionID: sub.SessionID,
+			AccountID: d.Config().AccountID,
+			Method:    domain.AuthMethodTicket,
+			Prompt:    "X OAuth 2.0 token ticket accepted",
+			Account:   &acc,
+		}), nil
 	}
-	if sub.SessionID != "" && sub.Fields["state"] != "" && sub.SessionID != sub.Fields["state"] {
-		return domain.AuthChallenge{}, domain.WrapError(domain.ErrPermissionDenied, "OAuth 2.0 state mismatch")
+
+	rawInput := strings.TrimSpace(sub.Fields["callback_url"])
+	if rawInput == "" {
+		rawInput = strings.TrimSpace(sub.Code)
+	}
+	if rawInput == "" {
+		rawInput = strings.TrimSpace(sub.Fields["code"])
+	}
+	code, state, err := providerkit.ParseOAuthCallbackInput(rawInput, sub.Fields["state"], sub.SessionID)
+	if err != nil {
+		return domain.AuthChallenge{}, err
 	}
 	verifier, err := d.oauth.ConsumePKCE(state)
 	if err != nil {
@@ -110,13 +189,6 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 	d.mu.Unlock()
 	if redirectURI == "" {
 		redirectURI = d.redirectURI
-	}
-	code := strings.TrimSpace(sub.Code)
-	if code == "" {
-		code = strings.TrimSpace(sub.Fields["code"])
-	}
-	if code == "" {
-		return domain.AuthChallenge{}, domain.WrapError(domain.ErrInvalidArgument, "authorization code must not be empty")
 	}
 	gen := d.Generation()
 	tokResp, err := d.exchangeTokenForm(ctx, url.Values{
@@ -173,12 +245,12 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 	ch := domain.AuthChallenge{
 		SessionID: sub.SessionID,
 		AccountID: d.Config().AccountID,
+		Method:    domain.AuthMethodOAuth,
 		Kind:      domain.AuthStepKindCompleted,
 		Prompt:    "X OAuth 2.0 PKCE authentication completed",
 		Account:   &acc,
 	}
-	d.authHub.Publish(ch)
-	return ch, nil
+	return d.authMgr.Advance(ch), nil
 }
 
 func (d *Driver) WatchAuth(ctx context.Context, sessionID string) (<-chan domain.AuthChallenge, error) {
@@ -188,7 +260,14 @@ func (d *Driver) WatchAuth(ctx context.Context, sessionID string) (<-chan domain
 	if err := d.RequireStarted(); err != nil {
 		return nil, err
 	}
-	return d.authHub.Watch(ctx, d.Config().AccountID, sessionID)
+	return d.authMgr.Watch(ctx, sessionID)
+}
+
+func (d *Driver) CancelAuth(_ context.Context, sessionID string) error {
+	if err := d.RequireStarted(); err != nil {
+		return err
+	}
+	return d.authMgr.Cancel(sessionID)
 }
 
 func (d *Driver) Logout(ctx context.Context) error {
@@ -198,6 +277,7 @@ func (d *Driver) Logout(ctx context.Context) error {
 	if err := d.RequireStarted(); err != nil {
 		return err
 	}
+	d.authMgr.Reset()
 	if tok := d.oauth.Tokens().AccessToken; tok != "" {
 		form := url.Values{"token": {tok}, "token_type_hint": {"access_token"}, "client_id": {d.clientID}}
 		if req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.apiBaseURL+"/2/oauth2/revoke", strings.NewReader(form.Encode())); err == nil {

@@ -37,6 +37,11 @@ func newMockTikTokServer(t *testing.T, uploadHits *atomic.Int32) (*httptest.Serv
 		case "/v2/oauth/revoke/":
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 		case "/v2/user/info/":
+			if r.Header.Get("Authorization") == "Bearer bad-tok" {
+				w.WriteHeader(http.StatusUnauthorized)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": "access_token_invalid", "message": "bad token"}})
+				return
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"user": map[string]any{"open_id": "open-1", "display_name": "Creator", "follower_count": 42, "video_count": 3}}})
 		case "/v2/video/list/":
 			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"videos": []map[string]any{{"id": "vid-1", "title": "Clip", "create_time": 1700000000}}, "cursor": 0, "has_more": false}})
@@ -154,5 +159,70 @@ func TestTikTokAPIPKCEAndUnauditedGuardrail(t *testing.T) {
 	}
 	if hits.Load() != 1 {
 		t.Fatalf("expected 1 coupled PUT upload, got %d", hits.Load())
+	}
+}
+
+func TestTikTokAPIOAuthCallbackURLAndTicketAuth(t *testing.T) {
+	ctx := context.Background()
+	srv, baseURL := newMockTikTokServer(t, nil)
+	defer srv.Close()
+
+	drvTicket, err := tiktokapi.NewFactory(tiktokapi.WithHTTPClient(srv.Client())).NewDriver(ctx, provider.AccountConfig{
+		AccountID: "tt-ticket",
+		Config:    map[string]any{"api_base_url": baseURL},
+	}, provider.HostServices{})
+	if err != nil {
+		t.Fatalf("NewDriver: %v", err)
+	}
+	if err := drvTicket.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = drvTicket.Stop(ctx) }()
+
+	authTicket, _ := provider.As[provider.AuthPort](drvTicket)
+	if _, err := authTicket.StartAuth(ctx, provider.StartAuthRequest{Method: domain.AuthMethodOAuth}); !errors.Is(err, domain.ErrInvalidArgument) {
+		t.Fatalf("expected ErrInvalidArgument without client_key, got %v", err)
+	}
+	done, err := authTicket.SubmitAuth(ctx, domain.AuthSubmission{
+		Kind:   domain.AuthStepKindTicket,
+		Fields: map[string]string{"access_token": "tok-good", "refresh_token": "rt-good", "open_id": "open-1"},
+	})
+	if err != nil || done.Kind != domain.AuthStepKindCompleted || done.Method != domain.AuthMethodTicket {
+		t.Fatalf("ticket SubmitAuth failed: %+v %v", done, err)
+	}
+	if _, err := authTicket.SubmitAuth(ctx, domain.AuthSubmission{
+		Kind:   domain.AuthStepKindTicket,
+		Fields: map[string]string{"access_token": "bad-tok"},
+	}); !errors.Is(err, domain.ErrAuthRequired) {
+		t.Fatalf("expected ErrAuthRequired for bad-tok, got %v", err)
+	}
+	ss, err := authTicket.SessionState(ctx)
+	if err != nil || ss.Patch["access_token"] != "tok-good" {
+		t.Fatalf("expected rollback to tok-good after failed ticket auth, got %+v err=%v", ss, err)
+	}
+
+	drvOAuth, err := tiktokapi.NewFactory(tiktokapi.WithHTTPClient(srv.Client())).NewDriver(ctx, provider.AccountConfig{
+		AccountID: "tt-cb",
+		Config:    map[string]any{"client_key": "ck", "client_secret": "cs", "redirect_uri": "https://example.com/cb", "api_base_url": baseURL},
+	}, provider.HostServices{})
+	if err != nil {
+		t.Fatalf("NewDriver: %v", err)
+	}
+	if err := drvOAuth.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = drvOAuth.Stop(ctx) }()
+
+	authOAuth, _ := provider.As[provider.AuthPort](drvOAuth)
+	ch, err := authOAuth.StartAuth(ctx, provider.StartAuthRequest{Method: domain.AuthMethodOAuth})
+	if err != nil {
+		t.Fatalf("StartAuth oauth: %v", err)
+	}
+	cbDone, err := authOAuth.SubmitAuth(ctx, domain.AuthSubmission{
+		SessionID: ch.SessionID,
+		Fields:    map[string]string{"callback_url": "https://example.com/cb?code=tt-code&state=" + ch.ChallengeID},
+	})
+	if err != nil || cbDone.Kind != domain.AuthStepKindCompleted {
+		t.Fatalf("OAuth callback_url SubmitAuth failed: %+v %v", cbDone, err)
 	}
 }

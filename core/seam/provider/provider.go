@@ -140,21 +140,78 @@ type ExtraSchema struct {
 	Description i18n.Text `json:"description,omitempty"`
 }
 
+// AuthFieldStageStart and AuthFieldStageSubmit classify when an AuthFieldSpec is consumed.
+const (
+	AuthFieldStageStart  = "start"
+	AuthFieldStageSubmit = "submit"
+)
+
+// AuthFieldSpec describes one input parameter accepted during StartAuth or SubmitAuth.
+type AuthFieldSpec struct {
+	Key         string    `json:"key"`
+	Stage       string    `json:"stage,omitempty"` // "start" | "submit"
+	Required    bool      `json:"required,omitempty"`
+	Secret      bool      `json:"secret,omitempty"`
+	Title       i18n.Text `json:"title,omitempty"`
+	Description i18n.Text `json:"description,omitempty"`
+}
+
+// AuthMethodSpec describes one authentication method declared by a provider.
+type AuthMethodSpec struct {
+	Method      domain.AuthMethod `json:"method"`
+	Default     bool              `json:"default,omitempty"`
+	Title       i18n.Text         `json:"title,omitempty"`
+	Description i18n.Text         `json:"description,omitempty"`
+	Fields      []AuthFieldSpec   `json:"fields,omitempty"`
+}
+
+// CapForAuthMethod maps a domain.AuthMethod to its canonical capability.Cap.
+func CapForAuthMethod(m domain.AuthMethod) (capability.Cap, bool) {
+	c := m.Capability()
+	return c, c != ""
+}
+
+// ResolveAuthMethod resolves requested (where AuthMethodAuto selects the default
+// or first spec) and returns ErrUnsupportedCapability when not declared in specs.
+func ResolveAuthMethod(specs []AuthMethodSpec, requested domain.AuthMethod) (domain.AuthMethod, error) {
+	if len(specs) == 0 {
+		return "", domain.WrapError(domain.ErrUnsupportedCapability, "provider declares no interactive authentication methods")
+	}
+	if requested == domain.AuthMethodAuto {
+		for _, s := range specs {
+			if s.Default {
+				return s.Method, nil
+			}
+		}
+		return specs[0].Method, nil
+	}
+	for _, s := range specs {
+		if s.Method == requested {
+			return s.Method, nil
+		}
+	}
+	return "", domain.WrapError(
+		domain.ErrUnsupportedCapability,
+		fmt.Sprintf("authentication method %q is not supported by this provider", requested),
+	)
+}
+
 // ProviderDescriptor publishes static metadata, capabilities, media policy, and
 // JSON Schemas for a registered provider implementation.
 type ProviderDescriptor struct {
-	Type          string          `json:"type"`
-	Platform      string          `json:"platform"`
-	AccessChannel AccessChannel   `json:"access_channel,omitempty"`
-	AccountKind   AccountKind     `json:"account_kind,omitempty"`
-	DisplayName   string          `json:"display_name"`
-	Description   string          `json:"description,omitempty"`
-	Version       string          `json:"version,omitempty"`
-	StaticCaps    capability.Set  `json:"static_caps"`
-	MediaPolicy   MediaPolicy     `json:"media_policy,omitempty"`
-	ConfigSchema  json.RawMessage `json:"config_schema,omitempty"`
-	ExtraSchemas  []ExtraSchema   `json:"extra_schemas,omitempty"`
-	Extras        domain.Extras   `json:"extras,omitempty"`
+	Type          string           `json:"type"`
+	Platform      string           `json:"platform"`
+	AccessChannel AccessChannel    `json:"access_channel,omitempty"`
+	AccountKind   AccountKind      `json:"account_kind,omitempty"`
+	DisplayName   string           `json:"display_name"`
+	Description   string           `json:"description,omitempty"`
+	Version       string           `json:"version,omitempty"`
+	StaticCaps    capability.Set   `json:"static_caps"`
+	AuthMethods   []AuthMethodSpec `json:"auth_methods,omitempty"`
+	MediaPolicy   MediaPolicy      `json:"media_policy,omitempty"`
+	ConfigSchema  json.RawMessage  `json:"config_schema,omitempty"`
+	ExtraSchemas  []ExtraSchema    `json:"extra_schemas,omitempty"`
+	Extras        domain.Extras    `json:"extras,omitempty"`
 }
 
 // HealthReport summarizes the live runtime health and SessionTier of an AccountDriver.
@@ -195,6 +252,7 @@ type HostServices struct {
 	CreateSignURL             func(ctx context.Context, sha256 string, ttl time.Duration) (string, time.Time, error)
 	PersistSessionConfig      func(ctx context.Context, patch map[string]any, clearKeys []string) error
 	NotifyCapabilitiesChanged func()
+	NotifyStateChanged        func()
 }
 
 // ProviderFactory describes a platform provider and constructs AccountDriver instances.

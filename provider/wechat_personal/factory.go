@@ -302,6 +302,14 @@ func (f *Factory) Descriptor() provider.ProviderDescriptor {
 		Description:   "Pure-Go native Linux PC WeChat MMTLS protocol adapter (no external daemon)",
 		Version:       "2.0.0",
 		StaticCaps:    StaticCaps(),
+		AuthMethods: []provider.AuthMethodSpec{
+			{
+				Method:      domain.AuthMethodQR,
+				Default:     true,
+				Title:       i18n.Text{Key: "wechat.auth.qr.title", Literal: "WeChat Native QR Login"},
+				Description: i18n.Text{Key: "wechat.auth.qr.desc", Literal: "Scan QR code with mobile WeChat; native MMTLS ECDH auto-refresh supported"},
+			},
+		},
 		MediaPolicy: provider.MediaPolicy{
 			AutoPreUpload:  true,
 			MaxUploadBytes: defaultNativeMaxFileBytes,

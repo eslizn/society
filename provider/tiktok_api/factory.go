@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/eslizn/society/core/capability"
+	"github.com/eslizn/society/core/domain"
 	"github.com/eslizn/society/core/i18n"
 	"github.com/eslizn/society/core/providerkit"
 	"github.com/eslizn/society/core/seam/provider"
@@ -18,9 +19,8 @@ const maxTikTokUploadBytes = 64 << 20
 var configSchema = json.RawMessage(`{
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
-  "required": ["client_key"],
   "properties": {
-    "client_key": {"type": "string", "title": "Client Key", "description": "TikTok Developer Portal Client Key"},
+    "client_key": {"type": "string", "title": "Client Key", "description": "TikTok Developer Portal Client Key (required for OAuth2 login and refresh)"},
     "client_secret": {"type": "string", "title": "Client Secret", "description": "TikTok OAuth 2.0 Client Secret", "secret": true},
     "access_token": {"type": "string", "title": "Access Token", "description": "OAuth 2.0 Bearer access token (populated automatically after PKCE login)", "secret": true},
     "refresh_token": {"type": "string", "title": "Refresh Token", "description": "Optional OAuth 2.0 refresh token", "secret": true},
@@ -32,6 +32,29 @@ var configSchema = json.RawMessage(`{
     "audited": {"type": "boolean", "title": "App Audited for Direct Post", "description": "When false, direct public posting is restricted to SELF_ONLY / inbox drafts per TikTok policy", "default": true}
   }
 }`)
+
+var authMethods = []provider.AuthMethodSpec{
+	{
+		Method:  domain.AuthMethodOAuth,
+		Default: true,
+		Title:   i18n.Text{Key: "tiktok_api.auth.oauth.title", Literal: "TikTok OAuth 2.0 PKCE"},
+		Fields: []provider.AuthFieldSpec{
+			{Key: "redirect_uri", Stage: provider.AuthFieldStageStart, Title: i18n.Text{Key: "tiktok_api.auth.redirect_uri", Literal: "Redirect URI"}},
+			{Key: "code", Stage: provider.AuthFieldStageSubmit, Secret: true, Title: i18n.Text{Key: "tiktok_api.auth.code", Literal: "Authorization Code"}},
+			{Key: "callback_url", Stage: provider.AuthFieldStageSubmit, Secret: true, Title: i18n.Text{Key: "tiktok_api.auth.callback_url", Literal: "Full Callback URL"}},
+			{Key: "state", Stage: provider.AuthFieldStageSubmit, Title: i18n.Text{Key: "tiktok_api.auth.state", Literal: "OAuth State"}},
+		},
+	},
+	{
+		Method: domain.AuthMethodTicket,
+		Title:  i18n.Text{Key: "tiktok_api.auth.ticket.title", Literal: "Pre-Obtained OAuth Token"},
+		Fields: []provider.AuthFieldSpec{
+			{Key: "access_token", Stage: provider.AuthFieldStageSubmit, Required: true, Secret: true, Title: i18n.Text{Key: "tiktok_api.auth.access_token", Literal: "Access Token"}},
+			{Key: "refresh_token", Stage: provider.AuthFieldStageSubmit, Secret: true, Title: i18n.Text{Key: "tiktok_api.auth.refresh_token", Literal: "Refresh Token"}},
+			{Key: "open_id", Stage: provider.AuthFieldStageSubmit, Title: i18n.Text{Key: "tiktok_api.auth.open_id", Literal: "Open ID"}},
+		},
+	},
+}
 
 var extraSchemas = []provider.ExtraSchema{
 	{
@@ -78,6 +101,7 @@ func StaticCaps() capability.Set {
 	return capability.NewSet(
 		capability.RuntimeOfficialAPI,
 		capability.AuthOAuth,
+		capability.AuthTicket,
 		capability.EntityReadSelf,
 		capability.ContentRead,
 		capability.PublishVideo,
@@ -129,6 +153,7 @@ func (f *Factory) Descriptor() provider.ProviderDescriptor {
 		Description:   "Pure-Go TikTok API v2 adapter supporting OAuth 2.0 PKCE S256, self profile, video publishing/inbox drafts, metrics, and HMAC-SHA256 webhooks",
 		Version:       "2.0.0",
 		StaticCaps:    StaticCaps(),
+		AuthMethods:   slices.Clone(authMethods),
 		MediaPolicy: provider.MediaPolicy{
 			AutoPreUpload:    false,
 			FetchRemoteURL:   false,

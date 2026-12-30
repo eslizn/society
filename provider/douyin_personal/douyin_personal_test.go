@@ -1,10 +1,12 @@
 package douyinpersonal_test
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/eslizn/society/core/domain"
@@ -91,4 +93,129 @@ func TestDouyinPersonalTCKAndSigners(t *testing.T) {
 		TargetSubject: domain.ConversationSubject("conv-1"),
 		ContentSubj:   domain.PublicationSubject("aw-1", ""),
 	})
+}
+
+func TestDouyinQRPollingPNGAndSSORedirect(t *testing.T) {
+	const tinyPNG = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+	var (
+		mu      sync.Mutex
+		creates int
+		polls   int
+		ssoHit  bool
+		srvURL  string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		p := r.URL.Path
+		switch {
+		case strings.Contains(p, "get_qrcode"):
+			creates++
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"token":            "dy-tok-" + string(rune('0'+creates)),
+					"qrcode":           tinyPNG,
+					"qrcode_index_url": "",
+				},
+			})
+		case strings.Contains(p, "check_qrconnect"):
+			polls++
+			w.Header().Set("Content-Type", "application/json")
+			switch polls {
+			case 1:
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"status": "scanned"}})
+			case 2:
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"status": "expired"}})
+			default:
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]any{
+						"status":       "confirmed",
+						"sec_uid":      "sec-qr-ok",
+						"redirect_url": srvURL + "/sso/callback?ok=1",
+					},
+				})
+			}
+		case p == "/sso/callback":
+			ssoHit = true
+			http.SetCookie(w, &http.Cookie{Name: "sessionid", Value: "dy-sso-cookie"})
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"status_code": 0})
+		}
+	}))
+	defer srv.Close()
+	mu.Lock()
+	srvURL = srv.URL
+	mu.Unlock()
+
+	var persisted map[string]any
+	drv, err := douyinpersonal.NewFactory(douyinpersonal.WithHTTPClient(srv.Client())).NewDriver(
+		t.Context(),
+		provider.AccountConfig{
+			AccountID: "dy-qr-1",
+			Config: map[string]any{
+				"api_base_url":          srv.URL,
+				"passport_base_url":     srv.URL,
+				"auth_poll_interval_ms": 20,
+				"max_qr_refreshes":      2,
+			},
+		},
+		provider.HostServices{
+			PersistSessionConfig: func(_ context.Context, patch map[string]any, _ []string) error {
+				mu.Lock()
+				persisted = patch
+				mu.Unlock()
+				return nil
+			},
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := drv.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = drv.Stop(t.Context()) }()
+	auth := drv.(provider.AuthPort)
+	ch, err := auth.StartAuth(t.Context(), provider.StartAuthRequest{Method: domain.AuthMethodQR})
+	if err != nil {
+		t.Fatalf("StartAuth: %v", err)
+	}
+	if ch.QRCodeURL != "" {
+		t.Fatalf("expected Base64 qrcode NOT stuffed into QRCodeURL, got %q", ch.QRCodeURL)
+	}
+	if len(ch.QRCodePNG) < 8 || string(ch.QRCodePNG[:8]) != "\x89PNG\r\n\x1a\n" {
+		t.Fatalf("expected decoded Base64 PNG in QRCodePNG, got len=%d", len(ch.QRCodePNG))
+	}
+	stream, err := auth.WatchAuth(t.Context(), ch.SessionID)
+	if err != nil {
+		t.Fatalf("WatchAuth: %v", err)
+	}
+	var gotConfirm, gotRefresh, gotDone bool
+	for ev := range stream {
+		if ev.SessionID != ch.SessionID {
+			t.Fatalf("SessionID drifted: want %q got %q", ch.SessionID, ev.SessionID)
+		}
+		if ev.Kind == domain.AuthStepKindConfirmDevice {
+			gotConfirm = true
+		}
+		if ev.RefreshCount == 1 {
+			gotRefresh = true
+		}
+		if ev.Kind == domain.AuthStepKindCompleted {
+			gotDone = true
+		}
+	}
+	mu.Lock()
+	hit := ssoHit
+	cookieStr, _ := persisted["cookie"].(string)
+	mu.Unlock()
+	if !gotConfirm || !gotRefresh || !gotDone || !hit {
+		t.Fatalf("confirm=%v refresh=%v done=%v ssoHit=%v", gotConfirm, gotRefresh, gotDone, hit)
+	}
+	if !strings.Contains(cookieStr, "dy-sso-cookie") {
+		t.Fatalf("expected SSO cookie persisted, got %q", cookieStr)
+	}
 }

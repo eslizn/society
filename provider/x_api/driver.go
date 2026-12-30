@@ -65,7 +65,7 @@ type Driver struct {
 	planTier      string
 
 	oauth       *providerkit.OAuth2Manager
-	authHub     *providerkit.AuthWatcherHub
+	authMgr     *providerkit.AuthSessionManager
 	redirectMap map[string]string
 	me          *xUser
 	convos      map[string]domain.Entity
@@ -120,8 +120,9 @@ func newDriver(desc provider.ProviderDescriptor, cfg provider.AccountConfig, hos
 	if chunkBytes <= 0 {
 		chunkBytes = DefaultUploadChunkBytes
 	}
+	base := providerkit.NewDriverBase(cfg, host, desc, 128)
 	d := &Driver{
-		DriverBase:       providerkit.NewDriverBase(cfg, host, desc, 128),
+		DriverBase:       base,
 		httpClient:       client,
 		uploadChunkBytes: chunkBytes,
 		clientID:         configString(cfg.Config, "client_id"),
@@ -132,7 +133,7 @@ func newDriver(desc provider.ProviderDescriptor, cfg provider.AccountConfig, hos
 		authorizeURL:     authURL,
 		scopes:           scopes,
 		planTier:         planTier,
-		authHub:          providerkit.NewAuthWatcherHub(),
+		authMgr:          providerkit.NewAuthSessionManager(cfg.AccountID, base.Now),
 		redirectMap:      make(map[string]string),
 		convos:           make(map[string]domain.Entity),
 		users:            make(map[string]domain.Entity),
@@ -190,7 +191,7 @@ func (d *Driver) Stop(ctx context.Context) error {
 	if ctx != nil && ctx.Err() != nil {
 		return wrapTransportError(ctx.Err())
 	}
-	d.authHub.Reset()
+	d.authMgr.Reset()
 	d.MarkStopped("stopped")
 	return nil
 }
@@ -209,7 +210,7 @@ func (d *Driver) Health(ctx context.Context) provider.HealthReport {
 }
 
 func (d *Driver) ResolveCapabilities(_ context.Context) capability.Report {
-	rep := d.BaseCapabilities(capability.AuthOAuth)
+	rep := d.BaseCapabilities(capability.AuthOAuth, capability.AuthTicket)
 	if rep.ActiveCaps.Len() == 0 || d.Status() != domain.AccountStatusOnline && d.Status() != domain.AccountStatusDegraded {
 		return rep
 	}
@@ -275,6 +276,9 @@ func (d *Driver) exchangeTokenForm(ctx context.Context, form url.Values) (xToken
 }
 
 func (d *Driver) refreshOAuthTokens(ctx context.Context, refreshToken string) (providerkit.OAuthTokens, error) {
+	if d.clientID == "" {
+		return providerkit.OAuthTokens{}, domain.WrapError(domain.ErrAuthRequired, "x.api_v2 client_id is required to refresh OAuth2 tokens")
+	}
 	tokResp, err := d.exchangeTokenForm(ctx, url.Values{
 		"grant_type":    {"refresh_token"},
 		"refresh_token": {refreshToken},

@@ -112,8 +112,53 @@ func RunCapabilityParitySuite(t *testing.T, opts TCKOptions) {
 	_, hasInsight := provider.As[provider.InsightPort](drv)
 	_, hasWebhook := provider.As[provider.WebhookInboundPort](drv)
 
-	for _, c := range []capability.Cap{capability.AuthQR, capability.AuthCode, capability.AuthOAuth, capability.AuthCookie} {
+	for _, c := range []capability.Cap{capability.AuthQR, capability.AuthCode, capability.AuthOAuth, capability.AuthTicket} {
 		check(c, hasAuth, "AuthPort")
+	}
+	if !hasAuth && len(desc.AuthMethods) > 0 {
+		t.Errorf("Descriptor.AuthMethods declared %d entries but driver does not implement AuthPort", len(desc.AuthMethods))
+	}
+	if hasAuth {
+		if len(desc.AuthMethods) == 0 {
+			t.Errorf("driver implements AuthPort but Descriptor.AuthMethods is empty")
+		}
+		seen := make(map[domain.AuthMethod]bool, len(desc.AuthMethods))
+		defaults := 0
+		for _, spec := range desc.AuthMethods {
+			if !spec.Method.Valid() {
+				t.Errorf("Descriptor.AuthMethods contains invalid method %q", spec.Method)
+				continue
+			}
+			if seen[spec.Method] {
+				t.Errorf("Descriptor.AuthMethods contains duplicate method %q", spec.Method)
+				continue
+			}
+			seen[spec.Method] = true
+			if spec.Default {
+				defaults++
+			}
+			capKey, ok := provider.CapForAuthMethod(spec.Method)
+			if !ok || !desc.StaticCaps.Has(capKey) {
+				t.Errorf("Descriptor.AuthMethods declares %q but StaticCaps is missing %q", spec.Method, capKey)
+			}
+		}
+		for _, c := range []capability.Cap{capability.AuthQR, capability.AuthCode, capability.AuthOAuth, capability.AuthTicket} {
+			if desc.StaticCaps.Has(c) {
+				found := false
+				for m := range seen {
+					if m.Capability() == c {
+						found = true
+						break
+					}
+				}
+				if !found {
+					t.Errorf("StaticCaps declares %q but Descriptor.AuthMethods omits corresponding method", c)
+				}
+			}
+		}
+		if len(desc.AuthMethods) > 0 && defaults != 1 {
+			t.Errorf("Descriptor.AuthMethods must mark exactly one Default=true entry, got %d", defaults)
+		}
 	}
 	for _, c := range []capability.Cap{
 		capability.EntityReadSelf, capability.EntityReadUser, capability.EntityReadConversation,

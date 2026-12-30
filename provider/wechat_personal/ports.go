@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/eslizn/society/core/domain"
+	"github.com/eslizn/society/core/providerkit"
 	"github.com/eslizn/society/core/seam/provider"
 )
 
@@ -15,57 +16,36 @@ import (
 // 1. AuthPort
 // -----------------------------------------------------------------------------
 
-func (d *Driver) StartAuth(ctx context.Context, req provider.StartAuthRequest) (domain.AuthChallenge, error) {
-	strategy := req.Method
-	if strategy == "" {
-		strategy = "qr"
+func parseWeChatRefreshCount(state string) int {
+	if idx := strings.LastIndex(state, "qr_refreshed_"); idx >= 0 {
+		if n, err := strconv.Atoi(state[idx+len("qr_refreshed_"):]); err == nil && n > 0 {
+			return n
+		}
 	}
-	op, err := d.transport.StartLogin(ctx, LoginRequest{Strategy: strategy, Params: req.Params})
-	if err != nil {
-		return domain.AuthChallenge{}, err
-	}
-	d.mu.Lock()
-	d.lastAuthSession = op.ID
-	d.mu.Unlock()
-
-	qrPNG, _ := d.transport.GetOperationQR(ctx, op.ID)
-	kind := domain.AuthStepKindQRCode
-	if strings.EqualFold(op.State, "succeeded") {
-		kind = domain.AuthStepKindCompleted
-		d.markOnline()
-	}
-	return domain.AuthChallenge{
-		SessionID: op.ID,
-		AccountID: d.Config().AccountID,
-		Kind:      kind,
-		Prompt:    "Scan QR code with WeChat to log in",
-		QRCodeURL: op.QRURL,
-		QRCodePNG: qrPNG,
-		ExpiresAt: d.Now().Add(2 * time.Minute),
-	}, nil
+	return 0
 }
 
-func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (domain.AuthChallenge, error) {
-	sessionID := sub.SessionID
-	if sessionID == "" {
-		d.mu.RLock()
-		sessionID = d.lastAuthSession
-		d.mu.RUnlock()
+func (d *Driver) mapWeChatOp(ctx context.Context, op NativeOperation) domain.AuthChallenge {
+	state := strings.ToLower(op.State)
+	ch := domain.AuthChallenge{
+		SessionID:    op.ID,
+		AccountID:    d.Config().AccountID,
+		Method:       domain.AuthMethodQR,
+		RefreshCount: parseWeChatRefreshCount(state),
 	}
-	op, err := d.transport.GetOperation(ctx, sessionID)
-	if err != nil {
-		return domain.AuthChallenge{}, err
-	}
-	ch := domain.AuthChallenge{SessionID: op.ID, AccountID: d.Config().AccountID}
-	switch strings.ToLower(op.State) {
+	switch state {
 	case "succeeded":
 		ch.Kind = domain.AuthStepKindCompleted
+		ch.Prompt = "WeChat QR login completed"
 		d.markOnline()
 	case "failed", "expired":
 		ch.Kind = domain.AuthStepKindFailed
 		ch.ErrorMessage = op.Message
+	case "canceled":
+		ch.Kind = domain.AuthStepKindCanceled
+		ch.ErrorMessage = op.Message
 	default:
-		if strings.Contains(strings.ToLower(op.State), "qr") {
+		if strings.Contains(state, "qr") {
 			ch.Kind = domain.AuthStepKindQRCode
 			ch.Prompt = "Scan QR code with WeChat to log in"
 			ch.QRCodeURL = op.QRURL
@@ -77,91 +57,72 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 			ch.QRCodeURL = op.QRURL
 		}
 	}
-	return ch, nil
+	return ch
+}
+
+func (d *Driver) StartAuth(ctx context.Context, req provider.StartAuthRequest) (domain.AuthChallenge, error) {
+	method, err := provider.ResolveAuthMethod(d.Descriptor().AuthMethods, req.Method)
+	if err != nil {
+		return domain.AuthChallenge{}, err
+	}
+	op, err := d.transport.StartLogin(ctx, LoginRequest{Strategy: string(method), Params: req.Params})
+	if err != nil {
+		return domain.AuthChallenge{}, err
+	}
+	d.mu.Lock()
+	d.lastAuthSession = op.ID
+	d.mu.Unlock()
+
+	interval := d.authPollInterval()
+	if req.Params != nil {
+		interval, _ = providerkit.ParseQRParams(int(interval/time.Millisecond), nil, req.Params)
+	}
+	initial := d.mapWeChatOp(ctx, op)
+	initial.PollInterval = interval
+	// Outer AuthSessionManager uses MaxRefreshes=0 because NativeTransport owns MMTLS ECDH QR refresh.
+	return d.authMgr.StartPolled(initial, providerkit.AuthPollConfig{
+		Interval:     interval,
+		MaxRefreshes: 0,
+		PollFunc: func(pCtx context.Context, _ domain.AuthChallenge) (providerkit.AuthPollOutcome, error) {
+			nextOp, pollErr := d.transport.GetOperation(pCtx, op.ID)
+			if pollErr != nil {
+				return providerkit.AuthPollOutcome{}, pollErr
+			}
+			return providerkit.AuthPollOutcome{
+				Challenge: d.mapWeChatOp(pCtx, nextOp),
+			}, nil
+		},
+	}), nil
+}
+
+func (d *Driver) GetAuth(ctx context.Context, sessionID string) (domain.AuthChallenge, error) {
+	return d.authMgr.Get(ctx, sessionID)
+}
+
+func (d *Driver) SubmitAuth(_ context.Context, _ domain.AuthSubmission) (domain.AuthChallenge, error) {
+	return domain.AuthChallenge{}, domain.WrapError(domain.ErrUnsupportedCapability, "wechat.personal uses QR login; poll status with GetAuth or WatchAuth")
 }
 
 func (d *Driver) WatchAuth(ctx context.Context, sessionID string) (<-chan domain.AuthChallenge, error) {
-	out := make(chan domain.AuthChallenge, 4)
-	interval := d.authPollInterval()
-	go func() {
-		defer close(out)
-		lastState := ""
-		lastQRURL := ""
-		emit := func() bool {
-			op, err := d.transport.GetOperation(ctx, sessionID)
-			if err != nil {
-				select {
-				case out <- domain.AuthChallenge{SessionID: sessionID, AccountID: d.Config().AccountID, Kind: domain.AuthStepKindFailed, ErrorMessage: err.Error()}:
-				case <-ctx.Done():
-				}
-				return false
-			}
-			state := strings.ToLower(op.State)
-			if state == "succeeded" {
-				d.markOnline()
-				select {
-				case out <- domain.AuthChallenge{SessionID: sessionID, AccountID: d.Config().AccountID, Kind: domain.AuthStepKindCompleted}:
-				case <-ctx.Done():
-				}
-				return false
-			}
-			if state == "failed" || state == "expired" {
-				select {
-				case out <- domain.AuthChallenge{SessionID: sessionID, AccountID: d.Config().AccountID, Kind: domain.AuthStepKindFailed, ErrorMessage: op.Message}:
-				case <-ctx.Done():
-				}
-				return false
-			}
-			if state != lastState || (strings.Contains(state, "qr") && op.QRURL != "" && op.QRURL != lastQRURL) {
-				lastState = state
-				lastQRURL = op.QRURL
-				kind := domain.AuthStepKindConfirmDevice
-				prompt := "Waiting for confirmation on phone"
-				var qrPNG []byte
-				var expiresAt time.Time
-				if strings.Contains(state, "qr") {
-					kind = domain.AuthStepKindQRCode
-					prompt = "Scan QR code with WeChat to log in"
-					qrPNG, _ = d.transport.GetOperationQR(ctx, sessionID)
-					expiresAt = d.Now().Add(2 * time.Minute)
-				}
-				select {
-				case out <- domain.AuthChallenge{
-					SessionID: sessionID,
-					AccountID: d.Config().AccountID,
-					Kind:      kind,
-					Prompt:    prompt,
-					QRCodeURL: op.QRURL,
-					QRCodePNG: qrPNG,
-					ExpiresAt: expiresAt,
-				}:
-				case <-ctx.Done():
-					return false
-				}
-			}
-			return true
-		}
+	return d.authMgr.Watch(ctx, sessionID)
+}
 
-		if !emit() {
-			return
-		}
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				if !emit() {
-					return
-				}
-			}
-		}
-	}()
-	return out, nil
+func (d *Driver) CancelAuth(_ context.Context, sessionID string) error {
+	if err := d.authMgr.Cancel(sessionID); err != nil {
+		return err
+	}
+	target := sessionID
+	if target == "" {
+		d.mu.RLock()
+		target = d.lastAuthSession
+		d.mu.RUnlock()
+	}
+	d.transport.cancelOperation(target)
+	return nil
 }
 
 func (d *Driver) Logout(ctx context.Context) error {
+	d.authMgr.Reset()
 	if err := d.transport.Logout(ctx, ""); err != nil {
 		return err
 	}

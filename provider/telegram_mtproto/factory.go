@@ -68,6 +68,7 @@ func StaticCaps() capability.Set {
 	return capability.NewSet(
 		capability.RuntimeMTProto,
 		capability.AuthCode,
+		capability.AuthTicket,
 		capability.EntityReadUser,
 		capability.EntityReadConversation,
 		capability.EntityReadRoom,
@@ -140,6 +141,23 @@ func (f *Factory) Descriptor() provider.ProviderDescriptor {
 		Description:   "Telegram MTProto user-account adapter over HTTP JSON-RPC bridge supporting Phone/Code/2FA auth, history, dialogs, moderation, publishing, comments, media, and metrics",
 		Version:       "2.0.0",
 		StaticCaps:    StaticCaps(),
+		AuthMethods: []provider.AuthMethodSpec{
+			{
+				Method:  domain.AuthMethodCode,
+				Default: true,
+				Fields: []provider.AuthFieldSpec{
+					{Key: "phone_number", Stage: provider.AuthFieldStageStart, Required: true},
+					{Key: "code", Stage: provider.AuthFieldStageSubmit, Required: true, Secret: true},
+					{Key: "password", Stage: provider.AuthFieldStageSubmit, Secret: true},
+				},
+			},
+			{
+				Method: domain.AuthMethodTicket,
+				Fields: []provider.AuthFieldSpec{
+					{Key: "session_data", Stage: provider.AuthFieldStageSubmit, Required: true, Secret: true},
+				},
+			},
+		},
 		MediaPolicy: provider.MediaPolicy{
 			AutoPreUpload:  true,
 			MaxUploadBytes: maxBridgeResponseBytes,

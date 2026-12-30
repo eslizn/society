@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/eslizn/society/core/capability"
+	"github.com/eslizn/society/core/domain"
+	"github.com/eslizn/society/core/i18n"
 	"github.com/eslizn/society/core/providerkit"
 	"github.com/eslizn/society/core/seam/provider"
 )
@@ -17,9 +19,8 @@ const maxOpenAPIMediaBytes = 32 << 20
 var openAPIConfigSchema = json.RawMessage(`{
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
-  "required": ["client_key"],
   "properties": {
-    "client_key": {"type": "string", "title": "Client Key"},
+    "client_key": {"type": "string", "title": "Client Key", "description": "Douyin Open Platform Client Key (required for OAuth2 login and refresh)"},
     "client_secret": {"type": "string", "title": "Client Secret", "secret": true},
     "access_token": {"type": "string", "title": "Access Token", "secret": true},
     "refresh_token": {"type": "string", "title": "Refresh Token", "secret": true},
@@ -31,11 +32,35 @@ var openAPIConfigSchema = json.RawMessage(`{
   }
 }`)
 
+var openAPIAuthMethods = []provider.AuthMethodSpec{
+	{
+		Method:  domain.AuthMethodOAuth,
+		Default: true,
+		Title:   i18n.Text{Key: "douyin_open.auth.oauth.title", Literal: "Douyin Open Platform OAuth 2.0"},
+		Fields: []provider.AuthFieldSpec{
+			{Key: "redirect_uri", Stage: provider.AuthFieldStageStart, Title: i18n.Text{Key: "douyin_open.auth.redirect_uri", Literal: "Redirect URI"}},
+			{Key: "code", Stage: provider.AuthFieldStageSubmit, Secret: true, Title: i18n.Text{Key: "douyin_open.auth.code", Literal: "Authorization Code"}},
+			{Key: "callback_url", Stage: provider.AuthFieldStageSubmit, Secret: true, Title: i18n.Text{Key: "douyin_open.auth.callback_url", Literal: "Full Callback URL"}},
+			{Key: "state", Stage: provider.AuthFieldStageSubmit, Title: i18n.Text{Key: "douyin_open.auth.state", Literal: "OAuth State"}},
+		},
+	},
+	{
+		Method: domain.AuthMethodTicket,
+		Title:  i18n.Text{Key: "douyin_open.auth.ticket.title", Literal: "Pre-Obtained OAuth Token"},
+		Fields: []provider.AuthFieldSpec{
+			{Key: "access_token", Stage: provider.AuthFieldStageSubmit, Required: true, Secret: true, Title: i18n.Text{Key: "douyin_open.auth.access_token", Literal: "Access Token"}},
+			{Key: "refresh_token", Stage: provider.AuthFieldStageSubmit, Secret: true, Title: i18n.Text{Key: "douyin_open.auth.refresh_token", Literal: "Refresh Token"}},
+			{Key: "open_id", Stage: provider.AuthFieldStageSubmit, Title: i18n.Text{Key: "douyin_open.auth.open_id", Literal: "Open ID"}},
+		},
+	},
+}
+
 // StaticCaps returns the canonical capability set for douyin.open_api.
 func StaticCaps() capability.Set {
 	return capability.NewSet(
 		capability.RuntimeOfficialAPI,
 		capability.AuthOAuth,
+		capability.AuthTicket,
 		capability.ContentRead,
 		capability.PublishImage,
 		capability.PublishGallery,
@@ -93,6 +118,7 @@ func (f *Factory) Descriptor() provider.ProviderDescriptor {
 		Description:   "Pure-Go Douyin Open Platform adapter supporting OAuth 2.0, video/image publishing, comment moderation, analytics, and SHA-1 verified webhooks",
 		Version:       "2.0.0",
 		StaticCaps:    StaticCaps(),
+		AuthMethods:   slices.Clone(openAPIAuthMethods),
 		MediaPolicy: provider.MediaPolicy{
 			AutoPreUpload:    true,
 			FetchRemoteURL:   true,

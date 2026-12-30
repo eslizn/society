@@ -19,44 +19,74 @@ func (d *Driver) StartAuth(_ context.Context, req provider.StartAuthRequest) (do
 	if err := d.RequireStarted(); err != nil {
 		return domain.AuthChallenge{}, err
 	}
+	method, err := provider.ResolveAuthMethod(d.Descriptor().AuthMethods, req.Method)
+	if err != nil {
+		return domain.AuthChallenge{}, err
+	}
 	kind := domain.AuthStepKindQRCode
-	if req.Method == "code" {
+	var qrURL, oauthURL string
+	switch method {
+	case domain.AuthMethodCode:
 		kind = domain.AuthStepKindSMSCode
-	} else if req.Method == "oauth" {
+	case domain.AuthMethodOAuth:
 		kind = domain.AuthStepKindOAuthURL
-	} else if req.Method == "cookie" {
-		kind = domain.AuthStepKindCookie
+		oauthURL = "https://mock.local/oauth/authorize"
+	case domain.AuthMethodTicket:
+		kind = domain.AuthStepKindTicket
+	default:
+		qrURL = "https://mock.local/auth/qr/" + d.Config().AccountID
 	}
 	ch := domain.AuthChallenge{
 		SessionID: d.nextID("auth"), AccountID: d.Config().AccountID,
-		Kind: kind, Prompt: "mock challenge", ExpiresAt: d.Now().Add(5 * time.Minute),
+		Method: method, Kind: kind, Prompt: "mock challenge",
+		QRCodeURL: qrURL, OAuthURL: oauthURL,
+		ExpiresAt: d.Now().Add(5 * time.Minute),
 	}
-	d.authHub.Publish(ch)
-	return ch, nil
+	return d.authMgr.StartInteractive(ch), nil
+}
+
+func (d *Driver) GetAuth(ctx context.Context, sessionID string) (domain.AuthChallenge, error) {
+	if err := d.RequireStarted(); err != nil {
+		return domain.AuthChallenge{}, err
+	}
+	return d.authMgr.Get(ctx, sessionID)
 }
 
 func (d *Driver) SubmitAuth(_ context.Context, sub domain.AuthSubmission) (domain.AuthChallenge, error) {
 	if err := d.RequireStarted(); err != nil {
 		return domain.AuthChallenge{}, err
 	}
-	ch := domain.AuthChallenge{SessionID: sub.SessionID, AccountID: d.Config().AccountID, Kind: domain.AuthStepKindCompleted}
+	method := domain.AuthMethodAuto
+	if sub.Kind == domain.AuthStepKindTicket {
+		method = domain.AuthMethodTicket
+	}
+	ch := domain.AuthChallenge{SessionID: sub.SessionID, AccountID: d.Config().AccountID, Method: method, Kind: domain.AuthStepKindCompleted}
 	d.SetState(domain.AccountStatusOnline, domain.SessionTierAuthenticated, "authenticated")
-	d.authHub.Publish(ch)
-	return ch, nil
+	if sub.Kind == domain.AuthStepKindTicket {
+		return d.authMgr.CompletePreempting(ch), nil
+	}
+	return d.authMgr.Advance(ch), nil
 }
 
 func (d *Driver) WatchAuth(ctx context.Context, sessionID string) (<-chan domain.AuthChallenge, error) {
 	if err := d.RequireStarted(); err != nil {
 		return nil, err
 	}
-	return d.authHub.Watch(ctx, d.Config().AccountID, sessionID)
+	return d.authMgr.Watch(ctx, sessionID)
+}
+
+func (d *Driver) CancelAuth(_ context.Context, sessionID string) error {
+	if err := d.RequireStarted(); err != nil {
+		return err
+	}
+	return d.authMgr.Cancel(sessionID)
 }
 
 func (d *Driver) Logout(context.Context) error {
 	if err := d.RequireStarted(); err != nil {
 		return err
 	}
-	d.authHub.Reset()
+	d.authMgr.Reset()
 	d.SetState(domain.AccountStatusAuthRequired, domain.SessionTierAuthRequired, "logged out")
 	return nil
 }

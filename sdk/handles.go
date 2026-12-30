@@ -122,14 +122,55 @@ type AuthClient struct {
 	id string
 }
 
+// Methods returns the provider's declared authentication methods filtered by the
+// account's live ActiveCaps when running (or all declared methods when stopped).
+func (c *AuthClient) Methods(ctx context.Context) ([]provider.AuthMethodSpec, error) {
+	acc, err := c.b.GetAccount(ctx, c.id)
+	if err != nil {
+		return nil, err
+	}
+	desc, err := c.b.GetProvider(ctx, acc.ProviderID)
+	if err != nil {
+		return nil, err
+	}
+	if acc.Status == domain.AccountStatusStopped || acc.Capabilities == nil {
+		out := make([]provider.AuthMethodSpec, len(desc.AuthMethods))
+		copy(out, desc.AuthMethods)
+		return out, nil
+	}
+	var out []provider.AuthMethodSpec
+	for _, spec := range desc.AuthMethods {
+		capKey, ok := provider.CapForAuthMethod(spec.Method)
+		if ok && acc.Capabilities.Has(capKey) {
+			out = append(out, spec)
+		}
+	}
+	return out, nil
+}
 func (c *AuthClient) Start(ctx context.Context, req provider.StartAuthRequest) (domain.AuthChallenge, error) {
 	return c.b.StartAuth(ctx, c.id, req)
+}
+func (c *AuthClient) Get(ctx context.Context, sessionID string) (domain.AuthChallenge, error) {
+	return c.b.GetAuth(ctx, c.id, sessionID)
 }
 func (c *AuthClient) Submit(ctx context.Context, sub domain.AuthSubmission) (domain.AuthChallenge, error) {
 	return c.b.SubmitAuth(ctx, c.id, sub)
 }
+
+// SetTicket submits a session ticket (Cookie, web_session, auth_token+ct0, MTProto
+// session_data, or pre-obtained OAuth tokens) in a single step without Start.
+func (c *AuthClient) SetTicket(ctx context.Context, secret string, fields map[string]string) (domain.AuthChallenge, error) {
+	return c.b.SubmitAuth(ctx, c.id, domain.AuthSubmission{
+		Kind:   domain.AuthStepKindTicket,
+		Secret: secret,
+		Fields: fields,
+	})
+}
 func (c *AuthClient) Watch(ctx context.Context, sessionID string) (<-chan domain.AuthChallenge, error) {
 	return c.b.WatchAuth(ctx, c.id, sessionID)
+}
+func (c *AuthClient) Cancel(ctx context.Context, sessionID string) error {
+	return c.b.CancelAuth(ctx, c.id, sessionID)
 }
 func (c *AuthClient) Logout(ctx context.Context) (domain.Account, error) {
 	return c.b.LogoutAccount(ctx, c.id)

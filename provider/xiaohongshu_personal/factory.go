@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/eslizn/society/core/capability"
+	"github.com/eslizn/society/core/domain"
 	"github.com/eslizn/society/core/i18n"
 	"github.com/eslizn/society/core/providerkit"
 	"github.com/eslizn/society/core/seam/provider"
@@ -25,6 +26,10 @@ var configSchema = json.RawMessage(`{
     "b1": {"type": "string", "title": "b1 Fingerprint", "description": "Optional browser-captured b1 fingerprint for x-s-common"},
     "sign_format": {"type": "string", "title": "Signature Format", "enum": ["auto", "xys", "xyw"], "default": "auto"},
     "user_agent": {"type": "string", "title": "User-Agent"},
+    "sdk_version": {"type": "string", "title": "XHS Sign SDK Version", "default": "4.4.3"},
+    "web_build": {"type": "string", "title": "XHS Web Build Version", "default": "6.56.3"},
+    "auth_poll_interval_ms": {"type": "integer", "title": "QR Poll Interval (ms)", "default": 2000},
+    "max_qr_refreshes": {"type": "integer", "title": "Max QR Auto-Refreshes", "default": 3},
     "api_base_url": {"type": "string", "title": "Edith API Base URL", "default": "https://edith.xiaohongshu.com"},
     "creator_base_url": {"type": "string", "title": "Creator API Base URL", "default": "https://creator.xiaohongshu.com"},
     "upload_base_url": {"type": "string", "title": "Upload Base URL", "default": "https://ros-upload.xiaohongshu.com"},
@@ -32,6 +37,39 @@ var configSchema = json.RawMessage(`{
     "data_gateway_api_key": {"type": "string", "title": "Data Gateway API Key", "secret": true}
   }
 }`)
+
+var authMethods = []provider.AuthMethodSpec{
+	{
+		Method:      domain.AuthMethodQR,
+		Default:     true,
+		Title:       i18n.Text{Key: "xhs.auth.qr.title", Literal: "Xiaohongshu Web QR Login"},
+		Description: i18n.Text{Key: "xhs.auth.qr.desc", Literal: "Scan QR code in the Xiaohongshu mobile app with automatic background polling and renewal"},
+		Fields: []provider.AuthFieldSpec{
+			{Key: "auth_poll_interval_ms", Stage: provider.AuthFieldStageStart, Title: i18n.Text{Key: "xhs.auth.poll_ms", Literal: "Poll Interval (ms)"}},
+			{Key: "max_qr_refreshes", Stage: provider.AuthFieldStageStart, Title: i18n.Text{Key: "xhs.auth.max_refresh", Literal: "Max Auto-Refreshes"}},
+		},
+	},
+	{
+		Method:      domain.AuthMethodCode,
+		Title:       i18n.Text{Key: "xhs.auth.code.title", Literal: "SMS Verification Code"},
+		Description: i18n.Text{Key: "xhs.auth.code.desc", Literal: "Request an SMS OTP code for a mainland China phone number"},
+		Fields: []provider.AuthFieldSpec{
+			{Key: "phone", Stage: provider.AuthFieldStageStart, Required: true, Title: i18n.Text{Key: "xhs.auth.phone", Literal: "Phone Number"}},
+			{Key: "code", Stage: provider.AuthFieldStageSubmit, Required: true, Secret: true, Title: i18n.Text{Key: "xhs.auth.sms_code", Literal: "SMS Code"}},
+		},
+	},
+	{
+		Method:      domain.AuthMethodTicket,
+		Title:       i18n.Text{Key: "xhs.auth.ticket.title", Literal: "Browser Cookie / Ticket"},
+		Description: i18n.Text{Key: "xhs.auth.ticket.desc", Literal: "Directly inject a logged-in Cookie header or web_session with optional a1/b1 fingerprints"},
+		Fields: []provider.AuthFieldSpec{
+			{Key: "cookie", Stage: provider.AuthFieldStageSubmit, Secret: true, Title: i18n.Text{Key: "xhs.auth.cookie", Literal: "Cookie Header"}},
+			{Key: "web_session", Stage: provider.AuthFieldStageSubmit, Secret: true, Title: i18n.Text{Key: "xhs.auth.web_session", Literal: "web_session"}},
+			{Key: "a1", Stage: provider.AuthFieldStageSubmit, Title: i18n.Text{Key: "xhs.auth.a1", Literal: "a1 Device Cookie"}},
+			{Key: "b1", Stage: provider.AuthFieldStageSubmit, Title: i18n.Text{Key: "xhs.auth.b1", Literal: "b1 Fingerprint"}},
+		},
+	},
+}
 
 var extraSchemas = []provider.ExtraSchema{
 	{Key: "xiaohongshu.xsec_token", Scope: "publication", Type: "string", Title: i18n.Text{Key: "xhs.extra.xsec_token.title", Literal: "xsec_token"}},
@@ -54,7 +92,7 @@ func StaticCaps() capability.Set {
 		// AuthPort
 		capability.AuthQR,
 		capability.AuthCode,
-		capability.AuthCookie,
+		capability.AuthTicket,
 		// EntityPort
 		capability.EntityReadSelf,
 		capability.EntityReadUser,
@@ -99,7 +137,7 @@ func gatewayReadOnlyCaps() capability.Set {
 		capability.RuntimePrivateWeb,
 		capability.AuthQR,
 		capability.AuthCode,
-		capability.AuthCookie,
+		capability.AuthTicket,
 		capability.EntityReadUser,
 		capability.ContentRead,
 		capability.ContentSearch,
@@ -158,6 +196,7 @@ func (f *Factory) Descriptor() provider.ProviderDescriptor {
 		Description:   "Pure-Go Xiaohongshu Web & Creator Center adapter with xhshow XYS_/XYW_/x-s-common/x-rap-param signing and optional rnote.dev data gateway fallback",
 		Version:       "2.0.0",
 		StaticCaps:    StaticCaps(),
+		AuthMethods:   slices.Clone(authMethods),
 		MediaPolicy: provider.MediaPolicy{
 			AutoPreUpload:  true,
 			FetchRemoteURL: true,

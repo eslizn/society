@@ -31,8 +31,10 @@ type Backend interface {
 	SetCooldown(ctx context.Context, accountID string, defaultCooldown time.Duration, bucketOverrides map[capability.CooldownBucket]time.Duration) (domain.Account, error)
 	GetCapabilities(ctx context.Context, accountID string) (capability.Report, error)
 	StartAuth(ctx context.Context, accountID string, req provider.StartAuthRequest) (domain.AuthChallenge, error)
+	GetAuth(ctx context.Context, accountID, sessionID string) (domain.AuthChallenge, error)
 	SubmitAuth(ctx context.Context, accountID string, sub domain.AuthSubmission) (domain.AuthChallenge, error)
 	WatchAuth(ctx context.Context, accountID, sessionID string) (<-chan domain.AuthChallenge, error)
+	CancelAuth(ctx context.Context, accountID, sessionID string) error
 	LogoutAccount(ctx context.Context, accountID string) (domain.Account, error)
 
 	// Entities

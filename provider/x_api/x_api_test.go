@@ -3,6 +3,7 @@ package xapi_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -27,6 +28,11 @@ func newMockXAPIServer(t *testing.T, uploadCmds *atomic.Int32) *httptest.Server 
 		case p == "/2/oauth2/revoke":
 			_ = json.NewEncoder(w).Encode(map[string]any{"revoked": true})
 		case p == "/2/users/me":
+			if r.Header.Get("Authorization") == "Bearer bad-tok" {
+				w.WriteHeader(http.StatusUnauthorized)
+				_ = json.NewEncoder(w).Encode(map[string]any{"title": "Unauthorized", "detail": "bad token"})
+				return
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"id": "100", "name": "Alice", "username": "alice", "public_metrics": map[string]any{"followers_count": 10, "tweet_count": 5}}})
 		case strings.HasPrefix(p, "/2/users/100/following"):
 			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"id": "200", "name": "Bob", "username": "bob"}}})
@@ -126,5 +132,72 @@ func TestXAPIPlanTierFreeAndThread(t *testing.T) {
 	})
 	if err != nil || pub.PublicationID == "" {
 		t.Fatalf("PublishContent thread failed: %+v %v", pub, err)
+	}
+}
+
+func TestXAPIOAuthCallbackURLAndTicketAuth(t *testing.T) {
+	ctx := context.Background()
+	srv := newMockXAPIServer(t, nil)
+	defer srv.Close()
+
+	// Without client_id: OAuth start fails, one-shot ticket auth succeeds and rolls back on failure.
+	drvTicket, err := xapi.NewFactory(xapi.WithHTTPClient(srv.Client())).NewDriver(ctx, provider.AccountConfig{
+		AccountID: "x-api-ticket",
+		Config:    map[string]any{"api_base_url": srv.URL},
+	}, provider.HostServices{})
+	if err != nil {
+		t.Fatalf("NewDriver: %v", err)
+	}
+	if err := drvTicket.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = drvTicket.Stop(ctx) }()
+
+	authTicket, _ := provider.As[provider.AuthPort](drvTicket)
+	if _, err := authTicket.StartAuth(ctx, provider.StartAuthRequest{Method: domain.AuthMethodOAuth}); !errors.Is(err, domain.ErrInvalidArgument) {
+		t.Fatalf("expected ErrInvalidArgument without client_id, got %v", err)
+	}
+	done, err := authTicket.SubmitAuth(ctx, domain.AuthSubmission{
+		Kind:   domain.AuthStepKindTicket,
+		Fields: map[string]string{"access_token": "tok-good", "refresh_token": "rt-good"},
+	})
+	if err != nil || done.Kind != domain.AuthStepKindCompleted || done.Method != domain.AuthMethodTicket {
+		t.Fatalf("ticket SubmitAuth failed: %+v %v", done, err)
+	}
+	if _, err := authTicket.SubmitAuth(ctx, domain.AuthSubmission{
+		Kind:   domain.AuthStepKindTicket,
+		Fields: map[string]string{"access_token": "bad-tok"},
+	}); !errors.Is(err, domain.ErrAuthRequired) {
+		t.Fatalf("expected ErrAuthRequired for bad-tok, got %v", err)
+	}
+	ss, err := authTicket.SessionState(ctx)
+	if err != nil || ss.Patch["access_token"] != "tok-good" {
+		t.Fatalf("expected rollback to tok-good after failed ticket auth, got %+v err=%v", ss, err)
+	}
+
+	// With client_id: OAuth callback_url parses code and state.
+	drvOAuth, err := xapi.NewFactory(xapi.WithHTTPClient(srv.Client())).NewDriver(ctx, provider.AccountConfig{
+		AccountID: "x-api-cb",
+		Config:    map[string]any{"client_id": "cid", "api_base_url": srv.URL},
+	}, provider.HostServices{})
+	if err != nil {
+		t.Fatalf("NewDriver: %v", err)
+	}
+	if err := drvOAuth.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = drvOAuth.Stop(ctx) }()
+
+	authOAuth, _ := provider.As[provider.AuthPort](drvOAuth)
+	ch, err := authOAuth.StartAuth(ctx, provider.StartAuthRequest{Method: domain.AuthMethodOAuth})
+	if err != nil {
+		t.Fatalf("StartAuth oauth: %v", err)
+	}
+	cbDone, err := authOAuth.SubmitAuth(ctx, domain.AuthSubmission{
+		SessionID: ch.SessionID,
+		Fields:    map[string]string{"callback_url": "https://localhost/oauth/callback/x?code=abc123&state=" + ch.ChallengeID},
+	})
+	if err != nil || cbDone.Kind != domain.AuthStepKindCompleted {
+		t.Fatalf("OAuth callback_url SubmitAuth failed: %+v %v", cbDone, err)
 	}
 }

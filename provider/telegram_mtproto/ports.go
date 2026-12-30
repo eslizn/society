@@ -25,6 +25,21 @@ func (d *Driver) StartAuth(ctx context.Context, req provider.StartAuthRequest) (
 	if err := d.RequireStarted(); err != nil {
 		return domain.AuthChallenge{}, err
 	}
+	method, err := provider.ResolveAuthMethod(d.Descriptor().AuthMethods, req.Method)
+	if err != nil {
+		return domain.AuthChallenge{}, err
+	}
+	if method == domain.AuthMethodTicket {
+		ch := domain.AuthChallenge{
+			SessionID: d.nextID("mt-ticket"),
+			AccountID: d.Config().AccountID,
+			Method:    domain.AuthMethodTicket,
+			Kind:      domain.AuthStepKindTicket,
+			Prompt:    "Submit an exported MTProto session_data string",
+			ExpiresAt: d.Now().Add(10 * time.Minute),
+		}
+		return d.authMgr.StartInteractive(ch), nil
+	}
 	d.mu.RLock()
 	phone := d.phoneNumber
 	d.mu.RUnlock()
@@ -42,6 +57,7 @@ func (d *Driver) StartAuth(ctx context.Context, req provider.StartAuthRequest) (
 	ch := domain.AuthChallenge{
 		SessionID:   sessID,
 		AccountID:   d.Config().AccountID,
+		Method:      domain.AuthMethodCode,
 		Kind:        domain.AuthStepKindSMSCode,
 		Prompt:      fmt.Sprintf("Enter the Telegram verification code sent to %s", phone),
 		ChallengeID: hash,
@@ -51,13 +67,43 @@ func (d *Driver) StartAuth(ctx context.Context, req provider.StartAuthRequest) (
 	d.mu.Lock()
 	d.authSessions[sessID] = authSessionMeta{phone: phone, phoneCodeHash: hash, step: domain.AuthStepKindSMSCode}
 	d.mu.Unlock()
-	d.authHub.Publish(ch)
-	return ch, nil
+	return d.authMgr.StartInteractive(ch), nil
+}
+
+func (d *Driver) GetAuth(ctx context.Context, sessionID string) (domain.AuthChallenge, error) {
+	if err := d.RequireStarted(); err != nil {
+		return domain.AuthChallenge{}, err
+	}
+	return d.authMgr.Get(ctx, sessionID)
 }
 
 func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (domain.AuthChallenge, error) {
 	if err := d.RequireStarted(); err != nil {
 		return domain.AuthChallenge{}, err
+	}
+	hasTicket := sub.Kind == domain.AuthStepKindTicket || strings.TrimSpace(sub.Secret) != "" || (sub.Fields != nil && strings.TrimSpace(sub.Fields["session_data"]) != "")
+	if hasTicket && sub.Kind != domain.AuthStepKindPassword && sub.Kind != domain.AuthStepKindSMSCode {
+		sessData := strings.TrimSpace(sub.Secret)
+		if sessData == "" && sub.Fields != nil {
+			sessData = strings.TrimSpace(sub.Fields["session_data"])
+		}
+		if sessData == "" {
+			return domain.AuthChallenge{}, domain.WrapError(domain.ErrInvalidArgument, "session_data ticket must not be empty")
+		}
+		d.mu.RLock()
+		apiID, apiHash := d.apiID, d.apiHash
+		d.mu.RUnlock()
+		if err := d.transport.Connect(ctx, apiID, apiHash, sessData); err != nil {
+			return domain.AuthChallenge{}, err
+		}
+		authed, me, err := d.transport.IsAuthorized(ctx)
+		if err != nil {
+			return domain.AuthChallenge{}, err
+		}
+		if !authed {
+			return domain.AuthChallenge{}, domain.WrapError(domain.ErrAuthRequired, "MTProto session_data is not authorized")
+		}
+		return d.completeAuth(ctx, sub.SessionID, domain.AuthMethodTicket, me, sessData, true), nil
 	}
 	d.mu.RLock()
 	meta, ok := d.authSessions[sub.SessionID]
@@ -86,6 +132,7 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 			ch := domain.AuthChallenge{
 				SessionID:   sub.SessionID,
 				AccountID:   d.Config().AccountID,
+				Method:      domain.AuthMethodCode,
 				Kind:        domain.AuthStepKindPassword,
 				Prompt:      prompt,
 				ChallengeID: meta.phoneCodeHash,
@@ -96,10 +143,9 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 			meta.step = domain.AuthStepKindPassword
 			d.authSessions[sub.SessionID] = meta
 			d.mu.Unlock()
-			d.authHub.Publish(ch)
-			return ch, nil
+			return d.authMgr.Advance(ch), nil
 		}
-		return d.completeAuth(ctx, sub.SessionID, res.User, res.SessionData), nil
+		return d.completeAuth(ctx, sub.SessionID, domain.AuthMethodCode, res.User, res.SessionData, false), nil
 	case domain.AuthStepKindPassword:
 		password := sub.Secret
 		if password == "" {
@@ -115,19 +161,21 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 		if err != nil {
 			return domain.AuthChallenge{}, err
 		}
-		return d.completeAuth(ctx, sub.SessionID, user, sessionData), nil
+		return d.completeAuth(ctx, sub.SessionID, domain.AuthMethodCode, user, sessionData, false), nil
 	default:
 		return domain.AuthChallenge{}, domain.WrapError(domain.ErrInvalidArgument, fmt.Sprintf("auth session %q cannot accept submissions in state %q", sub.SessionID, meta.step))
 	}
 }
 
-func (d *Driver) completeAuth(ctx context.Context, sessionID string, user *MTProtoUser, sessionData string) domain.AuthChallenge {
+func (d *Driver) completeAuth(ctx context.Context, sessionID string, method domain.AuthMethod, user *MTProtoUser, sessionData string, preempt bool) domain.AuthChallenge {
 	d.mu.Lock()
 	d.me = user
 	d.sessionData = sessionData
-	meta := d.authSessions[sessionID]
-	meta.step = domain.AuthStepKindCompleted
-	d.authSessions[sessionID] = meta
+	if sessionID != "" {
+		meta := d.authSessions[sessionID]
+		meta.step = domain.AuthStepKindCompleted
+		d.authSessions[sessionID] = meta
+	}
 	d.mu.Unlock()
 
 	displayName := d.Config().DisplayName
@@ -157,11 +205,16 @@ func (d *Driver) completeAuth(ctx context.Context, sessionID string, user *MTPro
 	ch := domain.AuthChallenge{
 		SessionID: sessionID,
 		AccountID: d.Config().AccountID,
+		Method:    method,
 		Kind:      domain.AuthStepKindCompleted,
 		Prompt:    "Telegram MTProto authentication completed",
 		Account:   &acc,
 	}
-	d.authHub.Publish(ch)
+	if preempt {
+		ch = d.authMgr.CompletePreempting(ch)
+	} else {
+		ch = d.authMgr.Advance(ch)
+	}
 	d.Emit(domain.EventEnvelope{EventID: d.nextID("mt-evt"), Topic: domain.EventTopicAccountStatus, Account: &acc})
 	return ch
 }
@@ -170,13 +223,21 @@ func (d *Driver) WatchAuth(ctx context.Context, sessionID string) (<-chan domain
 	if err := d.RequireStarted(); err != nil {
 		return nil, err
 	}
-	return d.authHub.Watch(ctx, d.Config().AccountID, sessionID)
+	return d.authMgr.Watch(ctx, sessionID)
+}
+
+func (d *Driver) CancelAuth(_ context.Context, sessionID string) error {
+	if err := d.RequireStarted(); err != nil {
+		return err
+	}
+	return d.authMgr.Cancel(sessionID)
 }
 
 func (d *Driver) Logout(ctx context.Context) error {
 	if err := d.RequireStarted(); err != nil {
 		return err
 	}
+	d.authMgr.Reset()
 	if err := d.transport.Logout(ctx); err != nil {
 		return err
 	}

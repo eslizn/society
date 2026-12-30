@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"io"
 	"strconv"
 	"strings"
@@ -126,44 +127,157 @@ func (d *Driver) StartAuth(ctx context.Context, req provider.StartAuthRequest) (
 	if err := d.RequireStarted(); err != nil {
 		return domain.AuthChallenge{}, err
 	}
-	if req.Method == "cookie" {
+	method, err := provider.ResolveAuthMethod(d.Descriptor().AuthMethods, req.Method)
+	if err != nil {
+		return domain.AuthChallenge{}, err
+	}
+	if method == domain.AuthMethodTicket {
 		ch := domain.AuthChallenge{
-			SessionID: "dy-cookie-" + strconv.FormatInt(d.Now().UnixNano(), 10),
+			SessionID: "dy-ticket-" + strconv.FormatInt(d.Now().UnixNano(), 10),
 			AccountID: d.Config().AccountID,
-			Kind:      domain.AuthStepKindCookie,
+			Method:    domain.AuthMethodTicket,
+			Kind:      domain.AuthStepKindTicket,
 			Prompt:    "Submit a logged-in Douyin Cookie header (or fields[cookie])",
 			ExpiresAt: d.Now().Add(10 * time.Minute),
 		}
-		d.authHub.Publish(ch)
-		return ch, nil
+		return d.authMgr.StartInteractive(ch), nil
 	}
 	qr, err := d.transport.GetQRCode(ctx)
 	if err != nil {
 		return domain.AuthChallenge{}, err
 	}
+	sessionID := "dy-qr-" + strconv.FormatInt(d.Now().UnixNano(), 10)
 	d.mu.Lock()
 	d.activeQR = qr.Token
 	d.mu.Unlock()
-	ch := domain.AuthChallenge{
-		SessionID: qr.Token,
-		AccountID: d.Config().AccountID,
-		Kind:      domain.AuthStepKindQRCode,
-		Prompt:    "Scan QR code with Douyin app to log in",
-		QRCodeURL: qr.QRCodeURL,
-		QRCodePNG: qr.QRCodePNG,
-		ExpiresAt: qr.ExpiresAt,
+
+	interval, maxRefreshes := providerkit.ParseQRParams(d.webCfg.AuthPollIntervalMS, d.webCfg.MaxQRRefreshes, req.Params)
+	initial := domain.AuthChallenge{
+		SessionID:    sessionID,
+		AccountID:    d.Config().AccountID,
+		Method:       domain.AuthMethodQR,
+		Kind:         domain.AuthStepKindQRCode,
+		Prompt:       "Scan QR code with Douyin app to log in",
+		QRCodeURL:    qr.QRCodeURL,
+		QRCodePNG:    qr.QRCodePNG,
+		ChallengeID:  qr.Token,
+		PollInterval: interval,
+		ExpiresAt:    qr.ExpiresAt,
 	}
-	d.authHub.Publish(ch)
-	return ch, nil
+	return d.authMgr.StartPolled(initial, providerkit.AuthPollConfig{
+		Interval:     interval,
+		MaxRefreshes: maxRefreshes,
+		PollFunc: func(pCtx context.Context, _ domain.AuthChallenge) (providerkit.AuthPollOutcome, error) {
+			d.mu.RLock()
+			token := d.activeQR
+			d.mu.RUnlock()
+			st, pollErr := d.transport.CheckQRCode(pCtx, token)
+			if pollErr != nil {
+				if errors.Is(pollErr, domain.ErrRateLimited) || strings.Contains(strings.ToLower(pollErr.Error()), "captcha") || strings.Contains(strings.ToLower(pollErr.Error()), "verify") {
+					return providerkit.AuthPollOutcome{
+						Challenge: domain.AuthChallenge{
+							FallbackMethods: []domain.AuthMethod{domain.AuthMethodTicket},
+						},
+					}, pollErr
+				}
+				return providerkit.AuthPollOutcome{}, pollErr
+			}
+			switch st.Status {
+			case "scanned":
+				return providerkit.AuthPollOutcome{
+					Challenge: domain.AuthChallenge{
+						Kind:        domain.AuthStepKindConfirmDevice,
+						Prompt:      defaultStr(st.StatusDesc, "QR code scanned; confirm login in the Douyin app"),
+						ChallengeID: token,
+					},
+				}, nil
+			case "confirmed":
+				d.mu.Lock()
+				if st.Cookie != "" {
+					d.webCfg.Cookie = st.Cookie
+				}
+				if st.SecUID != "" {
+					d.webCfg.SecUID = st.SecUID
+				}
+				d.mu.Unlock()
+				patch := map[string]any{}
+				if st.Cookie != "" {
+					patch["cookie"] = st.Cookie
+				}
+				if st.SecUID != "" {
+					patch["sec_uid"] = st.SecUID
+				}
+				if len(patch) > 0 {
+					pSaveCtx, cancel := context.WithTimeout(context.WithoutCancel(pCtx), 5*time.Second)
+					d.persistSession(pSaveCtx, patch, nil)
+					cancel()
+				}
+				d.SetState(domain.AccountStatusOnline, domain.SessionTierAuthenticated, "authenticated")
+				return providerkit.AuthPollOutcome{
+					Challenge: domain.AuthChallenge{
+						Kind:        domain.AuthStepKindCompleted,
+						Prompt:      "Douyin QR login completed",
+						ChallengeID: token,
+					},
+				}, nil
+			case "expired":
+				return providerkit.AuthPollOutcome{
+					Expired: true,
+					Challenge: domain.AuthChallenge{
+						ErrorMessage:    defaultStr(st.StatusDesc, "Douyin QR code expired"),
+						FallbackMethods: []domain.AuthMethod{domain.AuthMethodTicket},
+					},
+				}, nil
+			default:
+				return providerkit.AuthPollOutcome{
+					Challenge: domain.AuthChallenge{
+						Kind:        domain.AuthStepKindQRCode,
+						Prompt:      defaultStr(st.StatusDesc, "Scan QR code with Douyin app to log in"),
+						ChallengeID: token,
+					},
+				}, nil
+			}
+		},
+		RefreshFunc: func(rCtx context.Context, _ domain.AuthChallenge) (domain.AuthChallenge, error) {
+			nextQR, refErr := d.transport.GetQRCode(rCtx)
+			if refErr != nil {
+				return domain.AuthChallenge{}, refErr
+			}
+			d.mu.Lock()
+			d.activeQR = nextQR.Token
+			d.mu.Unlock()
+			return domain.AuthChallenge{
+				Kind:        domain.AuthStepKindQRCode,
+				Prompt:      "QR code refreshed; scan the new QR code with the Douyin app",
+				QRCodeURL:   nextQR.QRCodeURL,
+				QRCodePNG:   nextQR.QRCodePNG,
+				ChallengeID: nextQR.Token,
+				ExpiresAt:   nextQR.ExpiresAt,
+			}, nil
+		},
+	}), nil
+}
+
+func (d *Driver) GetAuth(ctx context.Context, sessionID string) (domain.AuthChallenge, error) {
+	if err := d.RequireStarted(); err != nil {
+		return domain.AuthChallenge{}, err
+	}
+	return d.authMgr.Get(ctx, sessionID)
 }
 
 func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (domain.AuthChallenge, error) {
 	if err := d.RequireStarted(); err != nil {
 		return domain.AuthChallenge{}, err
 	}
-	hasCookie := strings.TrimSpace(sub.Secret) != "" || (sub.Fields != nil && strings.TrimSpace(sub.Fields["cookie"]) != "")
-	if sub.Kind != domain.AuthStepKindQRCode && (sub.Kind == domain.AuthStepKindCookie || hasCookie) {
-		cookie := defaultStr(sub.Secret, sub.Fields["cookie"])
+	hasTicket := strings.TrimSpace(sub.Secret) != "" || (sub.Fields != nil && strings.TrimSpace(sub.Fields["cookie"]) != "")
+	if sub.Kind == domain.AuthStepKindTicket || hasTicket {
+		cookie := strings.TrimSpace(sub.Secret)
+		if cookie == "" && sub.Fields != nil {
+			cookie = strings.TrimSpace(sub.Fields["cookie"])
+		}
+		if cookie == "" {
+			return domain.AuthChallenge{}, domain.WrapError(domain.ErrInvalidArgument, "Douyin cookie ticket must not be empty")
+		}
 		creds := WebCredentials{Cookie: cookie}
 		if sub.Fields != nil {
 			creds.MSToken = sub.Fields["ms_token"]
@@ -183,50 +297,20 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 			d.webCfg.SecUID = creds.SecUID
 		}
 		d.mu.Unlock()
-		d.persistSession(ctx, map[string]any{"cookie": creds.Cookie}, nil)
+		patch := map[string]any{"cookie": creds.Cookie}
+		if creds.SecUID != "" {
+			patch["sec_uid"] = creds.SecUID
+		}
+		d.persistSession(ctx, patch, nil)
 		d.SetState(domain.AccountStatusOnline, domain.SessionTierAuthenticated, "authenticated")
-		done := domain.AuthChallenge{SessionID: sub.SessionID, AccountID: d.Config().AccountID, Kind: domain.AuthStepKindCompleted}
-		d.authHub.Publish(done)
-		return done, nil
+		return d.authMgr.CompletePreempting(domain.AuthChallenge{
+			SessionID: sub.SessionID,
+			AccountID: d.Config().AccountID,
+			Method:    domain.AuthMethodTicket,
+			Prompt:    "Douyin session ticket accepted",
+		}), nil
 	}
-	token := sub.SessionID
-	if token == "" {
-		d.mu.RLock()
-		token = d.activeQR
-		d.mu.RUnlock()
-	}
-	st, err := d.transport.CheckQRCode(ctx, token)
-	if err != nil {
-		return domain.AuthChallenge{}, err
-	}
-	kind := domain.AuthStepKindQRCode
-	if st.Status == "confirmed" {
-		kind = domain.AuthStepKindCompleted
-		d.mu.Lock()
-		if st.Cookie != "" {
-			d.webCfg.Cookie = st.Cookie
-		}
-		if st.SecUID != "" {
-			d.webCfg.SecUID = st.SecUID
-		}
-		d.mu.Unlock()
-		patch := map[string]any{}
-		if st.Cookie != "" {
-			patch["cookie"] = st.Cookie
-		}
-		if st.SecUID != "" {
-			patch["sec_uid"] = st.SecUID
-		}
-		if len(patch) > 0 {
-			d.persistSession(ctx, patch, nil)
-		}
-		d.SetState(domain.AccountStatusOnline, domain.SessionTierAuthenticated, "authenticated")
-	} else if st.Status == "expired" {
-		kind = domain.AuthStepKindFailed
-	}
-	ch := domain.AuthChallenge{SessionID: token, AccountID: d.Config().AccountID, Kind: kind, Prompt: st.StatusDesc}
-	d.authHub.Publish(ch)
-	return ch, nil
+	return domain.AuthChallenge{}, domain.WrapError(domain.ErrInvalidArgument, "use GetAuth to poll QR status or submit ticket credentials")
 }
 
 func (d *Driver) WatchAuth(ctx context.Context, sessionID string) (<-chan domain.AuthChallenge, error) {
@@ -236,13 +320,21 @@ func (d *Driver) WatchAuth(ctx context.Context, sessionID string) (<-chan domain
 	if err := d.RequireStarted(); err != nil {
 		return nil, err
 	}
-	return d.authHub.Watch(ctx, d.Config().AccountID, sessionID)
+	return d.authMgr.Watch(ctx, sessionID)
+}
+
+func (d *Driver) CancelAuth(_ context.Context, sessionID string) error {
+	if err := d.RequireStarted(); err != nil {
+		return err
+	}
+	return d.authMgr.Cancel(sessionID)
 }
 
 func (d *Driver) Logout(ctx context.Context) error {
 	if err := d.RequireStarted(); err != nil {
 		return err
 	}
+	d.authMgr.Reset()
 	_ = d.transport.Logout(ctx)
 	d.mu.Lock()
 	d.webCfg.Cookie = ""

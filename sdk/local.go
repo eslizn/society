@@ -64,11 +64,17 @@ func (l *localBackend) GetCapabilities(ctx context.Context, accountID string) (c
 func (l *localBackend) StartAuth(ctx context.Context, accountID string, req provider.StartAuthRequest) (domain.AuthChallenge, error) {
 	return l.eng.StartAuth(ctx, accountID, req)
 }
+func (l *localBackend) GetAuth(ctx context.Context, accountID, sessionID string) (domain.AuthChallenge, error) {
+	return l.eng.GetAuth(ctx, accountID, sessionID)
+}
 func (l *localBackend) SubmitAuth(ctx context.Context, accountID string, sub domain.AuthSubmission) (domain.AuthChallenge, error) {
 	return l.eng.SubmitAuth(ctx, accountID, sub)
 }
 func (l *localBackend) WatchAuth(ctx context.Context, accountID, sessionID string) (<-chan domain.AuthChallenge, error) {
 	return l.eng.WatchAuth(ctx, accountID, sessionID)
+}
+func (l *localBackend) CancelAuth(ctx context.Context, accountID, sessionID string) error {
+	return l.eng.CancelAuth(ctx, accountID, sessionID)
 }
 func (l *localBackend) LogoutAccount(ctx context.Context, accountID string) (domain.Account, error) {
 	return l.eng.LogoutAccount(ctx, accountID)

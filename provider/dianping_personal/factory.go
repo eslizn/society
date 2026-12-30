@@ -8,10 +8,24 @@ import (
 	"time"
 
 	"github.com/eslizn/society/core/capability"
+	"github.com/eslizn/society/core/domain"
 	"github.com/eslizn/society/core/i18n"
 	"github.com/eslizn/society/core/providerkit"
 	"github.com/eslizn/society/core/seam/provider"
 )
+
+var authMethods = []provider.AuthMethodSpec{
+	{
+		Method:      domain.AuthMethodTicket,
+		Default:     true,
+		Title:       i18n.Text{Key: "dianping.auth.ticket.title", Literal: "Browser Cookie / Ticket"},
+		Description: i18n.Text{Key: "dianping.auth.ticket.desc", Literal: "Submit a Dianping Cookie header (dper, ll, uamo, ctu) and optional member_id"},
+		Fields: []provider.AuthFieldSpec{
+			{Key: "cookie", Stage: provider.AuthFieldStageSubmit, Required: true, Secret: true, Title: i18n.Text{Key: "dianping.auth.cookie", Literal: "Cookie Header"}},
+			{Key: "member_id", Stage: provider.AuthFieldStageSubmit, Title: i18n.Text{Key: "dianping.auth.member_id", Literal: "Member ID"}},
+		},
+	},
+}
 
 var configSchema = json.RawMessage(`{
   "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -47,7 +61,7 @@ func StaticCaps() capability.Set {
 	return capability.NewSet(
 		capability.RuntimePrivateWeb,
 		// AuthPort
-		capability.AuthCookie,
+		capability.AuthTicket,
 		// EntityPort
 		capability.EntityReadSelf,
 		capability.EntityReadUser,
@@ -83,7 +97,7 @@ func StaticCaps() capability.Set {
 func gatewayReadOnlyCaps(hasMemberID bool) capability.Set {
 	caps := []capability.Cap{
 		capability.RuntimePrivateWeb,
-		capability.AuthCookie,
+		capability.AuthTicket,
 		capability.EntityReadUser,
 		capability.EntityReadShop,
 		capability.ContentRead,
@@ -144,6 +158,7 @@ func (f *Factory) Descriptor() provider.ProviderDescriptor {
 		Description:   "Pure-Go Dianping C-side Web/H5 adapter with redirect/yoda detection, PUA font obfuscation flagging, and optional data_gateway_url fallback",
 		Version:       "2.0.0",
 		StaticCaps:    StaticCaps(),
+		AuthMethods:   slices.Clone(authMethods),
 		MediaPolicy: provider.MediaPolicy{
 			AutoPreUpload:  false,
 			MaxUploadBytes: maxMediaBytes,

@@ -18,11 +18,17 @@ type UnimplementedAuthPort struct{}
 func (UnimplementedAuthPort) StartAuth(context.Context, provider.StartAuthRequest) (domain.AuthChallenge, error) {
 	return domain.AuthChallenge{}, unsupported("StartAuth")
 }
+func (UnimplementedAuthPort) GetAuth(context.Context, string) (domain.AuthChallenge, error) {
+	return domain.AuthChallenge{}, unsupported("GetAuth")
+}
 func (UnimplementedAuthPort) SubmitAuth(context.Context, domain.AuthSubmission) (domain.AuthChallenge, error) {
 	return domain.AuthChallenge{}, unsupported("SubmitAuth")
 }
 func (UnimplementedAuthPort) WatchAuth(context.Context, string) (<-chan domain.AuthChallenge, error) {
 	return nil, unsupported("WatchAuth")
+}
+func (UnimplementedAuthPort) CancelAuth(context.Context, string) error {
+	return unsupported("CancelAuth")
 }
 func (UnimplementedAuthPort) Logout(context.Context) error { return unsupported("Logout") }
 func (UnimplementedAuthPort) SessionState(context.Context) (provider.SessionState, error) {

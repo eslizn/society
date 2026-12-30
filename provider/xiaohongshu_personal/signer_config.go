@@ -90,7 +90,7 @@ func DefaultCryptoConfig() CryptoConfig {
 		B1SecretKey:      "xhswebmplfbt",
 		XRapSDKVersion:   10300,
 		DefaultUserAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36 Edg/142.0.0.0",
-		SDKVersion:       "4.3.5",
-		WebBuild:         "4.86.0",
+		SDKVersion:       "4.4.3",
+		WebBuild:         "6.56.3",
 	}
 }

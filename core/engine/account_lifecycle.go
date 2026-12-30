@@ -91,6 +91,31 @@ func (e *Engine) StartAccount(ctx context.Context, accountID string) (domain.Acc
 				rtRef.capCache.Store(nil)
 			}
 		},
+		NotifyStateChanged: func() {
+			rt := rtRef
+			if rt == nil {
+				return
+			}
+			rt.capCache.Store(nil)
+			rt.mu.Lock()
+			if rt.draining || e.IsDraining() {
+				rt.mu.Unlock()
+				return
+			}
+			rt.streamsWG.Add(1)
+			e.streamWG.Add(1)
+			rt.mu.Unlock()
+			go func() {
+				defer rt.streamsWG.Done()
+				defer e.streamWG.Done()
+				sCtx, cancel := e.detachedPersistContext(context.Background())
+				defer cancel()
+				if rt.driver.Health(sCtx).Status == domain.AccountStatusOnline {
+					e.persistDriverSession(sCtx, acc.AccountID, rt)
+				}
+				e.syncRuntimeAccountStatus(sCtx, acc.AccountID, rt)
+			}()
+		},
 	}
 
 	drvCfg := provider.AccountConfig{

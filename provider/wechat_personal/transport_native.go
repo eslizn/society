@@ -650,6 +650,26 @@ func (t *NativeTransport) GetOperationQR(_ context.Context, operationID string) 
 	return png, nil
 }
 
+func (t *NativeTransport) cancelOperation(operationID string) {
+	t.mu.Lock()
+	op := t.loginOp
+	t.mu.Unlock()
+	if op == nil || (operationID != "" && op.id != operationID) {
+		return
+	}
+	op.mu.Lock()
+	if op.attempt != nil {
+		op.attempt.Close()
+		op.attempt = nil
+	}
+	if op.state != "succeeded" && op.state != "failed" && op.state != "expired" {
+		op.state = "canceled"
+		op.message = "authentication session canceled"
+		op.updatedAt = t.now()
+	}
+	op.mu.Unlock()
+}
+
 func (t *NativeTransport) Logout(ctx context.Context, _ string) error {
 	t.stopSyncLoop()
 	t.mu.Lock()

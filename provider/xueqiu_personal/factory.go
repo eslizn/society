@@ -8,10 +8,23 @@ import (
 	"time"
 
 	"github.com/eslizn/society/core/capability"
+	"github.com/eslizn/society/core/domain"
 	"github.com/eslizn/society/core/i18n"
 	"github.com/eslizn/society/core/providerkit"
 	"github.com/eslizn/society/core/seam/provider"
 )
+
+var authMethods = []provider.AuthMethodSpec{
+	{
+		Method:      domain.AuthMethodTicket,
+		Default:     true,
+		Title:       i18n.Text{Key: "xueqiu.auth.ticket.title", Literal: "Browser Cookie / Ticket"},
+		Description: i18n.Text{Key: "xueqiu.auth.ticket.desc", Literal: "Submit a logged-in Xueqiu Cookie header containing xq_a_token and xq_is_login=1 (or xq_id_token)"},
+		Fields: []provider.AuthFieldSpec{
+			{Key: "cookie", Stage: provider.AuthFieldStageSubmit, Required: true, Secret: true, Title: i18n.Text{Key: "xueqiu.auth.cookie", Literal: "Cookie Header"}},
+		},
+	},
+}
 
 var configSchema = json.RawMessage(`{
   "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -45,7 +58,7 @@ func StaticCaps() capability.Set {
 	return capability.NewSet(
 		capability.RuntimePrivateWeb,
 		// AuthPort
-		capability.AuthCookie,
+		capability.AuthTicket,
 		// EntityPort
 		capability.EntityReadSelf,
 		capability.EntityReadUser,
@@ -86,7 +99,7 @@ func StaticCaps() capability.Set {
 func anonymousActiveCaps() capability.Set {
 	return capability.NewSet(
 		capability.RuntimePrivateWeb,
-		capability.AuthCookie,
+		capability.AuthTicket,
 		capability.EntityReadUser,
 		capability.EntityReadSymbol,
 		capability.ContentRead,
@@ -139,6 +152,7 @@ func (f *Factory) Descriptor() provider.ProviderDescriptor {
 		Description:   "Pure-Go Xueqiu community, user, and ticker adapter with anonymous read-only fallback and full cookie session upgrade",
 		Version:       "2.0.0",
 		StaticCaps:    StaticCaps(),
+		AuthMethods:   slices.Clone(authMethods),
 		MediaPolicy: provider.MediaPolicy{
 			AutoPreUpload:  true,
 			FetchRemoteURL: true,

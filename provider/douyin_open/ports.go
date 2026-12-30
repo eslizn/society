@@ -29,6 +29,24 @@ func (d *Driver) StartAuth(_ context.Context, req provider.StartAuthRequest) (do
 	if err := d.RequireStarted(); err != nil {
 		return domain.AuthChallenge{}, err
 	}
+	method, err := provider.ResolveAuthMethod(d.Descriptor().AuthMethods, req.Method)
+	if err != nil {
+		return domain.AuthChallenge{}, err
+	}
+	if method == domain.AuthMethodTicket {
+		ch := domain.AuthChallenge{
+			SessionID: fmt.Sprintf("dyopen-ticket-%d", d.Now().UnixNano()),
+			AccountID: d.Config().AccountID,
+			Method:    domain.AuthMethodTicket,
+			Kind:      domain.AuthStepKindTicket,
+			Prompt:    "Submit a pre-obtained Douyin Open Platform access_token (and optional refresh_token/open_id)",
+			ExpiresAt: d.Now().Add(10 * time.Minute),
+		}
+		return d.authMgr.StartInteractive(ch), nil
+	}
+	if d.clientKey == "" {
+		return domain.AuthChallenge{}, domain.WrapError(domain.ErrInvalidArgument, "douyin.open_api client_key is required for OAuth 2.0")
+	}
 	state, challenge, _, err := d.oauth.BeginPKCE(10 * time.Minute)
 	if err != nil {
 		return domain.AuthChallenge{}, err
@@ -49,36 +67,77 @@ func (d *Driver) StartAuth(_ context.Context, req provider.StartAuthRequest) (do
 	ch := domain.AuthChallenge{
 		SessionID:   state,
 		AccountID:   d.Config().AccountID,
+		Method:      domain.AuthMethodOAuth,
 		Kind:        domain.AuthStepKindOAuthURL,
-		Prompt:      "Authorize this app on Douyin Open Platform",
+		Prompt:      "Authorize this app on Douyin Open Platform and submit the code or callback URL",
 		OAuthURL:    d.authorizeURL + "?" + q.Encode(),
 		ChallengeID: state,
 		ExpiresAt:   d.Now().Add(10 * time.Minute),
 	}
-	d.authHub.Publish(ch)
-	return ch, nil
+	return d.authMgr.StartInteractive(ch), nil
+}
+
+func (d *Driver) GetAuth(ctx context.Context, sessionID string) (domain.AuthChallenge, error) {
+	if err := d.RequireStarted(); err != nil {
+		return domain.AuthChallenge{}, err
+	}
+	return d.authMgr.Get(ctx, sessionID)
 }
 
 func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (domain.AuthChallenge, error) {
 	if err := d.RequireStarted(); err != nil {
 		return domain.AuthChallenge{}, err
 	}
-	state := strings.TrimSpace(sub.Fields["state"])
-	if state == "" {
-		state = strings.TrimSpace(sub.SessionID)
+	if sub.Kind == domain.AuthStepKindTicket || (sub.Fields != nil && strings.TrimSpace(sub.Fields["access_token"]) != "") || (strings.TrimSpace(sub.Secret) != "" && sub.SessionID == "") {
+		accessToken := strings.TrimSpace(sub.Secret)
+		refreshToken := ""
+		openID := ""
+		if sub.Fields != nil {
+			if t := strings.TrimSpace(sub.Fields["access_token"]); t != "" {
+				accessToken = t
+			}
+			refreshToken = strings.TrimSpace(sub.Fields["refresh_token"])
+			openID = strings.TrimSpace(sub.Fields["open_id"])
+		}
+		if accessToken == "" {
+			return domain.AuthChallenge{}, domain.WrapError(domain.ErrInvalidArgument, "access_token is required for Douyin Open API ticket auth")
+		}
+		patch := map[string]any{"access_token": accessToken}
+		if refreshToken != "" {
+			patch["refresh_token"] = refreshToken
+		}
+		if openID != "" {
+			patch["open_id"] = openID
+			d.mu.Lock()
+			d.openID = openID
+			d.mu.Unlock()
+		}
+		_ = d.oauth.SetTokens(ctx, providerkit.OAuthTokens{
+			AccessToken:  accessToken,
+			RefreshToken: refreshToken,
+		}, patch)
+		d.SetState(domain.AccountStatusOnline, domain.SessionTierAuthenticated, "online")
+		return d.authMgr.CompletePreempting(domain.AuthChallenge{
+			SessionID: sub.SessionID,
+			AccountID: d.Config().AccountID,
+			Method:    domain.AuthMethodTicket,
+			Prompt:    "Douyin Open Platform token ticket accepted",
+		}), nil
 	}
-	if sub.SessionID != "" && sub.Fields["state"] != "" && sub.SessionID != sub.Fields["state"] {
-		return domain.AuthChallenge{}, domain.WrapError(domain.ErrPermissionDenied, "OAuth 2.0 state mismatch")
+
+	rawInput := strings.TrimSpace(sub.Fields["callback_url"])
+	if rawInput == "" {
+		rawInput = strings.TrimSpace(sub.Code)
+	}
+	if rawInput == "" {
+		rawInput = strings.TrimSpace(sub.Fields["code"])
+	}
+	code, state, err := providerkit.ParseOAuthCallbackInput(rawInput, sub.Fields["state"], sub.SessionID)
+	if err != nil {
+		return domain.AuthChallenge{}, err
 	}
 	if _, err := d.oauth.ConsumePKCE(state); err != nil {
 		return domain.AuthChallenge{}, err
-	}
-	code := strings.TrimSpace(sub.Code)
-	if code == "" {
-		code = strings.TrimSpace(sub.Fields["code"])
-	}
-	if code == "" {
-		return domain.AuthChallenge{}, domain.WrapError(domain.ErrInvalidArgument, "OAuth authorization code is required")
 	}
 	form := url.Values{
 		"client_key":    {d.clientKey},
@@ -151,11 +210,11 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 	ch := domain.AuthChallenge{
 		SessionID:   sub.SessionID,
 		AccountID:   d.Config().AccountID,
+		Method:      domain.AuthMethodOAuth,
 		Kind:        domain.AuthStepKindCompleted,
 		ChallengeID: defaultStr(sub.ChallengeID, state),
 	}
-	d.authHub.Publish(ch)
-	return ch, nil
+	return d.authMgr.Advance(ch), nil
 }
 
 func (d *Driver) WatchAuth(ctx context.Context, sessionID string) (<-chan domain.AuthChallenge, error) {
@@ -165,7 +224,14 @@ func (d *Driver) WatchAuth(ctx context.Context, sessionID string) (<-chan domain
 	if err := d.RequireStarted(); err != nil {
 		return nil, err
 	}
-	return d.authHub.Watch(ctx, d.Config().AccountID, sessionID)
+	return d.authMgr.Watch(ctx, sessionID)
+}
+
+func (d *Driver) CancelAuth(_ context.Context, sessionID string) error {
+	if err := d.RequireStarted(); err != nil {
+		return err
+	}
+	return d.authMgr.Cancel(sessionID)
 }
 
 func (d *Driver) Logout(ctx context.Context) error {
@@ -175,6 +241,7 @@ func (d *Driver) Logout(ctx context.Context) error {
 	if err := d.RequireStarted(); err != nil {
 		return err
 	}
+	d.authMgr.Reset()
 	_ = d.oauth.Clear(ctx, []string{"access_token", "refresh_token"})
 	d.SetState(domain.AccountStatusAuthRequired, domain.SessionTierAuthRequired, "logged out")
 	return nil

@@ -5,6 +5,7 @@ import (
 	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -128,5 +129,64 @@ func TestDouyinOpenOAuthAndWebhookVerify(t *testing.T) {
 	})
 	if err != nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("verify_webhook: %+v %v", resp, err)
+	}
+}
+
+func TestDouyinOpenOAuthCallbackURLAndTicketAuth(t *testing.T) {
+	ctx := context.Background()
+	srv := newMockDouyinOpenServer(t)
+	defer srv.Close()
+
+	drvTicket, err := douyinopen.NewFactory(douyinopen.WithHTTPClient(srv.Client())).NewDriver(ctx, provider.AccountConfig{
+		AccountID: "dy-open-ticket",
+		Config:    map[string]any{"api_base_url": srv.URL},
+	}, provider.HostServices{})
+	if err != nil {
+		t.Fatalf("NewDriver: %v", err)
+	}
+	if err := drvTicket.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = drvTicket.Stop(ctx) }()
+
+	authTicket, _ := provider.As[provider.AuthPort](drvTicket)
+	if _, err := authTicket.StartAuth(ctx, provider.StartAuthRequest{Method: domain.AuthMethodOAuth}); !errors.Is(err, domain.ErrInvalidArgument) {
+		t.Fatalf("expected ErrInvalidArgument without client_key, got %v", err)
+	}
+	done, err := authTicket.SubmitAuth(ctx, domain.AuthSubmission{
+		Kind:   domain.AuthStepKindTicket,
+		Fields: map[string]string{"access_token": "dy-tok", "refresh_token": "dy-rt", "open_id": "open-9"},
+	})
+	if err != nil || done.Kind != domain.AuthStepKindCompleted || done.Method != domain.AuthMethodTicket {
+		t.Fatalf("ticket SubmitAuth failed: %+v %v", done, err)
+	}
+	ss, err := authTicket.SessionState(ctx)
+	if err != nil || ss.Patch["access_token"] != "dy-tok" || ss.Patch["open_id"] != "open-9" {
+		t.Fatalf("unexpected SessionState after ticket auth: %+v err=%v", ss, err)
+	}
+
+	drvOAuth, err := douyinopen.NewFactory(douyinopen.WithHTTPClient(srv.Client())).NewDriver(ctx, provider.AccountConfig{
+		AccountID: "dy-open-cb",
+		Config:    map[string]any{"client_key": "ck", "client_secret": "cs", "api_base_url": srv.URL},
+	}, provider.HostServices{})
+	if err != nil {
+		t.Fatalf("NewDriver: %v", err)
+	}
+	if err := drvOAuth.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = drvOAuth.Stop(ctx) }()
+
+	authOAuth, _ := provider.As[provider.AuthPort](drvOAuth)
+	ch, err := authOAuth.StartAuth(ctx, provider.StartAuthRequest{Method: domain.AuthMethodOAuth})
+	if err != nil {
+		t.Fatalf("StartAuth oauth: %v", err)
+	}
+	cbDone, err := authOAuth.SubmitAuth(ctx, domain.AuthSubmission{
+		SessionID: ch.SessionID,
+		Fields:    map[string]string{"callback_url": "https://example.com/cb?code=dy-code&state=" + ch.ChallengeID},
+	})
+	if err != nil || cbDone.Kind != domain.AuthStepKindCompleted {
+		t.Fatalf("OAuth callback_url SubmitAuth failed: %+v %v", cbDone, err)
 	}
 }

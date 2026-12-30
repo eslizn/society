@@ -443,18 +443,22 @@ type ControlFrame struct {
 // AuthChallenge describes one interactive step or challenge in an account
 // authentication session.
 type AuthChallenge struct {
-	SessionID    string       `json:"session_id"`
-	AccountID    string       `json:"account_id"`
-	Kind         AuthStepKind `json:"kind"`
-	Prompt       string       `json:"prompt,omitempty"`
-	QRCodeURL    string       `json:"qr_code_url,omitempty"`
-	QRCodePNG    []byte       `json:"qr_code_png,omitempty"`
-	OAuthURL     string       `json:"oauth_url,omitempty"`
-	ChallengeID  string       `json:"challenge_id,omitempty"`
-	ExpiresAt    time.Time    `json:"expires_at,omitempty"`
-	ErrorMessage string       `json:"error_message,omitempty"`
-	Account      *Account     `json:"account,omitempty"`
-	Extras       Extras       `json:"extras,omitempty"`
+	SessionID       string        `json:"session_id"`
+	AccountID       string        `json:"account_id"`
+	Method          AuthMethod    `json:"method,omitempty"`
+	Kind            AuthStepKind  `json:"kind"`
+	Prompt          string        `json:"prompt,omitempty"`
+	QRCodeURL       string        `json:"qr_code_url,omitempty"`
+	QRCodePNG       []byte        `json:"qr_code_png,omitempty"`
+	OAuthURL        string        `json:"oauth_url,omitempty"`
+	ChallengeID     string        `json:"challenge_id,omitempty"`
+	RefreshCount    int           `json:"refresh_count,omitempty"`
+	PollInterval    time.Duration `json:"poll_interval,omitempty"`
+	ExpiresAt       time.Time     `json:"expires_at,omitempty"`
+	ErrorMessage    string        `json:"error_message,omitempty"`
+	FallbackMethods []AuthMethod  `json:"fallback_methods,omitempty"`
+	Account         *Account      `json:"account,omitempty"`
+	Extras          Extras        `json:"extras,omitempty"`
 }
 
 // AuthSubmission carries user credentials, OTP codes, cookies, or challenge

@@ -33,19 +33,56 @@ func RunAuthSuite(t *testing.T, opts TCKOptions) {
 	drv, rep, cleanup := startTCKDriver(t, opts)
 	defer cleanup()
 	port, _ := provider.As[provider.AuthPort](drv)
-	if !rep.HasAny(capability.AuthQR, capability.AuthCode, capability.AuthOAuth, capability.AuthCookie) {
+	if !rep.HasAny(capability.AuthQR, capability.AuthCode, capability.AuthOAuth, capability.AuthTicket) {
 		return
 	}
-	ch, err := port.StartAuth(context.Background(), provider.StartAuthRequest{Method: opts.AuthMethod})
+	ctx := context.Background()
+	if _, err := port.StartAuth(ctx, provider.StartAuthRequest{Method: domain.AuthMethod("unsupported_method")}); err == nil {
+		t.Fatal("StartAuth accepted unsupported auth method")
+	} else if !errors.Is(err, domain.ErrUnsupportedCapability) && !errors.Is(err, domain.ErrPermissionDenied) {
+		t.Fatalf("StartAuth(unsupported_method) unexpected error: %v", err)
+	}
+	ch, err := port.StartAuth(ctx, provider.StartAuthRequest{Method: opts.AuthMethod})
 	if err != nil {
-		assertNotUnsupported(t, capability.AuthQR, "StartAuth", err)
+		if opts.AuthMethod != domain.AuthMethodAuto {
+			if capKey, ok := provider.CapForAuthMethod(opts.AuthMethod); ok {
+				assertNotUnsupported(t, capKey, "StartAuth", err)
+			}
+		} else {
+			assertNotUnsupported(t, capability.AuthQR, "StartAuth", err)
+		}
 		return
 	}
 	if ch.SessionID == "" {
 		t.Fatal("StartAuth returned empty SessionID")
 	}
+	if !ch.Method.Valid() {
+		t.Fatalf("StartAuth returned invalid Method %q", ch.Method)
+	}
+	if ch.Kind == domain.AuthStepKindQRCode {
+		if len(ch.QRCodePNG) < 8 || string(ch.QRCodePNG[:8]) != "\x89PNG\r\n\x1a\n" {
+			t.Fatalf("StartAuth QR challenge missing valid PNG image (len=%d)", len(ch.QRCodePNG))
+		}
+	}
+	if _, err := port.GetAuth(ctx, ch.SessionID); err != nil {
+		t.Fatalf("GetAuth(%q) failed: %v", ch.SessionID, err)
+	}
+	wCtx, wCancel := context.WithCancel(ctx)
+	wCh, err := port.WatchAuth(wCtx, ch.SessionID)
+	if err != nil {
+		wCancel()
+		t.Fatalf("WatchAuth(%q) failed: %v", ch.SessionID, err)
+	}
+	wCancel()
+	for range wCh {
+	}
+	if !ch.Kind.IsTerminal() {
+		if err := port.CancelAuth(ctx, ch.SessionID); err != nil {
+			t.Fatalf("CancelAuth(%q) failed: %v", ch.SessionID, err)
+		}
+	}
 	if !opts.SkipLogout {
-		if err := port.Logout(context.Background()); err != nil && !errors.Is(err, domain.ErrAuthRequired) {
+		if err := port.Logout(ctx); err != nil && !errors.Is(err, domain.ErrAuthRequired) {
 			t.Fatalf("Logout unexpected error: %v", err)
 		}
 	}

@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"hash/crc32"
 	"net/http"
 	"net/http/httptest"
@@ -329,12 +330,12 @@ func TestXiaohongshuGatewayFallbackUpgradeAndXSecRoundTrip(t *testing.T) {
 		t.Fatalf("gateway ListComments: %v", err)
 	}
 
-	// Live hot-upgrade via SubmitAuth(cookie) enables write capabilities and persists session.
+	// Live hot-upgrade via SubmitAuth(ticket) enables write capabilities and persists session.
 	if _, err := drv.(provider.AuthPort).SubmitAuth(ctx, domain.AuthSubmission{
-		Kind:   domain.AuthStepKindCookie,
+		Kind:   domain.AuthStepKindTicket,
 		Secret: "web_session=upgraded; a1=a1new",
 	}); err != nil {
-		t.Fatalf("SubmitAuth(cookie): %v", err)
+		t.Fatalf("SubmitAuth(ticket): %v", err)
 	}
 	if h := drv.Health(ctx); h.SessionTier != domain.SessionTierAuthenticated {
 		t.Fatalf("expected SessionTierAuthenticated after SubmitAuth, got %+v", h)
@@ -363,5 +364,190 @@ func TestXiaohongshuGatewayFallbackUpgradeAndXSecRoundTrip(t *testing.T) {
 		if !seen[want] {
 			t.Errorf("expected endpoint %s to be called", want)
 		}
+	}
+}
+
+func TestXiaohongshuQRPollingRefreshAndRiskFallback(t *testing.T) {
+	var (
+		mu         sync.Mutex
+		activates  int
+		creates    int
+		polls      int
+		scenario   = "success"
+		persisted  = map[string]any{}
+		lastCookie string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/sns/web/v1/login/activate":
+			activates++
+			http.SetCookie(w, &http.Cookie{Name: "gid", Value: "guest-gid"})
+			_, _ = w.Write([]byte(`{"success":true,"code":0,"data":{}}`))
+		case "/api/sns/web/v1/login/qrcode/create":
+			creates++
+			lastCookie = r.Header.Get("Cookie")
+			fmt.Fprintf(w, `{"success":true,"code":0,"data":{"qr_id":"qr-%d","code":"code-%d","url":"https://www.xiaohongshu.com/mobile/login?qrId=qr-%d&xhs_code=code-%d"}}`, creates, creates, creates, creates)
+		case "/api/sns/web/v1/login/qrcode/status":
+			polls++
+			switch scenario {
+			case "success":
+				if polls == 1 {
+					_, _ = w.Write([]byte(`{"success":true,"code":0,"data":{"code_status":1}}`))
+				} else {
+					_, _ = w.Write([]byte(`{"success":true,"code":0,"data":{"code_status":2,"login_info":{"user_id":"u-qr","session":"ws-qr-ok","secure_session":"sec-ok"}}}`))
+				}
+			case "refresh":
+				if polls == 1 {
+					_, _ = w.Write([]byte(`{"success":true,"code":0,"data":{"code_status":3}}`))
+				} else {
+					_, _ = w.Write([]byte(`{"success":true,"code":0,"data":{"code_status":2,"login_info":{"user_id":"u-qr2","session":"ws-qr-2"}}}`))
+				}
+			case "risk":
+				w.WriteHeader(461)
+				_, _ = w.Write([]byte(`{"success":false,"code":300012,"msg":"security verification"}`))
+			}
+		case "/api/sns/web/v2/user/me":
+			_, _ = w.Write([]byte(`{"success":true,"code":0,"data":{"user_id":"u-qr","nickname":"XHS QR","guest":false}}`))
+		default:
+			_, _ = w.Write([]byte(`{"success":true,"code":0,"data":{}}`))
+		}
+	}))
+	defer srv.Close()
+
+	factory := NewFactory(WithHTTPClient(srv.Client()))
+	ctx := context.Background()
+	drv, err := factory.NewDriver(ctx, provider.AccountConfig{
+		AccountID: "xhs-qr-test",
+		Config: map[string]any{
+			"api_base_url":          srv.URL,
+			"web_session":           "stale-dead-session",
+			"auth_poll_interval_ms": 20,
+			"max_qr_refreshes":      2,
+		},
+	}, provider.HostServices{
+		PersistSessionConfig: func(_ context.Context, patch map[string]any, _ []string) error {
+			mu.Lock()
+			for k, v := range patch {
+				persisted[k] = v
+			}
+			mu.Unlock()
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := drv.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = drv.Stop(ctx) }()
+	auth := drv.(provider.AuthPort)
+
+	ch, err := auth.StartAuth(ctx, provider.StartAuthRequest{Method: domain.AuthMethodQR})
+	if err != nil {
+		t.Fatalf("StartAuth(qr): %v", err)
+	}
+	if ch.Method != domain.AuthMethodQR || len(ch.QRCodePNG) < 8 || string(ch.QRCodePNG[:8]) != "\x89PNG\r\n\x1a\n" {
+		t.Fatalf("unexpected QR challenge: method=%q pngLen=%d", ch.Method, len(ch.QRCodePNG))
+	}
+	mu.Lock()
+	if strings.Contains(lastCookie, "stale-dead-session") || activates < 1 {
+		mu.Unlock()
+		t.Fatalf("expected stale web_session purged and pre-QR activate called; activates=%d cookie=%q", activates, lastCookie)
+	}
+	mu.Unlock()
+
+	stream, err := auth.WatchAuth(ctx, ch.SessionID)
+	if err != nil {
+		t.Fatalf("WatchAuth: %v", err)
+	}
+	var gotConfirm, gotDone bool
+	for ev := range stream {
+		if ev.Kind == domain.AuthStepKindConfirmDevice {
+			gotConfirm = true
+		}
+		if ev.Kind == domain.AuthStepKindCompleted {
+			gotDone = true
+		}
+	}
+	if !gotConfirm || !gotDone {
+		t.Fatalf("expected confirm_device and completed, gotConfirm=%v gotDone=%v", gotConfirm, gotDone)
+	}
+	mu.Lock()
+	if persisted["a1"] == "" || !strings.Contains(fmt.Sprint(persisted["cookie"]), "ws-qr-ok") {
+		mu.Unlock()
+		t.Fatalf("expected cookie+a1 persisted, got %#v", persisted)
+	}
+	mu.Unlock()
+
+	mu.Lock()
+	scenario = "refresh"
+	polls = 0
+	mu.Unlock()
+	ch2, err := auth.StartAuth(ctx, provider.StartAuthRequest{Method: domain.AuthMethodQR})
+	if err != nil {
+		t.Fatalf("StartAuth(refresh): %v", err)
+	}
+	s2, err := auth.WatchAuth(ctx, ch2.SessionID)
+	if err != nil {
+		t.Fatalf("WatchAuth(refresh): %v", err)
+	}
+	var gotRefreshed bool
+	for ev := range s2 {
+		if ev.SessionID != ch2.SessionID {
+			t.Fatalf("SessionID changed on refresh: want %q got %q", ch2.SessionID, ev.SessionID)
+		}
+		if ev.RefreshCount == 1 {
+			gotRefreshed = true
+		}
+	}
+	if !gotRefreshed {
+		t.Fatal("expected RefreshCount==1 on QR auto-refresh")
+	}
+
+	mu.Lock()
+	scenario = "risk"
+	polls = 0
+	mu.Unlock()
+	ch3, err := auth.StartAuth(ctx, provider.StartAuthRequest{Method: domain.AuthMethodQR})
+	if err != nil {
+		t.Fatalf("StartAuth(risk): %v", err)
+	}
+	s3, err := auth.WatchAuth(ctx, ch3.SessionID)
+	if err != nil {
+		t.Fatalf("WatchAuth(risk): %v", err)
+	}
+	var gotFallback bool
+	for ev := range s3 {
+		if ev.Kind == domain.AuthStepKindFailed && len(ev.FallbackMethods) == 1 && ev.FallbackMethods[0] == domain.AuthMethodTicket {
+			gotFallback = true
+		}
+	}
+	if !gotFallback {
+		t.Fatal("expected Failed with FallbackMethods=[ticket] on HTTP 461")
+	}
+
+	mu.Lock()
+	scenario = "waiting"
+	polls = 0
+	mu.Unlock()
+	ch4, err := auth.StartAuth(ctx, provider.StartAuthRequest{Method: domain.AuthMethodQR, Params: map[string]any{"auth_poll_interval_ms": 5000}})
+	if err != nil {
+		t.Fatalf("StartAuth(ch4): %v", err)
+	}
+	if _, err := auth.SubmitAuth(ctx, domain.AuthSubmission{Kind: domain.AuthStepKindTicket, Secret: "a1=only-no-session"}); !errors.Is(err, domain.ErrInvalidArgument) {
+		t.Fatalf("expected ErrInvalidArgument for missing web_session, got %v", err)
+	}
+	if cur, err := auth.GetAuth(ctx, ch4.SessionID); err != nil || cur.Kind.IsTerminal() {
+		t.Fatalf("invalid ticket must not terminate active QR session: cur=%+v err=%v", cur, err)
+	}
+	if err := auth.CancelAuth(ctx, ch4.SessionID); err != nil {
+		t.Fatalf("CancelAuth: %v", err)
+	}
+	if cur, err := auth.GetAuth(ctx, ch4.SessionID); err != nil || cur.Kind != domain.AuthStepKindCanceled {
+		t.Fatalf("expected canceled state after CancelAuth, got cur=%+v err=%v", cur, err)
 	}
 }

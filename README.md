@@ -80,16 +80,16 @@ Read-only toggles, bucketed cooldowns, 24-hour duplicate protection, encrypted c
 |---|---|---|---|---|---|
 | **WeChat** | `wechat.personal` | `private` | `personal` | QR code (native protocol, no daemon) | Direct & group chat, room QR, friend requests, contact labels, media |
 | **WeChat** | `wechat.oa` | `official` | `official_account` | App credentials + webhook | Customer service messaging, HTML articles, remote drafts, subscriber tags, metrics |
-| **Telegram** | `telegram.mtproto` | `official` | `personal` | Auth code + `bridge_url` | Full message history, directory sync, room moderation, channel publishing, metrics |
+| **Telegram** | `telegram.mtproto` | `official` | `personal` | Auth code or Ticket (`session_data`) + `bridge_url` | Full message history, directory sync, room moderation, channel publishing, metrics |
 | **Telegram** | `telegram.bot` | `official` | `bot` | Bot token + webhook | Group automation, messaging & editing, channel publishing, reactions |
-| **Douyin** | `douyin.personal_web` | `private` | `personal` | QR code or Cookie | DMs, image/video publishing, drafts & schedules, comments, collections, metrics |
-| **Douyin** | `douyin.open_api` | `official` | `open_authorized` | OAuth2 + webhook | Image/gallery/video publishing, comment replies & pinning, metrics |
-| **Xiaohongshu** | `xiaohongshu.personal_web` | `private` | `personal` | QR, SMS, or Cookie · _gateway read-only (10 caps)_ | Notes & videos, private-note drafts, scheduling, comments, collections, metrics |
-| **Xueqiu** | `xueqiu.personal_web` | `private` | `personal` | Cookie · _anonymous read-only (10 caps)_ | User & stock-ticker feeds (e.g. `SH600519`), articles, publishing, bookmarks, metrics |
-| **Dianping** | `dianping.personal_web` | `private` | `personal` | Cookie · _gateway read-only (10–13 caps)_ | Shop profiles & reviews, user feeds, follow users/shops, saved shops & notes, metrics |
-| **X (Twitter)** | `x.api_v2` | `official` | `open_authorized` | OAuth2 (plan-tier aware) | Tweets & threads, media, DMs, search, bookmarks, official metrics |
-| **X (Twitter)** | `x.web` | `private` | `personal` | Cookie/ticket · _guest fallback or `guest_only`_ | Zero-account user monitoring, DMs, threads, schedules, bookmark folders, articles |
-| **TikTok** | `tiktok.api` | `official` | `creator` | OAuth2 + webhook | Video publishing, remote drafts, account & video metrics |
+| **Douyin** | `douyin.personal_web` | `private` | `personal` | QR code or Ticket | DMs, image/video publishing, drafts & schedules, comments, collections, metrics |
+| **Douyin** | `douyin.open_api` | `official` | `open_authorized` | OAuth2 or Ticket + webhook | Image/gallery/video publishing, comment replies & pinning, metrics |
+| **Xiaohongshu** | `xiaohongshu.personal_web` | `private` | `personal` | QR, SMS, or Ticket · _gateway read-only (10 caps)_ | Notes & videos, private-note drafts, scheduling, comments, collections, metrics |
+| **Xueqiu** | `xueqiu.personal_web` | `private` | `personal` | Ticket · _anonymous read-only (10 caps)_ | User & stock-ticker feeds (e.g. `SH600519`), articles, publishing, bookmarks, metrics |
+| **Dianping** | `dianping.personal_web` | `private` | `personal` | Ticket · _gateway read-only (10–13 caps)_ | Shop profiles & reviews, user feeds, follow users/shops, saved shops & notes, metrics |
+| **X (Twitter)** | `x.api_v2` | `official` | `open_authorized` | OAuth2 or Ticket (plan-tier aware) | Tweets & threads, media, DMs, search, bookmarks, official metrics |
+| **X (Twitter)** | `x.web` | `private` | `personal` | Ticket · _guest fallback or `guest_only`_ | Zero-account user monitoring, DMs, threads, schedules, bookmark folders, articles |
+| **TikTok** | `tiktok.api` | `official` | `creator` | OAuth2 or Ticket + webhook | Video publishing, remote drafts, account & video metrics |
 | **Local Mock** | `mock.memory` | `mock` | `mock` | None | Local development, demos, and testing across all 83 capabilities |
 
 ---
@@ -135,7 +135,7 @@ Legend: `✓` Supported &nbsp;·&nbsp; `✓*` Available in read-only fallback mo
 | `auth.qr` | ✓ | — | — | — | ✓ | — | ✓* | — | — | — | — | — | ✓ |
 | `auth.code` | — | — | ✓ | — | — | — | ✓* | — | — | — | — | — | ✓ |
 | `auth.oauth` | — | — | — | — | — | ✓ | — | — | — | ✓ | — | ✓ | ✓ |
-| `auth.cookie` | — | — | — | — | ✓ | — | ✓* | ✓* | ✓* | — | ✓* | — | ✓ |
+| `auth.ticket` | — | — | ✓ | — | ✓ | ✓ | ✓* | ✓* | ✓* | ✓ | ✓* | ✓ | ✓ |
 | `entity.read.self` | ✓ | — | — | — | ✓ | — | ✓ | ✓ | ✓* | ✓ | ✓ | ✓ | ✓ |
 | `entity.read.user` | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓* | ✓* | ✓* | ✓ | ✓* | — | ✓ |
 | `entity.read.conversation` | ✓ | — | ✓ | ✓ | ✓ | — | — | — | — | ✓ | ✓ | — | ✓ |

@@ -1,5 +1,7 @@
 package domain
 
+import "github.com/eslizn/society/core/capability"
+
 // AccountStatus represents the lifecycle state of a managed social/messaging account.
 type AccountStatus string
 
@@ -183,6 +185,44 @@ func (s DraftState) Valid() bool {
 	}
 }
 
+// AuthMethod identifies a high-level authentication pathway supported by an account driver.
+type AuthMethod string
+
+const (
+	AuthMethodAuto   AuthMethod = ""
+	AuthMethodQR     AuthMethod = "qr"
+	AuthMethodCode   AuthMethod = "code"
+	AuthMethodOAuth  AuthMethod = "oauth"
+	AuthMethodTicket AuthMethod = "ticket"
+)
+
+func (m AuthMethod) String() string { return string(m) }
+
+func (m AuthMethod) Valid() bool {
+	switch m {
+	case AuthMethodQR, AuthMethodCode, AuthMethodOAuth, AuthMethodTicket:
+		return true
+	default:
+		return false
+	}
+}
+
+// Capability maps an explicit AuthMethod to its canonical capability key.
+func (m AuthMethod) Capability() capability.Cap {
+	switch m {
+	case AuthMethodQR:
+		return capability.AuthQR
+	case AuthMethodCode:
+		return capability.AuthCode
+	case AuthMethodOAuth:
+		return capability.AuthOAuth
+	case AuthMethodTicket:
+		return capability.AuthTicket
+	default:
+		return ""
+	}
+}
+
 // AuthStepKind identifies the interactive step required during account authentication.
 type AuthStepKind string
 
@@ -194,10 +234,11 @@ const (
 	AuthStepKindTOTP          AuthStepKind = "totp"
 	AuthStepKindCaptcha       AuthStepKind = "captcha"
 	AuthStepKindOAuthURL      AuthStepKind = "oauth_url"
-	AuthStepKindCookie        AuthStepKind = "cookie"
+	AuthStepKindTicket        AuthStepKind = "ticket"
 	AuthStepKindConfirmDevice AuthStepKind = "confirm_device"
 	AuthStepKindCompleted     AuthStepKind = "completed"
 	AuthStepKindFailed        AuthStepKind = "failed"
+	AuthStepKindCanceled      AuthStepKind = "canceled"
 )
 
 func (k AuthStepKind) String() string { return string(k) }
@@ -205,12 +246,17 @@ func (k AuthStepKind) String() string { return string(k) }
 func (k AuthStepKind) Valid() bool {
 	switch k {
 	case AuthStepKindQRCode, AuthStepKindSMSCode, AuthStepKindPassword, AuthStepKindTOTP,
-		AuthStepKindCaptcha, AuthStepKindOAuthURL, AuthStepKindCookie,
-		AuthStepKindConfirmDevice, AuthStepKindCompleted, AuthStepKindFailed:
+		AuthStepKindCaptcha, AuthStepKindOAuthURL, AuthStepKindTicket,
+		AuthStepKindConfirmDevice, AuthStepKindCompleted, AuthStepKindFailed, AuthStepKindCanceled:
 		return true
 	default:
 		return false
 	}
+}
+
+// IsTerminal reports whether k represents a final authentication session state.
+func (k AuthStepKind) IsTerminal() bool {
+	return k == AuthStepKindCompleted || k == AuthStepKindFailed || k == AuthStepKindCanceled
 }
 
 // EventControlKind identifies non-domain control frames on event streams.

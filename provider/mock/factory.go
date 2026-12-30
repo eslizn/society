@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/eslizn/society/core/capability"
+	"github.com/eslizn/society/core/domain"
 	"github.com/eslizn/society/core/seam/provider"
 )
 
@@ -54,6 +55,12 @@ func (f *Factory) Descriptor() provider.ProviderDescriptor {
 		Description:   "Full 13-port in-memory reference provider for Society.",
 		Version:       "0.2.0",
 		StaticCaps:    caps,
+		AuthMethods: []provider.AuthMethodSpec{
+			{Method: domain.AuthMethodQR, Default: true},
+			{Method: domain.AuthMethodCode},
+			{Method: domain.AuthMethodOAuth},
+			{Method: domain.AuthMethodTicket},
+		},
 		MediaPolicy: provider.MediaPolicy{
 			AutoPreUpload:    true,
 			ReusableMediaTTL: time.Hour,

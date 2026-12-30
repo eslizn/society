@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/eslizn/society/core/capability"
+	"github.com/eslizn/society/core/domain"
 	"github.com/eslizn/society/core/i18n"
 	"github.com/eslizn/society/core/providerkit"
 	"github.com/eslizn/society/core/seam/provider"
@@ -25,6 +26,8 @@ var webConfigSchema = json.RawMessage(`{
     "web_id": {"type": "string", "title": "Web ID"},
     "user_agent": {"type": "string", "title": "User-Agent"},
     "sec_uid": {"type": "string", "title": "Self SecUID"},
+    "auth_poll_interval_ms": {"type": "integer", "title": "QR Poll Interval (ms)", "default": 2000},
+    "max_qr_refreshes": {"type": "integer", "title": "Max QR Auto-Refreshes", "default": 3},
     "bd_ticket_guard_client_data": {"type": "string", "title": "bd-ticket-guard-client-data", "secret": true},
     "bd_ticket_guard_ree_public_key": {"type": "string", "title": "bd-ticket-guard-ree-public-key"},
     "session_dtrait": {"type": "string", "title": "x-tt-session-dtrait", "secret": true},
@@ -36,6 +39,31 @@ var webConfigSchema = json.RawMessage(`{
     "vod_base_url": {"type": "string", "title": "VOD Base URL", "default": "https://vod.bytedanceapi.com"}
   }
 }`)
+
+var webAuthMethods = []provider.AuthMethodSpec{
+	{
+		Method:      domain.AuthMethodQR,
+		Default:     true,
+		Title:       i18n.Text{Key: "douyin.auth.qr.title", Literal: "Douyin Web QR Login"},
+		Description: i18n.Text{Key: "douyin.auth.qr.desc", Literal: "Scan QR code in the Douyin app with background polling, auto-renewal, and safe SSO cookie capture"},
+		Fields: []provider.AuthFieldSpec{
+			{Key: "auth_poll_interval_ms", Stage: provider.AuthFieldStageStart, Title: i18n.Text{Key: "douyin.auth.poll_ms", Literal: "Poll Interval (ms)"}},
+			{Key: "max_qr_refreshes", Stage: provider.AuthFieldStageStart, Title: i18n.Text{Key: "douyin.auth.max_refresh", Literal: "Max Auto-Refreshes"}},
+		},
+	},
+	{
+		Method:      domain.AuthMethodTicket,
+		Title:       i18n.Text{Key: "douyin.auth.ticket.title", Literal: "Browser Cookie / Ticket"},
+		Description: i18n.Text{Key: "douyin.auth.ticket.desc", Literal: "Directly inject a logged-in www.douyin.com Cookie header and optional anti-forgery ticket fields"},
+		Fields: []provider.AuthFieldSpec{
+			{Key: "cookie", Stage: provider.AuthFieldStageSubmit, Required: true, Secret: true, Title: i18n.Text{Key: "douyin.auth.cookie", Literal: "Cookie Header"}},
+			{Key: "ms_token", Stage: provider.AuthFieldStageSubmit, Secret: true, Title: i18n.Text{Key: "douyin.auth.ms_token", Literal: "msToken"}},
+			{Key: "ttwid", Stage: provider.AuthFieldStageSubmit, Title: i18n.Text{Key: "douyin.auth.ttwid", Literal: "ttwid"}},
+			{Key: "web_id", Stage: provider.AuthFieldStageSubmit, Title: i18n.Text{Key: "douyin.auth.web_id", Literal: "Web ID"}},
+			{Key: "sec_uid", Stage: provider.AuthFieldStageSubmit, Title: i18n.Text{Key: "douyin.auth.sec_uid", Literal: "SecUID"}},
+		},
+	},
+}
 
 var webExtraSchemas = []provider.ExtraSchema{
 	{Key: "douyin.visibility", Scope: "publication", Type: "string", Default: "public", Enum: []any{"public", "friends", "private"}, Title: i18n.Text{Key: "douyin.extra.visibility.title", Literal: "Visibility"}},
@@ -52,7 +80,7 @@ func StaticCaps() capability.Set {
 	return capability.NewSet(
 		capability.RuntimePrivateWeb,
 		capability.AuthQR,
-		capability.AuthCookie,
+		capability.AuthTicket,
 		capability.EntityReadSelf,
 		capability.EntityReadUser,
 		capability.EntityReadConversation,
@@ -138,6 +166,7 @@ func (f *Factory) Descriptor() provider.ProviderDescriptor {
 		Description:   "Pure-Go Douyin Web & Creator Center adapter with SM3, a_bogus, X-Bogus, and Volcengine ImageX/VOD SigV4 signing",
 		Version:       "2.0.0",
 		StaticCaps:    StaticCaps(),
+		AuthMethods:   slices.Clone(webAuthMethods),
 		MediaPolicy: provider.MediaPolicy{
 			AutoPreUpload:    true,
 			FetchRemoteURL:   true,

@@ -8,10 +8,26 @@ import (
 	"time"
 
 	"github.com/eslizn/society/core/capability"
+	"github.com/eslizn/society/core/domain"
 	"github.com/eslizn/society/core/i18n"
 	"github.com/eslizn/society/core/providerkit"
 	"github.com/eslizn/society/core/seam/provider"
 )
+
+var authMethods = []provider.AuthMethodSpec{
+	{
+		Method:      domain.AuthMethodTicket,
+		Default:     true,
+		Title:       i18n.Text{Key: "x.auth.ticket.title", Literal: "Browser Cookie / Ticket"},
+		Description: i18n.Text{Key: "x.auth.ticket.desc", Literal: "Submit an x.com browser Cookie header or auth_token and ct0 fields to hot-upgrade from guest read-only mode"},
+		Fields: []provider.AuthFieldSpec{
+			{Key: "cookie", Stage: provider.AuthFieldStageSubmit, Secret: true, Title: i18n.Text{Key: "x.auth.cookie", Literal: "Cookie Header"}},
+			{Key: "auth_token", Stage: provider.AuthFieldStageSubmit, Secret: true, Title: i18n.Text{Key: "x.auth.auth_token", Literal: "auth_token"}},
+			{Key: "ct0", Stage: provider.AuthFieldStageSubmit, Secret: true, Title: i18n.Text{Key: "x.auth.ct0", Literal: "ct0 (CSRF Token)"}},
+			{Key: "twid", Stage: provider.AuthFieldStageSubmit, Title: i18n.Text{Key: "x.auth.twid", Literal: "twid / User ID"}},
+		},
+	},
+}
 
 var configSchema = json.RawMessage(`{
   "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -63,7 +79,7 @@ var extraSchemas = []provider.ExtraSchema{
 func StaticCaps() capability.Set {
 	return capability.NewSet(
 		capability.RuntimePrivateWeb,
-		capability.AuthCookie,
+		capability.AuthTicket,
 		capability.EntityReadSelf,
 		capability.EntityReadUser,
 		capability.EntityReadConversation,
@@ -110,7 +126,7 @@ func guestReadOnlyCaps(includeAuth bool) capability.Set {
 		capability.InsightArticleExtract,
 	)
 	if includeAuth {
-		s.Add(capability.AuthCookie)
+		s.Add(capability.AuthTicket)
 	}
 	return s
 }
@@ -174,6 +190,7 @@ func (f *Factory) Descriptor() provider.ProviderDescriptor {
 		Description:   "Pure-Go X (Twitter) Web GraphQL & REST adapter with Guest read-only default, guest_only lock-down, and live cookie hot-upgrade",
 		Version:       "2.0.0",
 		StaticCaps:    StaticCaps(),
+		AuthMethods:   slices.Clone(authMethods),
 		MediaPolicy: provider.MediaPolicy{
 			AutoPreUpload:    true,
 			FetchRemoteURL:   true,

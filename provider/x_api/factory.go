@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/eslizn/society/core/capability"
+	"github.com/eslizn/society/core/domain"
 	"github.com/eslizn/society/core/i18n"
 	"github.com/eslizn/society/core/providerkit"
 	"github.com/eslizn/society/core/seam/provider"
@@ -18,9 +19,8 @@ const maxXUploadMediaBytes = 50 << 20
 var configSchema = json.RawMessage(`{
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
-  "required": ["client_id"],
   "properties": {
-    "client_id": {"type": "string", "title": "OAuth 2.0 Client ID", "description": "X Developer Portal OAuth 2.0 Client ID"},
+    "client_id": {"type": "string", "title": "OAuth 2.0 Client ID", "description": "X Developer Portal OAuth 2.0 Client ID (required for PKCE login and refresh)"},
     "client_secret": {"type": "string", "title": "OAuth 2.0 Client Secret", "secret": true},
     "access_token": {"type": "string", "title": "OAuth 2.0 Access Token", "secret": true},
     "refresh_token": {"type": "string", "title": "OAuth 2.0 Refresh Token", "secret": true},
@@ -32,6 +32,28 @@ var configSchema = json.RawMessage(`{
     "plan_tier": {"type": "string", "title": "X API Plan Tier", "enum": ["free", "basic", "pro", "enterprise"], "default": "pro"}
   }
 }`)
+
+var authMethods = []provider.AuthMethodSpec{
+	{
+		Method:  domain.AuthMethodOAuth,
+		Default: true,
+		Title:   i18n.Text{Key: "x_api.auth.oauth.title", Literal: "X OAuth 2.0 PKCE"},
+		Fields: []provider.AuthFieldSpec{
+			{Key: "redirect_uri", Stage: provider.AuthFieldStageStart, Title: i18n.Text{Key: "x_api.auth.redirect_uri", Literal: "Redirect URI"}},
+			{Key: "code", Stage: provider.AuthFieldStageSubmit, Secret: true, Title: i18n.Text{Key: "x_api.auth.code", Literal: "Authorization Code"}},
+			{Key: "callback_url", Stage: provider.AuthFieldStageSubmit, Secret: true, Title: i18n.Text{Key: "x_api.auth.callback_url", Literal: "Full Callback URL"}},
+			{Key: "state", Stage: provider.AuthFieldStageSubmit, Title: i18n.Text{Key: "x_api.auth.state", Literal: "OAuth State"}},
+		},
+	},
+	{
+		Method: domain.AuthMethodTicket,
+		Title:  i18n.Text{Key: "x_api.auth.ticket.title", Literal: "Pre-Obtained OAuth Token"},
+		Fields: []provider.AuthFieldSpec{
+			{Key: "access_token", Stage: provider.AuthFieldStageSubmit, Required: true, Secret: true, Title: i18n.Text{Key: "x_api.auth.access_token", Literal: "Access Token"}},
+			{Key: "refresh_token", Stage: provider.AuthFieldStageSubmit, Secret: true, Title: i18n.Text{Key: "x_api.auth.refresh_token", Literal: "Refresh Token"}},
+		},
+	},
+}
 
 var extraSchemas = []provider.ExtraSchema{
 	{Key: "x.reply_settings", Scope: "publication", Type: "string", Default: "everyone", Enum: []any{"everyone", "mentionedUsers", "following", "subscribers"}, Title: i18n.Text{Key: "x.extra.reply_settings.title", Literal: "Reply Settings"}},
@@ -47,6 +69,7 @@ func StaticCaps() capability.Set {
 	return capability.NewSet(
 		capability.RuntimeOfficialAPI,
 		capability.AuthOAuth,
+		capability.AuthTicket,
 		capability.EntityReadSelf,
 		capability.EntityReadUser,
 		capability.EntityReadConversation,
@@ -126,6 +149,7 @@ func (f *Factory) Descriptor() provider.ProviderDescriptor {
 		Description:   "Pure-Go X API v2 adapter supporting OAuth 2.0 PKCE S256, tweets/threads, DMs, follows/blocks, bookmarks, likes/retweets, chunked media upload, and public metrics",
 		Version:       "2.0.0",
 		StaticCaps:    StaticCaps(),
+		AuthMethods:   slices.Clone(authMethods),
 		MediaPolicy: provider.MediaPolicy{
 			AutoPreUpload:    true,
 			FetchRemoteURL:   true,

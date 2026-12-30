@@ -10,14 +10,14 @@ import (
 )
 
 // -----------------------------------------------------------------------------
-// 1. AuthPort (5 methods)
+// 1. AuthPort (7 methods)
 // -----------------------------------------------------------------------------
 
 // StartAuthRequest initiates an interactive authentication flow.
 type StartAuthRequest struct {
-	Method string         `json:"method,omitempty"`
-	Params map[string]any `json:"params,omitempty"`
-	Extras domain.Extras  `json:"extras,omitempty"`
+	Method domain.AuthMethod `json:"method,omitempty"`
+	Params map[string]any    `json:"params,omitempty"`
+	Extras domain.Extras     `json:"extras,omitempty"`
 }
 
 // SessionState reports credential patches to persist encrypted in Account.Config
@@ -27,11 +27,13 @@ type SessionState struct {
 	ClearKeys []string       `json:"clear_keys,omitempty"`
 }
 
-// AuthPort manages interactive login flows (QR, SMS/TOTP, OAuth2, cookie) and logout.
+// AuthPort manages interactive login flows (QR, SMS/TOTP, OAuth2, ticket) and logout.
 type AuthPort interface {
 	StartAuth(ctx context.Context, req StartAuthRequest) (domain.AuthChallenge, error)
+	GetAuth(ctx context.Context, sessionID string) (domain.AuthChallenge, error)
 	SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (domain.AuthChallenge, error)
 	WatchAuth(ctx context.Context, sessionID string) (<-chan domain.AuthChallenge, error)
+	CancelAuth(ctx context.Context, sessionID string) error
 	Logout(ctx context.Context) error
 	SessionState(ctx context.Context) (SessionState, error)
 }

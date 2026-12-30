@@ -22,6 +22,8 @@ type WebConfig struct {
 	WebID                     string
 	UserAgent                 string
 	SecUID                    string
+	AuthPollIntervalMS        int
+	MaxQRRefreshes            *int
 	BDTicketGuardClientData   string
 	BDTicketGuardREEPublicKey string
 	SessionDTrait             string
@@ -50,6 +52,7 @@ func parseWebConfig(raw map[string]any) WebConfig {
 		WebID:                     configString(raw, "web_id"),
 		UserAgent:                 configString(raw, "user_agent"),
 		SecUID:                    configString(raw, "sec_uid"),
+		AuthPollIntervalMS:        configInt(raw, "auth_poll_interval_ms", 0),
 		BDTicketGuardClientData:   configString(raw, "bd_ticket_guard_client_data"),
 		BDTicketGuardREEPublicKey: configString(raw, "bd_ticket_guard_ree_public_key"),
 		SessionDTrait:             configString(raw, "session_dtrait"),
@@ -59,6 +62,12 @@ func parseWebConfig(raw map[string]any) WebConfig {
 		IMBaseURL:                 configString(raw, "im_base_url"),
 		ImageXBaseURL:             configString(raw, "imagex_base_url"),
 		VODBaseURL:                configString(raw, "vod_base_url"),
+	}
+	if raw != nil {
+		if _, has := raw["max_qr_refreshes"]; has {
+			v := configInt(raw, "max_qr_refreshes", 3)
+			cfg.MaxQRRefreshes = &v
+		}
 	}
 	if cfg.UserAgent == "" {
 		cfg.UserAgent = abogusDefaultChromeUA

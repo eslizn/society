@@ -68,6 +68,24 @@ func (d *Driver) StartAuth(ctx context.Context, req provider.StartAuthRequest) (
 	if err := d.RequireStarted(); err != nil {
 		return domain.AuthChallenge{}, err
 	}
+	method, err := provider.ResolveAuthMethod(d.Descriptor().AuthMethods, req.Method)
+	if err != nil {
+		return domain.AuthChallenge{}, err
+	}
+	if method == domain.AuthMethodTicket {
+		ch := domain.AuthChallenge{
+			SessionID: d.nextID("tt-ticket"),
+			AccountID: d.Config().AccountID,
+			Method:    domain.AuthMethodTicket,
+			Kind:      domain.AuthStepKindTicket,
+			Prompt:    "Submit a pre-obtained TikTok OAuth 2.0 access_token (and optional refresh_token/open_id)",
+			ExpiresAt: d.Now().Add(10 * time.Minute),
+		}
+		return d.authMgr.StartInteractive(ch), nil
+	}
+	if d.clientKey == "" {
+		return domain.AuthChallenge{}, domain.WrapError(domain.ErrInvalidArgument, "tiktok.api client_key is required for OAuth 2.0 PKCE")
+	}
 	state, challenge, _, err := d.oauth.BeginPKCE(10 * time.Minute)
 	if err != nil {
 		return domain.AuthChallenge{}, err
@@ -98,13 +116,20 @@ func (d *Driver) StartAuth(ctx context.Context, req provider.StartAuthRequest) (
 		SessionID:   state,
 		AccountID:   d.Config().AccountID,
 		ChallengeID: state,
+		Method:      domain.AuthMethodOAuth,
 		Kind:        domain.AuthStepKindOAuthURL,
 		OAuthURL:    u.String(),
-		Prompt:      "Authorize this account in TikTok OAuth 2.0 and submit the returned code",
+		Prompt:      "Authorize this account in TikTok OAuth 2.0 and submit the returned code or callback URL",
 		ExpiresAt:   d.Now().Add(10 * time.Minute),
 	}
-	d.authHub.Publish(ch)
-	return ch, nil
+	return d.authMgr.StartInteractive(ch), nil
+}
+
+func (d *Driver) GetAuth(ctx context.Context, sessionID string) (domain.AuthChallenge, error) {
+	if err := d.RequireStarted(); err != nil {
+		return domain.AuthChallenge{}, err
+	}
+	return d.authMgr.Get(ctx, sessionID)
 }
 
 func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (domain.AuthChallenge, error) {
@@ -114,12 +139,71 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 	if err := d.RequireStarted(); err != nil {
 		return domain.AuthChallenge{}, err
 	}
-	state := strings.TrimSpace(sub.Fields["state"])
-	if state == "" {
-		state = strings.TrimSpace(sub.SessionID)
+	if sub.Kind == domain.AuthStepKindTicket || (sub.Fields != nil && strings.TrimSpace(sub.Fields["access_token"]) != "") || (strings.TrimSpace(sub.Secret) != "" && sub.SessionID == "") {
+		accessToken := strings.TrimSpace(sub.Secret)
+		refreshToken := ""
+		openID := ""
+		if sub.Fields != nil {
+			if t := strings.TrimSpace(sub.Fields["access_token"]); t != "" {
+				accessToken = t
+			}
+			refreshToken = strings.TrimSpace(sub.Fields["refresh_token"])
+			openID = strings.TrimSpace(sub.Fields["open_id"])
+		}
+		if accessToken == "" {
+			return domain.AuthChallenge{}, domain.WrapError(domain.ErrInvalidArgument, "access_token is required for TikTok ticket auth")
+		}
+		gen := d.Generation()
+		prev := d.oauth.Tokens()
+		cand := providerkit.OAuthTokens{AccessToken: accessToken, RefreshToken: refreshToken}
+		_ = d.oauth.SetTokens(ctx, cand, nil)
+		me, err := d.fetchUserInfo(ctx)
+		if err != nil {
+			_ = d.oauth.SetTokens(ctx, prev, nil)
+			return domain.AuthChallenge{}, err
+		}
+		if !d.IsActiveGen(gen) {
+			return domain.AuthChallenge{}, domain.WrapError(domain.ErrAccountNotReady, "tiktok.api driver stopped during SubmitAuth")
+		}
+		patch := map[string]any{"access_token": accessToken}
+		if refreshToken != "" {
+			patch["refresh_token"] = refreshToken
+		}
+		if me.OpenID != "" {
+			openID = me.OpenID
+		}
+		if openID != "" {
+			patch["open_id"] = openID
+		}
+		_ = d.oauth.SetTokens(ctx, cand, patch)
+		d.mu.Lock()
+		d.me = &me
+		if openID != "" {
+			d.openID = openID
+		}
+		d.mu.Unlock()
+		d.SetState(domain.AccountStatusOnline, domain.SessionTierAuthenticated, fmt.Sprintf("online as %s", me.DisplayName))
+		return d.authMgr.CompletePreempting(domain.AuthChallenge{
+			SessionID: sub.SessionID,
+			AccountID: d.Config().AccountID,
+			Method:    domain.AuthMethodTicket,
+			Prompt:    fmt.Sprintf("Authenticated as %s", me.DisplayName),
+		}), nil
 	}
-	if sub.SessionID != "" && sub.Fields["state"] != "" && sub.SessionID != sub.Fields["state"] {
-		return domain.AuthChallenge{}, domain.WrapError(domain.ErrPermissionDenied, "OAuth 2.0 state mismatch")
+
+	rawInput := strings.TrimSpace(sub.Fields["callback_url"])
+	if rawInput == "" {
+		rawInput = strings.TrimSpace(sub.Code)
+	}
+	if rawInput == "" {
+		rawInput = strings.TrimSpace(sub.Fields["code"])
+	}
+	if rawInput == "" {
+		rawInput = strings.TrimSpace(sub.Secret)
+	}
+	code, state, err := providerkit.ParseOAuthCallbackInput(rawInput, sub.Fields["state"], sub.SessionID)
+	if err != nil {
+		return domain.AuthChallenge{}, err
 	}
 	verifier, err := d.oauth.ConsumePKCE(state)
 	if err != nil {
@@ -131,16 +215,6 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 	d.mu.Unlock()
 	if redirectURI == "" {
 		redirectURI = d.redirectURI
-	}
-	code := strings.TrimSpace(sub.Code)
-	if code == "" {
-		code = strings.TrimSpace(sub.Secret)
-	}
-	if code == "" {
-		code = strings.TrimSpace(sub.Fields["code"])
-	}
-	if code == "" {
-		return domain.AuthChallenge{}, domain.WrapError(domain.ErrInvalidArgument, "OAuth authorization code is required")
 	}
 	gen := d.Generation()
 	form := url.Values{
@@ -197,11 +271,11 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 		SessionID:   sub.SessionID,
 		AccountID:   d.Config().AccountID,
 		ChallengeID: state,
+		Method:      domain.AuthMethodOAuth,
 		Kind:        domain.AuthStepKindCompleted,
 		Prompt:      fmt.Sprintf("Authenticated as %s", me.DisplayName),
 	}
-	d.authHub.Publish(done)
-	return done, nil
+	return d.authMgr.Advance(done), nil
 }
 
 func (d *Driver) WatchAuth(ctx context.Context, sessionID string) (<-chan domain.AuthChallenge, error) {
@@ -211,7 +285,14 @@ func (d *Driver) WatchAuth(ctx context.Context, sessionID string) (<-chan domain
 	if err := d.RequireStarted(); err != nil {
 		return nil, err
 	}
-	return d.authHub.Watch(ctx, d.Config().AccountID, sessionID)
+	return d.authMgr.Watch(ctx, sessionID)
+}
+
+func (d *Driver) CancelAuth(_ context.Context, sessionID string) error {
+	if err := d.RequireStarted(); err != nil {
+		return err
+	}
+	return d.authMgr.Cancel(sessionID)
 }
 
 func (d *Driver) Logout(ctx context.Context) error {
@@ -221,6 +302,7 @@ func (d *Driver) Logout(ctx context.Context) error {
 	if err := d.RequireStarted(); err != nil {
 		return err
 	}
+	d.authMgr.Reset()
 	tok := d.oauth.Tokens().AccessToken
 	if tok != "" {
 		form := url.Values{

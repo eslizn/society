@@ -15,7 +15,7 @@ import (
 // Driver implements AccountDriver and all 13 domain ports strictly in memory.
 type Driver struct {
 	*providerkit.DriverBase
-	authHub *providerkit.AuthWatcherHub
+	authMgr *providerkit.AuthSessionManager
 	seq     atomic.Uint64
 
 	mu          sync.RWMutex
@@ -51,9 +51,10 @@ var (
 )
 
 func newDriver(cfg provider.AccountConfig, host provider.HostServices, desc provider.ProviderDescriptor) *Driver {
+	base := providerkit.NewDriverBase(cfg, host, desc, 128)
 	d := &Driver{
-		DriverBase:  providerkit.NewDriverBase(cfg, host, desc, 128),
-		authHub:     providerkit.NewAuthWatcherHub(),
+		DriverBase:  base,
+		authMgr:     providerkit.NewAuthSessionManager(cfg.AccountID, base.Now),
 		entities:    make(map[string]domain.Entity),
 		relations:   make(map[string]domain.RelationEdge),
 		roomMembers: make(map[string][]domain.RoomMember),
@@ -112,7 +113,7 @@ func (d *Driver) Start(context.Context) error {
 }
 
 func (d *Driver) Stop(context.Context) error {
-	d.authHub.Reset()
+	d.authMgr.Reset()
 	d.MarkStopped("stopped")
 	return nil
 }

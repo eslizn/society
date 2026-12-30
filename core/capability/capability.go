@@ -56,7 +56,7 @@ const (
 	AuthQR     Cap = "auth.qr"
 	AuthCode   Cap = "auth.code"
 	AuthOAuth  Cap = "auth.oauth"
-	AuthCookie Cap = "auth.cookie"
+	AuthTicket Cap = "auth.ticket"
 
 	// EntityPort read capabilities (10).
 	EntityReadSelf            Cap = "entity.read.self"
@@ -153,7 +153,7 @@ const (
 
 var allCaps = []Cap{
 	RuntimeOfficialAPI, RuntimeBotAPI, RuntimeMTProto, RuntimeNativeProtocol, RuntimePrivateWeb,
-	AuthQR, AuthCode, AuthOAuth, AuthCookie,
+	AuthQR, AuthCode, AuthOAuth, AuthTicket,
 	EntityReadSelf, EntityReadUser, EntityReadConversation, EntityReadRoom, EntityReadOfficialAccount,
 	EntityReadShop, EntityReadSymbol, EntityQRSelf, EntityQRRoom, EntitySync,
 	EntityWriteSelf, EntityWriteUser, EntityWriteConversation, EntityWriteRoom,
