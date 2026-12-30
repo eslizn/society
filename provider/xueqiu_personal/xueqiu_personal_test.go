@@ -2,6 +2,7 @@ package xueqiupersonal
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -157,5 +158,94 @@ func TestXueqiuAnonymousFallbackAndLiveUpgrade(t *testing.T) {
 		if !seen[want] {
 			t.Errorf("expected endpoint %s to be hit", want)
 		}
+	}
+}
+
+func TestXueqiuConfigAndSubscriptionsFixes(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. parseConfig defaults and upgrades legacy xueqiu.com api_base_url while preserving custom URLs.
+	if got := parseConfig(nil).APIBaseURL; got != "https://api.xueqiu.com" {
+		t.Fatalf("default APIBaseURL = %q, want https://api.xueqiu.com", got)
+	}
+	for _, legacy := range []string{"https://xueqiu.com", "https://xueqiu.com/", "http://xueqiu.com"} {
+		if got := parseConfig(map[string]any{"api_base_url": legacy}).APIBaseURL; got != "https://api.xueqiu.com" {
+			t.Fatalf("legacy APIBaseURL(%q) = %q, want https://api.xueqiu.com", legacy, got)
+		}
+	}
+	if got := parseConfig(map[string]any{"api_base_url": "http://127.0.0.1:9999/"}).APIBaseURL; got != "http://127.0.0.1:9999" {
+		t.Fatalf("custom APIBaseURL altered: %q", got)
+	}
+
+	// 2. ListSubscriptions sends gid=0 and uid=<uid>.
+	var gotGID, gotUID string
+	subSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/friendships/groups/members.json":
+			gotGID = r.URL.Query().Get("gid")
+			gotUID = r.URL.Query().Get("uid")
+			_, _ = w.Write([]byte(`{"list":[{"id":456,"screen_name":"ValueFriend"}]}`))
+		case "/user/show.json":
+			_, _ = w.Write([]byte(`{"id":999,"screen_name":"SelfUser"}`))
+		case "/query/v1/search/user.json":
+			_, _ = w.Write([]byte(`{"code":400016,"message":"","success":false}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer subSrv.Close()
+
+	// Missing u resolves uid via /user/show.json and passes gid=0.
+	tr := NewHTTPTransport(parseConfig(map[string]any{
+		"cookie":       "xq_a_token=tok; xq_id_token=idtok",
+		"api_base_url": subSrv.URL,
+		"web_base_url": subSrv.URL,
+	}), subSrv.Client(), nil)
+	edges, err := tr.ListSubscriptions(ctx, "")
+	if err != nil {
+		t.Fatalf("ListSubscriptions via /user/show.json failed: %v", err)
+	}
+	if gotUID != "999" || gotGID != "0" || len(edges) != 1 || edges[0].Target.ID != "456" {
+		t.Fatalf("unexpected ListSubscriptions result: uid=%q gid=%q edges=%+v", gotUID, gotGID, edges)
+	}
+
+	// Search returning HTTP 200 {"code":400016,"success":false} maps to ErrAuthRequired.
+	if _, _, err := tr.SearchUsers(ctx, "test", 1, 5); !errors.Is(err, domain.ErrAuthRequired) {
+		t.Fatalf("expected ErrAuthRequired for search code=400016, got %v", err)
+	}
+
+	// Missing u when /user/show.json returns 404 surfaces ErrAuthRequired mentioning missing user id (u).
+	missingSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer missingSrv.Close()
+	trMissing := NewHTTPTransport(parseConfig(map[string]any{
+		"cookie":       "xq_a_token=tok; xq_id_token=idtok",
+		"api_base_url": missingSrv.URL,
+		"web_base_url": missingSrv.URL,
+	}), missingSrv.Client(), nil)
+	if _, err := trMissing.ListSubscriptions(ctx, ""); !errors.Is(err, domain.ErrAuthRequired) || !strings.Contains(strings.ToLower(err.Error()), "missing user id (u)") {
+		t.Fatalf("expected missing user id (u) ErrAuthRequired, got %v", err)
+	}
+
+	// EdgeOne HTML challenge returns ErrAuthRequired with Details["reason"] == "waf_challenge".
+	wafSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<!doctype html><html lang="en"><title>Security Verification</title><div>Protected by Tencent Cloud EdgeOne</div></html>`))
+	}))
+	defer wafSrv.Close()
+	trWAF := NewHTTPTransport(parseConfig(map[string]any{
+		"cookie":       "xq_a_token=tok; xq_id_token=idtok; u=123",
+		"api_base_url": wafSrv.URL,
+		"web_base_url": wafSrv.URL,
+	}), wafSrv.Client(), nil)
+	_, err = trWAF.ListSubscriptions(ctx, "")
+	if !errors.Is(err, domain.ErrAuthRequired) {
+		t.Fatalf("expected ErrAuthRequired on EdgeOne WAF HTML, got %v", err)
+	}
+	var de *domain.DomainError
+	if !errors.As(err, &de) || de.Details["reason"] != "waf_challenge" {
+		t.Fatalf("expected DomainError reason=waf_challenge, got %#v", err)
 	}
 }

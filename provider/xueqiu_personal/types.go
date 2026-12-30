@@ -12,7 +12,7 @@ import (
 )
 
 const (
-	defaultAPIBaseURL = "https://xueqiu.com"
+	defaultAPIBaseURL = "https://api.xueqiu.com"
 	defaultWebBaseURL = "https://xueqiu.com"
 	defaultUserAgent  = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 	maxMediaBytes     = 20 << 20
@@ -34,12 +34,16 @@ func parseConfig(raw map[string]any) Config {
 	if userID == "" {
 		userID = extractCookieValue(cookie, "u")
 	}
+	apiBase := strings.TrimRight(defaultStr(configString(raw, "api_base_url"), defaultAPIBaseURL), "/")
+	if lower := strings.ToLower(apiBase); lower == "https://xueqiu.com" || lower == "http://xueqiu.com" {
+		apiBase = defaultAPIBaseURL
+	}
 	return Config{
 		Cookie:                 cookie,
 		UserID:                 userID,
 		AllowAnonymousFallback: configBool(raw, "allow_anonymous_fallback", true),
 		UserAgent:              defaultStr(configString(raw, "user_agent"), defaultUserAgent),
-		APIBaseURL:             strings.TrimRight(defaultStr(configString(raw, "api_base_url"), defaultAPIBaseURL), "/"),
+		APIBaseURL:             apiBase,
 		WebBaseURL:             strings.TrimRight(defaultStr(configString(raw, "web_base_url"), defaultWebBaseURL), "/"),
 	}
 }

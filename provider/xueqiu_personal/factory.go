@@ -34,7 +34,7 @@ var configSchema = json.RawMessage(`{
     "user_id": {"type": "string", "title": "User ID", "description": "Optional numeric Xueqiu user ID (auto-extracted from cookie u when omitted)"},
     "allow_anonymous_fallback": {"type": "boolean", "title": "Allow Anonymous Fallback", "default": true, "description": "Degrade cleanly to 10 read-only capabilities when unauthenticated"},
     "user_agent": {"type": "string", "title": "User-Agent"},
-    "api_base_url": {"type": "string", "title": "API Base URL", "default": "https://xueqiu.com"},
+    "api_base_url": {"type": "string", "title": "API Base URL", "default": "https://api.xueqiu.com"},
     "web_base_url": {"type": "string", "title": "Web Base URL", "default": "https://xueqiu.com"}
   }
 }`)
