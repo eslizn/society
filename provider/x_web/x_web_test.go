@@ -232,3 +232,104 @@ func TestXWebCookieHeaderPrefixAndCaseNormalization(t *testing.T) {
 		t.Fatalf("unexpected normalized SessionState patch after SubmitAuth: %+v", st.Patch)
 	}
 }
+
+func TestXWebSelfProfileViaAccountSettingsWhenVerifyCredentialsReturns404(t *testing.T) {
+	userFail := false
+	var followingFeatures string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		cookie := r.Header.Get("Cookie")
+		hasValidTok := strings.Contains(cookie, "auth_token=tok-ok")
+		switch {
+		case r.URL.Path == "/1.1/account/verify_credentials.json":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"errors":[{"message":"Sorry, that page does not exist","code":34}]}`))
+		case r.URL.Path == "/1.1/account/settings.json":
+			if !hasValidTok {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"errors":[{"code":32,"message":"Could not authenticate you."}]}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"screen_name":"alice"}`))
+		case r.URL.Path == "/1.1/account/multi/list.json":
+			_, _ = w.Write([]byte(`{"users":[{"user_id":100,"user_id_str":"100","screen_name":"alice","name":"Alice Multi","avatar_image_url":"https://pbs.twimg.com/profile_images/alice.png"}]}`))
+		case strings.Contains(r.URL.Path, "/UserByScreenName"):
+			if userFail {
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"errors":[{"code":215,"message":"forbidden"}]}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"data":{"user":{"result":{"rest_id":"100","core":{"name":"Alice","screen_name":"alice"}}}}}`))
+		case strings.Contains(r.URL.Path, "/Following"):
+			followingFeatures = r.URL.Query().Get("features")
+			_, _ = w.Write([]byte(`{"data":{"user":{"result":{"timeline":{"timeline":{"instructions":[{"entries":[{"user_results":{"result":{"rest_id":"200","core":{"name":"Bob","screen_name":"bob"}}}}]}]}}}}}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	newDrv := func(id, tok string) provider.AccountDriver {
+		drv, err := xweb.NewFactory(xweb.WithHTTPClient(srv.Client())).NewDriver(context.Background(), provider.AccountConfig{
+			AccountID: id,
+			Config: map[string]any{
+				"auth_token":         tok,
+				"ct0":                "csrf-ok",
+				"api_base_url":       srv.URL,
+				"guest_api_base_url": srv.URL,
+				"upload_base_url":    srv.URL,
+				"web_base_url":       srv.URL,
+			},
+		}, provider.HostServices{})
+		if err != nil {
+			t.Fatalf("NewDriver(%s): %v", id, err)
+		}
+		if err := drv.Start(context.Background()); err != nil {
+			t.Fatalf("Start(%s): %v", id, err)
+		}
+		t.Cleanup(func() { _ = drv.Stop(context.Background()) })
+		return drv
+	}
+
+	drv := newDrv("x-web-settings-ok", "tok-ok")
+	ep, _ := provider.As[provider.EntityPort](drv)
+	ent, err := ep.GetEntity(context.Background(), provider.GetEntityRequest{Subject: domain.SelfSubject()})
+	if err != nil {
+		t.Fatalf("GetEntity(Self) failed: %v", err)
+	}
+	if ent.Handle != "alice" || ent.Name != "Alice" || ent.Extras["x.rest_id"] != "100" {
+		t.Fatalf("unexpected self entity: %+v", ent)
+	}
+
+	// ListRelations(Following) succeeds without explicit twid and sends updated feedFeaturesJSON flags.
+	rp, _ := provider.As[provider.RelationPort](drv)
+	relRes, err := rp.ListRelations(context.Background(), provider.ListRelationsRequest{Kind: domain.RelationKindFollowing})
+	if err != nil {
+		t.Fatalf("ListRelations(Following) failed: %v", err)
+	}
+	if len(relRes.Edges) != 1 || relRes.Edges[0].Entity == nil || relRes.Edges[0].Entity.Handle != "bob" {
+		t.Fatalf("unexpected Following edges: %+v", relRes.Edges)
+	}
+	if !strings.Contains(followingFeatures, `"rweb_cashtags_enabled":true`) || !strings.Contains(followingFeatures, `"responsive_web_profile_redirect_enabled":true`) {
+		t.Fatalf("expected updated feedFeaturesJSON on Following request, got: %s", followingFeatures)
+	}
+
+	// When UserByScreenName fails, multi/list.json fallback still hydrates self entity cleanly.
+	userFail = true
+	drvFB := newDrv("x-web-settings-fb", "tok-ok")
+	epFB, _ := provider.As[provider.EntityPort](drvFB)
+	entFB, err := epFB.GetEntity(context.Background(), provider.GetEntityRequest{Subject: domain.SelfSubject()})
+	if err != nil {
+		t.Fatalf("GetEntity(Self) fallback failed: %v", err)
+	}
+	if entFB.Handle != "alice" || entFB.Extras["x.rest_id"] != "100" || entFB.Name != "Alice Multi" || entFB.AvatarURL != "https://pbs.twimg.com/profile_images/alice.png" {
+		t.Fatalf("unexpected fallback self entity: %+v", entFB)
+	}
+
+	// When settings.json returns 401, GetEntity(Self) must return ErrAuthRequired.
+	drvBad := newDrv("x-web-settings-bad", "tok-bad")
+	epBad, _ := provider.As[provider.EntityPort](drvBad)
+	if _, err := epBad.GetEntity(context.Background(), provider.GetEntityRequest{Subject: domain.SelfSubject()}); !errors.Is(err, domain.ErrAuthRequired) {
+		t.Fatalf("expected ErrAuthRequired for 401 settings.json, got %v", err)
+	}
+}

@@ -224,7 +224,105 @@ func (d *Driver) resolveRestID(ctx context.Context, userRef string) (string, err
 }
 
 func (d *Driver) getOwnProfile(ctx context.Context) (domain.Entity, error) {
-	body, err := d.tr.doREST(ctx, d.tr.apiBaseURL, http.MethodGet, "/1.1/account/verify_credentials.json", url.Values{"skip_status": {"true"}}, nil, nil)
+	body, err := d.tr.doREST(ctx, d.tr.apiBaseURL, http.MethodGet, "/1.1/account/settings.json", nil, nil, nil)
+	if err == nil {
+		var settings struct {
+			ScreenName string `json:"screen_name"`
+		}
+		if uerr := json.Unmarshal(body, &settings); uerr != nil {
+			return domain.Entity{}, domain.WrapError(domain.ErrUpstreamTemporary, "failed to decode account/settings", domain.WithRetryable(true, 0))
+		}
+		if screenName := normalizeHandle(settings.ScreenName); screenName != "" {
+			if ent, uerr := d.getUserByScreenName(ctx, screenName); uerr == nil {
+				restID := defaultStr(extraString(ent.Extras, "x.rest_id"), ent.Subject.ID)
+				if restID != "" {
+					d.tr.mu.Lock()
+					if d.tr.creds.TWID == "" {
+						d.tr.creds.TWID = restID
+					}
+					d.tr.mu.Unlock()
+				}
+				extras := ent.Extras.Clone()
+				if extras == nil {
+					extras = domain.Extras{}
+				}
+				extras["x.rest_id"] = restID
+				return domain.Entity{
+					Subject:   domain.SelfSubject(),
+					AccountID: d.Config().AccountID,
+					Platform:  Platform,
+					Handle:    defaultStr(ent.Handle, screenName),
+					Name:      defaultStr(ent.Name, screenName),
+					Bio:       ent.Bio,
+					AvatarURL: ent.AvatarURL,
+					Verified:  ent.Verified,
+					UpdatedAt: d.Now(),
+					Extras:    extras,
+				}, nil
+			}
+			// Do not fail valid settings.json auth if GraphQL user hydration fails.
+			restID := d.tr.SelfUserID()
+			displayName := screenName
+			avatarURL := ""
+			if restID == "" {
+				if mlBody, merr := d.tr.doREST(ctx, d.tr.apiBaseURL, http.MethodGet, "/1.1/account/multi/list.json", nil, nil, nil); merr == nil {
+					var ml struct {
+						Users []struct {
+							UserID     int64  `json:"user_id"`
+							UserIDStr  string `json:"user_id_str"`
+							IDStr      string `json:"id_str"`
+							ScreenName string `json:"screen_name"`
+							Name       string `json:"name"`
+							AvatarURL  string `json:"avatar_image_url"`
+						} `json:"users"`
+					}
+					if json.Unmarshal(mlBody, &ml) == nil {
+						for _, u := range ml.Users {
+							if strings.EqualFold(normalizeHandle(u.ScreenName), screenName) || len(ml.Users) == 1 {
+								if u.UserIDStr != "" {
+									restID = u.UserIDStr
+								} else if u.IDStr != "" {
+									restID = u.IDStr
+								} else if u.UserID > 0 {
+									restID = strconv.FormatInt(u.UserID, 10)
+								}
+								if strings.TrimSpace(u.Name) != "" {
+									displayName = strings.TrimSpace(u.Name)
+								}
+								if strings.TrimSpace(u.AvatarURL) != "" {
+									avatarURL = strings.TrimSpace(u.AvatarURL)
+								}
+								break
+							}
+						}
+					}
+				}
+			}
+			if restID != "" {
+				d.tr.mu.Lock()
+				if d.tr.creds.TWID == "" {
+					d.tr.creds.TWID = restID
+				}
+				d.tr.mu.Unlock()
+			}
+			return domain.Entity{
+				Subject:   domain.SelfSubject(),
+				AccountID: d.Config().AccountID,
+				Platform:  Platform,
+				Handle:    screenName,
+				Name:      displayName,
+				AvatarURL: avatarURL,
+				UpdatedAt: d.Now(),
+				Extras: domain.Extras{
+					"x.rest_id": restID,
+				},
+			}, nil
+		}
+	} else if !errors.Is(err, domain.ErrNotFound) {
+		return domain.Entity{}, err
+	}
+
+	body, err = d.tr.doREST(ctx, d.tr.apiBaseURL, http.MethodGet, "/1.1/account/verify_credentials.json", url.Values{"skip_status": {"true"}}, nil, nil)
 	if err != nil {
 		return domain.Entity{}, err
 	}
@@ -474,7 +572,7 @@ func (d *Driver) ListRelations(ctx context.Context, req provider.ListRelationsRe
 		varsMap["cursor"] = tok
 	}
 	vars, _ := json.Marshal(varsMap)
-	body, err := d.tr.doGraphQLGET(ctx, "Following", string(vars), userFeaturesJSON, "", true)
+	body, err := d.tr.doGraphQLGET(ctx, "Following", string(vars), feedFeaturesJSON, "", true)
 	if err != nil {
 		return provider.ListRelationsResult{}, err
 	}
