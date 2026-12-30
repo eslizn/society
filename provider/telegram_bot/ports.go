@@ -7,6 +7,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -29,6 +30,37 @@ func (d *Driver) GetEntity(ctx context.Context, req provider.GetEntityRequest) (
 	if err := d.requireOnline(); err != nil {
 		return domain.Entity{}, err
 	}
+	trimmedID := strings.TrimSpace(req.Subject.ID)
+	if req.Subject.Kind == domain.SubjectSelf ||
+		(req.Subject.Kind == domain.SubjectUnspecified && (trimmedID == "" || strings.EqualFold(trimmedID, "self"))) {
+		me, err := d.ensureBotUser(ctx)
+		if err != nil {
+			return domain.Entity{}, err
+		}
+		id := strconv.FormatInt(me.ID, 10)
+		handle := ""
+		if me.Username != "" {
+			handle = "@" + me.Username
+		}
+		fid, _ := d.resolveAvatarFileID(ctx, id, true)
+		extras := domain.Extras{
+			"telegram.user_id": id,
+			"telegram.is_bot":  me.IsBot,
+		}
+		if fid != "" {
+			extras["telegram.avatar_file_id"] = fid
+		}
+		return domain.Entity{
+			Subject:   domain.SelfSubject(),
+			AccountID: d.Config().AccountID,
+			Platform:  Platform,
+			Handle:    handle,
+			Name:      me.displayName(),
+			AvatarURL: telegramAvatarURL(id, fid),
+			UpdatedAt: d.Now(),
+			Extras:    extras,
+		}, nil
+	}
 	if req.Subject.ID == "" {
 		return domain.Entity{}, domain.WrapError(domain.ErrInvalidArgument, "subject id must not be empty")
 	}
@@ -46,14 +78,28 @@ func (d *Driver) GetEntity(ctx context.Context, req provider.GetEntityRequest) (
 	if chat.Username != "" {
 		handle = "@" + chat.Username
 	}
+	var fid string
+	if chat.Photo != nil {
+		fid = chatPhotoFileID(chat.Photo)
+		d.avatarCacheSet(id, fid)
+	} else if chat.Type == "private" || req.Subject.Kind == domain.SubjectUser {
+		fid, _ = d.resolveAvatarFileID(ctx, id, true)
+	}
+	avatarURL := telegramAvatarURL(id, fid)
+	var extras domain.Extras
+	if fid != "" {
+		extras = domain.Extras{"telegram.avatar_file_id": fid}
+	}
 	ent := domain.Entity{
 		Subject:   domain.SubjectRef{Kind: req.Subject.Kind, ID: id},
 		AccountID: d.Config().AccountID,
 		Platform:  Platform,
 		Handle:    handle,
 		Name:      chat.displayName(),
+		AvatarURL: avatarURL,
 		Bio:       chat.Bio,
 		UpdatedAt: d.Now(),
+		Extras:    extras,
 	}
 	if req.Subject.Kind == domain.SubjectRoom || req.Subject.Kind == domain.SubjectChannel || chat.Type == "group" || chat.Type == "supergroup" || chat.Type == "channel" {
 		var count int32
@@ -64,6 +110,9 @@ func (d *Driver) GetEntity(ctx context.Context, req provider.GetEntityRequest) (
 			MemberCount:  count,
 		}
 	}
+	d.mu.Lock()
+	d.entities[ent.Subject.Key()] = ent
+	d.mu.Unlock()
 	return ent, nil
 }
 
@@ -783,9 +832,32 @@ func (d *Driver) DownloadMedia(ctx context.Context, ref domain.MediaRef) (io.Rea
 	if fileID == "" {
 		fileID, _ = ref.Extras.GetString("telegram.file_id")
 	}
+	var isAvatar bool
+	var avatarTarget string
+	if strings.HasPrefix(fileID, "tg_avatar_") {
+		isAvatar = true
+		avatarTarget = strings.TrimPrefix(fileID, "tg_avatar_")
+		resolvedFID, err := d.resolveAvatarFileID(ctx, avatarTarget, true)
+		if err != nil {
+			return nil, domain.BlobMeta{}, err
+		}
+		if resolvedFID == "" {
+			return nil, domain.BlobMeta{}, domain.WrapError(domain.ErrNotFound, "telegram avatar not available for "+avatarTarget)
+		}
+		fileID = resolvedFID
+	}
 	if fileID != "" {
 		var f tgFile
-		if err := d.callJSON(ctx, "getFile", map[string]any{"file_id": fileID}, &f); err != nil {
+		err := d.callJSON(ctx, "getFile", map[string]any{"file_id": fileID}, &f)
+		if err != nil && isAvatar && (errors.Is(err, domain.ErrNotFound) || errors.Is(err, domain.ErrInvalidArgument)) {
+			refreshedFID, rerr := d.resolveAvatarFileID(ctx, avatarTarget, false)
+			if rerr == nil && refreshedFID != "" && refreshedFID != fileID {
+				fileID = refreshedFID
+				f = tgFile{}
+				err = d.callJSON(ctx, "getFile", map[string]any{"file_id": fileID}, &f)
+			}
+		}
+		if err != nil {
 			return nil, domain.BlobMeta{}, err
 		}
 		if f.FilePath == "" {

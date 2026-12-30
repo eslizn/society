@@ -66,6 +66,7 @@ var configSchema = json.RawMessage(`{
 func StaticCaps() capability.Set {
 	return capability.NewSet(
 		capability.RuntimeBotAPI,
+		capability.EntityReadSelf,
 		capability.EntityReadUser,
 		capability.EntityReadConversation,
 		capability.EntityReadRoom,

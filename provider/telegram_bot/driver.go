@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -20,6 +21,17 @@ import (
 	"github.com/eslizn/society/core/seam/provider"
 	"github.com/eslizn/society/provider/internal/telegramcommon"
 )
+
+const (
+	avatarCacheHitTTL     = 10 * time.Minute
+	avatarCacheMissTTL    = 2 * time.Minute
+	avatarCacheMaxEntries = 2048
+)
+
+type cachedAvatarFile struct {
+	fileID    string
+	expiresAt time.Time
+}
 
 // Driver implements AccountDriver and 7 domain ports for telegram.bot.
 type Driver struct {
@@ -46,6 +58,7 @@ type Driver struct {
 	seq          uint64
 	entities     map[string]domain.Entity
 	publications map[string]domain.Publication
+	avatarCache  map[string]cachedAvatarFile
 }
 
 var (
@@ -87,6 +100,7 @@ func newDriver(desc provider.ProviderDescriptor, cfg provider.AccountConfig, hos
 		defaultChannelID: telegramcommon.ConfigString(cfg.Config, "default_channel_id"),
 		entities:         make(map[string]domain.Entity),
 		publications:     make(map[string]domain.Publication),
+		avatarCache:      make(map[string]cachedAvatarFile),
 	}
 }
 
@@ -313,15 +327,28 @@ func (u tgUser) displayName() string {
 	return strconv.FormatInt(u.ID, 10)
 }
 
+type tgChatPhoto struct {
+	SmallFileID       string `json:"small_file_id,omitempty"`
+	SmallFileUniqueID string `json:"small_file_unique_id,omitempty"`
+	BigFileID         string `json:"big_file_id,omitempty"`
+	BigFileUniqueID   string `json:"big_file_unique_id,omitempty"`
+}
+
+type tgUserProfilePhotos struct {
+	TotalCount int32           `json:"total_count"`
+	Photos     [][]tgPhotoSize `json:"photos,omitempty"`
+}
+
 type tgChat struct {
-	ID          int64  `json:"id"`
-	Type        string `json:"type,omitempty"`
-	Title       string `json:"title,omitempty"`
-	Username    string `json:"username,omitempty"`
-	FirstName   string `json:"first_name,omitempty"`
-	LastName    string `json:"last_name,omitempty"`
-	Description string `json:"description,omitempty"`
-	Bio         string `json:"bio,omitempty"`
+	ID          int64        `json:"id"`
+	Type        string       `json:"type,omitempty"`
+	Title       string       `json:"title,omitempty"`
+	Username    string       `json:"username,omitempty"`
+	FirstName   string       `json:"first_name,omitempty"`
+	LastName    string       `json:"last_name,omitempty"`
+	Description string       `json:"description,omitempty"`
+	Bio         string       `json:"bio,omitempty"`
+	Photo       *tgChatPhoto `json:"photo,omitempty"`
 }
 
 func (c tgChat) subjectKind() domain.SubjectKind {
@@ -348,6 +375,170 @@ func (c tgChat) displayName() string {
 		return "@" + c.Username
 	}
 	return strconv.FormatInt(c.ID, 10)
+}
+
+func chatPhotoFileID(photo *tgChatPhoto) string {
+	if photo == nil {
+		return ""
+	}
+	if fid := strings.TrimSpace(photo.SmallFileID); fid != "" {
+		return fid
+	}
+	return strings.TrimSpace(photo.BigFileID)
+}
+
+func pickProfilePhotoFileID(p tgUserProfilePhotos) string {
+	if len(p.Photos) == 0 || len(p.Photos[0]) == 0 {
+		return ""
+	}
+	for _, sz := range p.Photos[0] {
+		if fid := strings.TrimSpace(sz.FileID); fid != "" {
+			return fid
+		}
+	}
+	return ""
+}
+
+func telegramAvatarURL(targetID, fileID string) string {
+	if strings.TrimSpace(targetID) == "" || strings.TrimSpace(fileID) == "" {
+		return ""
+	}
+	return "telegram://avatar/" + strings.TrimSpace(targetID)
+}
+
+func isPermanentNoAvatar(err error) bool {
+	return errors.Is(err, domain.ErrNotFound) ||
+		errors.Is(err, domain.ErrPermissionDenied) ||
+		errors.Is(err, domain.ErrInvalidArgument)
+}
+
+func (d *Driver) avatarCacheGet(target string) (string, bool) {
+	now := d.Now()
+	d.mu.RLock()
+	entry, ok := d.avatarCache[target]
+	d.mu.RUnlock()
+	if !ok || !now.Before(entry.expiresAt) {
+		return "", false
+	}
+	return entry.fileID, true
+}
+
+func (d *Driver) avatarCacheSet(target, fileID string) {
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return
+	}
+	fileID = strings.TrimSpace(fileID)
+	ttl := avatarCacheMissTTL
+	if fileID != "" {
+		ttl = avatarCacheHitTTL
+	}
+	now := d.Now()
+	d.mu.Lock()
+	if d.avatarCache == nil {
+		d.avatarCache = make(map[string]cachedAvatarFile)
+	}
+	if len(d.avatarCache) >= avatarCacheMaxEntries {
+		for k, v := range d.avatarCache {
+			if !now.Before(v.expiresAt) {
+				delete(d.avatarCache, k)
+			}
+		}
+		if len(d.avatarCache) >= avatarCacheMaxEntries {
+			clear(d.avatarCache)
+		}
+	}
+	d.avatarCache[target] = cachedAvatarFile{
+		fileID:    fileID,
+		expiresAt: now.Add(ttl),
+	}
+	d.mu.Unlock()
+}
+
+func (d *Driver) ensureBotUser(ctx context.Context) (tgUser, error) {
+	d.mu.RLock()
+	if d.botUser != nil {
+		me := *d.botUser
+		d.mu.RUnlock()
+		return me, nil
+	}
+	d.mu.RUnlock()
+	var me tgUser
+	if err := d.callJSON(ctx, "getMe", nil, &me); err != nil {
+		return tgUser{}, err
+	}
+	d.mu.Lock()
+	d.botUser = &me
+	d.mu.Unlock()
+	return me, nil
+}
+
+func (d *Driver) resolveAvatarFileID(ctx context.Context, target string, allowCache bool) (string, error) {
+	target = strings.TrimSpace(target)
+	if target == "" || strings.EqualFold(target, "self") {
+		me, err := d.ensureBotUser(ctx)
+		if err != nil {
+			return "", err
+		}
+		target = strconv.FormatInt(me.ID, 10)
+	}
+	if allowCache {
+		if fid, ok := d.avatarCacheGet(target); ok {
+			return fid, nil
+		}
+	}
+	d.mu.RLock()
+	var botID int64
+	if d.botUser != nil {
+		botID = d.botUser.ID
+	}
+	d.mu.RUnlock()
+
+	if uid, err := strconv.ParseInt(target, 10, 64); err == nil && uid > 0 {
+		var photos tgUserProfilePhotos
+		photoErr := d.callJSON(ctx, "getUserProfilePhotos", map[string]any{"user_id": uid, "limit": 1}, &photos)
+		if photoErr == nil {
+			if fid := pickProfilePhotoFileID(photos); fid != "" {
+				d.avatarCacheSet(target, fid)
+				return fid, nil
+			}
+			if botID != 0 && uid == botID {
+				d.avatarCacheSet(target, "")
+				return "", nil
+			}
+		} else if !isPermanentNoAvatar(photoErr) {
+			return "", photoErr
+		} else if botID != 0 && uid == botID {
+			d.avatarCacheSet(target, "")
+			return "", nil
+		}
+
+		// Fall back to getChat for non-bot positive IDs (e.g. private chat photo visibility).
+		var chat tgChat
+		chatErr := d.callJSON(ctx, "getChat", map[string]any{"chat_id": target}, &chat)
+		if chatErr != nil {
+			if isPermanentNoAvatar(chatErr) {
+				d.avatarCacheSet(target, "")
+				return "", nil
+			}
+			return "", chatErr
+		}
+		fid := chatPhotoFileID(chat.Photo)
+		d.avatarCacheSet(target, fid)
+		return fid, nil
+	}
+
+	var chat tgChat
+	if err := d.callJSON(ctx, "getChat", map[string]any{"chat_id": target}, &chat); err != nil {
+		if isPermanentNoAvatar(err) {
+			d.avatarCacheSet(target, "")
+			return "", nil
+		}
+		return "", err
+	}
+	fid := chatPhotoFileID(chat.Photo)
+	d.avatarCacheSet(target, fid)
+	return fid, nil
 }
 
 type tgPhotoSize struct {
@@ -434,8 +625,12 @@ type tgUpdate struct {
 
 func (d *Driver) trackChatAndUser(chat tgChat, user *tgUser) {
 	now := d.Now()
+	var chatCacheID, chatPhotoFID string
+	if chat.ID != 0 && chat.Photo != nil {
+		chatCacheID = strconv.FormatInt(chat.ID, 10)
+		chatPhotoFID = chatPhotoFileID(chat.Photo)
+	}
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	if chat.ID != 0 {
 		id := strconv.FormatInt(chat.ID, 10)
 		handle := ""
@@ -443,12 +638,19 @@ func (d *Driver) trackChatAndUser(chat tgChat, user *tgUser) {
 			handle = "@" + chat.Username
 		}
 		subj := domain.SubjectRef{Kind: chat.subjectKind(), ID: id}
+		avatarURL := ""
+		if chat.Photo != nil {
+			avatarURL = telegramAvatarURL(id, chatPhotoFID)
+		} else if prev, ok := d.entities[subj.Key()]; ok {
+			avatarURL = prev.AvatarURL
+		}
 		ent := domain.Entity{
 			Subject:   subj,
 			AccountID: d.Config().AccountID,
 			Platform:  Platform,
 			Handle:    handle,
 			Name:      chat.displayName(),
+			AvatarURL: avatarURL,
 			Bio:       chat.Bio,
 			Conversation: &domain.ConversationFacet{
 				LastActivityAt: now,
@@ -464,12 +666,19 @@ func (d *Driver) trackChatAndUser(chat tgChat, user *tgUser) {
 		d.entities[subj.Key()] = ent
 		if chat.Type == "private" {
 			uSubj := domain.UserSubject(id)
+			uAvatar := avatarURL
+			if uAvatar == "" {
+				if prev, ok := d.entities[uSubj.Key()]; ok {
+					uAvatar = prev.AvatarURL
+				}
+			}
 			d.entities[uSubj.Key()] = domain.Entity{
 				Subject:   uSubj,
 				AccountID: d.Config().AccountID,
 				Platform:  Platform,
 				Handle:    handle,
 				Name:      chat.displayName(),
+				AvatarURL: uAvatar,
 				Bio:       chat.Bio,
 				UpdatedAt: now,
 			}
@@ -482,14 +691,23 @@ func (d *Driver) trackChatAndUser(chat tgChat, user *tgUser) {
 			handle = "@" + user.Username
 		}
 		uSubj := domain.UserSubject(uid)
+		uAvatar := ""
+		if prev, ok := d.entities[uSubj.Key()]; ok {
+			uAvatar = prev.AvatarURL
+		}
 		d.entities[uSubj.Key()] = domain.Entity{
 			Subject:   uSubj,
 			AccountID: d.Config().AccountID,
 			Platform:  Platform,
 			Handle:    handle,
 			Name:      user.displayName(),
+			AvatarURL: uAvatar,
 			UpdatedAt: now,
 		}
+	}
+	d.mu.Unlock()
+	if chatCacheID != "" {
+		d.avatarCacheSet(chatCacheID, chatPhotoFID)
 	}
 }
 
