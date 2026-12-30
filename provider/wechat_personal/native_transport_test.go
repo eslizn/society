@@ -1154,3 +1154,135 @@ func TestNativeErrorMapping(t *testing.T) {
 		})
 	}
 }
+
+func TestNativeSyncPopulatesSenderName(t *testing.T) {
+	sess := newFakeNativeSession()
+	_, tr := newStartedNativeDriver(t, sess, NativeTransportOptions{
+		DisablePersistence: true,
+		DisableSync:        true,
+		DisableBootstrap:   true,
+	})
+	self := sess.ownUsername
+	tr.inventory.upsertContact(driver.SyncContact{
+		Username: self,
+		Nickname: "我的昵称",
+	})
+	tr.inventory.upsertContact(driver.SyncContact{
+		Username: "wxid_alice",
+		Nickname: "Alice Nick",
+	})
+	tr.inventory.upsertContact(driver.SyncContact{
+		Username: "wxid_bob",
+		Nickname: "Bob Nick",
+		Remark:   "鲍勃备注",
+	})
+	tr.inventory.upsertContact(driver.SyncContact{
+		Username: "wxid_carol",
+		Nickname: "Carol Nick",
+		Remark:   "卡罗尔备注",
+	})
+	tr.inventory.applyRoomRoster(driver.RoomRoster{
+		RoomID: "12345@chatroom",
+		Members: []driver.RoomMemberInfo{
+			{Username: "wxid_alice", Nickname: "Alice RoomNick", RoomDisplayName: "爱丽丝群名片"},
+			{Username: "wxid_bob", Nickname: "Bob RoomNick"},
+		},
+		HasFullMemberIDs: true,
+		FullMemberIDs:    []string{"wxid_alice", "wxid_bob", "wxid_carol"},
+	})
+
+	txt := "hello"
+	dmNick, ok := tr.processSyncMessage(self, driver.SyncMessage{
+		Peer:      "wxid_alice",
+		Type:      1,
+		Text:      &txt,
+		CreatedAt: time.Now(),
+		DedupeKey: "sn-dm-nick",
+	})
+	if !ok || dmNick.SenderID != "wxid_alice" || dmNick.SenderName != "Alice Nick" {
+		t.Fatalf("DM nickname mismatch: ok=%v senderID=%q senderName=%q", ok, dmNick.SenderID, dmNick.SenderName)
+	}
+
+	dmRemark, ok := tr.processSyncMessage(self, driver.SyncMessage{
+		Peer:      "wxid_bob",
+		Type:      1,
+		Text:      &txt,
+		CreatedAt: time.Now(),
+		DedupeKey: "sn-dm-remark",
+	})
+	if !ok || dmRemark.SenderName != "鲍勃备注" {
+		t.Fatalf("DM remark mismatch: ok=%v senderName=%q", ok, dmRemark.SenderName)
+	}
+
+	groupTextAlias := "wxid_alice:\nhi group"
+	grpAlias, ok := tr.processSyncMessage(self, driver.SyncMessage{
+		Peer:      "12345@chatroom",
+		Type:      1,
+		Text:      &groupTextAlias,
+		CreatedAt: time.Now(),
+		DedupeKey: "sn-grp-alias",
+	})
+	if !ok || grpAlias.SenderName != "爱丽丝群名片" {
+		t.Fatalf("group RoomDisplayName mismatch: ok=%v senderName=%q", ok, grpAlias.SenderName)
+	}
+
+	groupTextRemark := "wxid_bob:\nhi group"
+	grpRemark, ok := tr.processSyncMessage(self, driver.SyncMessage{
+		Peer:      "12345@chatroom",
+		Type:      1,
+		Text:      &groupTextRemark,
+		CreatedAt: time.Now(),
+		DedupeKey: "sn-grp-remark",
+	})
+	if !ok || grpRemark.SenderName != "鲍勃备注" {
+		t.Fatalf("group contact Remark fallback mismatch: ok=%v senderName=%q", ok, grpRemark.SenderName)
+	}
+
+	groupTextNick := "wxid_carol:\nhi group"
+	grpNick, ok := tr.processSyncMessage(self, driver.SyncMessage{
+		Peer:      "12345@chatroom",
+		Type:      1,
+		Text:      &groupTextNick,
+		CreatedAt: time.Now(),
+		DedupeKey: "sn-grp-nick",
+	})
+	if !ok || grpNick.SenderName != "卡罗尔备注" {
+		t.Fatalf("group carol remark fallback mismatch: ok=%v senderName=%q", ok, grpNick.SenderName)
+	}
+
+	fhOut, ok := tr.processSyncMessage(self, driver.SyncMessage{
+		Peer:      "filehelper",
+		SenderID:  &self,
+		Outgoing:  true,
+		Type:      1,
+		Text:      &txt,
+		CreatedAt: time.Now(),
+		DedupeKey: "sn-fh-out",
+	})
+	if !ok || fhOut.SenderName != "我的昵称" {
+		t.Fatalf("filehelper outgoing SenderName mismatch: ok=%v senderName=%q", ok, fhOut.SenderName)
+	}
+
+	fhIn, ok := tr.processSyncMessage(self, driver.SyncMessage{
+		Peer:      "filehelper",
+		Type:      1,
+		Text:      &txt,
+		CreatedAt: time.Now(),
+		DedupeKey: "sn-fh-in",
+	})
+	if !ok || fhIn.SenderID != "filehelper" || fhIn.SenderName != "文件传输助手" {
+		t.Fatalf("filehelper incoming SenderName mismatch: ok=%v senderID=%q senderName=%q", ok, fhIn.SenderID, fhIn.SenderName)
+	}
+
+	unknown, ok := tr.processSyncMessage(self, driver.SyncMessage{
+		Peer:      "wxid_unknown",
+		Type:      1,
+		Text:      &txt,
+		CreatedAt: time.Now(),
+		DedupeKey: "sn-unknown",
+	})
+	if !ok || unknown.SenderID != "wxid_unknown" || unknown.SenderName != "" {
+		t.Fatalf("unknown contact should not leak raw wxid as SenderName: ok=%v senderID=%q senderName=%q", ok, unknown.SenderID, unknown.SenderName)
+	}
+}
+

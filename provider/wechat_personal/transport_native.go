@@ -754,7 +754,7 @@ func (t *NativeTransport) GetOwnProfile(ctx context.Context, refresh bool) (OwnP
 	}
 	self := sess.OwnUsername()
 	c, hasContact := t.inventory.getContact(self)
-	if refresh || !hasContact || !c.Hydrated {
+	if refresh || !hasContact || !c.Hydrated || strings.TrimSpace(c.Nickname) == "" {
 		if inv, ok := sess.(driver.InventorySession); ok {
 			if contacts, err := inv.LookupContacts(ctx, []string{self}); err == nil {
 				for _, sc := range contacts {
@@ -825,6 +825,7 @@ func (t *NativeTransport) storeOutgoingMessage(destination, sender string, creat
 		ServerID:   serverIDPtr,
 		ThreadKind: threadKind,
 		SenderID:   sender,
+		SenderName: t.resolveSenderName(destination, sender),
 		Type:       int(msgType),
 		Kind:       kind,
 		Text:       text,

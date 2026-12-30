@@ -663,6 +663,21 @@ func (o *nativeInventory) getRoom(id string) (driver.RuntimeRoom, groupDetailMet
 	return cloneRuntimeRoom(r), o.groupDetails[id], true
 }
 
+func (o *nativeInventory) getRoomMember(roomID, username string) (driver.RuntimeRoomMember, bool) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	r, ok := o.rooms[roomID]
+	if !ok {
+		return driver.RuntimeRoomMember{}, false
+	}
+	for _, m := range r.Members {
+		if m.Username == username {
+			return m, true
+		}
+	}
+	return driver.RuntimeRoomMember{}, false
+}
+
 func (o *nativeInventory) listRooms() []driver.RuntimeRoom {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -1110,6 +1125,10 @@ func (t *NativeTransport) bootstrapInventory(ctx context.Context, sess driver.Ac
 		}
 	}
 	t.inventory.setSequences(contactSeq, roomSeq)
+	if self := strings.TrimSpace(sess.OwnUsername()); self != "" && !seen[self] {
+		seen[self] = true
+		usernames = append(usernames, self)
+	}
 	for i := 0; i < len(usernames); i += nativeHydrateChunkSize {
 		if ctx.Err() != nil {
 			return
@@ -1391,6 +1410,44 @@ func (t *NativeTransport) syncLocalMessageID(selfID, dedupeKey string) string {
 	return "ns_" + strconv.FormatUint(binary.BigEndian.Uint64(sum[:8]), 16)
 }
 
+func (t *NativeTransport) resolveSenderName(peer, sender string) string {
+	sender = strings.TrimSpace(sender)
+	peer = strings.TrimSpace(peer)
+	if sender == "" {
+		return ""
+	}
+	ov, _ := t.overlay.Alias(sender)
+	ov = strings.TrimSpace(ov)
+	var cRemark, cNick string
+	if c, hasC := t.inventory.getContact(sender); hasC {
+		cRemark = strings.TrimSpace(c.Remark)
+		cNick = strings.TrimSpace(c.Nickname)
+	}
+	if msgxml.IsChatroom(peer) {
+		var mAlias, mNick string
+		if mem, hasM := t.inventory.getRoomMember(peer, sender); hasM {
+			mAlias = strings.TrimSpace(mem.RoomDisplayName)
+			mNick = strings.TrimSpace(mem.Nickname)
+		}
+		if name := firstNonEmpty(mAlias, ov, cRemark, mNick, cNick); name != "" {
+			return name
+		}
+	} else {
+		if name := firstNonEmpty(ov, cRemark, cNick); name != "" {
+			return name
+		}
+	}
+	if obs, hasObs := t.observed.Contact(sender); hasObs {
+		if name := strings.TrimSpace(obs.Name); name != "" && name != sender {
+			return name
+		}
+	}
+	if sender == "filehelper" {
+		return "文件传输助手"
+	}
+	return ""
+}
+
 func (t *NativeTransport) processSyncMessage(selfID string, m driver.SyncMessage) (NativeMessage, bool) {
 	peer := m.Peer
 	sender := ""
@@ -1406,6 +1463,13 @@ func (t *NativeTransport) processSyncMessage(selfID string, m driver.SyncMessage
 		if gs, body, ok := splitGroupSenderPrefix(rawText); ok {
 			sender = gs
 			rawText = body
+		}
+	}
+	if sender == "" && !msgxml.IsChatroom(peer) {
+		if m.Outgoing {
+			sender = selfID
+		} else {
+			sender = peer
 		}
 	}
 
@@ -1622,6 +1686,7 @@ func (t *NativeTransport) processSyncMessage(selfID string, m driver.SyncMessage
 		ServerID:         serverIDPtr,
 		ThreadKind:       threadKind,
 		SenderID:         sender,
+		SenderName:       t.resolveSenderName(peer, sender),
 		Type:             int(m.Type),
 		AppMessageType:   appSubtype,
 		Kind:             kind,
