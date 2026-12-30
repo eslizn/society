@@ -335,7 +335,21 @@ func newPublicAvatarHTTPClient(timeout time.Duration) *http.Client {
 				return nil, errors.New("avatar DNS resolved non-public address")
 			}
 		}
-		return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
+		var lastErr error
+		for _, ip := range ips {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.IP.String(), port))
+			if err == nil {
+				return conn, nil
+			}
+			lastErr = err
+		}
+		if lastErr == nil {
+			lastErr = errors.New("avatar dial failed")
+		}
+		return nil, lastErr
 	}
 	return &http.Client{
 		Transport: transport,

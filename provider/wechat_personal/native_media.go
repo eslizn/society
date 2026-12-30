@@ -387,10 +387,14 @@ func (t *NativeTransport) fetchAvatarOnline(ctx context.Context, username string
 		return driver.AvatarData{}, domain.WrapError(domain.ErrUnsupportedCapability, "native session does not support online avatar fetching")
 	}
 	avatarURL := t.inventory.avatarURL(username)
-	if avatarURL == "" && !msgxml.IsChatroom(username) {
+	if avatarURL == "" {
 		if contacts, err := inv.LookupContacts(ctx, []string{username}); err == nil {
 			for _, sc := range contacts {
-				t.inventory.upsertContact(sc)
+				if msgxml.IsChatroom(sc.Username) {
+					t.inventory.upsertRoomFromContact(sc)
+				} else {
+					t.inventory.upsertContact(sc)
+				}
 			}
 			avatarURL = t.inventory.avatarURL(username)
 		}

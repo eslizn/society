@@ -359,8 +359,8 @@ func ValidateAvatarURL(raw string) (*url.URL, error) {
 		u.User != nil || u.Fragment != "" || u.Port() != "" {
 		return nil, errors.New("avatar source not allowed")
 	}
-	switch u.Hostname() {
-	case "wx.qlogo.cn", "mmhead.c2c.wechat.com", "mmhead.hk.wechat.com", "wework.qpic.cn":
+	switch strings.ToLower(u.Hostname()) {
+	case "wx.qlogo.cn", "thirdwx.qlogo.cn", "mmhead.c2c.wechat.com", "mmhead.hk.wechat.com", "wework.qpic.cn":
 		return u, nil
 	default:
 		return nil, errors.New("avatar source not allowed")

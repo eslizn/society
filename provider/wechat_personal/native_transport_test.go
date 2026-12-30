@@ -975,6 +975,12 @@ func TestNativeMediaDownloadAndAvatar(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UploadMedia: %v", err)
 	}
+	if err := up.Validate(); err != nil {
+		t.Fatalf("UploadMedia returned invalid MediaRef %+v: %v", up, err)
+	}
+	if up.RemoteURL != "" || up.ProviderMediaID == "" {
+		t.Fatalf("expected single-state ProviderMediaID MediaRef, got %+v", up)
+	}
 	rc, _, err := drv.DownloadMedia(ctx, up)
 	if err != nil {
 		t.Fatalf("DownloadMedia staged: %v", err)
@@ -985,7 +991,22 @@ func TestNativeMediaDownloadAndAvatar(t *testing.T) {
 		t.Fatalf("unexpected staged payload: %q", string(got))
 	}
 
-	// Avatar download via wechat://avatar/
+	// Avatar download via Engine-valid ProviderMediaID
+	avatarRef := domain.MediaRef{ProviderMediaID: "native_avatar_wxid_alice"}
+	if err := avatarRef.Validate(); err != nil {
+		t.Fatalf("avatar ProviderMediaID ref invalid: %v", err)
+	}
+	rc, _, err = drv.DownloadMedia(ctx, avatarRef)
+	if err != nil {
+		t.Fatalf("DownloadMedia avatar via ProviderMediaID: %v", err)
+	}
+	got, _ = io.ReadAll(rc)
+	_ = rc.Close()
+	if string(got) != "avatar:wxid_alice" {
+		t.Fatalf("unexpected avatar bytes: %q", string(got))
+	}
+
+	// Avatar download via legacy wechat://avatar/
 	rc, _, err = drv.DownloadMedia(ctx, domain.MediaRef{RemoteURL: "wechat://avatar/wxid_alice"})
 	if err != nil {
 		t.Fatalf("DownloadMedia avatar: %v", err)
@@ -996,11 +1017,39 @@ func TestNativeMediaDownloadAndAvatar(t *testing.T) {
 		t.Fatalf("unexpected avatar bytes: %q", string(got))
 	}
 
-	// Inbound CDN image download with wechat.image_quality
+	// Chatroom avatar hydration populates room avatar URL via LookupContacts.
+	sess.mu.Lock()
+	sess.contacts["777888@chatroom"] = driver.SyncContact{
+		Username:       "777888@chatroom",
+		Nickname:       "Test Room",
+		SmallAvatarURL: "https://wx.qlogo.cn/room777.jpg",
+	}
+	sess.mu.Unlock()
+	rc, _, err = drv.DownloadMedia(ctx, domain.MediaRef{ProviderMediaID: "native_avatar_777888@chatroom"})
+	if err != nil {
+		t.Fatalf("DownloadMedia room avatar: %v", err)
+	}
+	got, _ = io.ReadAll(rc)
+	_ = rc.Close()
+	if string(got) != "avatar:777888@chatroom" {
+		t.Fatalf("unexpected room avatar bytes: %q", string(got))
+	}
+	if roomAv := tr.inventory.avatarURL("777888@chatroom"); roomAv != "https://wx.qlogo.cn/room777.jpg" {
+		t.Fatalf("expected hydrated room avatar URL, got %q", roomAv)
+	}
+
+	// Inbound CDN image download with wechat.image_quality and single-state MediaRef
 	imgXML := `<msg><img aeskey="k" cdnmidimgurl="u"/></msg>`
 	nm, ok := tr.processSyncMessage(sess.ownUsername, driver.SyncMessage{Peer: "wxid_alice", Type: 3, Text: &imgXML, CreatedAt: time.Now(), DedupeKey: "img-dl-1"})
 	if !ok {
 		t.Fatal("failed to insert sync image")
+	}
+	domMsg := drv.toDomainMessage(nm)
+	if len(domMsg.Media) != 1 {
+		t.Fatalf("expected 1 media ref, got %d", len(domMsg.Media))
+	}
+	if err := domMsg.Media[0].Validate(); err != nil {
+		t.Fatalf("inbound media ref failed Validate(): %+v: %v", domMsg.Media[0], err)
 	}
 	rc, _, err = drv.DownloadMedia(ctx, domain.MediaRef{
 		RemoteURL: nm.MediaURL,
@@ -1014,6 +1063,50 @@ func TestNativeMediaDownloadAndAvatar(t *testing.T) {
 	want := "img-q-" + intToStr(int(model.ImageQualityOriginal))
 	if string(got) != want {
 		t.Fatalf("expected %q, got %q", want, string(got))
+	}
+}
+
+func TestNativeClientOptionsEmptyPinsStayNil(t *testing.T) {
+	sess := newFakeNativeSession()
+	for _, tc := range []struct {
+		name string
+		pins []NativeLoginPin
+	}{
+		{"nil", nil},
+		{"empty_non_nil", []NativeLoginPin{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, tr := newStartedNativeDriver(t, sess, NativeTransportOptions{
+				DisablePersistence: true,
+				DisableSync:        true,
+				Pins:               tc.pins,
+			})
+			if got := tr.clientOptions().Pins; got != nil {
+				t.Fatalf("expected nil clientOptions().Pins for %s input, got %#v", tc.name, got)
+			}
+		})
+	}
+}
+
+func TestNativeSelfEntityAutoHydratesAvatar(t *testing.T) {
+	sess := newFakeNativeSession()
+	drv, _ := newStartedNativeDriver(t, sess, NativeTransportOptions{
+		DisablePersistence: true,
+		DisableSync:        true,
+		DisableBootstrap:   true,
+	})
+	ent, err := drv.GetEntity(context.Background(), provider.GetEntityRequest{
+		Subject: domain.SelfSubject(),
+		Refresh: false,
+	})
+	if err != nil {
+		t.Fatalf("GetEntity(Self): %v", err)
+	}
+	if ent.Name != "SelfBot" {
+		t.Fatalf("expected hydrated nickname SelfBot, got %q", ent.Name)
+	}
+	if ent.AvatarURL != "wechat://avatar/wxid_self" {
+		t.Fatalf("expected AvatarURL wechat://avatar/wxid_self, got %q", ent.AvatarURL)
 	}
 }
 

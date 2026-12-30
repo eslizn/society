@@ -257,3 +257,35 @@ func TestLonglinkRoundTripAndDecoder(t *testing.T) {
 		t.Fatal("oversized payload accepted")
 	}
 }
+
+func TestOptionsNormalizedLoadsDefaultPinsWhenEmpty(t *testing.T) {
+	want, err := DefaultPins()
+	if err != nil {
+		t.Fatalf("DefaultPins: %v", err)
+	}
+	if len(want) == 0 {
+		t.Fatal("expected non-empty DefaultPins")
+	}
+	for _, tc := range []struct {
+		name string
+		pins []Pin
+	}{
+		{"nil", nil},
+		{"empty_non_nil", []Pin{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			norm, err := (Options{Pins: tc.pins}).normalized()
+			if err != nil {
+				t.Fatalf("normalized: %v", err)
+			}
+			if len(norm.Pins) != len(want) {
+				t.Fatalf("got %d pins, want %d", len(norm.Pins), len(want))
+			}
+			for i := range want {
+				if norm.Pins[i].Version != want[i].Version || norm.Pins[i].ECDSAPEM != want[i].ECDSAPEM {
+					t.Fatalf("pin[%d] mismatch: got %+v, want %+v", i, norm.Pins[i], want[i])
+				}
+			}
+		})
+	}
+}

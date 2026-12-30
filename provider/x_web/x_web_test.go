@@ -183,3 +183,52 @@ func TestXWebGuestOnlyLockdown(t *testing.T) {
 		t.Fatalf("expected ErrPermissionDenied on guest_only StartAuth, got %v", err)
 	}
 }
+
+func TestXWebCookieHeaderPrefixAndCaseNormalization(t *testing.T) {
+	srv := newMockXWebServer(t)
+	defer srv.Close()
+
+	drv, err := xweb.NewFactory(xweb.WithHTTPClient(srv.Client())).NewDriver(context.Background(), provider.AccountConfig{
+		AccountID: "x-web-cookie-prefix",
+		Config: map[string]any{
+			"cookie":             "Cookie: Auth_Token=tok-a; CT0=csrf-b; TWID=u%3D100",
+			"api_base_url":       srv.URL,
+			"guest_api_base_url": srv.URL,
+			"upload_base_url":    srv.URL,
+			"web_base_url":       srv.URL,
+		},
+	}, provider.HostServices{})
+	if err != nil {
+		t.Fatalf("NewDriver: %v", err)
+	}
+	if err := drv.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = drv.Stop(context.Background()) }()
+
+	if h := drv.Health(context.Background()); h.SessionTier != domain.SessionTierAuthenticated {
+		t.Fatalf("expected SessionTierAuthenticated from Cookie:-prefixed header, got %+v", h)
+	}
+	auth, _ := provider.As[provider.AuthPort](drv)
+	st, err := auth.SessionState(context.Background())
+	if err != nil {
+		t.Fatalf("SessionState: %v", err)
+	}
+	if st.Patch["auth_token"] != "tok-a" || st.Patch["ct0"] != "csrf-b" || st.Patch["twid"] != "100" {
+		t.Fatalf("unexpected normalized SessionState patch from NewDriver: %+v", st.Patch)
+	}
+
+	if _, err := auth.SubmitAuth(context.Background(), domain.AuthSubmission{
+		SessionID: "sess-prefix",
+		Fields:    map[string]string{"cookie": "  cookie: Cookie: Auth_Token=tok-2; Ct0=csrf-2; TwId=u%3D200"},
+	}); err != nil {
+		t.Fatalf("SubmitAuth with Cookie: prefix failed: %v", err)
+	}
+	st, err = auth.SessionState(context.Background())
+	if err != nil {
+		t.Fatalf("SessionState after SubmitAuth: %v", err)
+	}
+	if st.Patch["auth_token"] != "tok-2" || st.Patch["ct0"] != "csrf-2" || st.Patch["twid"] != "200" {
+		t.Fatalf("unexpected normalized SessionState patch after SubmitAuth: %+v", st.Patch)
+	}
+}

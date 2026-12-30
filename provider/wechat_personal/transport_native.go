@@ -153,8 +153,11 @@ func NewNativeTransport(cfg NativeTransportConfig) (*NativeTransport, error) {
 }
 
 func (t *NativeTransport) clientOptions() client.ClientOptions {
-	pins := make([]client.Pin, len(t.cfg.Pins))
-	copy(pins, t.cfg.Pins)
+	var pins []client.Pin
+	if len(t.cfg.Pins) > 0 {
+		pins = make([]client.Pin, len(t.cfg.Pins))
+		copy(pins, t.cfg.Pins)
+	}
 	var bpins map[uint32]client.BusinessPin
 	if len(t.cfg.BusinessPins) > 0 {
 		bpins = make(map[uint32]client.BusinessPin, len(t.cfg.BusinessPins))
@@ -730,7 +733,8 @@ func (t *NativeTransport) GetOwnProfile(ctx context.Context, refresh bool) (OwnP
 		return OwnProfileView{}, err
 	}
 	self := sess.OwnUsername()
-	if refresh {
+	c, hasContact := t.inventory.getContact(self)
+	if refresh || !hasContact || !c.Hydrated {
 		if inv, ok := sess.(driver.InventorySession); ok {
 			if contacts, err := inv.LookupContacts(ctx, []string{self}); err == nil {
 				for _, sc := range contacts {
@@ -738,8 +742,8 @@ func (t *NativeTransport) GetOwnProfile(ctx context.Context, refresh bool) (OwnP
 				}
 			}
 		}
+		c, _ = t.inventory.getContact(self)
 	}
-	c, _ := t.inventory.getContact(self)
 	var aliasPtr *string
 	if c.Alias != "" {
 		a := c.Alias

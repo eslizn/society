@@ -179,15 +179,31 @@ func parseUint64ID(s string) (uint64, bool) {
 	return v, err == nil
 }
 
+func stripCookieHeaderPrefix(raw string) string {
+	s := strings.TrimSpace(raw)
+	for len(s) >= 7 && strings.EqualFold(s[:7], "cookie:") {
+		s = strings.TrimSpace(s[7:])
+	}
+	return s
+}
+
 func parseCookieMap(raw string) map[string]string {
 	out := make(map[string]string)
-	for _, part := range strings.Split(raw, ";") {
+	for _, part := range strings.Split(stripCookieHeaderPrefix(raw), ";") {
 		k, v, ok := strings.Cut(strings.TrimSpace(part), "=")
 		if !ok {
 			continue
 		}
 		k = strings.TrimSpace(k)
 		v = strings.TrimSpace(v)
+		switch strings.ToLower(k) {
+		case "auth_token":
+			k = "auth_token"
+		case "ct0":
+			k = "ct0"
+		case "twid":
+			k = "twid"
+		}
 		if k != "" {
 			out[k] = v
 		}

@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -352,12 +351,12 @@ func (d *Driver) resolveMediaBytes(ctx context.Context, ref domain.MediaRef) ([]
 
 func (d *Driver) mediaRefForID(id, rawURL, mimeType, filename string, sizeBytes int64) domain.MediaRef {
 	remoteURL := strings.TrimSpace(rawURL)
-	if !strings.HasPrefix(remoteURL, "http://") && !strings.HasPrefix(remoteURL, "https://") && id != "" {
-		remoteURL = "https://wechat-native.local/v1/media/" + url.PathEscape(id)
-	}
 	var extras domain.Extras
 	if id != "" {
 		extras = domain.Extras{"wechat.media_id": id}
+		remoteURL = ""
+	} else if !strings.HasPrefix(remoteURL, "http://") && !strings.HasPrefix(remoteURL, "https://") {
+		remoteURL = ""
 	}
 	return domain.MediaRef{
 		ProviderMediaID: id,
@@ -549,12 +548,17 @@ func (d *Driver) toSelfEntity(v OwnProfileView) domain.Entity {
 	if v.Alias != nil {
 		alias = *v.Alias
 	}
+	avatarURL := ""
+	if v.AvatarAvailable && v.Username != "" {
+		avatarURL = "wechat://avatar/" + v.Username
+	}
 	return domain.Entity{
 		Subject:   domain.SelfSubject(),
 		AccountID: d.Config().AccountID,
 		Platform:  Platform,
 		Handle:    alias,
 		Name:      firstNonEmpty(v.Nickname, v.Username, v.AccountID),
+		AvatarURL: avatarURL,
 		Bio:       v.Signature,
 		Profile: &domain.ProfileFacet{
 			Gender:    v.Gender,

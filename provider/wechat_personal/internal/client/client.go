@@ -83,7 +83,7 @@ func normalizeClientOptions(opts ClientOptions) (ClientOptions, mmtls.Options, e
 		return ClientOptions{}, mmtls.Options{}, errors.New("invalid receive budget")
 	}
 	var pins []mmtls.Pin
-	if opts.Pins != nil {
+	if len(opts.Pins) > 0 {
 		pins = make([]mmtls.Pin, len(opts.Pins))
 		for i, pin := range opts.Pins {
 			pins[i] = mmtls.Pin{Version: pin.Version, ECDSAPEM: pin.ECDSAPEM}

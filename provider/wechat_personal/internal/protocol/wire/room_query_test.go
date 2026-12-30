@@ -184,8 +184,14 @@ func TestRoomRosterGroupDetailAndAvatars(t *testing.T) {
 		t.Fatalf("avatars = %+v, %v", avatars, err)
 	}
 
-	if _, err := ValidateAvatarURL("https://wx.qlogo.cn/mmhead/ver_1/abc"); err != nil {
-		t.Fatalf("valid avatar URL rejected: %v", err)
+	for _, okURL := range []string{
+		"https://wx.qlogo.cn/mmhead/ver_1/abc",
+		"https://thirdwx.qlogo.cn/mmopen/abc",
+		"https://WX.QLOGO.CN/mmhead/ver_1/abc",
+	} {
+		if _, err := ValidateAvatarURL(okURL); err != nil {
+			t.Fatalf("valid avatar URL %q rejected: %v", okURL, err)
+		}
 	}
 	for _, bad := range []string{
 		"http://127.0.0.1/a",

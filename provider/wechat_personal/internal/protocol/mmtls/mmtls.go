@@ -368,7 +368,7 @@ func (o Options) normalized() (Options, error) {
 	if o.ReceiveBudget < 1024 || o.ReceiveBudget > limits.MaxReceiveBudget {
 		return Options{}, errors.New("invalid receive budget")
 	}
-	if o.Pins == nil {
+	if len(o.Pins) == 0 {
 		pins, err := DefaultPins()
 		if err != nil {
 			return Options{}, err
