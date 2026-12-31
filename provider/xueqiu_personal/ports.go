@@ -597,17 +597,38 @@ func (d *Driver) ListContent(ctx context.Context, req provider.ListContentReques
 		err  error
 	)
 	sym, _ := req.Extras.GetString("xueqiu.symbol")
+	if strings.TrimSpace(sym) == "" {
+		sym, _ = req.Extras.GetString("symbol")
+	}
+	sym = strings.TrimSpace(sym)
+	fetchSymbol := func(code string) ([]domain.Publication, string, error) {
+		if isCubeSymbol(code) && !strings.EqualFold(req.FeedKind, "comments") && !strings.EqualFold(req.FeedKind, "timeline") {
+			return d.transport.ListCubeRebalancings(ctx, code, req.PageSize, req.PageToken)
+		}
+		return d.transport.ListStockTimeline(ctx, code, req.PageSize, req.PageToken)
+	}
 	switch {
 	case req.Query != "":
 		pubs, next, err = d.transport.SearchPosts(ctx, req.Query, sym, req.PageSize, req.PageToken)
 	case req.Target.Kind == domain.SubjectSymbol:
-		if isCubeSymbol(req.Target.ID) && !strings.EqualFold(req.FeedKind, "comments") && !strings.EqualFold(req.FeedKind, "timeline") {
-			pubs, next, err = d.transport.ListCubeRebalancings(ctx, req.Target.ID, req.PageSize, req.PageToken)
-		} else {
-			pubs, next, err = d.transport.ListStockTimeline(ctx, req.Target.ID, req.PageSize, req.PageToken)
-		}
+		pubs, next, err = fetchSymbol(req.Target.ID)
 	case req.Target.Kind == domain.SubjectUser:
 		pubs, next, err = d.transport.ListUserTimeline(ctx, req.Target.ID, req.FeedKind, req.PageSize, req.PageToken)
+	case req.Target.Kind == domain.SubjectFeed:
+		tid := strings.TrimSpace(req.Target.ID)
+		upperTID := strings.ToUpper(tid)
+		switch {
+		case strings.EqualFold(tid, "home") || strings.EqualFold(tid, "following"):
+			pubs, next, err = d.transport.ListHomeTimeline(ctx, req.PageSize, req.PageToken)
+		case isCubeSymbol(upperTID) || stockPrefixedRe.MatchString(upperTID):
+			pubs, next, err = fetchSymbol(upperTID)
+		case strings.EqualFold(req.FeedKind, "home") || strings.EqualFold(req.FeedKind, "following"):
+			pubs, next, err = d.transport.ListHomeTimeline(ctx, req.PageSize, req.PageToken)
+		default:
+			pubs, next, err = d.transport.ListHotFeed(ctx, req.PageSize, req.PageToken)
+		}
+	case sym != "":
+		pubs, next, err = fetchSymbol(sym)
 	case strings.EqualFold(req.FeedKind, "home") || strings.EqualFold(req.FeedKind, "following"):
 		pubs, next, err = d.transport.ListHomeTimeline(ctx, req.PageSize, req.PageToken)
 	default:

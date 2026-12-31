@@ -498,3 +498,191 @@ func TestXueqiuStockNamesSearchAndColdStartPolling(t *testing.T) {
 		t.Fatalf("expected ZH000881 ranked first for cube query, got %+v err=%v", byCube, err)
 	}
 }
+
+func TestXueqiuFeedRealWorldSchemaAndFallbacks(t *testing.T) {
+	ctx := context.Background()
+	var (
+		hotMode        string
+		userTypeSeen   []string
+		userOrigHit    bool
+		homeSourceSeen string
+		stockMode      string
+		hitPubSearch   bool
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/hq" || r.URL.Path == "/" {
+			if stockMode == "waf_pub" {
+				w.Header().Set("Content-Type", "text/html")
+				_, _ = w.Write([]byte(`<!doctype html><title>Security Verification</title><div>Protected by Tencent Cloud EdgeOne</div>`))
+				return
+			}
+			http.SetCookie(w, &http.Cookie{Name: "xq_a_token", Value: "anon-tok"})
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/statuses/hot/listV2.json":
+			switch hotMode {
+			case "schema":
+				_, _ = w.Write([]byte(`{
+					"items": [
+						{"original_status": {"id": 2001, "user_id": 100, "title": "Hot Item", "text": "<p>Body 1</p>", "type": "3", "is_original": 1, "created_at": 1700000001000, "column": {"id": 1}, "answer_comment": {"id": 2}, "retweeted_status": {"id": 1999, "type": "0", "text": "RT body"}, "symbols": [{"symbol": "SH600519"}], "user": {"id": 100, "screen_name": "Alice", "verified": 1, "followers_count": "1234"}}},
+						{"data": "{\"id\":2002,\"user_id\":101,\"text\":\"From string data\",\"type\":\"0\",\"created_at\":\"1700000002000\"}"},
+						{"data": {"id": 2003, "user_id": 102, "text": "", "type": "3", "retweeted_status": {"id": 1998, "type": "0", "description": "Fallback RT body"}}}
+					],
+					"next_max_id": "2000"
+				}`))
+			case "hots_fallback", "public_fallback":
+				http.Error(w, `{"error_code":"400016","error_description":"relogin"}`, http.StatusBadRequest)
+			}
+		case "/statuses/hots.json":
+			if hotMode == "hots_fallback" {
+				_, _ = w.Write([]byte(`[{"id": 3001, "user_id": 200, "text": "Top level array hot", "type": "0", "created_at": 1700000003000}]`))
+				return
+			}
+			_, _ = w.Write([]byte(`[]`))
+		case "/v4/statuses/public_timeline_by_category.json":
+			if hotMode == "public_fallback" {
+				_, _ = w.Write([]byte(`{"list":[{"id": 4001, "user_id": 300, "text": "Public category hot", "type": "3", "created_at": 1700000004000}]}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"list":[]}`))
+		case "/v4/statuses/user_timeline.json":
+			typ := r.URL.Query().Get("type")
+			userTypeSeen = append(userTypeSeen, typ)
+			if typ == "99" || r.URL.Query().Get("user_id") == "fallback_user" {
+				http.Error(w, `{"error_code":"400016","error_description":"relogin"}`, http.StatusBadRequest)
+				return
+			}
+			_, _ = w.Write([]byte(`{"statuses":[{"id": 5001, "user_id": 123, "text": "User post", "type": "0", "created_at": 1700000005000}], "maxPage": "2"}`))
+		case "/statuses/original/timeline.json":
+			userOrigHit = true
+			_, _ = w.Write([]byte(`{"list":[{"id": 5002, "user_id": 123, "title": "Column", "text": "Column body", "type": "2", "created_at": 1700000006000}], "maxPage": 1}`))
+		case "/v4/statuses/home_timeline.json":
+			homeSourceSeen = r.URL.Query().Get("source")
+			_, _ = w.Write([]byte(`{"home_timeline":[{"id": 6001, "user_id": 456, "text": "Home post", "type": "3", "created_at": 1700000007000}], "next_max_id": "5999"}`))
+		case "/statuses/stock_timeline.json":
+			if stockMode == "search_json" || stockMode == "waf_pub" {
+				http.NotFound(w, r)
+				return
+			}
+			_, _ = w.Write([]byte(`{"list":[]}`))
+		case "/query/v1/symbol/search/status.json":
+			if stockMode == "search_json" {
+				_, _ = w.Write([]byte(`{"list":[{"id": 7001, "user_id": 789, "text": "看好 $贵州茅台(SH600519)$", "type": "3", "created_at": 1700000008000}], "maxPage": "3"}`))
+				return
+			}
+			http.Error(w, `{"code":400016,"success":false}`, http.StatusOK)
+		case "/query/v1/symbol/search/status":
+			hitPubSearch = true
+			if r.URL.Query().Get("u") != "11111" {
+				http.Error(w, `{"code":400016,"success":false}`, http.StatusOK)
+				return
+			}
+			_, _ = w.Write([]byte(`{"list":[{"id": 7002, "user_id": 790, "text": "Public $贵州茅台(SH600519)$ discussion", "type": "3", "created_at": 1700000009000}], "maxPage": 2}`))
+		case "/v5/stock/quote.json":
+			_, _ = w.Write([]byte(`{"data":{"quote":{"symbol":"SH600519","name":"贵州茅台","current":1520.5,"percent":1.2}}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	drv, err := NewFactory(WithHTTPClient(srv.Client())).NewDriver(ctx, provider.AccountConfig{
+		AccountID: "xq-feed-fix",
+		Config: map[string]any{
+			"cookie":       "xq_a_token=tok; xq_is_login=1; u=100",
+			"api_base_url": srv.URL,
+			"web_base_url": srv.URL,
+		},
+	}, provider.HostServices{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := drv.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = drv.Stop(ctx) }()
+
+	cp := drv.(provider.ContentPort)
+
+	// 1. Real-world schema decoding: string "type", string next_max_id, polymorphic column/answer_comment/symbols, data string & object, RT fallback.
+	hotMode = "schema"
+	hotRes, err := cp.ListContent(ctx, provider.ListContentRequest{PageSize: 10})
+	if err != nil || len(hotRes.Items) != 3 || hotRes.NextPageToken != "2000" {
+		t.Fatalf("expected 3 hot items + next=2000, got res=%+v err=%v", hotRes, err)
+	}
+	if hotRes.Items[0].Extras["xueqiu.is_original"] != true || len(hotRes.Items[0].Tags) != 1 || hotRes.Items[0].Tags[0] != "SH600519" {
+		t.Fatalf("unexpected first hot item extras/tags: %+v", hotRes.Items[0])
+	}
+	if hotRes.Items[1].Body != "From string data" || hotRes.Items[2].Body != "Fallback RT body" {
+		t.Fatalf("unexpected hot item bodies: [1]=%q [2]=%q", hotRes.Items[1].Body, hotRes.Items[2].Body)
+	}
+
+	// 2. ListHotFeed fallbacks: top-level array hots.json and public_timeline_by_category.json.
+	hotMode = "hots_fallback"
+	hotsRes, err := cp.ListContent(ctx, provider.ListContentRequest{PageSize: 5})
+	if err != nil || len(hotsRes.Items) != 1 || hotsRes.Items[0].PublicationID != "3001" {
+		t.Fatalf("expected hots.json fallback item 3001, got res=%+v err=%v", hotsRes, err)
+	}
+	hotMode = "public_fallback"
+	pubHotRes, err := cp.ListContent(ctx, provider.ListContentRequest{PageSize: 5})
+	if err != nil || len(pubHotRes.Items) != 1 || pubHotRes.Items[0].PublicationID != "4001" {
+		t.Fatalf("expected public_timeline fallback item 4001, got res=%+v err=%v", pubHotRes, err)
+	}
+
+	// 3. ListUserTimeline omits type by default, uses type=0 for originals, and falls back to original/timeline.json.
+	if _, err := cp.ListContent(ctx, provider.ListContentRequest{Target: domain.UserSubject("123")}); err != nil {
+		t.Fatalf("default user timeline failed: %v", err)
+	}
+	if _, err := cp.ListContent(ctx, provider.ListContentRequest{Target: domain.UserSubject("123"), FeedKind: "originals"}); err != nil {
+		t.Fatalf("originals user timeline failed: %v", err)
+	}
+	if len(userTypeSeen) < 2 || userTypeSeen[0] != "" || userTypeSeen[1] != "0" {
+		t.Fatalf("expected user timeline type params [\"\", \"0\"], got %v", userTypeSeen)
+	}
+	fbUserRes, err := cp.ListContent(ctx, provider.ListContentRequest{Target: domain.UserSubject("fallback_user")})
+	if err != nil || !userOrigHit || len(fbUserRes.Items) != 1 || fbUserRes.Items[0].PublicationID != "5002" {
+		t.Fatalf("expected original/timeline fallback item 5002, hit=%v res=%+v err=%v", userOrigHit, fbUserRes, err)
+	}
+
+	// 4. ListHomeTimeline sends source=user and ListContent routes SubjectFeed("home"), SubjectFeed("SH600519"), Extras["xueqiu.symbol"].
+	homeRes, err := cp.ListContent(ctx, provider.ListContentRequest{Target: domain.FeedSubject("home")})
+	if err != nil || homeSourceSeen != "user" || len(homeRes.Items) != 1 || homeRes.Items[0].PublicationID != "6001" || homeRes.NextPageToken != "5999" {
+		t.Fatalf("expected SubjectFeed(home) with source=user, source=%q res=%+v err=%v", homeSourceSeen, homeRes, err)
+	}
+
+	// 5. Stock timeline falls back to /query/v1/symbol/search/status.json (and routes SubjectFeed("SH600519") + Extras["xueqiu.symbol"]).
+	stockMode = "search_json"
+	symFeedRes, err := cp.ListContent(ctx, provider.ListContentRequest{Target: domain.FeedSubject("SH600519")})
+	if err != nil || len(symFeedRes.Items) != 1 || symFeedRes.Items[0].PublicationID != "7001" || symFeedRes.NextPageToken != "2" || symFeedRes.Items[0].Extras["xueqiu.symbol_name"] != "贵州茅台" {
+		t.Fatalf("expected symbol search.json fallback for SubjectFeed(SH600519), got res=%+v err=%v", symFeedRes, err)
+	}
+	extrasRes, err := cp.ListContent(ctx, provider.ListContentRequest{Extras: domain.Extras{"xueqiu.symbol": "SH600519"}})
+	if err != nil || len(extrasRes.Items) != 1 || extrasRes.Items[0].PublicationID != "7001" {
+		t.Fatalf("expected Extras[xueqiu.symbol] routing, got res=%+v err=%v", extrasRes, err)
+	}
+
+	// 6. Unauthenticated public symbol/search/status fallback works even when /hq returns EdgeOne WAF HTML.
+	anonDrv, err := NewFactory(WithHTTPClient(srv.Client())).NewDriver(ctx, provider.AccountConfig{
+		AccountID: "xq-feed-anon-waf",
+		Config: map[string]any{
+			"api_base_url":             srv.URL,
+			"web_base_url":             srv.URL,
+			"allow_anonymous_fallback": true,
+		},
+	}, provider.HostServices{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := anonDrv.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = anonDrv.Stop(ctx) }()
+	stockMode = "waf_pub"
+	pubRes, err := anonDrv.(provider.ContentPort).ListContent(ctx, provider.ListContentRequest{Target: domain.SymbolSubject("SH600519")})
+	if err != nil || !hitPubSearch || len(pubRes.Items) != 1 || pubRes.Items[0].PublicationID != "7002" {
+		t.Fatalf("expected unauthenticated symbol/search/status fallback under /hq WAF, hit=%v res=%+v err=%v", hitPubSearch, pubRes, err)
+	}
+}

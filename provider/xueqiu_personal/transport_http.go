@@ -189,15 +189,52 @@ func (t *HTTPTransport) fetchAnonToken(ctx context.Context) (string, error) {
 		domain.WithRemediation("provide a valid logged-in Xueqiu browser Cookie (xq_a_token, xq_id_token, u)"))
 }
 
+func (t *HTTPTransport) wwwFallbackBaseURL() string {
+	if !strings.EqualFold(t.apiBaseURL, defaultAPIBaseURL) {
+		return ""
+	}
+	if strings.EqualFold(t.webBaseURL, defaultWebBaseURL) || strings.EqualFold(t.webBaseURL, "https://www.xueqiu.com") {
+		return "https://www.xueqiu.com"
+	}
+	return ""
+}
+
 func (t *HTTPTransport) doJSON(ctx context.Context, method, fullURL string, form url.Values, requireLogin bool, out any) error {
+	return t.doJSONWithOpts(ctx, method, fullURL, form, requireLogin, false, "", out)
+}
+
+func (t *HTTPTransport) doJSONWithOpts(ctx context.Context, method, fullURL string, form url.Values, requireLogin, allowNoCookie bool, referer string, out any) error {
 	if requireLogin && !t.HasLoginSession() {
 		return domain.WrapError(domain.ErrAuthRequired, "operation requires a logged-in Xueqiu session",
 			domain.WithRemediation("provide a fresh logged-in Xueqiu browser Cookie via SubmitAuth or account config"))
 	}
-	for attempt := 0; attempt < 2; attempt++ {
-		cookie, loggedIn, err := t.effectiveCookie(ctx, attempt > 0)
-		if err != nil {
-			return err
+	maxAttempts := 2
+	noCookieMode := allowNoCookie && !requireLogin && !t.HasLoginSession()
+	if noCookieMode {
+		maxAttempts = 1
+	}
+	ref := strings.TrimSpace(referer)
+	if ref == "" {
+		ref = t.webBaseURL + "/"
+	}
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		var (
+			cookie   string
+			loggedIn bool
+			err      error
+		)
+		if noCookieMode {
+			t.mu.Lock()
+			cookie = t.cookie
+			if t.anonToken != "" {
+				cookie = mergeCookieHeader(cookie, map[string]string{"xq_a_token": t.anonToken})
+			}
+			t.mu.Unlock()
+		} else {
+			cookie, loggedIn, err = t.effectiveCookie(ctx, attempt > 0)
+			if err != nil {
+				return err
+			}
 		}
 		if requireLogin && !loggedIn {
 			return domain.WrapError(domain.ErrAuthRequired, "operation requires a logged-in Xueqiu session",
@@ -214,7 +251,7 @@ func (t *HTTPTransport) doJSON(ctx context.Context, method, fullURL string, form
 		}
 		req.Header.Set("User-Agent", t.userAgent)
 		req.Header.Set("Accept", "application/json, text/plain, */*")
-		req.Header.Set("Referer", t.webBaseURL+"/")
+		req.Header.Set("Referer", ref)
 		req.Header.Set("Origin", t.webBaseURL)
 		if form != nil {
 			req.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
@@ -240,7 +277,7 @@ func (t *HTTPTransport) doJSON(ctx context.Context, method, fullURL string, form
 		}
 
 		errCode, errDesc := extractXueqiuError(data)
-		if errCode == "400016" && !loggedIn && attempt == 0 {
+		if errCode == "400016" && !loggedIn && !noCookieMode && attempt == 0 {
 			continue
 		}
 		if resp.StatusCode >= 400 || (errCode != "" && errCode != "0") {
@@ -250,7 +287,7 @@ func (t *HTTPTransport) doJSON(ctx context.Context, method, fullURL string, form
 			return nil
 		}
 		if err := json.Unmarshal(data, out); err != nil {
-			return domain.WrapError(domain.ErrUpstreamTemporary, "failed to decode xueqiu JSON response",
+			return domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("failed to decode xueqiu JSON response: %v", err),
 				domain.WithRetryable(true, 0))
 		}
 		return nil
@@ -287,17 +324,150 @@ func extractXueqiuError(body []byte) (string, string) {
 	return code, desc
 }
 
+type flexInt64 int64
+
+func (f *flexInt64) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*f = 0
+		return nil
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return err
+		}
+		s = strings.TrimSpace(s)
+		if s == "" || strings.EqualFold(s, "null") {
+			*f = 0
+			return nil
+		}
+		if v, err := strconv.ParseInt(s, 10, 64); err == nil {
+			*f = flexInt64(v)
+			return nil
+		}
+		fv, err := strconv.ParseFloat(s, 64)
+		if err != nil {
+			return err
+		}
+		*f = flexInt64(fv)
+		return nil
+	}
+	if v, err := strconv.ParseInt(string(trimmed), 10, 64); err == nil {
+		*f = flexInt64(v)
+		return nil
+	}
+	fv, err := strconv.ParseFloat(string(trimmed), 64)
+	if err != nil {
+		return err
+	}
+	*f = flexInt64(fv)
+	return nil
+}
+
+type flexBool bool
+
+func (f *flexBool) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*f = false
+		return nil
+	}
+	if bytes.Equal(trimmed, []byte("true")) {
+		*f = true
+		return nil
+	}
+	if bytes.Equal(trimmed, []byte("false")) {
+		*f = false
+		return nil
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return err
+		}
+		switch strings.ToLower(strings.TrimSpace(s)) {
+		case "", "null", "false", "0":
+			*f = false
+			return nil
+		case "true", "1":
+			*f = true
+			return nil
+		default:
+			fv, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
+			if err != nil {
+				return err
+			}
+			*f = flexBool(fv != 0)
+			return nil
+		}
+	}
+	fv, err := strconv.ParseFloat(string(trimmed), 64)
+	if err != nil {
+		return err
+	}
+	*f = flexBool(fv != 0)
+	return nil
+}
+
+func parseStringSliceRaw(raw json.RawMessage) []string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	var direct []string
+	if json.Unmarshal(trimmed, &direct) == nil {
+		return direct
+	}
+	var items []json.RawMessage
+	if json.Unmarshal(trimmed, &items) == nil {
+		out := make([]string, 0, len(items))
+		for _, it := range items {
+			var s string
+			if json.Unmarshal(it, &s) == nil && strings.TrimSpace(s) != "" {
+				out = append(out, strings.TrimSpace(s))
+				continue
+			}
+			var obj struct {
+				Symbol string `json:"symbol"`
+				Code   string `json:"code"`
+			}
+			if json.Unmarshal(it, &obj) == nil {
+				if v := strings.TrimSpace(defaultStr(obj.Symbol, obj.Code)); v != "" {
+					out = append(out, v)
+				}
+			}
+		}
+		if len(out) > 0 {
+			return out
+		}
+		return nil
+	}
+	var single string
+	if json.Unmarshal(trimmed, &single) == nil && strings.TrimSpace(single) != "" {
+		parts := strings.Split(single, ",")
+		out := make([]string, 0, len(parts))
+		for _, p := range parts {
+			if t := strings.TrimSpace(p); t != "" {
+				out = append(out, t)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
 type xqUser struct {
 	ID              json.RawMessage `json:"id"`
 	ScreenName      string          `json:"screen_name"`
 	ProfileImageURL string          `json:"profile_image_url"`
 	PhotoDomain     string          `json:"photo_domain"`
 	Description     string          `json:"description"`
-	FollowersCount  int64           `json:"followers_count"`
-	FriendsCount    int64           `json:"friends_count"`
-	Verified        bool            `json:"verified"`
+	FollowersCount  flexInt64       `json:"followers_count"`
+	FriendsCount    flexInt64       `json:"friends_count"`
+	Verified        flexBool        `json:"verified"`
 	VerifiedDesc    string          `json:"verified_description"`
-	StatusCount     int64           `json:"status_count"`
+	StatusCount     flexInt64       `json:"status_count"`
 }
 
 func (u xqUser) idString() string {
@@ -339,12 +509,12 @@ func (u xqUser) toEntity(self bool) domain.Entity {
 		Handle:    id,
 		AvatarURL: u.avatar(),
 		Bio:       stripHTML(u.Description),
-		Verified:  u.Verified,
+		Verified:  bool(u.Verified),
 		Extras: domain.Extras{
 			"xueqiu.user_id":         id,
-			"xueqiu.followers_count": u.FollowersCount,
-			"xueqiu.friends_count":   u.FriendsCount,
-			"xueqiu.verified":        u.Verified,
+			"xueqiu.followers_count": int64(u.FollowersCount),
+			"xueqiu.friends_count":   int64(u.FriendsCount),
+			"xueqiu.verified":        bool(u.Verified),
 		},
 	}
 }
@@ -356,32 +526,32 @@ type xqStatus struct {
 	Text          string          `json:"text"`
 	Description   string          `json:"description"`
 	Target        string          `json:"target"`
-	CreatedAt     int64           `json:"created_at"`
-	EditedAt      int64           `json:"edited_at"`
-	ReplyCount    int64           `json:"reply_count"`
-	RetweetCount  int64           `json:"retweet_count"`
-	LikeCount     int64           `json:"like_count"`
-	FavCount      int64           `json:"fav_count"`
-	IsOriginal    bool            `json:"is_original"`
-	IsColumn      bool            `json:"is_column"`
-	Mark          int             `json:"mark"`
+	CreatedAt     flexInt64       `json:"created_at"`
+	EditedAt      flexInt64       `json:"edited_at"`
+	ReplyCount    flexInt64       `json:"reply_count"`
+	RetweetCount  flexInt64       `json:"retweet_count"`
+	LikeCount     flexInt64       `json:"like_count"`
+	FavCount      flexInt64       `json:"fav_count"`
+	IsOriginal    flexBool        `json:"is_original"`
+	IsColumn      flexBool        `json:"is_column"`
+	Mark          flexInt64       `json:"mark"`
 	Pic           string          `json:"pic"`
 	User          *xqUser         `json:"user"`
 	Retweeted     *xqStatus       `json:"retweeted_status"`
-	RewardAmount  float64         `json:"reward_amount"`
+	RewardAmount  json.RawMessage `json:"reward_amount"`
 	Source        string          `json:"source"`
-	PicSizes      []any           `json:"pic_sizes"`
+	PicSizes      json.RawMessage `json:"pic_sizes"`
 	FirstImg      string          `json:"firstImg"`
 	StockSymbol   string          `json:"symbol"`
-	StockList     []string        `json:"symbols"`
-	LongArticle   bool            `json:"is_long_text"`
-	Expanded      bool            `json:"expanded"`
-	ViewCount     int64           `json:"view_count"`
+	StockList     json.RawMessage `json:"symbols"`
+	LongArticle   flexBool        `json:"is_long_text"`
+	Expanded      flexBool        `json:"expanded"`
+	ViewCount     flexInt64       `json:"view_count"`
 	TimeBefore    string          `json:"timeBefore"`
-	StatusType    int             `json:"type"`
-	Column        string          `json:"column"`
+	StatusType    json.RawMessage `json:"type"`
+	Column        json.RawMessage `json:"column"`
 	AnswerUserID  json.RawMessage `json:"answer_user_id"`
-	AnswerComment string          `json:"answer_comment"`
+	AnswerComment json.RawMessage `json:"answer_comment"`
 }
 
 func (s xqStatus) idString() string {
@@ -399,7 +569,10 @@ func (s xqStatus) toPublication(webBaseURL string) domain.Publication {
 	id := s.idString()
 	authorID := s.authorID()
 	body := stripHTML(defaultStr(s.Text, s.Description))
-	isLong := s.IsColumn || s.LongArticle || s.Title != "" || len([]rune(body)) > 300
+	if body == "" && s.Retweeted != nil {
+		body = stripHTML(defaultStr(s.Retweeted.Text, s.Retweeted.Description))
+	}
+	isLong := bool(s.IsColumn) || bool(s.LongArticle) || s.Title != "" || len([]rune(body)) > 300
 	kind := domain.ContentKindPost
 	if isLong {
 		kind = domain.ContentKindArticle
@@ -423,10 +596,10 @@ func (s xqStatus) toPublication(webBaseURL string) domain.Publication {
 	if len(media) == 0 && isValidHTTPURL(s.FirstImg) {
 		media = append(media, domain.MediaRef{RemoteURL: s.FirstImg, MimeType: "image/jpeg"})
 	}
-	pubTime := timeFromMillis(s.CreatedAt)
+	pubTime := timeFromMillis(int64(s.CreatedAt))
 	updTime := pubTime
-	if s.EditedAt > 0 {
-		updTime = timeFromMillis(s.EditedAt)
+	if int64(s.EditedAt) > 0 {
+		updTime = timeFromMillis(int64(s.EditedAt))
 	}
 	pub := domain.Publication{
 		Subject:       domain.PublicationSubject(id, ""),
@@ -440,15 +613,15 @@ func (s xqStatus) toPublication(webBaseURL string) domain.Publication {
 		Title:         stripHTML(s.Title),
 		Body:          body,
 		Media:         media,
-		Tags:          s.StockList,
+		Tags:          parseStringSliceRaw(s.StockList),
 		PublishedAt:   pubTime,
 		CreatedAt:     pubTime,
 		UpdatedAt:     updTime,
 		Extras: domain.Extras{
-			"xueqiu.like_count":      s.LikeCount,
-			"xueqiu.reply_count":     s.ReplyCount,
-			"xueqiu.retweet_count":   s.RetweetCount,
-			"xueqiu.is_original":     s.IsOriginal,
+			"xueqiu.like_count":      int64(s.LikeCount),
+			"xueqiu.reply_count":     int64(s.ReplyCount),
+			"xueqiu.retweet_count":   int64(s.RetweetCount),
+			"xueqiu.is_original":     bool(s.IsOriginal),
 			"xueqiu.is_long_article": isLong,
 		},
 	}
@@ -503,8 +676,8 @@ func (t *HTTPTransport) SearchUsers(ctx context.Context, query string, page, siz
 		"count": {strconv.Itoa(int(size))},
 	}
 	var resp struct {
-		List    []xqUser `json:"list"`
-		MaxPage int      `json:"maxPage"`
+		List    []xqUser  `json:"list"`
+		MaxPage flexInt64 `json:"maxPage"`
 	}
 	if err := t.doJSON(ctx, http.MethodGet, t.apiBaseURL+"/query/v1/search/user.json?"+q.Encode(), nil, false, &resp); err != nil {
 		return nil, "", err
@@ -516,7 +689,7 @@ func (t *HTTPTransport) SearchUsers(ctx context.Context, query string, page, siz
 		}
 	}
 	next := ""
-	if len(out) > 0 && int(page) < resp.MaxPage {
+	if len(out) > 0 && int(page) < int(resp.MaxPage) {
 		next = strconv.Itoa(int(page + 1))
 	}
 	return out, next, nil
@@ -601,117 +774,221 @@ func (t *HTTPTransport) UpdateOwnProfile(ctx context.Context, displayName, bio *
 }
 
 func decodeHotFeedItem(raw json.RawMessage) (xqStatus, bool) {
-	var wrapper struct {
-		OriginalStatus *xqStatus `json:"original_status"`
-		Data           string    `json:"data"`
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return xqStatus{}, false
 	}
-	if json.Unmarshal(raw, &wrapper) == nil {
-		if wrapper.OriginalStatus != nil && wrapper.OriginalStatus.idString() != "" {
-			return *wrapper.OriginalStatus, true
+	var wrapper struct {
+		OriginalStatus json.RawMessage `json:"original_status"`
+		Data           json.RawMessage `json:"data"`
+	}
+	if json.Unmarshal(trimmed, &wrapper) == nil {
+		if orig := bytes.TrimSpace(wrapper.OriginalStatus); len(orig) > 0 && !bytes.Equal(orig, []byte("null")) {
+			var st xqStatus
+			if json.Unmarshal(orig, &st) == nil && st.idString() != "" {
+				return st, true
+			}
 		}
-		if strings.TrimSpace(wrapper.Data) != "" {
-			var inner xqStatus
-			if json.Unmarshal([]byte(wrapper.Data), &inner) == nil && inner.idString() != "" {
-				return inner, true
+		if d := bytes.TrimSpace(wrapper.Data); len(d) > 0 && !bytes.Equal(d, []byte("null")) {
+			if d[0] == '"' {
+				var innerStr string
+				if json.Unmarshal(d, &innerStr) == nil && strings.TrimSpace(innerStr) != "" {
+					var inner xqStatus
+					if json.Unmarshal([]byte(innerStr), &inner) == nil && inner.idString() != "" {
+						return inner, true
+					}
+				}
+			} else if d[0] == '{' {
+				var inner xqStatus
+				if json.Unmarshal(d, &inner) == nil && inner.idString() != "" {
+					return inner, true
+				}
 			}
 		}
 	}
 	var st xqStatus
-	if json.Unmarshal(raw, &st) == nil && st.idString() != "" {
+	if json.Unmarshal(trimmed, &st) == nil && st.idString() != "" {
 		return st, true
 	}
 	return xqStatus{}, false
+}
+
+func (t *HTTPTransport) decodeFeedRaw(raw json.RawMessage) ([]domain.Publication, int64) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, 0
+	}
+	var items []json.RawMessage
+	var nextMaxID int64
+	if trimmed[0] == '[' {
+		if json.Unmarshal(trimmed, &items) != nil {
+			return nil, 0
+		}
+	} else {
+		var resp struct {
+			Items     []json.RawMessage `json:"items"`
+			List      []json.RawMessage `json:"list"`
+			Statuses  []json.RawMessage `json:"statuses"`
+			NextMaxID flexInt64         `json:"next_max_id"`
+		}
+		if json.Unmarshal(trimmed, &resp) != nil {
+			return nil, 0
+		}
+		nextMaxID = int64(resp.NextMaxID)
+		items = resp.Items
+		if len(items) == 0 {
+			items = resp.List
+		}
+		if len(items) == 0 {
+			items = resp.Statuses
+		}
+	}
+	out := make([]domain.Publication, 0, len(items))
+	for _, itemRaw := range items {
+		if st, ok := decodeHotFeedItem(itemRaw); ok {
+			out = append(out, st.toPublication(t.webBaseURL))
+		}
+	}
+	return out, nextMaxID
 }
 
 func (t *HTTPTransport) ListHotFeed(ctx context.Context, pageSize int32, pageToken string) ([]domain.Publication, string, error) {
 	if pageSize <= 0 {
 		pageSize = 20
 	}
-	maxID := defaultStr(strings.TrimSpace(pageToken), "-1")
+	trimmedTok := strings.TrimSpace(pageToken)
+	maxID := defaultStr(trimmedTok, "-1")
 	q := url.Values{
 		"since_id": {"-1"},
 		"max_id":   {maxID},
 		"size":     {strconv.Itoa(int(pageSize))},
 	}
-	var resp struct {
-		Items     []json.RawMessage `json:"items"`
-		NextMaxID int64             `json:"next_max_id"`
-		List      []xqStatus        `json:"list"`
-		Statuses  []xqStatus        `json:"statuses"`
+	var raw json.RawMessage
+	primaryErr := t.doJSON(ctx, http.MethodGet, t.apiBaseURL+"/statuses/hot/listV2.json?"+q.Encode(), nil, false, &raw)
+	anyOK := primaryErr == nil
+	if primaryErr == nil {
+		out, nextMax := t.decodeFeedRaw(raw)
+		if len(out) > 0 {
+			next := ""
+			if nextMax > 0 {
+				candidate := strconv.FormatInt(nextMax, 10)
+				if candidate != trimmedTok {
+					next = candidate
+				}
+			}
+			return out, next, nil
+		}
 	}
-	if err := t.doJSON(ctx, http.MethodGet, t.apiBaseURL+"/statuses/hot/listV2.json?"+q.Encode(), nil, false, &resp); err != nil {
-		return nil, "", err
-	}
-	var out []domain.Publication
-	if len(resp.Items) > 0 {
-		out = make([]domain.Publication, 0, len(resp.Items))
-		for _, raw := range resp.Items {
-			if st, ok := decodeHotFeedItem(raw); ok {
-				out = append(out, st.toPublication(t.webBaseURL))
+	if trimmedTok == "" {
+		hq := url.Values{
+			"a":     {"1"},
+			"count": {strconv.Itoa(int(pageSize))},
+			"page":  {"1"},
+			"scope": {"day"},
+			"type":  {"status"},
+			"meigu": {"0"},
+		}
+		var hraw json.RawMessage
+		if err := t.doJSON(ctx, http.MethodGet, t.apiBaseURL+"/statuses/hots.json?"+hq.Encode(), nil, false, &hraw); err == nil {
+			anyOK = true
+			out, nextMax := t.decodeFeedRaw(hraw)
+			if len(out) > 0 {
+				next := ""
+				if nextMax > 0 {
+					next = strconv.FormatInt(nextMax, 10)
+				}
+				return out, next, nil
 			}
 		}
-	} else {
-		rawList := resp.List
-		if len(rawList) == 0 {
-			rawList = resp.Statuses
+		pq := url.Values{
+			"since_id": {"-1"},
+			"max_id":   {"-1"},
+			"count":    {strconv.Itoa(int(pageSize))},
+			"category": {"-1"},
 		}
-		out = make([]domain.Publication, 0, len(rawList))
-		for _, st := range rawList {
-			if st.idString() != "" {
-				out = append(out, st.toPublication(t.webBaseURL))
+		var praw json.RawMessage
+		if err := t.doJSON(ctx, http.MethodGet, t.apiBaseURL+"/v4/statuses/public_timeline_by_category.json?"+pq.Encode(), nil, false, &praw); err == nil {
+			anyOK = true
+			out, nextMax := t.decodeFeedRaw(praw)
+			if len(out) > 0 {
+				next := ""
+				if nextMax > 0 {
+					next = strconv.FormatInt(nextMax, 10)
+				}
+				return out, next, nil
 			}
 		}
 	}
-	next := ""
-	if len(out) > 0 && resp.NextMaxID > 0 {
-		candidate := strconv.FormatInt(resp.NextMaxID, 10)
-		if candidate != strings.TrimSpace(pageToken) {
-			next = candidate
-		}
+	if anyOK {
+		return nil, "", nil
 	}
-	return out, next, nil
+	return nil, "", primaryErr
 }
 
 func (t *HTTPTransport) ListHomeTimeline(ctx context.Context, pageSize int32, pageToken string) ([]domain.Publication, string, error) {
 	if pageSize <= 0 {
 		pageSize = 20
 	}
+	trimmedTok := strings.TrimSpace(pageToken)
 	q := url.Values{
-		"count": {strconv.Itoa(int(pageSize))},
+		"source": {"user"},
+		"count":  {strconv.Itoa(int(pageSize))},
 	}
-	if tok := strings.TrimSpace(pageToken); tok != "" {
-		q.Set("max_id", tok)
+	if trimmedTok != "" {
+		q.Set("max_id", trimmedTok)
 	}
-	var resp struct {
-		HomeTimeline []xqStatus `json:"home_timeline"`
-		Statuses     []xqStatus `json:"statuses"`
-		List         []xqStatus `json:"list"`
-		NextMaxID    int64      `json:"next_max_id"`
+	fetch := func(base, referer string) ([]domain.Publication, string, error) {
+		var resp struct {
+			HomeTimeline []xqStatus `json:"home_timeline"`
+			Statuses     []xqStatus `json:"statuses"`
+			List         []xqStatus `json:"list"`
+			NextMaxID    flexInt64  `json:"next_max_id"`
+		}
+		if err := t.doJSONWithOpts(ctx, http.MethodGet, base+"/v4/statuses/home_timeline.json?"+q.Encode(), nil, true, false, referer, &resp); err != nil {
+			return nil, "", err
+		}
+		raw := resp.HomeTimeline
+		if len(raw) == 0 {
+			raw = resp.Statuses
+		}
+		if len(raw) == 0 {
+			raw = resp.List
+		}
+		out := make([]domain.Publication, 0, len(raw))
+		for _, st := range raw {
+			if st.idString() != "" {
+				out = append(out, st.toPublication(t.webBaseURL))
+			}
+		}
+		next := ""
+		if len(out) > 0 && int64(resp.NextMaxID) > 0 {
+			candidate := strconv.FormatInt(int64(resp.NextMaxID), 10)
+			if candidate != trimmedTok {
+				next = candidate
+			}
+		}
+		return out, next, nil
 	}
-	if err := t.doJSON(ctx, http.MethodGet, t.apiBaseURL+"/v4/statuses/home_timeline.json?"+q.Encode(), nil, true, &resp); err != nil {
-		return nil, "", err
+	out, next, primaryErr := fetch(t.apiBaseURL, "")
+	if primaryErr == nil && len(out) > 0 {
+		return out, next, nil
 	}
-	raw := resp.HomeTimeline
-	if len(raw) == 0 {
-		raw = resp.Statuses
-	}
-	if len(raw) == 0 {
-		raw = resp.List
-	}
-	out := make([]domain.Publication, 0, len(raw))
-	for _, st := range raw {
-		if st.idString() != "" {
-			out = append(out, st.toPublication(t.webBaseURL))
+	anyOK := primaryErr == nil
+	if trimmedTok == "" {
+		if wwwBase := t.wwwFallbackBaseURL(); wwwBase != "" {
+			wOut, wNext, wErr := fetch(wwwBase, "https://xueqiu.com/")
+			if wErr == nil {
+				anyOK = true
+				if len(wOut) > 0 {
+					return wOut, wNext, nil
+				}
+			}
 		}
 	}
-	next := ""
-	if len(out) > 0 && resp.NextMaxID > 0 {
-		candidate := strconv.FormatInt(resp.NextMaxID, 10)
-		if candidate != strings.TrimSpace(pageToken) {
-			next = candidate
-		}
+	if anyOK {
+		return nil, "", nil
 	}
-	return out, next, nil
+	return nil, "", primaryErr
 }
 
 func (t *HTTPTransport) ListUserTimeline(ctx context.Context, userID string, feedKind string, pageSize int32, pageToken string) ([]domain.Publication, string, error) {
@@ -732,34 +1009,88 @@ func (t *HTTPTransport) ListUserTimeline(ctx context.Context, userID string, fee
 		"count":   {strconv.Itoa(int(pageSize))},
 	}
 	endpoint := "/v4/statuses/user_timeline.json"
-	if feedKind == "column" || feedKind == "article" {
+	switch strings.ToLower(strings.TrimSpace(feedKind)) {
+	case "column", "article":
 		endpoint = "/statuses/original/timeline.json"
+	case "originals", "original":
+		q.Set("type", "0")
+	case "qa", "answer":
+		q.Set("type", "4")
+	case "hot", "highlights":
+		q.Set("type", "9")
+	case "trade", "trades":
+		q.Set("type", "11")
+		q.Set("source", "买卖")
+	}
+	referer := t.webBaseURL + "/u/" + url.PathEscape(id)
+	fetch := func(fullURL string) ([]domain.Publication, string, error) {
+		var resp struct {
+			Statuses []xqStatus `json:"statuses"`
+			List     []xqStatus `json:"list"`
+			MaxPage  flexInt64  `json:"maxPage"`
+		}
+		if err := t.doJSONWithOpts(ctx, http.MethodGet, fullURL, nil, false, false, referer, &resp); err != nil {
+			return nil, "", err
+		}
+		items := resp.Statuses
+		if len(items) == 0 {
+			items = resp.List
+		}
+		out := make([]domain.Publication, 0, len(items))
+		for _, st := range items {
+			if st.idString() != "" {
+				out = append(out, st.toPublication(t.webBaseURL))
+			}
+		}
+		next := ""
+		if len(out) > 0 && page < int(resp.MaxPage) {
+			next = strconv.Itoa(page + 1)
+		}
+		return out, next, nil
+	}
+	out, next, primaryErr := fetch(t.apiBaseURL + endpoint + "?" + q.Encode())
+	if primaryErr == nil && len(out) > 0 {
+		return out, next, nil
+	}
+	anyOK := primaryErr == nil
+	if endpoint == "/v4/statuses/user_timeline.json" {
+		if wwwBase := t.wwwFallbackBaseURL(); wwwBase != "" {
+			if wOut, wNext, wErr := fetch(wwwBase + endpoint + "?" + q.Encode()); wErr == nil {
+				anyOK = true
+				if len(wOut) > 0 {
+					return wOut, wNext, nil
+				}
+			}
+		}
+		oq := url.Values{
+			"user_id": {id},
+			"page":    {strconv.Itoa(page)},
+			"count":   {strconv.Itoa(int(pageSize))},
+		}
+		if oOut, oNext, oErr := fetch(t.apiBaseURL + "/statuses/original/timeline.json?" + oq.Encode()); oErr == nil {
+			anyOK = true
+			if len(oOut) > 0 {
+				return oOut, oNext, nil
+			}
+		}
 	} else {
-		q.Set("type", "1")
-	}
-	var resp struct {
-		Statuses []xqStatus `json:"statuses"`
-		List     []xqStatus `json:"list"`
-		MaxPage  int        `json:"maxPage"`
-	}
-	if err := t.doJSON(ctx, http.MethodGet, t.apiBaseURL+endpoint+"?"+q.Encode(), nil, false, &resp); err != nil {
-		return nil, "", err
-	}
-	items := resp.Statuses
-	if len(items) == 0 {
-		items = resp.List
-	}
-	out := make([]domain.Publication, 0, len(items))
-	for _, st := range items {
-		if st.idString() != "" {
-			out = append(out, st.toPublication(t.webBaseURL))
+		uq := url.Values{
+			"user_id": {id},
+			"page":    {strconv.Itoa(page)},
+			"count":   {strconv.Itoa(int(pageSize))},
+			"type":    {"2"},
+		}
+		if uOut, uNext, uErr := fetch(t.apiBaseURL + "/v4/statuses/user_timeline.json?" + uq.Encode()); uErr == nil {
+			anyOK = true
+			if len(uOut) > 0 {
+				return uOut, uNext, nil
+			}
 		}
 	}
-	next := ""
-	if len(out) > 0 && page < resp.MaxPage {
-		next = strconv.Itoa(page + 1)
+	if anyOK {
+		return nil, "", nil
 	}
-	return out, next, nil
+	return nil, "", primaryErr
 }
 
 func (t *HTTPTransport) ListStockTimeline(ctx context.Context, symbol string, pageSize int32, pageToken string) ([]domain.Publication, string, error) {
@@ -770,24 +1101,93 @@ func (t *HTTPTransport) ListStockTimeline(ctx context.Context, symbol string, pa
 	if pageSize <= 0 {
 		pageSize = 20
 	}
+	trimmedTok := strings.TrimSpace(pageToken)
 	q := url.Values{
 		"symbol_id": {sym},
 		"count":     {strconv.Itoa(int(pageSize))},
 		"source":    {"all"},
 	}
-	if tok := strings.TrimSpace(pageToken); tok != "" {
-		q.Set("max_id", tok)
+	if trimmedTok != "" {
+		q.Set("max_id", trimmedTok)
 	}
+	referer := t.webBaseURL + "/S/" + url.PathEscape(sym)
 	var resp struct {
 		List      []xqStatus `json:"list"`
-		NextMaxID int64      `json:"next_max_id"`
+		NextMaxID flexInt64  `json:"next_max_id"`
+		MaxPage   flexInt64  `json:"maxPage"`
 	}
-	if err := t.doJSON(ctx, http.MethodGet, t.apiBaseURL+"/statuses/stock_timeline.json?"+q.Encode(), nil, false, &resp); err != nil {
-		return nil, "", err
+	primaryErr := t.doJSONWithOpts(ctx, http.MethodGet, t.apiBaseURL+"/statuses/stock_timeline.json?"+q.Encode(), nil, false, false, referer, &resp)
+	anyOK := primaryErr == nil
+	items := resp.List
+	next := ""
+	if primaryErr == nil && len(items) > 0 && int64(resp.NextMaxID) > 0 {
+		candidate := strconv.FormatInt(int64(resp.NextMaxID), 10)
+		if candidate != trimmedTok {
+			next = candidate
+		}
+	}
+	if primaryErr != nil || len(items) == 0 {
+		page, _ := strconv.Atoi(trimmedTok)
+		if page <= 0 {
+			page = 1
+		}
+		sq := url.Values{
+			"symbol":  {sym},
+			"count":   {strconv.Itoa(int(pageSize))},
+			"page":    {strconv.Itoa(page)},
+			"source":  {"all"},
+			"sort":    {"time"},
+			"comment": {"0"},
+			"hl":      {"0"},
+		}
+		var sResp struct {
+			List      []xqStatus `json:"list"`
+			NextMaxID flexInt64  `json:"next_max_id"`
+			MaxPage   flexInt64  `json:"maxPage"`
+		}
+		if sErr := t.doJSONWithOpts(ctx, http.MethodGet, t.apiBaseURL+"/query/v1/symbol/search/status.json?"+sq.Encode(), nil, false, false, referer, &sResp); sErr == nil {
+			anyOK = true
+			if len(sResp.List) > 0 {
+				items = sResp.List
+				if page < int(sResp.MaxPage) {
+					next = strconv.Itoa(page + 1)
+				} else if int64(sResp.NextMaxID) > 0 {
+					candidate := strconv.FormatInt(int64(sResp.NextMaxID), 10)
+					if candidate != trimmedTok {
+						next = candidate
+					}
+				}
+			}
+		}
+		if len(items) == 0 {
+			sq.Set("u", "11111")
+			var pubResp struct {
+				List      []xqStatus `json:"list"`
+				NextMaxID flexInt64  `json:"next_max_id"`
+				MaxPage   flexInt64  `json:"maxPage"`
+			}
+			if pErr := t.doJSONWithOpts(ctx, http.MethodGet, t.apiBaseURL+"/query/v1/symbol/search/status?"+sq.Encode(), nil, false, true, referer, &pubResp); pErr == nil {
+				anyOK = true
+				if len(pubResp.List) > 0 {
+					items = pubResp.List
+					if page < int(pubResp.MaxPage) {
+						next = strconv.Itoa(page + 1)
+					} else if int64(pubResp.NextMaxID) > 0 {
+						candidate := strconv.FormatInt(int64(pubResp.NextMaxID), 10)
+						if candidate != trimmedTok {
+							next = candidate
+						}
+					}
+				}
+			}
+		}
+	}
+	if !anyOK {
+		return nil, "", primaryErr
 	}
 	stockName := t.cachedStockName(sym)
-	if stockName == "" && len(resp.List) > 0 {
-		for _, st := range resp.List {
+	if stockName == "" && len(items) > 0 {
+		for _, st := range items {
 			if found := extractStockNameFromCashtag(st.Title+" "+st.Text, sym); found != "" {
 				stockName = found
 				t.cacheStockName(sym, stockName)
@@ -795,15 +1195,15 @@ func (t *HTTPTransport) ListStockTimeline(ctx context.Context, symbol string, pa
 			}
 		}
 	}
-	if stockName == "" && len(resp.List) > 0 {
+	if stockName == "" && len(items) > 0 {
 		if ent, gerr := t.GetStock(ctx, sym); gerr == nil {
 			if n := strings.TrimSpace(ent.Name); n != "" && !strings.EqualFold(n, sym) {
 				stockName = n
 			}
 		}
 	}
-	out := make([]domain.Publication, 0, len(resp.List))
-	for _, st := range resp.List {
+	out := make([]domain.Publication, 0, len(items))
+	for _, st := range items {
 		if st.idString() != "" {
 			pub := st.toPublication(t.webBaseURL)
 			pub.Extras["xueqiu.symbol"] = sym
@@ -813,12 +1213,8 @@ func (t *HTTPTransport) ListStockTimeline(ctx context.Context, symbol string, pa
 			out = append(out, pub)
 		}
 	}
-	next := ""
-	if len(out) > 0 && resp.NextMaxID > 0 {
-		candidate := strconv.FormatInt(resp.NextMaxID, 10)
-		if candidate != strings.TrimSpace(pageToken) {
-			next = candidate
-		}
+	if len(out) == 0 {
+		next = ""
 	}
 	return out, next, nil
 }
@@ -831,6 +1227,7 @@ func (t *HTTPTransport) SearchPosts(ctx context.Context, query string, symbol st
 	if page <= 0 {
 		page = 1
 	}
+	sym := strings.ToUpper(strings.TrimSpace(symbol))
 	q := url.Values{
 		"q":     {strings.TrimSpace(query)},
 		"page":  {strconv.Itoa(page)},
@@ -838,16 +1235,44 @@ func (t *HTTPTransport) SearchPosts(ctx context.Context, query string, symbol st
 		"sort":  {"time"},
 	}
 	endpoint := "/query/v1/search/status.json"
-	if sym := strings.ToUpper(strings.TrimSpace(symbol)); sym != "" {
+	referer := ""
+	if sym != "" {
 		endpoint = "/query/v1/symbol/search/status.json"
 		q.Set("symbol", sym)
+		referer = t.webBaseURL + "/S/" + url.PathEscape(sym)
 	}
 	var resp struct {
 		List    []xqStatus `json:"list"`
-		MaxPage int        `json:"maxPage"`
+		MaxPage flexInt64  `json:"maxPage"`
 	}
-	if err := t.doJSON(ctx, http.MethodGet, t.apiBaseURL+endpoint+"?"+q.Encode(), nil, false, &resp); err != nil {
-		return nil, "", err
+	primaryErr := t.doJSONWithOpts(ctx, http.MethodGet, t.apiBaseURL+endpoint+"?"+q.Encode(), nil, false, false, referer, &resp)
+	anyOK := primaryErr == nil
+	if sym != "" && (primaryErr != nil || len(resp.List) == 0) {
+		pq := url.Values{
+			"u":       {"11111"},
+			"q":       {strings.TrimSpace(query)},
+			"symbol":  {sym},
+			"page":    {strconv.Itoa(page)},
+			"count":   {strconv.Itoa(int(pageSize))},
+			"sort":    {"time"},
+			"source":  {"all"},
+			"comment": {"0"},
+			"hl":      {"0"},
+		}
+		var pubResp struct {
+			List    []xqStatus `json:"list"`
+			MaxPage flexInt64  `json:"maxPage"`
+		}
+		if pErr := t.doJSONWithOpts(ctx, http.MethodGet, t.apiBaseURL+"/query/v1/symbol/search/status?"+pq.Encode(), nil, false, true, referer, &pubResp); pErr == nil {
+			anyOK = true
+			if len(pubResp.List) > 0 {
+				resp.List = pubResp.List
+				resp.MaxPage = pubResp.MaxPage
+			}
+		}
+	}
+	if !anyOK {
+		return nil, "", primaryErr
 	}
 	out := make([]domain.Publication, 0, len(resp.List))
 	for _, st := range resp.List {
@@ -856,7 +1281,7 @@ func (t *HTTPTransport) SearchPosts(ctx context.Context, query string, symbol st
 		}
 	}
 	next := ""
-	if len(out) > 0 && page < resp.MaxPage {
+	if len(out) > 0 && page < int(resp.MaxPage) {
 		next = strconv.Itoa(page + 1)
 	}
 	return out, next, nil
@@ -1115,11 +1540,11 @@ func (t *HTTPTransport) ListComments(ctx context.Context, postID string, pageSiz
 		Comments []struct {
 			ID        json.RawMessage `json:"id"`
 			Text      string          `json:"text"`
-			CreatedAt int64           `json:"created_at"`
-			LikeCount int64           `json:"like_count"`
+			CreatedAt flexInt64       `json:"created_at"`
+			LikeCount flexInt64       `json:"like_count"`
 			User      *xqUser         `json:"user"`
 		} `json:"comments"`
-		MaxPage int `json:"maxPage"`
+		MaxPage flexInt64 `json:"maxPage"`
 	}
 	if err := t.doJSON(ctx, http.MethodGet, t.apiBaseURL+"/statuses/comments.json?"+q.Encode(), nil, false, &resp); err != nil {
 		return nil, "", err
@@ -1133,8 +1558,8 @@ func (t *HTTPTransport) ListComments(ctx context.Context, postID string, pageSiz
 			Platform:  Platform,
 			Target:    domain.PublicationSubject(id, ""),
 			Text:      stripHTML(c.Text),
-			LikeCount: c.LikeCount,
-			CreatedAt: timeFromMillis(c.CreatedAt),
+			LikeCount: int64(c.LikeCount),
+			CreatedAt: timeFromMillis(int64(c.CreatedAt)),
 		}
 		if c.User != nil {
 			item.AuthorID = c.User.idString()
@@ -1144,7 +1569,7 @@ func (t *HTTPTransport) ListComments(ctx context.Context, postID string, pageSiz
 		out = append(out, item)
 	}
 	next := ""
-	if len(out) > 0 && page < resp.MaxPage {
+	if len(out) > 0 && page < int(resp.MaxPage) {
 		next = strconv.Itoa(page + 1)
 	}
 	return out, next, nil
@@ -1161,7 +1586,7 @@ func (t *HTTPTransport) ReplyComment(ctx context.Context, postID, parentCommentI
 	var resp struct {
 		ID        json.RawMessage `json:"id"`
 		Text      string          `json:"text"`
-		CreatedAt int64           `json:"created_at"`
+		CreatedAt flexInt64       `json:"created_at"`
 		User      *xqUser         `json:"user"`
 	}
 	if err := t.doJSON(ctx, http.MethodPost, t.apiBaseURL+"/statuses/reply.json", form, true, &resp); err != nil {
@@ -1175,7 +1600,7 @@ func (t *HTTPTransport) ReplyComment(ctx context.Context, postID, parentCommentI
 		Target:          domain.PublicationSubject(postID, ""),
 		ParentCommentID: parentCommentID,
 		Text:            defaultStr(stripHTML(resp.Text), text),
-		CreatedAt:       timeFromMillis(resp.CreatedAt),
+		CreatedAt:       timeFromMillis(int64(resp.CreatedAt)),
 	}
 	if resp.User != nil {
 		out.AuthorID = resp.User.idString()
@@ -1222,7 +1647,7 @@ func (t *HTTPTransport) ListFavorites(ctx context.Context, pageSize int32, pageT
 	}
 	var resp struct {
 		List    []xqStatus `json:"list"`
-		MaxPage int        `json:"maxPage"`
+		MaxPage flexInt64  `json:"maxPage"`
 	}
 	if err := t.doJSON(ctx, http.MethodGet, t.apiBaseURL+"/favorites.json?"+q.Encode(), nil, true, &resp); err != nil {
 		return nil, "", err
@@ -1246,7 +1671,7 @@ func (t *HTTPTransport) ListFavorites(ctx context.Context, pageSize int32, pageT
 		})
 	}
 	next := ""
-	if len(out) > 0 && page < resp.MaxPage {
+	if len(out) > 0 && page < int(resp.MaxPage) {
 		next = strconv.Itoa(page + 1)
 	}
 	return out, next, nil
@@ -1650,7 +2075,7 @@ type xqCube struct {
 	TotalGain          float64         `json:"total_gain"`
 	AnnualizedGainRate float64         `json:"annualized_gain_rate"`
 	AnnualizedGain     float64         `json:"annualized_gain"`
-	FollowerCount      int64           `json:"follower_count"`
+	FollowerCount      flexInt64       `json:"follower_count"`
 	OwnerID            json.RawMessage `json:"owner_id"`
 	Owner              *xqUser         `json:"owner"`
 }
@@ -1685,7 +2110,7 @@ func (c xqCube) toEntity(fallbackSym string, now time.Time) domain.Entity {
 		"xueqiu.is_cube":        true,
 		"xueqiu.symbol":         sym,
 		"xueqiu.total_gain":     c.TotalGain,
-		"xueqiu.follower_count": c.FollowerCount,
+		"xueqiu.follower_count": int64(c.FollowerCount),
 	}
 	if rawName != "" && !strings.EqualFold(rawName, sym) {
 		extras["xueqiu.cube_name"] = rawName
@@ -1790,8 +2215,8 @@ func (t *HTTPTransport) ListCubeRebalancings(ctx context.Context, symbol string,
 			CashValue            *float64        `json:"cash_value"`
 			Cash                 *float64        `json:"cash"`
 			Comment              string          `json:"comment"`
-			UpdatedAt            int64           `json:"updated_at"`
-			CreatedAt            int64           `json:"created_at"`
+			UpdatedAt            flexInt64       `json:"updated_at"`
+			CreatedAt            flexInt64       `json:"created_at"`
 			RebalancingHistories []struct {
 				StockSymbol        string   `json:"stock_symbol"`
 				StockName          string   `json:"stock_name"`
@@ -1802,7 +2227,7 @@ func (t *HTTPTransport) ListCubeRebalancings(ctx context.Context, symbol string,
 				Price              float64  `json:"price"`
 			} `json:"rebalancing_histories"`
 		} `json:"list"`
-		MaxPage int `json:"maxPage"`
+		MaxPage flexInt64 `json:"maxPage"`
 	}
 	if err := t.doJSON(ctx, http.MethodGet, t.apiBaseURL+"/cubes/rebalancing/history.json?"+q.Encode(), nil, false, &resp); err != nil {
 		return nil, "", err
@@ -1889,9 +2314,9 @@ func (t *HTTPTransport) ListCubeRebalancings(ctx context.Context, symbol string,
 		if cmt := strings.TrimSpace(rec.Comment); cmt != "" {
 			lines = append(lines, "备注: "+cmt)
 		}
-		ts := timeFromMillis(rec.UpdatedAt)
+		ts := timeFromMillis(int64(rec.UpdatedAt))
 		if ts.IsZero() {
-			ts = timeFromMillis(rec.CreatedAt)
+			ts = timeFromMillis(int64(rec.CreatedAt))
 		}
 		out = append(out, domain.Publication{
 			Subject:       domain.PublicationSubject(rbID, ""),
@@ -1913,7 +2338,7 @@ func (t *HTTPTransport) ListCubeRebalancings(ctx context.Context, symbol string,
 		})
 	}
 	next := ""
-	if len(resp.List) > 0 && page < resp.MaxPage {
+	if len(resp.List) > 0 && page < int(resp.MaxPage) {
 		next = strconv.Itoa(page + 1)
 	}
 	return out, next, nil
@@ -1932,9 +2357,9 @@ func (t *HTTPTransport) SearchCubes(ctx context.Context, query string, page, siz
 		"count": {strconv.Itoa(int(size))},
 	}
 	var resp struct {
-		List    []xqCube `json:"list"`
-		Cubes   []xqCube `json:"cubes"`
-		MaxPage int      `json:"maxPage"`
+		List    []xqCube  `json:"list"`
+		Cubes   []xqCube  `json:"cubes"`
+		MaxPage flexInt64 `json:"maxPage"`
 	}
 	if err := t.doJSON(ctx, http.MethodGet, t.apiBaseURL+"/cubes/search.json?"+q.Encode(), nil, false, &resp); err != nil {
 		return nil, "", err
@@ -1956,7 +2381,7 @@ func (t *HTTPTransport) SearchCubes(ctx context.Context, query string, page, siz
 		out = append(out, c.toEntity(sym, now))
 	}
 	next := ""
-	if len(out) > 0 && int(page) < resp.MaxPage {
+	if len(out) > 0 && int(page) < int(resp.MaxPage) {
 		next = strconv.Itoa(int(page + 1))
 	}
 	return out, next, nil
