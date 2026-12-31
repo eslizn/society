@@ -163,7 +163,7 @@ func RunCapabilityParitySuite(t *testing.T, opts TCKOptions) {
 	for _, c := range []capability.Cap{
 		capability.EntityReadSelf, capability.EntityReadUser, capability.EntityReadConversation,
 		capability.EntityReadRoom, capability.EntityReadOfficialAccount, capability.EntityReadShop,
-		capability.EntityReadSymbol, capability.EntityQRSelf, capability.EntityQRRoom, capability.EntitySync,
+		capability.EntityReadSymbol, capability.EntityReadWork, capability.EntityQRSelf, capability.EntityQRRoom, capability.EntitySync,
 		capability.EntityWriteSelf, capability.EntityWriteUser, capability.EntityWriteConversation, capability.EntityWriteRoom,
 	} {
 		check(c, hasEntity, "EntityPort")

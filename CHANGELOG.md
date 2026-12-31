@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **First-class cultural work domain contract (`core/domain`, `core/capability`, `core/engine`, `sdk`, `testing/societytest`)**
+  - Added `domain.SubjectWork` (`"work"`), `domain.WorkSubject`, and `domain.WorkFacet` on `domain.Entity` for movies, TV shows, books, music, and games.
+  - Added `capability.EntityReadWork` (`"entity.read.work"`), expanding canonical capabilities from 83 to **84**, with `core/engine` work review dispatch routed to `capability.PublishArticleHTML`, `(*sdk.ContentClient).PublishWorkReview`, and `TCKOptions.WorkSubject` verified in `provider/mock` and `testing/societytest`.
+- **Douban Personal Web & Frodo provider (`provider/douban_personal`, `douban.personal_web`)**
+  - Added pure-Go stdlib-only `douban.personal_web` provider (38 caps across 11 ports, expanding total providers from 14 to **15**) combining Rexxar mobile JSON, HMAC-SHA1 signed Frodo JSON fallback, and PC Web `/j/*` AJAX.
+  - Implemented mobile App QR login (`AuthQR` with `AuthSessionManager` + `EncodeQRPNG`), Cookie / `db1_` compact Ticket auth (`AuthTicket`), default `SessionTierGuestReadOnly` anonymous fallback (13 caps), work marks (`wish`/`do`/`collect` + 1–5 star ratings) & Doulists (`CollectionPort` + `TaxonomyPort`), Doumail (`MessagingPort`), group topics (Draft.js blocks) & `LeaveRoom`, personal notes & long-form work reviews (`PublishArticleHTML`), `ExtractArticle`, and strict `sec.douban.com` anti-bot error mapping (no PoW/CAPTCHA solving).
 - **Weibo Personal Web & WebIM provider (`provider/weibo_personal`, `weibo.personal_web`)**
   - Added pure-Go `weibo.personal_web` provider (31 caps, 9 ports) with Sina SSO QR login (`AuthQR`), background polling, auto-renewal, cross-domain cookie exchange, `XSRF-TOKEN` capture, and `AuthTicket` Cookie fallback.
   - Added WebIM 1-on-1 direct-message and group-chat (`group:<gid>`) support (`MessagingPort` + non-destructive inbound polling without calling `clear_unread`) plus rolling-session keepalive to prevent 24-hour WebIM session expiry.

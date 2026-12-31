@@ -113,6 +113,10 @@ func RunEntitySuite(t *testing.T, opts TCKOptions) {
 		_, err := port.GetEntity(ctx, provider.GetEntityRequest{Subject: opts.SymbolSubject})
 		assertNotUnsupported(t, capability.EntityReadSymbol, "GetEntity(symbol)", err)
 	}
+	if rep.Has(capability.EntityReadWork) && !opts.WorkSubject.IsZero() {
+		_, err := port.GetEntity(ctx, provider.GetEntityRequest{Subject: opts.WorkSubject})
+		assertNotUnsupported(t, capability.EntityReadWork, "GetEntity(work)", err)
+	}
 	if rep.Has(capability.EntitySync) {
 		_, err := port.SyncEntities(ctx, provider.SyncEntitiesRequest{})
 		assertNotUnsupported(t, capability.EntitySync, "SyncEntities", err)

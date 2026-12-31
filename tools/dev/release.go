@@ -416,6 +416,7 @@ import (
 	"github.com/eslizn/society/core/domain"
 	"github.com/eslizn/society/core/engine"
 	dianpingpersonal "github.com/eslizn/society/provider/dianping_personal"
+	doubanpersonal "github.com/eslizn/society/provider/douban_personal"
 	douyinopen "github.com/eslizn/society/provider/douyin_open"
 	douyinpersonal "github.com/eslizn/society/provider/douyin_personal"
 	"github.com/eslizn/society/provider/mock"
@@ -448,6 +449,7 @@ func main() {
 		xueqiupersonal.NewFactory(),
 		dianpingpersonal.NewFactory(),
 		weibopersonal.NewFactory(),
+		doubanpersonal.NewFactory(),
 	))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "society.New: %v\n", err)
@@ -460,8 +462,8 @@ func main() {
 		fmt.Fprintf(os.Stderr, "Providers.List: %v\n", err)
 		os.Exit(1)
 	}
-	if len(provs) != 14 {
-		fmt.Fprintf(os.Stderr, "expected 14 providers, got %d\n", len(provs))
+	if len(provs) != 15 {
+		fmt.Fprintf(os.Stderr, "expected 15 providers, got %d\n", len(provs))
 		os.Exit(1)
 	}
 	if _, err := client.Accounts().Create(ctx, engine.CreateAccountRequest{

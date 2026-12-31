@@ -57,6 +57,8 @@ func entityReadCap(req provider.GetEntityRequest) capability.Cap {
 		return capability.EntityReadShop
 	case domain.SubjectSymbol:
 		return capability.EntityReadSymbol
+	case domain.SubjectWork:
+		return capability.EntityReadWork
 	default:
 		return ""
 	}
@@ -78,6 +80,8 @@ func entityListCap(kind domain.SubjectKind) capability.Cap {
 		return capability.EntityReadShop
 	case domain.SubjectSymbol:
 		return capability.EntityReadSymbol
+	case domain.SubjectWork:
+		return capability.EntityReadWork
 	default:
 		return ""
 	}
@@ -129,6 +133,9 @@ func relationActCap(req provider.ActRelationRequest) capability.Cap {
 func publishCap(req provider.PublishContentRequest) capability.Cap {
 	if !req.ScheduledAt.IsZero() {
 		return capability.PublishRemoteSchedule
+	}
+	if req.Destination.Kind == domain.SubjectWork && (req.Kind == domain.ContentKindReview || req.Kind == domain.ContentKindArticle) {
+		return capability.PublishArticleHTML
 	}
 	if req.Destination.Kind == domain.SubjectShop || req.Kind == domain.ContentKindReview {
 		return capability.PublishReviewShop

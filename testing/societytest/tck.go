@@ -30,6 +30,7 @@ type TCKOptions struct {
 	ContentSubj   domain.SubjectRef
 	ShopSubject   domain.SubjectRef
 	SymbolSubject domain.SubjectRef
+	WorkSubject   domain.SubjectRef
 	MessageID     string
 
 	AuthMethod            domain.AuthMethod

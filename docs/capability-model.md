@@ -1,6 +1,6 @@
 # Capability Model & 13 Optional Domain Ports
 
-Society v2 integrates cross-platform instant messaging (IM) and social/content platform protocols (official APIs, native protocols, and private web/guest adapters) through **minimal `AccountDriver` lifecycles + 13 orthogonal optional ports (48 methods) + 83 target-dimensional flat capabilities + dual-layer runtime resolution**.
+Society v2 integrates cross-platform instant messaging (IM) and social/content platform protocols (official APIs, native protocols, and private web/guest adapters) through **minimal `AccountDriver` lifecycles + 13 orthogonal optional ports (48 methods) + 84 target-dimensional flat capabilities + dual-layer runtime resolution**.
 
 ---
 
@@ -25,7 +25,7 @@ type AccountDriver interface {
 ```
 
 Every `ProviderDescriptor` declares:
-- `Type`: `<platform>.<runtime>` or `<platform>.<account>_<channel>` (14 providers).
+- `Type`: `<platform>.<runtime>` or `<platform>.<account>_<channel>` (15 providers).
 - `AccessChannel`: `official` | `private` | `mock`.
 - `AccountKind`: `personal` | `creator` | `official_account` | `bot` | `enterprise` | `merchant` | `open_authorized` | `guest` | `mock`.
 - `StaticCaps`: Theoretical flat capability set backed by real protocol endpoints.
@@ -40,7 +40,7 @@ Every `ProviderDescriptor` declares:
 | # | Port Interface | Methods | Canonical Capabilities |
 |---:|---|---|---|
 | 1 | `AuthPort` | `StartAuth`, `GetAuth`, `SubmitAuth`, `WatchAuth`, `CancelAuth`, `Logout`, `SessionState` (7) | `auth.qr`, `auth.code`, `auth.oauth`, `auth.ticket` |
-| 2 | `EntityPort` | `GetEntity`, `ListEntities`, `UpdateEntity`, `SyncEntities` (4) | `entity.read.{self,user,conversation,room,official_account,shop,symbol}`, `entity.qr.{self,room}`, `entity.sync`, `entity.write.{self,user,conversation,room}` |
+| 2 | `EntityPort` | `GetEntity`, `ListEntities`, `UpdateEntity`, `SyncEntities` (4) | `entity.read.{self,user,conversation,room,official_account,shop,symbol,work}`, `entity.qr.{self,room}`, `entity.sync`, `entity.write.{self,user,conversation,room}` |
 | 3 | `RelationPort` | `ListRelations`, `ActRelation` (2) | `relation.read.{follow,friend,block}`, `relation.act.{user,official_account,shop,symbol,friend}` |
 | 4 | `RoomPort` | `CreateRoom`, `LeaveRoom`, `ListRoomMembers`, `MutateRoomMembers`, `RestrictRoomMember` (5) | `room.{members_read,create,leave,members_add,members_remove,moderate}` |
 | 5 | `MessagingPort` | `SendMessage`, `ListMessages`, `EditMessage`, `ForwardMessage`, `SetConversationState` (5) | `messaging.{history,search,mark_read,typing,send,edit,forward}` |
@@ -56,7 +56,7 @@ Every `ProviderDescriptor` declares:
 Engine-derived local capabilities (3): `draft.local`, `schedule.local`, `watch.local` (`watch.local` is read-only under `IsWriteCap`).
 Runtime tier capabilities (5): `runtime.official_api`, `runtime.bot_api`, `runtime.mtproto`, `runtime.native_protocol`, `runtime.private_web`.
 
-Total canonical constants in `core/capability.AllCaps()`: **83**.
+Total canonical constants in `core/capability.AllCaps()`: **84**.
 
 ---
 
@@ -71,11 +71,11 @@ All 12 live single-value SDK sub-clients on `*sdk.AccountHandle` (`Auth()`, `Ent
 
 ---
 
-## 4. Provider Implementation Details (14 Providers)
+## 4. Provider Implementation Details (15 Providers)
 
 | Provider ID | Module | Static Caps | Ports | Runtime Notes & Fallback Behavior |
 |---|---|---:|---:|---|
-| `mock.memory` | `provider/mock` | 83 | 13 | Full in-memory TCK reference provider (all 83 canonical caps). |
+| `mock.memory` | `provider/mock` | 84 | 13 | Full in-memory TCK reference provider (all 84 canonical caps). |
 | `wechat.personal` | `provider/wechat_personal` | 27 | 8 | Pure-Go native Linux PC WeChat MMTLS protocol only (no daemon, no CGO). Supports QR login (`AuthSessionManager` polled wrapper over native MMTLS ECDH refresh), encrypted session recovery, text/media/forward/delete, room lifecycle & QR, contact labels, friend requests. |
 | `wechat.oa` | `provider/wechat_oa` | 21 | 8 | Official API with `ListContent` via `freepublish/batchget`, HTML articles, remote drafts, subscriber tags, CS messaging, metrics, XML/AES webhooks. |
 | `telegram.mtproto` | `provider/telegram_mtproto` | 31 | 8 | Personal MTProto client via `bridge_url` with phone code + one-shot `session_data` ticket auth, full history, room moderation, channel publishing, comments, media, and metrics. |
@@ -86,6 +86,7 @@ All 12 live single-value SDK sub-clients on `*sdk.AccountHandle` (`Auth()`, `Ent
 | `xueqiu.personal_web` | `provider/xueqiu_personal` | 29 | 8 | First-class `SubjectSymbol` entity & stock timeline reads; HTML article publish & `ExtractArticle`; anonymous fallback (`allow_anonymous_fallback: true`) exposes 10 read-only caps under `SessionTierGuestReadOnly` with live ticket upgrade. |
 | `dianping.personal_web` | `provider/dianping_personal` | 23 | 9 | First-class `SubjectShop` entity, shop reviews, `RelationActUser` & `RelationActShop`, `CollectionNote`, `TagRead` (`TagScopeCollection`), `ExtractArticle`, PUA obfuscation flag (`ShopFacet.Obfuscated`, `dianping.text_obfuscated`); `data_gateway_url` fallback exposes 10 caps (13 when `member_id` is configured). |
 | `weibo.personal_web` | `provider/weibo_personal` | 31 | 9 | Passport V2 QR login (`passport.weibo.com/sso/v2/qrcode/*` with `/sso/signin` CSRF warmup) plus legacy `login.sina.com.cn` JSONP fallback, `data.url` callback & `data.alt` exchange, `50114003`/`50114004`/`50114015` expiry mapping, domain-prioritized hop-by-hop `302` & JS redirect `Set-Cookie` capture, `XSRF-TOKEN` + self UID hydration, and `AuthTicket` fallback; WebIM 1-on-1 DM & group chat (`group:<gid>`), inbound polling (without clearing native unread state), and rolling-session keepalive; Weibo AJAX feeds, publishing, comments, reactions, collections, media upload/download, and metrics. |
+| `douban.personal_web` | `provider/douban_personal` | 38 | 11 | Pure-Go hybrid Rexxar mobile JSON + HMAC-SHA1 signed Frodo JSON + PC Web `/j/*` AJAX; first-class `SubjectWork` (`movie`/`tv`/`book`/`music`/`game`) entities, work marks (`wish`/`do`/`collect` + 1–5 star ratings) & Doulists (`CollectionPort` + `TaxonomyPort`), Doumail (`MessagingPort`), group topics (Draft.js blocks) & `LeaveRoom`, personal notes & long-form work reviews (`PublishArticleHTML`), `ExtractArticle`, polled mobile QR login (`AuthSessionManager` + `EncodeQRPNG`) & `db1_`/Cookie Ticket auth, and default `allow_anonymous_fallback: true` exposing 13 read-only caps under `SessionTierGuestReadOnly`; strict `sec.douban.com` anti-bot guard (never computes PoW or solves CAPTCHAs). |
 | `x.api_v2` | `provider/x_api` | 28 | 9 | Official X API v2 with OAuth2 (callback URL parsing) & verified one-shot `access_token` ticket injection, `plan_tier` gating, DMs, search, threads, media chunked upload, bookmarks, and metrics. |
 | `x.web` | `provider/x_web` | 33 | 10 | Unified X Web GraphQL/REST adapter merging former `x_guest` + `x_personal`: `guest_only: true` lock-down, `allow_guest_fallback: true` default (`SessionTierGuestReadOnly`), live `SubmitAuth` ticket hot-upgrade, bookmark folders (`TaxonomyPort`), scheduled posts, chunked media upload, and `ExtractArticle`. |
 | `tiktok.api` | `provider/tiktok_api` | 10 | 6 | Official Content Posting API v2 with OAuth2 (callback URL parsing) & verified one-shot `access_token` ticket injection, video publishing, remote drafts (`SkipDeleteRemoteDraft`), metrics, and HMAC webhooks. |

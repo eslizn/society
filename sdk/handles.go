@@ -345,6 +345,9 @@ func (c *ContentClient) Publish(ctx context.Context, req provider.PublishContent
 func (c *ContentClient) ReviewShop(ctx context.Context, shopID, body string, media []domain.MediaRef, extras domain.Extras) (domain.Publication, error) {
 	return c.Publish(ctx, provider.PublishContentRequest{Destination: domain.ShopSubject(shopID), Kind: domain.ContentKindReview, Body: body, Media: media, Extras: extras})
 }
+func (c *ContentClient) PublishWorkReview(ctx context.Context, workID, title, body string, extras domain.Extras) (domain.Publication, error) {
+	return c.Publish(ctx, provider.PublishContentRequest{Destination: domain.WorkSubject(workID), Kind: domain.ContentKindReview, Title: title, Body: body, Extras: extras})
+}
 func (c *ContentClient) Get(ctx context.Context, subj domain.SubjectRef) (domain.Publication, error) {
 	return c.b.GetContent(ctx, c.id, provider.GetContentRequest{Subject: subj})
 }

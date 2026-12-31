@@ -58,7 +58,7 @@ const (
 	AuthOAuth  Cap = "auth.oauth"
 	AuthTicket Cap = "auth.ticket"
 
-	// EntityPort read capabilities (10).
+	// EntityPort read capabilities (11).
 	EntityReadSelf            Cap = "entity.read.self"
 	EntityReadUser            Cap = "entity.read.user"
 	EntityReadConversation    Cap = "entity.read.conversation"
@@ -66,6 +66,7 @@ const (
 	EntityReadOfficialAccount Cap = "entity.read.official_account"
 	EntityReadShop            Cap = "entity.read.shop"
 	EntityReadSymbol          Cap = "entity.read.symbol"
+	EntityReadWork            Cap = "entity.read.work"
 	EntityQRSelf              Cap = "entity.qr.self"
 	EntityQRRoom              Cap = "entity.qr.room"
 	EntitySync                Cap = "entity.sync"
@@ -155,7 +156,7 @@ var allCaps = []Cap{
 	RuntimeOfficialAPI, RuntimeBotAPI, RuntimeMTProto, RuntimeNativeProtocol, RuntimePrivateWeb,
 	AuthQR, AuthCode, AuthOAuth, AuthTicket,
 	EntityReadSelf, EntityReadUser, EntityReadConversation, EntityReadRoom, EntityReadOfficialAccount,
-	EntityReadShop, EntityReadSymbol, EntityQRSelf, EntityQRRoom, EntitySync,
+	EntityReadShop, EntityReadSymbol, EntityReadWork, EntityQRSelf, EntityQRRoom, EntitySync,
 	EntityWriteSelf, EntityWriteUser, EntityWriteConversation, EntityWriteRoom,
 	RelationReadFollow, RelationReadFriend, RelationReadBlock,
 	RelationActUser, RelationActOfficialAccount, RelationActShop, RelationActSymbol, RelationActFriend,

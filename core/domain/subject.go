@@ -14,6 +14,7 @@ const (
 	SubjectOfficialAccount SubjectKind = "official_account"
 	SubjectShop            SubjectKind = "shop"
 	SubjectSymbol          SubjectKind = "symbol"
+	SubjectWork            SubjectKind = "work"
 	SubjectTopic           SubjectKind = "topic"
 	SubjectConversation    SubjectKind = "conversation"
 	SubjectFeed            SubjectKind = "feed"
@@ -31,7 +32,7 @@ func (k SubjectKind) String() string { return string(k) }
 func (k SubjectKind) Valid() bool {
 	switch k {
 	case SubjectSelf, SubjectUser, SubjectRoom, SubjectChannel, SubjectOfficialAccount,
-		SubjectShop, SubjectSymbol, SubjectTopic, SubjectConversation, SubjectFeed,
+		SubjectShop, SubjectSymbol, SubjectWork, SubjectTopic, SubjectConversation, SubjectFeed,
 		SubjectMessage, SubjectPublication, SubjectComment, SubjectCollection, SubjectDraft:
 		return true
 	default:
@@ -102,6 +103,10 @@ func ShopSubject(id string) SubjectRef { return SubjectRef{Kind: SubjectShop, ID
 
 // SymbolSubject returns a SubjectRef targeting a stock/ticker symbol ID.
 func SymbolSubject(id string) SubjectRef { return SubjectRef{Kind: SubjectSymbol, ID: id} }
+
+// WorkSubject returns a SubjectRef targeting a cultural or media work ID
+// (for example "movie:1292052", "book:2567698", "music:1403307", "game:10734241").
+func WorkSubject(id string) SubjectRef { return SubjectRef{Kind: SubjectWork, ID: id} }
 
 // TopicSubject returns a SubjectRef targeting a hashtag or community topic.
 func TopicSubject(id string) SubjectRef { return SubjectRef{Kind: SubjectTopic, ID: id} }

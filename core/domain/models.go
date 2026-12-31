@@ -131,7 +131,22 @@ type SymbolFacet struct {
 	Pct      float64 `json:"pct,omitempty"`
 }
 
-// Entity unifies OwnProfile, Contact, Target, Room, Subscription, Shop, and Symbol
+// WorkFacet holds cultural or media work metadata on a SubjectWork Entity
+// (for example movies, books, music albums, or games on Douban).
+type WorkFacet struct {
+	Category      string   `json:"category,omitempty"` // e.g. "movie", "tv", "book", "music", "game"
+	Subtitle      string   `json:"subtitle,omitempty"`
+	Creators      []string `json:"creators,omitempty"`  // directors, authors, artists, developers
+	Publisher     string   `json:"publisher,omitempty"` // press, studio, label
+	ReleaseDate   string   `json:"release_date,omitempty"`
+	ExternalID    string   `json:"external_id,omitempty"` // e.g. ISBN or IMDb ID
+	Rating        float64  `json:"rating,omitempty"`
+	RatingCount   int64    `json:"rating_count,omitempty"`
+	UserMarkState string   `json:"user_mark_state,omitempty"` // "wish" | "do" | "collect"
+	UserRating    int      `json:"user_rating,omitempty"`     // 1..5 stars
+}
+
+// Entity unifies OwnProfile, Contact, Target, Room, Subscription, Shop, Symbol, and Work
 // into a single SubjectRef-addressed model with typed optional facets.
 type Entity struct {
 	Subject      SubjectRef         `json:"subject"`
@@ -153,6 +168,7 @@ type Entity struct {
 	Official     *OfficialFacet     `json:"official,omitempty"`
 	Shop         *ShopFacet         `json:"shop,omitempty"`
 	Symbol       *SymbolFacet       `json:"symbol,omitempty"`
+	Work         *WorkFacet         `json:"work,omitempty"`
 	CreatedAt    time.Time          `json:"created_at,omitempty"`
 	UpdatedAt    time.Time          `json:"updated_at,omitempty"`
 	Extras       Extras             `json:"extras,omitempty"`

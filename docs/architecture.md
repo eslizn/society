@@ -7,7 +7,7 @@ This document describes the layered in-process Go SDK architecture of Society v2
 ## 1. Design Principles
 
 1. **Subject-Addressed Capability Abstraction**: `AccountDriver` defines only minimal lifecycle and event streaming. All platform interactions are modeled across 13 real-protocol-backed orthogonal optional ports (48 methods), unified `domain.SubjectRef` addressing, typed `domain.Entity` facets, namespaced `Extras`, and dual-layer capability resolution.
-2. **7-Module Workspace with Zero-Dependency Core**: The root facade, `core/` (including `core/providerkit`), `sdk/`, `testing/societytest/`, and `tools/dev/` all maintain **0 third-party dependencies** (Go stdlib only). `provider/` (13 flat single-`NewFactory()` providers + `internal/`) permits only pure-Go `github.com/dop251/goja` (for sandboxed web challenge evaluation with no host I/O globals and a hard timeout). `provider/wechat_personal/` uses an isolated nested `go.mod` for its pure-Go native MMTLS protocol dependencies.
+2. **7-Module Workspace with Zero-Dependency Core**: The root facade, `core/` (including `core/providerkit`), `sdk/`, `testing/societytest/`, and `tools/dev/` all maintain **0 third-party dependencies** (Go stdlib only). `provider/` (14 flat single-`NewFactory()` providers + `internal/`) permits only pure-Go `github.com/dop251/goja` (for sandboxed web challenge evaluation with no host I/O globals and a hard timeout). `provider/wechat_personal/` uses an isolated nested `go.mod` for its pure-Go native MMTLS protocol dependencies.
 3. **Safe-by-Default Guardrails**: Account `WriteEnabled`, bucketed cooldown windows (`interactive` / `public` / `none`), atomic 24-hour `CompareAndSwapIdempotency`, `SecretBox` encryption, HMAC `MediaSigner`, universal Waterfall hooks, and `ReentrancyGuard` live directly inside `core/engine`.
 4. **Zero Environment Variables & Explicit Wiring**: Zero `os.Getenv`/`os.LookupEnv` calls exist in non-test `.go` files. Default HTTP transports set `Proxy: nil`. All dependencies, credentials, clocks, and stores are injected explicitly.
 5. **Reversible Lifecycle Scopes**: `core/scope` enforces LIFO teardown of registered providers, event streams, Waterfall hooks, schedulers, and dynamic webhook routes.
@@ -24,8 +24,8 @@ flowchart TD
     TCK["testing/societytest/ (only society/core)"]
     DEV["tools/dev/ (stdlib only)"]
 
-    subgraph Providers["Platform Providers (14 flat single-NewFactory)"]
-        PSTD["provider/ (13 providers + internal/; pure-Go goja only)"]
+    subgraph Providers["Platform Providers (15 flat single-NewFactory)"]
+        PSTD["provider/ (14 providers + internal/; pure-Go goja only)"]
         PWXP["provider/wechat_personal/ (isolated nested go.mod)"]
     end
 
@@ -33,7 +33,7 @@ flowchart TD
         ENGINE["core/engine (lifecycle, guardrails, schedulers, drain)"]
         PKIT["core/providerkit (DriverBase, OAuth2Manager, AuthSessionManager, EncodeQRPNG)"]
         DOMAIN["core/domain (SubjectRef, Entity facets, MediaRef, errors)"]
-        CAP["core/capability (83 flat caps, buckets, dual-layer Report)"]
+        CAP["core/capability (84 flat caps, buckets, dual-layer Report)"]
         SEC["core/security (SecretBox + MediaSigner)"]
         EVT["core/event (EventBus, Waterfall, ReentrancyGuard)"]
         SCOPE["core/scope (LIFO scope) & core/i18n"]
@@ -72,8 +72,8 @@ flowchart TD
 | `core/scope` | Cordis-style hierarchical reversible lifecycle scopes (`Scope`) executing cleanup callbacks strictly in LIFO order. |
 | `core/event` | Typed event bus, priority-ordered synchronous Waterfall hooks (`TopicHookOutboundCommand`, `TopicHookInboundEvent`), and `context.Context`-based `ReentrancyGuard`. |
 | `core/i18n` | Lock-free multilingual text primitives (`i18n.Text`, `i18n.Catalog`) for capability disable reasons and notes. |
-| `core/capability` | 83 canonical target-dimensional flat capability constants, `CooldownBucket` (`none`, `interactive`, `public`), `BucketOf`, `IsWriteCap` (`watch.local` remains read-only), and dual-layer `Report` merger with bucketed guardrail overlays. |
-| `core/domain` | `SubjectRef` addressing (`self`, `user`, `conversation`, `room`, `official_account`, `shop`, `symbol`, `feed`, `message`, `publication`, `draft`, `comment`, `collection`), unified `Entity` with typed facets (`ProfileFacet`, `ConversationFacet`, `RelationFacet`, `RoomFacet`, `OfficialFacet`, `ShopFacet`, `SymbolFacet`), `AuthMethod`, `AuthChallenge` (with `Method`, `RefreshCount`, `PollInterval`, `FallbackMethods`), `RelationEdge`, `Message`, `ContentDraft`, `Publication`, `Comment`, `CollectionItem`, `Tag`, `ArticleContent`, `MetricSnapshot`, `WatchRule`, `SessionTier`, three-state `MediaRef`, `Extras`, and sentinel errors. |
+| `core/capability` | 84 canonical target-dimensional flat capability constants, `CooldownBucket` (`none`, `interactive`, `public`), `BucketOf`, `IsWriteCap` (`watch.local` remains read-only), and dual-layer `Report` merger with bucketed guardrail overlays. |
+| `core/domain` | `SubjectRef` addressing (`self`, `user`, `conversation`, `room`, `official_account`, `shop`, `symbol`, `work`, `feed`, `message`, `publication`, `draft`, `comment`, `collection`), unified `Entity` with typed facets (`ProfileFacet`, `ConversationFacet`, `RelationFacet`, `RoomFacet`, `OfficialFacet`, `ShopFacet`, `SymbolFacet`, `WorkFacet`), `AuthMethod`, `AuthChallenge` (with `Method`, `RefreshCount`, `PollInterval`, `FallbackMethods`), `RelationEdge`, `Message`, `ContentDraft`, `Publication`, `Comment`, `CollectionItem`, `Tag`, `ArticleContent`, `MetricSnapshot`, `WatchRule`, `SessionTier`, three-state `MediaRef`, `Extras`, and sentinel errors. |
 | `core/providerkit` | Reusable zero-dep adapter building blocks: `DriverBase`, `OAuth2Manager`, `ParseOAuthCallbackInput`, `AuthSessionManager` (single-flight background QR polling, auto-renewal, preemption, deduplicated fan-out), `EncodeQRPNG` (pure-Go ISO/IEC 18004 Byte-mode Level-M QR PNG encoder), `NewHTTPClient` (`Proxy: nil`), `ReadBounded`, `FetchSafeURL`, `MapTransportError`, and `Unimplemented*Port` embeds. |
 | `core/security` | `SecretBox` (AES-256-GCM + HKDF-SHA256 with `***` masking and ciphertext preservation) and `MediaSigner` (HMAC-SHA256 expiry- and digest-bound URL tokens). |
 | `core/engine` | Account lifecycle, write/bucketed-cooldown/idempotency guardrails, session persistence hooks, `WatchScheduler`, `DraftScheduleRunner`, isolated `TopicInboundPublication` vs `TopicPublication` dispatch, and graceful shutdown drain. |

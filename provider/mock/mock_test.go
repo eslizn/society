@@ -18,6 +18,7 @@ func TestMockProviderTCK(t *testing.T) {
 		ContentSubj:   domain.PublicationSubject("post-1", "tok-1"),
 		ShopSubject:   domain.ShopSubject("shop-1"),
 		SymbolSubject: domain.SymbolSubject("SH600519"),
+		WorkSubject:   domain.WorkSubject("movie:1292052"),
 		AccountConfig: provider.AccountConfig{
 			Config: map[string]any{"webhook_secret": "s1"},
 		},

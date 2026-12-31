@@ -90,6 +90,11 @@ func newDriver(cfg provider.AccountConfig, host provider.HostServices, desc prov
 		Subject: domain.SymbolSubject("SH600519"), AccountID: cfg.AccountID, Platform: Platform,
 		Handle: "SH600519", Name: "Mock Ticker", UpdatedAt: now, Symbol: &domain.SymbolFacet{Market: "CN", Price: 1500.0},
 	}
+	d.entities[domain.WorkSubject("movie:1292052").Key()] = domain.Entity{
+		Subject: domain.WorkSubject("movie:1292052"), AccountID: cfg.AccountID, Platform: Platform,
+		Handle: "1292052", Name: "The Shawshank Redemption", UpdatedAt: now,
+		Work: &domain.WorkFacet{Category: "movie", Rating: 9.7, RatingCount: 3000000, ReleaseDate: "1994"},
+	}
 	d.roomMembers["room-1"] = []domain.RoomMember{
 		{MemberID: "user-1", RoomID: "room-1", Name: "Alice", Role: "admin", JoinedAt: now},
 	}

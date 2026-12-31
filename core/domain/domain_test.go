@@ -17,6 +17,7 @@ func TestSubjectRefValidation(t *testing.T) {
 		UserSubject("u1"),
 		ShopSubject("s1"),
 		SymbolSubject("SH600519"),
+		WorkSubject("movie:1292052"),
 		PublicationSubject("p1", "xsec-123"),
 		MessageSubject("c1", "m1"),
 		CommentSubject("p1", "cm1"),
@@ -31,6 +32,9 @@ func TestSubjectRefValidation(t *testing.T) {
 	}
 	if err := (SubjectRef{Kind: SubjectShop}).Validate(); !errors.Is(err, ErrInvalidArgument) {
 		t.Fatalf("expected ErrInvalidArgument for empty shop id, got %v", err)
+	}
+	if err := (SubjectRef{Kind: SubjectWork}).Validate(); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("expected ErrInvalidArgument for empty work id, got %v", err)
 	}
 }
 
