@@ -2,7 +2,9 @@ package xueqiupersonal
 
 import (
 	"context"
+	"errors"
 	"io"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -208,19 +210,103 @@ func (d *Driver) GetEntity(ctx context.Context, req provider.GetEntityRequest) (
 			}
 			return d.stampEntity(ent), nil
 		}
-		_, _, err := d.transport.ListStockTimeline(ctx, sym, 1, "")
-		if err != nil {
+		ent, err := d.transport.GetStock(ctx, sym)
+		if err == nil {
+			return d.stampEntity(ent), nil
+		}
+		if errors.Is(err, domain.ErrAuthRequired) || errors.Is(err, domain.ErrRateLimited) {
 			return domain.Entity{}, err
+		}
+		items, _, tlErr := d.transport.ListStockTimeline(ctx, sym, 1, "")
+		if tlErr != nil {
+			return domain.Entity{}, tlErr
+		}
+		name := sym
+		extras := domain.Extras{"xueqiu.symbol": sym}
+		if len(items) > 0 {
+			if sn, ok := items[0].Extras.GetString("xueqiu.symbol_name"); ok && strings.TrimSpace(sn) != "" {
+				name = strings.TrimSpace(sn)
+				extras["xueqiu.symbol_name"] = name
+			}
 		}
 		return d.stampEntity(domain.Entity{
 			Subject: domain.SymbolSubject(sym),
 			Handle:  sym,
-			Name:    sym,
+			Name:    name,
 			Symbol:  inferSymbolFacet(sym),
+			Extras:  extras,
 		}), nil
 	default:
 		return domain.Entity{}, domain.WrapError(domain.ErrUnsupportedCapability, "xueqiu.personal_web does not support entity kind "+string(req.Subject.Kind))
 	}
+}
+
+func isCubeEntity(ent domain.Entity) bool {
+	if isCubeSymbol(ent.Subject.ID) {
+		return true
+	}
+	if ent.Symbol != nil && strings.EqualFold(ent.Symbol.Market, "CUBE") {
+		return true
+	}
+	if ent.Extras != nil {
+		if v, ok := ent.Extras["xueqiu.is_cube"].(bool); ok && v {
+			return true
+		}
+	}
+	return false
+}
+
+func entityHasFriendlyName(ent domain.Entity) bool {
+	name := strings.TrimSpace(ent.Name)
+	return name != "" && !strings.EqualFold(name, strings.TrimSpace(ent.Subject.ID))
+}
+
+func mergeSymbolEntity(dst, src domain.Entity) domain.Entity {
+	if !entityHasFriendlyName(dst) && entityHasFriendlyName(src) {
+		dst.Name = src.Name
+	}
+	if dst.Symbol == nil && src.Symbol != nil {
+		dst.Symbol = src.Symbol
+	} else if dst.Symbol != nil && src.Symbol != nil {
+		if dst.Symbol.Price <= 0 && src.Symbol.Price > 0 {
+			dst.Symbol.Price = src.Symbol.Price
+		}
+		if dst.Symbol.Pct == 0 && src.Symbol.Pct != 0 {
+			dst.Symbol.Pct = src.Symbol.Pct
+		}
+	}
+	if dst.Bio == "" && src.Bio != "" {
+		dst.Bio = src.Bio
+	}
+	if dst.Extras == nil && len(src.Extras) > 0 {
+		dst.Extras = make(domain.Extras, len(src.Extras))
+	}
+	for k, v := range src.Extras {
+		if _, exists := dst.Extras[k]; !exists {
+			dst.Extras[k] = v
+		}
+	}
+	return dst
+}
+
+func symbolSearchMatchRank(ent domain.Entity, query, normStock string) int {
+	idL := strings.ToLower(strings.TrimSpace(ent.Subject.ID))
+	nameL := strings.ToLower(strings.TrimSpace(ent.Name))
+	qL := strings.ToLower(strings.TrimSpace(query))
+	normL := strings.ToLower(strings.TrimSpace(normStock))
+	if (normL != "" && idL == normL) || (qL != "" && (idL == qL || nameL == qL)) {
+		return 0
+	}
+	if qL != "" && (strings.HasPrefix(idL, qL) || strings.HasPrefix(nameL, qL)) {
+		return 1
+	}
+	if normL != "" && strings.HasPrefix(idL, normL) {
+		return 1
+	}
+	if qL != "" && (strings.Contains(idL, qL) || strings.Contains(nameL, qL)) {
+		return 2
+	}
+	return 3
 }
 
 func (d *Driver) ListEntities(ctx context.Context, req provider.ListEntitiesRequest) (provider.ListEntitiesResult, error) {
@@ -244,32 +330,109 @@ func (d *Driver) ListEntities(ctx context.Context, req provider.ListEntitiesRequ
 			return provider.ListEntitiesResult{Entities: out}, nil
 		}
 		page, _ := strconv.Atoi(req.PageToken)
-		ents, next, err := d.transport.SearchCubes(ctx, q, int32(page), req.PageSize)
-		if isCubeSymbol(q) {
-			sym := strings.ToUpper(q)
-			foundExact := false
-			for _, ent := range ents {
-				if strings.EqualFold(ent.Subject.ID, sym) {
-					foundExact = true
-					break
+		upperQ := strings.ToUpper(q)
+		normStock := normalizeStockQuery(q)
+
+		byKey := make(map[string]int)
+		var merged []domain.Entity
+		add := func(ent domain.Entity) {
+			key := strings.ToUpper(strings.TrimSpace(ent.Subject.ID))
+			if key == "" {
+				return
+			}
+			ent = d.stampEntity(ent)
+			if idx, exists := byKey[key]; exists {
+				merged[idx] = mergeSymbolEntity(merged[idx], ent)
+				return
+			}
+			byKey[key] = len(merged)
+			merged = append(merged, ent)
+		}
+
+		stockEnts, stockNext, stockErr := d.transport.SearchStocks(ctx, q, int32(page), req.PageSize)
+		if stockErr == nil {
+			for _, ent := range stockEnts {
+				add(ent)
+			}
+		}
+		cubeEnts, cubeNext, cubeErr := d.transport.SearchCubes(ctx, q, int32(page), req.PageSize)
+		if cubeErr == nil {
+			for _, ent := range cubeEnts {
+				add(ent)
+			}
+		}
+		if isCubeSymbol(upperQ) {
+			if idx, ok := byKey[upperQ]; !ok || !entityHasFriendlyName(merged[idx]) {
+				if exact, gerr := d.transport.GetCube(ctx, upperQ); gerr == nil {
+					add(exact)
+				} else if len(merged) == 0 && cubeErr == nil {
+					cubeErr = gerr
 				}
 			}
-			if !foundExact {
-				if exact, gerr := d.transport.GetCube(ctx, sym); gerr == nil {
-					ents = append([]domain.Entity{exact}, ents...)
-					err = nil
-				} else if err != nil && len(ents) == 0 {
-					return provider.ListEntitiesResult{}, err
+		}
+		if normStock != "" {
+			if idx, ok := byKey[normStock]; !ok || !entityHasFriendlyName(merged[idx]) {
+				if exact, gerr := d.transport.GetStock(ctx, normStock); gerr == nil {
+					add(exact)
+				} else if len(merged) == 0 && stockErr == nil {
+					stockErr = gerr
 				}
 			}
-		} else if err != nil {
-			return provider.ListEntitiesResult{}, err
 		}
-		out := make([]domain.Entity, 0, len(ents))
-		for _, ent := range ents {
-			out = append(out, d.stampEntity(ent))
+
+		if len(merged) == 0 && stockErr != nil && cubeErr != nil {
+			if errors.Is(stockErr, domain.ErrAuthRequired) || errors.Is(stockErr, domain.ErrRateLimited) {
+				return provider.ListEntitiesResult{}, stockErr
+			}
+			if errors.Is(cubeErr, domain.ErrAuthRequired) || errors.Is(cubeErr, domain.ErrRateLimited) {
+				return provider.ListEntitiesResult{}, cubeErr
+			}
+			if !errors.Is(stockErr, domain.ErrNotFound) {
+				return provider.ListEntitiesResult{}, stockErr
+			}
+			return provider.ListEntitiesResult{}, cubeErr
 		}
-		return provider.ListEntitiesResult{Entities: out, NextPageToken: next}, nil
+
+		preferCube := isCubeSymbol(upperQ) || strings.HasPrefix(upperQ, "ZH") || strings.HasPrefix(upperQ, "SP")
+		preferStock := isStockLikeQuery(q)
+		sort.SliceStable(merged, func(i, j int) bool {
+			ei, ej := merged[i], merged[j]
+			if preferCube {
+				ci, cj := isCubeEntity(ei), isCubeEntity(ej)
+				if ci != cj {
+					return ci
+				}
+			} else if preferStock {
+				ri := symbolSearchMatchRank(ei, q, normStock)
+				rj := symbolSearchMatchRank(ej, q, normStock)
+				if (ri == 0) != (rj == 0) {
+					return ri == 0
+				}
+				si, sj := !isCubeEntity(ei), !isCubeEntity(ej)
+				if si != sj {
+					return si
+				}
+				if ri != rj {
+					return ri < rj
+				}
+			}
+			ri := symbolSearchMatchRank(ei, q, normStock)
+			rj := symbolSearchMatchRank(ej, q, normStock)
+			if ri != rj {
+				return ri < rj
+			}
+			fi, fj := entityHasFriendlyName(ei), entityHasFriendlyName(ej)
+			if fi != fj {
+				return fi
+			}
+			return strings.ToUpper(ei.Subject.ID) < strings.ToUpper(ej.Subject.ID)
+		})
+
+		next := cubeNext
+		if next == "" {
+			next = stockNext
+		}
+		return provider.ListEntitiesResult{Entities: merged, NextPageToken: next}, nil
 	}
 	if req.Kind != domain.SubjectUser && req.Kind != domain.SubjectUnspecified {
 		return provider.ListEntitiesResult{}, domain.WrapError(domain.ErrUnsupportedCapability, "xueqiu.personal_web only lists user and symbol entities")

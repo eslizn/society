@@ -23,6 +23,8 @@ type Transport interface {
 	UpdateOwnProfile(ctx context.Context, displayName, bio *string) (domain.Entity, error)
 	GetCube(ctx context.Context, symbol string) (domain.Entity, error)
 	SearchCubes(ctx context.Context, query string, page, size int32) ([]domain.Entity, string, error)
+	GetStock(ctx context.Context, symbol string) (domain.Entity, error)
+	SearchStocks(ctx context.Context, query string, page, size int32) ([]domain.Entity, string, error)
 	ListFollowedSymbols(ctx context.Context, query string) ([]domain.Entity, error)
 
 	// Feed & Articles

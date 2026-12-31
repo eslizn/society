@@ -364,3 +364,137 @@ func TestXueqiuCubeAsSubjectSymbol(t *testing.T) {
 		t.Fatalf("unexpected cube search result: %+v err=%v", searched, err)
 	}
 }
+
+func TestXueqiuStockNamesSearchAndColdStartPolling(t *testing.T) {
+	ctx := context.Background()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/hq", "/":
+			http.SetCookie(w, &http.Cookie{Name: "xq_a_token", Value: "anon-tok"})
+			_, _ = w.Write([]byte("ok"))
+		case "/v5/stock/quote.json":
+			switch r.URL.Query().Get("symbol") {
+			case "SH600519":
+				_, _ = w.Write([]byte(`{"data":{"quote":{"symbol":"SH600519","name":"贵州茅台","exchange":"SH","currency":"CNY","current":1520.5,"percent":1.23}}}`))
+			case "SZ000858":
+				http.NotFound(w, r)
+			default:
+				http.NotFound(w, r)
+			}
+		case "/v4/stock/quote.json":
+			if r.URL.Query().Get("code") == "SZ000858" {
+				_, _ = w.Write([]byte(`{"SZ000858":{"symbol":"SZ000858","name":"五粮液","current":"142.30","percentage":"-0.45"}}`))
+				return
+			}
+			http.NotFound(w, r)
+		case "/stock/search.json":
+			q := r.URL.Query().Get("code")
+			switch q {
+			case "600519":
+				_, _ = w.Write([]byte(`{"stocks":[{"code":"SH600519","name":"贵州茅台","current":1520.5,"percent":1.23}]}`))
+			case "茅台":
+				_, _ = w.Write([]byte(`{"stocks":[{"code":"SH600519","name":"贵州茅台","current":1520.5,"percent":1.23}]}`))
+			default:
+				_, _ = w.Write([]byte(`{"stocks":[]}`))
+			}
+		case "/cubes/search.json":
+			q := r.URL.Query().Get("q")
+			switch q {
+			case "600519":
+				_, _ = w.Write([]byte(`{"list":[{"symbol":"ZH999001","name":"600519观察组合","market":"cn","net_value":1.5,"daily_gain":0.2}],"maxPage":1}`))
+			case "茅台":
+				_, _ = w.Write([]byte(`{"list":[{"symbol":"ZH888001","name":"茅台","market":"cn","net_value":2.0,"daily_gain":0.5},{"symbol":"ZH888002","name":"茅台价值组合","market":"cn","net_value":1.8,"daily_gain":-0.1}],"maxPage":1}`))
+			case "ZH000881":
+				_, _ = w.Write([]byte(`{"list":[{"symbol":"ZH000881","name":"稳健红利","market":"cn","net_value":2.3456,"daily_gain":1.25}],"maxPage":1}`))
+			default:
+				_, _ = w.Write([]byte(`{"list":[],"maxPage":1}`))
+			}
+		case "/cubes/quote.json":
+			_, _ = w.Write([]byte(`{"ZH000881":{"symbol":"ZH000881","name":"稳健红利","market":"cn","net_value":2.3456,"daily_gain":1.25}}`))
+		case "/cubes/rebalancing/history.json":
+			_, _ = w.Write([]byte(`{"maxPage":1,"list":[{"id":9100,"status":"success","cash_value":10,"updated_at":1735500001000,"rebalancing_histories":[{"stock_symbol":"SH600519","stock_name":"贵州茅台","prev_weight":10,"target_weight":20,"price":1520}]}]}`))
+		case "/statuses/stock_timeline.json":
+			sym := r.URL.Query().Get("symbol_id")
+			if sym == "SZ000858" {
+				_, _ = w.Write([]byte(`{"list":[{"id":8002,"user_id":123,"text":"看好 $五粮液(SZ000858)$ 估值修复"}]}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"list":[{"id":8001,"user_id":123,"text":"讨论酒类行情"}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	drv, err := NewFactory(WithHTTPClient(srv.Client())).NewDriver(ctx, provider.AccountConfig{
+		AccountID: "xq-stock-names",
+		Config: map[string]any{
+			"api_base_url": srv.URL,
+			"web_base_url": srv.URL,
+		},
+	}, provider.HostServices{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := drv.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = drv.Stop(ctx) }()
+
+	// 1. GetEntity resolves v5 stock quote Chinese name + extras.
+	ent, err := drv.(provider.EntityPort).GetEntity(ctx, provider.GetEntityRequest{Subject: domain.SymbolSubject("SH600519")})
+	if err != nil {
+		t.Fatalf("GetEntity(SH600519) failed: %v", err)
+	}
+	if ent.Name != "贵州茅台" || ent.Extras["xueqiu.symbol_name"] != "贵州茅台" || ent.Symbol == nil || ent.Symbol.Price != 1520.5 || ent.Symbol.Pct != 1.23 {
+		t.Fatalf("unexpected v5 stock entity: %+v", ent)
+	}
+
+	// 2. GetEntity falls back to v4 quote when v5 returns 404.
+	entV4, err := drv.(provider.EntityPort).GetEntity(ctx, provider.GetEntityRequest{Subject: domain.SymbolSubject("SZ000858")})
+	if err != nil {
+		t.Fatalf("GetEntity(SZ000858) fallback failed: %v", err)
+	}
+	if entV4.Name != "五粮液" || entV4.Extras["xueqiu.symbol_name"] != "五粮液" || entV4.Symbol == nil || entV4.Symbol.Price != 142.3 || entV4.Symbol.Pct != -0.45 {
+		t.Fatalf("unexpected v4 stock entity: %+v", entV4)
+	}
+
+	// 3. Cold-start ListCubeRebalancings resolves cube Chinese name without prior GetCube call.
+	rbRes, err := drv.(provider.ContentPort).ListContent(ctx, provider.ListContentRequest{Target: domain.SymbolSubject("ZH000881")})
+	if err != nil || len(rbRes.Items) != 1 {
+		t.Fatalf("cold-start rebalancing failed: res=%+v err=%v", rbRes, err)
+	}
+	rb := rbRes.Items[0]
+	if !strings.Contains(rb.Title, "稳健红利(ZH000881)") || rb.Extras["xueqiu.cube_name"] != "稳健红利" || rb.Extras["xueqiu.symbol_name"] != "稳健红利" {
+		t.Fatalf("expected cold-start cube Chinese name & extras, got title=%q extras=%+v", rb.Title, rb.Extras)
+	}
+
+	// 4. ListStockTimeline sets xueqiu.symbol_name from cashtag or cached/quote lookup.
+	tlCashtag, err := drv.(provider.ContentPort).ListContent(ctx, provider.ListContentRequest{Target: domain.SymbolSubject("SZ000858")})
+	if err != nil || len(tlCashtag.Items) != 1 || tlCashtag.Items[0].Extras["xueqiu.symbol_name"] != "五粮液" {
+		t.Fatalf("expected stock timeline symbol_name=五粮液, got %+v err=%v", tlCashtag, err)
+	}
+	tlCached, err := drv.(provider.ContentPort).ListContent(ctx, provider.ListContentRequest{Target: domain.SymbolSubject("SH600519")})
+	if err != nil || len(tlCached.Items) != 1 || tlCached.Items[0].Extras["xueqiu.symbol_name"] != "贵州茅台" {
+		t.Fatalf("expected stock timeline cached symbol_name=贵州茅台, got %+v err=%v", tlCached, err)
+	}
+
+	// 5. Smart priority search ordering:
+	// 5a. Numeric/stock query puts exact SH600519 stock first.
+	byCode, err := drv.(provider.EntityPort).ListEntities(ctx, provider.ListEntitiesRequest{Kind: domain.SubjectSymbol, Query: "600519"})
+	if err != nil || len(byCode.Entities) < 2 || byCode.Entities[0].Subject.ID != "SH600519" || byCode.Entities[0].Name != "贵州茅台" {
+		t.Fatalf("expected SH600519 ranked first for query 600519, got %+v err=%v", byCode, err)
+	}
+	// 5b. Chinese keyword blends stocks and cubes with exact > prefix > contains.
+	byKW, err := drv.(provider.EntityPort).ListEntities(ctx, provider.ListEntitiesRequest{Kind: domain.SubjectSymbol, Query: "茅台"})
+	if err != nil || len(byKW.Entities) < 3 || byKW.Entities[0].Subject.ID != "ZH888001" || byKW.Entities[1].Subject.ID != "ZH888002" || byKW.Entities[2].Subject.ID != "SH600519" {
+		t.Fatalf("expected ZH888001 (exact) -> ZH888002 (prefix) -> SH600519 (contains) for query 茅台, got %+v err=%v", byKW, err)
+	}
+	// 5c. ZH/SP cube query puts cube first.
+	byCube, err := drv.(provider.EntityPort).ListEntities(ctx, provider.ListEntitiesRequest{Kind: domain.SubjectSymbol, Query: "ZH000881"})
+	if err != nil || len(byCube.Entities) == 0 || byCube.Entities[0].Subject.ID != "ZH000881" || byCube.Entities[0].Name != "稳健红利" {
+		t.Fatalf("expected ZH000881 ranked first for cube query, got %+v err=%v", byCube, err)
+	}
+}

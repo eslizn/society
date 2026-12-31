@@ -12,10 +12,11 @@ import (
 )
 
 const (
-	defaultAPIBaseURL = "https://api.xueqiu.com"
-	defaultWebBaseURL = "https://xueqiu.com"
-	defaultUserAgent  = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-	maxMediaBytes     = 20 << 20
+	defaultAPIBaseURL   = "https://api.xueqiu.com"
+	defaultWebBaseURL   = "https://xueqiu.com"
+	defaultStockBaseURL = "https://stock.xueqiu.com"
+	defaultUserAgent    = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+	maxMediaBytes       = 20 << 20
 )
 
 // Config holds normalized settings for a xueqiu.personal_web driver instance.
@@ -26,6 +27,7 @@ type Config struct {
 	UserAgent              string
 	APIBaseURL             string
 	WebBaseURL             string
+	StockBaseURL           string
 }
 
 func parseConfig(raw map[string]any) Config {
@@ -38,6 +40,14 @@ func parseConfig(raw map[string]any) Config {
 	if lower := strings.ToLower(apiBase); lower == "https://xueqiu.com" || lower == "http://xueqiu.com" {
 		apiBase = defaultAPIBaseURL
 	}
+	stockBase := strings.TrimRight(configString(raw, "stock_base_url"), "/")
+	if stockBase == "" {
+		if strings.EqualFold(apiBase, defaultAPIBaseURL) {
+			stockBase = defaultStockBaseURL
+		} else {
+			stockBase = apiBase
+		}
+	}
 	return Config{
 		Cookie:                 cookie,
 		UserID:                 userID,
@@ -45,6 +55,7 @@ func parseConfig(raw map[string]any) Config {
 		UserAgent:              defaultStr(configString(raw, "user_agent"), defaultUserAgent),
 		APIBaseURL:             apiBase,
 		WebBaseURL:             strings.TrimRight(defaultStr(configString(raw, "web_base_url"), defaultWebBaseURL), "/"),
+		StockBaseURL:           stockBase,
 	}
 }
 
@@ -131,13 +142,56 @@ func isValidHTTPURL(raw string) bool {
 }
 
 var (
-	htmlBreakRe  = regexp.MustCompile(`(?i)<br\s*/?>|</p>|</div>|</li>`)
-	htmlTagRe    = regexp.MustCompile(`<[^>]+>`)
-	cubeSymbolRe = regexp.MustCompile(`^(ZH|SP)[0-9]{4,}$`)
+	htmlBreakRe        = regexp.MustCompile(`(?i)<br\s*/?>|</p>|</div>|</li>`)
+	htmlTagRe          = regexp.MustCompile(`<[^>]+>`)
+	cubeSymbolRe       = regexp.MustCompile(`^(ZH|SP)[0-9]{4,}$`)
+	stockPrefixedRe    = regexp.MustCompile(`^(SH|SZ|BJ|HK)[0-9]{5,6}$`)
+	stockDigitsRe      = regexp.MustCompile(`^[0-9]{5,6}$`)
+	stockDigitsOnlyRe  = regexp.MustCompile(`^[0-9]+$`)
+	stockASCIITickerRe = regexp.MustCompile(`^[A-Za-z]{1,6}$`)
+	xqCashtagRe        = regexp.MustCompile(`\$([^$()\r\n]{1,32})\(([A-Za-z0-9._-]{1,16})\)\$`)
 )
 
 func isCubeSymbol(sym string) bool {
 	return cubeSymbolRe.MatchString(strings.ToUpper(strings.TrimSpace(sym)))
+}
+
+func normalizeStockQuery(q string) string {
+	u := strings.ToUpper(strings.TrimSpace(q))
+	if u == "" || isCubeSymbol(u) {
+		return ""
+	}
+	if stockPrefixedRe.MatchString(u) {
+		return u
+	}
+	if stockDigitsRe.MatchString(u) {
+		switch len(u) {
+		case 6:
+			switch u[0] {
+			case '6', '9', '5':
+				return "SH" + u
+			case '0', '3', '1', '2':
+				return "SZ" + u
+			case '4', '8':
+				return "BJ" + u
+			}
+		case 5:
+			return "HK" + u
+		}
+		return ""
+	}
+	if stockASCIITickerRe.MatchString(u) {
+		return u
+	}
+	return ""
+}
+
+func isStockLikeQuery(q string) bool {
+	u := strings.ToUpper(strings.TrimSpace(q))
+	if u == "" || isCubeSymbol(u) || strings.HasPrefix(u, "ZH") || strings.HasPrefix(u, "SP") {
+		return false
+	}
+	return normalizeStockQuery(u) != "" || stockDigitsOnlyRe.MatchString(u)
 }
 
 func stripHTML(raw string) string {
