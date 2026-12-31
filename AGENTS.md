@@ -22,13 +22,13 @@ The repository uses a 7-module Go workspace (`go.work`). Module dependency bound
 |---|---|---|---|
 | `.` | `github.com/eslizn/society` | Only `society/core`, `society/sdk` | Root facade: `society.New`, `NewFromEngine`, `NewMemoryStore`, functional `Option`s |
 | `core/` | `github.com/eslizn/society/core` | **0 external deps** (Go stdlib only) | `scope`, `event`, `i18n`, `capability`, `domain`, `security`, `engine`, `providerkit`, `seam/{provider,storage,webhook}`, `storage/memory` |
-| `provider/` | `github.com/eslizn/society/provider` | Only `society/core` (`societytest` for tests) | 13 flat single-`NewFactory()` providers (`mock`, `telegram_bot`, `telegram_mtproto`, `wechat_oa`, `x_api`, `x_web`, `tiktok_api`, `douyin_open`, `douyin_personal`, `xiaohongshu_personal`, `xueqiu_personal`, `dianping_personal`, `weibo_personal`) + `internal/{telegramcommon,xcommon}` |
-| `provider/wechat_personal/` | `github.com/eslizn/society/provider/wechat_personal` | Isolated `go.mod` (forbids `society`, `society/sdk`, `society/provider`, `society/tools/dev`) | `wechat.personal` (`private` / `personal`, `runtime.native_protocol`) pure-Go native Linux PC WeChat MMTLS protocol (27 caps, 8 ports) |
+| `provider/` | `github.com/eslizn/society/provider` | `society/core`, pure-Go `github.com/dop251/goja` (and its pure-Go transitive deps), `societytest` for tests | 13 flat single-`NewFactory()` providers (`mock`, `telegram_bot`, `telegram_mtproto`, `wechat_oa`, `x_api`, `x_web`, `tiktok_api`, `douyin_open`, `douyin_personal`, `xiaohongshu_personal`, `xueqiu_personal`, `dianping_personal`, `weibo_personal`) + `internal/{telegramcommon,xcommon}` |
+| `provider/wechat_personal/` | `github.com/eslizn/society/provider/wechat_personal` | Isolated `go.mod` (forbids `society`, `society/sdk`, `society/provider`, `society/tools/dev`, `goja`) | `wechat.personal` (`private` / `personal`, `runtime.native_protocol`) pure-Go native Linux PC WeChat MMTLS protocol (27 caps, 8 ports) |
 | `sdk/` | `github.com/eslizn/society/sdk` | Only `society/core` | Unified `*sdk.Client`, `Backend`, `NewLocal`, 12 live single-value sub-clients |
 | `testing/societytest/` | `github.com/eslizn/society/testing/societytest` | Only `society/core` | `CoreSuite`, `CapabilityParitySuite`, and 13 auto-discovered `PortSuites` TCKs |
 | `tools/dev/` | `github.com/eslizn/society/tools/dev` | **0 external deps** (Go stdlib only) | Cross-platform `Makefile` build, doctor, release, and `smoke-consumer` runner |
 
-Importing `google.golang.org/grpc`, `connectrpc.com/connect`, `github.com/argos-io/argos`, `github.com/dop251/goja`, `github.com/eslizn/cbs`, or any admin/UI/script-runtime package is strictly prohibited repository-wide.
+Importing `google.golang.org/grpc`, `connectrpc.com/connect`, `github.com/argos-io/argos`, `github.com/eslizn/cbs`, or any admin/UI package is strictly prohibited repository-wide. Pure-Go `github.com/dop251/goja` is permitted exclusively inside `github.com/eslizn/society/provider` for sandboxed protocol challenge evaluation (no host filesystem/network/env globals and hard execution timeout) and remains prohibited in all other modules.
 
 ### Guardrail 2: Zero Environment Variable Reads
 
@@ -79,7 +79,7 @@ society/
 │   ├── seam/                   # 3 hexagonal seams: provider/, storage/, webhook/
 │   ├── security/               # SecretBox (AES-256-GCM/HKDF) + MediaSigner
 │   └── storage/memory/         # Built-in zero-dependency 7-interface storage.Store
-├── provider/                   # Shared zero-dep module hosting 13 flat providers + internal/
+├── provider/                   # Shared module hosting 13 flat providers + internal/ (pure-Go goja only)
 │   ├── wechat_personal/        # Isolated nested go.mod (pure-Go native Linux PC WeChat protocol)
 │   └── internal/               # Shared helpers (telegramcommon, xcommon)
 ├── sdk/                        # Only society/core: *sdk.Client and 12 live single-value sub-clients

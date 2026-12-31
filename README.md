@@ -4,12 +4,12 @@
 
 **One Go SDK for Instant Messaging & Social Platforms**
 
-Unify **official open APIs**, **native client protocols**, and **zero-login guest feeds** across WeChat, Telegram, X, TikTok, Douyin, Xiaohongshu, Xueqiu, and Dianping behind a single pluggable capability model.
+Unify **official open APIs**, **native client protocols**, and **zero-login guest feeds** across WeChat, Telegram, X, TikTok, Douyin, Xiaohongshu, Weibo, Xueqiu, and Dianping behind a single pluggable capability model.
 
 [![CI](https://github.com/eslizn/society/actions/workflows/ci.yml/badge.svg)](https://github.com/eslizn/society/actions/workflows/ci.yml)
 ![Go 1.27+](https://img.shields.io/badge/Go-1.27%2B-00ADD8?style=flat-square&logo=go&logoColor=white)
 ![Zero Core Dependencies](https://img.shields.io/badge/core_deps-0-2EA44F?style=flat-square)
-![Providers](https://img.shields.io/badge/providers-13-0969DA?style=flat-square)
+![Providers](https://img.shields.io/badge/providers-14-0969DA?style=flat-square)
 ![Capabilities](https://img.shields.io/badge/capabilities-83-8250DF?style=flat-square)
 [![License: MIT](https://img.shields.io/badge/license-MIT-6E7781?style=flat-square)](LICENSE)
 
@@ -60,14 +60,14 @@ Read-only toggles, bucketed cooldowns, 24-hour duplicate protection, encrypted c
 
 | Scenario | Capabilities & Actions | Platforms |
 |---|---|---|
-| 💬 **Direct & Group Messaging** | Send, edit, forward, recall, pin, search, and read history; mark conversations read | WeChat (Personal / OA), Telegram (User / Bot), Douyin Personal, X (API / Web) |
-| 👤 **Profiles, Shops & Stock Tickers** | Look up self, users, rooms, shops, and stock symbols; fetch QR codes; update profiles; sync directories | WeChat, Telegram, Douyin Personal, Xiaohongshu, Xueqiu, Dianping, X, TikTok |
-| 🤝 **Social Graph & Following** | List friends/followers; follow or unfollow users and shops; handle friend requests | WeChat Personal, Douyin Personal, Xiaohongshu, Xueqiu, Dianping, X |
+| 💬 **Direct & Group Messaging** | Send, edit, forward, recall, pin, search, and read history; mark conversations read | WeChat (Personal / OA), Telegram (User / Bot), Douyin Personal, Weibo, X (API / Web) |
+| 👤 **Profiles, Shops & Stock Tickers** | Look up self, users, rooms, shops, and stock symbols; fetch QR codes; update profiles; sync directories | WeChat, Telegram, Douyin Personal, Xiaohongshu, Weibo, Xueqiu, Dianping, X, TikTok |
+| 🤝 **Social Graph & Following** | List friends/followers; follow or unfollow users and shops; handle friend requests | WeChat Personal, Douyin Personal, Xiaohongshu, Weibo, Xueqiu, Dianping, X |
 | 🏠 **Group Room Administration** | Create and leave rooms; list, add, remove, and moderate members | WeChat Personal, Telegram (User / Bot) |
-| ✍️ **Content Publishing & Scheduling** | Publish text, images, galleries, videos, and HTML articles; manage remote drafts & schedules | WeChat OA, Telegram, Douyin (Personal / Open), Xiaohongshu, Xueqiu, TikTok, X |
-| ❤️ **Comments, Reviews & Reactions** | Browse and reply to comments or shop reviews; react, pin, recall, and delete items | WeChat, Telegram, Douyin, Xiaohongshu, Xueqiu, Dianping, X |
+| ✍️ **Content Publishing & Scheduling** | Publish text, images, galleries, videos, and HTML articles; manage remote drafts & schedules | WeChat OA, Telegram, Douyin (Personal / Open), Xiaohongshu, Weibo, Xueqiu, TikTok, X |
+| ❤️ **Comments, Reviews & Reactions** | Browse and reply to comments or shop reviews; react, pin, recall, and delete items | WeChat, Telegram, Douyin, Xiaohongshu, Weibo, Xueqiu, Dianping, X |
 | 📡 **Watch Rules & Local Scheduling** | Automatically monitor users, shops, or tickers for new posts and run durable local drafts/schedules | Available whenever a channel exposes the underlying read or publish capability |
-| 🔖 **Collections & Tags** | Bookmark items, attach personal notes, and manage contact labels, subscriber tags, or folders | WeChat, Douyin Personal, Xiaohongshu, Xueqiu, Dianping, X |
+| 🔖 **Collections & Tags** | Bookmark items, attach personal notes, and manage contact labels, subscriber tags, or folders | WeChat, Douyin Personal, Xiaohongshu, Weibo, Xueqiu, Dianping, X |
 | 📊 **Media, Metrics & Articles** | Upload/download media, read account/content/shop metrics, extract full-text articles, receive webhooks | All platforms (scoped to real upstream capabilities) |
 
 ---
@@ -84,10 +84,10 @@ Read-only toggles, bucketed cooldowns, 24-hour duplicate protection, encrypted c
 | **Telegram** | `telegram.bot` | `official` | `bot` | Bot token + webhook | Group automation, messaging & editing, channel publishing, reactions |
 | **Douyin** | `douyin.personal_web` | `private` | `personal` | QR code or Ticket | DMs, image/video publishing, drafts & schedules, comments, collections, metrics |
 | **Douyin** | `douyin.open_api` | `official` | `open_authorized` | OAuth2 or Ticket + webhook | Image/gallery/video publishing, comment replies & pinning, metrics |
-| **Xiaohongshu** | `xiaohongshu.personal_web` | `private` | `personal` | QR, SMS, or Ticket · _gateway read-only (10 caps)_ | Notes & videos, private-note drafts, scheduling, comments, collections, metrics |
+| **Xiaohongshu** | `xiaohongshu.personal_web` | `private` | `personal` | PC QR (cold-start + split poll), SMS, or Ticket · _gateway read-only (10 caps)_ | Notes & videos, private-note drafts, scheduling, comments, collections, metrics |
 | **Xueqiu** | `xueqiu.personal_web` | `private` | `personal` | Ticket · _anonymous read-only (10 caps)_ | User & stock-ticker feeds (e.g. `SH600519`), articles, publishing, bookmarks, metrics |
 | **Dianping** | `dianping.personal_web` | `private` | `personal` | Ticket · _gateway read-only (10–13 caps)_ | Shop profiles & reviews, user feeds, follow users/shops, saved shops & notes, metrics |
-| **Weibo** | `weibo.personal_web` | `private` | `personal` | QR code or Ticket | WebIM 1-on-1 DMs & group chats (`group:<gid>`), inbound polling, keepalive, feeds, publishing, comments, collections, metrics |
+| **Weibo** | `weibo.personal_web` | `private` | `personal` | Passport V2 / legacy QR code or Ticket | WebIM 1-on-1 DMs & group chats (`group:<gid>`), inbound polling, keepalive, feeds, publishing, comments, collections, metrics |
 | **X (Twitter)** | `x.api_v2` | `official` | `open_authorized` | OAuth2 or Ticket (plan-tier aware) | Tweets & threads, media, DMs, search, bookmarks, official metrics |
 | **X (Twitter)** | `x.web` | `private` | `personal` | Ticket · _guest fallback or `guest_only`_ | Zero-account user monitoring, DMs, threads, schedules, bookmark folders, articles |
 | **TikTok** | `tiktok.api` | `official` | `creator` | OAuth2 or Ticket + webhook | Video publishing, remote drafts, account & video metrics |
@@ -119,7 +119,7 @@ Legend: `●` Full support &nbsp;·&nbsp; `◐` Partial or fallback-gated &nbsp;
 | `mock.memory` | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 
 <details>
-<summary><b>Expand Full Capability Matrix (83 Capabilities × 13 Channels)</b></summary>
+<summary><b>Expand Full Capability Matrix (83 Capabilities × 14 Channels)</b></summary>
 
 <br>
 
@@ -127,91 +127,91 @@ Legend: `✓` Supported &nbsp;·&nbsp; `✓*` Available in read-only fallback mo
 
 > `draft.local`, `schedule.local`, and `watch.local` are provided automatically by the SDK whenever a channel supports the underlying read or publish capability.
 
-| Capability | wechat.<br>personal | wechat.<br>oa | telegram.<br>mtproto | telegram.<br>bot | douyin.<br>personal | douyin.<br>open | xhs.<br>personal | xueqiu.<br>personal | dianping.<br>personal | x.<br>api_v2 | x.<br>web | tiktok.<br>api | mock.<br>memory |
-|---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
-| `runtime.official_api` | — | ✓ | — | — | — | ✓ | — | — | — | ✓ | — | ✓ | ✓ |
-| `runtime.bot_api` | — | — | — | ✓ | — | — | — | — | — | — | — | — | ✓ |
-| `runtime.mtproto` | — | — | ✓ | — | — | — | — | — | — | — | — | — | ✓ |
-| `runtime.native_protocol` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
-| `runtime.private_web` | — | — | — | — | ✓ | — | ✓* | ✓* | ✓* | — | ✓* | — | ✓ |
-| `auth.qr` | ✓ | — | — | — | ✓ | — | ✓* | — | — | — | — | — | ✓ |
-| `auth.code` | — | — | ✓ | — | — | — | ✓* | — | — | — | — | — | ✓ |
-| `auth.oauth` | — | — | — | — | — | ✓ | — | — | — | ✓ | — | ✓ | ✓ |
-| `auth.ticket` | — | — | ✓ | — | ✓ | ✓ | ✓* | ✓* | ✓* | ✓ | ✓* | ✓ | ✓ |
-| `entity.read.self` | ✓ | — | — | — | ✓ | — | ✓ | ✓ | ✓* | ✓ | ✓ | ✓ | ✓ |
-| `entity.read.user` | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓* | ✓* | ✓* | ✓ | ✓* | — | ✓ |
-| `entity.read.conversation` | ✓ | — | ✓ | ✓ | ✓ | — | — | — | — | ✓ | ✓ | — | ✓ |
-| `entity.read.room` | ✓ | — | ✓ | ✓ | — | — | — | — | — | — | — | — | ✓ |
-| `entity.read.official_account` | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
-| `entity.read.shop` | — | — | — | — | — | — | — | — | ✓* | — | — | — | ✓ |
-| `entity.read.symbol` | — | — | — | — | — | — | — | ✓* | — | — | — | — | ✓ |
-| `entity.qr.self` | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
-| `entity.qr.room` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
-| `entity.sync` | ✓ | ✓ | ✓ | — | ✓ | — | ✓ | ✓ | — | — | — | — | ✓ |
-| `entity.write.self` | — | — | — | — | ✓ | — | ✓ | ✓ | ✓ | — | ✓ | — | ✓ |
-| `entity.write.user` | ✓ | ✓ | — | — | — | — | — | — | — | — | — | — | ✓ |
-| `entity.write.conversation` | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
-| `entity.write.room` | ✓ | — | ✓ | ✓ | — | — | — | — | — | — | — | — | ✓ |
-| `relation.read.follow` | — | — | — | — | ✓ | — | ✓ | ✓ | — | ✓ | ✓ | — | ✓ |
-| `relation.read.friend` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
-| `relation.read.block` | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
-| `relation.act.user` | — | — | — | — | ✓ | — | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ |
-| `relation.act.official_account` | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
-| `relation.act.shop` | — | — | — | — | — | — | — | — | ✓ | — | — | — | ✓ |
-| `relation.act.symbol` | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
-| `relation.act.friend` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
-| `room.members_read` | ✓ | — | ✓ | ✓ | — | — | — | — | — | — | — | — | ✓ |
-| `room.create` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
-| `room.leave` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
-| `room.members_add` | ✓ | — | ✓ | — | — | — | — | — | — | — | — | — | ✓ |
-| `room.members_remove` | ✓ | — | ✓ | ✓ | — | — | — | — | — | — | — | — | ✓ |
-| `room.moderate` | — | — | ✓ | ✓ | — | — | — | — | — | — | — | — | ✓ |
-| `messaging.history` | ✓ | — | ✓ | — | ✓ | — | — | — | — | ✓ | ✓ | — | ✓ |
-| `messaging.search` | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
-| `messaging.mark_read` | — | — | ✓ | — | ✓ | — | — | — | — | — | ✓ | — | ✓ |
-| `messaging.typing` | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
-| `messaging.send` | ✓ | ✓ | ✓ | ✓ | ✓ | — | — | — | — | ✓ | ✓ | — | ✓ |
-| `messaging.edit` | — | — | ✓ | ✓ | — | — | — | — | — | — | — | — | ✓ |
-| `messaging.forward` | ✓ | — | ✓ | ✓ | — | — | — | — | — | — | — | — | ✓ |
-| `content.read` | — | ✓ | — | — | ✓ | ✓ | ✓* | ✓* | ✓* | ✓ | ✓* | ✓ | ✓ |
-| `content.search` | — | — | — | — | ✓ | — | ✓* | ✓* | — | ✓ | ✓* | — | ✓ |
-| `comment.read` | — | ✓ | ✓ | — | ✓ | ✓ | ✓* | ✓* | ✓* | ✓ | ✓* | — | ✓ |
-| `publish.remote_draft` | — | ✓ | — | — | ✓ | — | ✓ | — | — | — | — | ✓ | ✓ |
-| `publish.text` | — | — | ✓ | ✓ | — | — | — | ✓ | — | ✓ | ✓ | — | ✓ |
-| `publish.image` | — | — | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓ | — | ✓ |
-| `publish.gallery` | — | — | — | — | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓ | — | ✓ |
-| `publish.video` | — | — | ✓ | ✓ | ✓ | ✓ | ✓ | — | — | ✓ | ✓ | ✓ | ✓ |
-| `publish.article_html` | — | ✓ | — | — | — | — | — | ✓ | — | — | — | — | ✓ |
-| `publish.review_shop` | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
-| `publish.remote_schedule` | — | — | — | — | ✓ | — | ✓ | — | — | — | ✓ | — | ✓ |
-| `comment.write` | — | ✓ | ✓ | — | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ |
-| `draft.local` | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
-| `schedule.local` | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
-| `watch.local` | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
-| `react.message` | — | — | ✓ | ✓ | — | — | — | — | — | — | — | — | ✓ |
-| `react.publication` | — | — | — | — | ✓ | — | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ |
-| `react.comment` | — | — | — | — | ✓ | — | ✓ | — | ✓ | — | — | — | ✓ |
-| `pin.conversation` | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
-| `pin.message` | — | — | ✓ | ✓ | — | — | — | — | — | — | — | — | ✓ |
-| `pin.publication` | — | — | — | — | ✓ | — | ✓ | ✓ | — | — | ✓ | — | ✓ |
-| `pin.comment` | — | ✓ | — | — | ✓ | ✓ | ✓ | — | — | — | — | — | ✓ |
-| `delete.message` | ✓ | — | ✓ | ✓ | — | — | — | — | — | — | — | — | ✓ |
-| `delete.publication` | — | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓ | — | ✓ |
-| `delete.comment` | — | ✓ | ✓ | — | ✓ | — | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ |
-| `delete.collection` | — | — | — | — | ✓ | — | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ |
-| `collection.read` | — | — | — | — | ✓ | — | ✓ | ✓ | ✓* | ✓ | ✓ | — | ✓ |
-| `collection.bookmark` | — | — | — | — | ✓ | — | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ |
-| `collection.note` | — | — | — | — | — | — | — | — | ✓ | — | — | — | ✓ |
-| `tag.read` | ✓ | ✓ | — | — | ✓ | — | — | — | ✓* | — | ✓ | — | ✓ |
-| `tag.manage` | ✓ | ✓ | — | — | — | — | — | — | — | — | — | — | ✓ |
-| `tag.assign` | ✓ | ✓ | — | — | — | — | — | — | — | — | — | — | ✓ |
-| `media.upload` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓ | — | ✓ |
-| `media.download` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓* | ✓* | ✓* | ✓ | ✓* | — | ✓ |
-| `insight.metrics.account` | — | ✓ | ✓ | — | ✓ | ✓ | ✓ | ✓ | ✓* | ✓ | ✓ | ✓ | ✓ |
-| `insight.metrics.content` | — | ✓ | ✓ | — | ✓ | ✓ | ✓* | ✓* | — | ✓ | ✓* | ✓ | ✓ |
-| `insight.metrics.entity` | — | — | — | — | — | — | — | — | ✓* | — | — | — | ✓ |
-| `insight.article_extract` | — | — | — | — | — | — | — | ✓* | ✓* | — | ✓* | — | ✓ |
-| `webhook.inbound` | — | ✓ | — | ✓ | — | ✓ | — | — | — | — | — | ✓ | ✓ |
+| Capability | wechat.<br>personal | wechat.<br>oa | telegram.<br>mtproto | telegram.<br>bot | douyin.<br>personal | douyin.<br>open | xhs.<br>personal | xueqiu.<br>personal | dianping.<br>personal | weibo.<br>personal | x.<br>api_v2 | x.<br>web | tiktok.<br>api | mock.<br>memory |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| `runtime.official_api` | — | ✓ | — | — | — | ✓ | — | — | — | — | ✓ | — | ✓ | ✓ |
+| `runtime.bot_api` | — | — | — | ✓ | — | — | — | — | — | — | — | — | — | ✓ |
+| `runtime.mtproto` | — | — | ✓ | — | — | — | — | — | — | — | — | — | — | ✓ |
+| `runtime.native_protocol` | ✓ | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| `runtime.private_web` | — | — | — | — | ✓ | — | ✓* | ✓* | ✓* | ✓ | — | ✓* | — | ✓ |
+| `auth.qr` | ✓ | — | — | — | ✓ | — | ✓* | — | — | ✓ | — | — | — | ✓ |
+| `auth.code` | — | — | ✓ | — | — | — | ✓* | — | — | — | — | — | — | ✓ |
+| `auth.oauth` | — | — | — | — | — | ✓ | — | — | — | — | ✓ | — | ✓ | ✓ |
+| `auth.ticket` | — | — | ✓ | — | ✓ | ✓ | ✓* | ✓* | ✓* | ✓ | ✓ | ✓* | ✓ | ✓ |
+| `entity.read.self` | ✓ | — | — | — | ✓ | — | ✓ | ✓ | ✓* | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `entity.read.user` | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓* | ✓* | ✓* | ✓ | ✓ | ✓* | — | ✓ |
+| `entity.read.conversation` | ✓ | — | ✓ | ✓ | ✓ | — | — | — | — | ✓ | ✓ | ✓ | — | ✓ |
+| `entity.read.room` | ✓ | — | ✓ | ✓ | — | — | — | — | — | ✓ | — | — | — | ✓ |
+| `entity.read.official_account` | — | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| `entity.read.shop` | — | — | — | — | — | — | — | — | ✓* | — | — | — | — | ✓ |
+| `entity.read.symbol` | — | — | — | — | — | — | — | ✓* | — | — | — | — | — | ✓ |
+| `entity.qr.self` | — | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| `entity.qr.room` | ✓ | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| `entity.sync` | ✓ | ✓ | ✓ | — | ✓ | — | ✓ | ✓ | — | ✓ | — | — | — | ✓ |
+| `entity.write.self` | — | — | — | — | ✓ | — | ✓ | ✓ | ✓ | — | — | ✓ | — | ✓ |
+| `entity.write.user` | ✓ | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| `entity.write.conversation` | — | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| `entity.write.room` | ✓ | — | ✓ | ✓ | — | — | — | — | — | — | — | — | — | ✓ |
+| `relation.read.follow` | — | — | — | — | ✓ | — | ✓ | ✓ | — | ✓ | ✓ | ✓ | — | ✓ |
+| `relation.read.friend` | ✓ | — | — | — | — | — | — | — | — | ✓ | — | — | — | ✓ |
+| `relation.read.block` | — | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| `relation.act.user` | — | — | — | — | ✓ | — | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ |
+| `relation.act.official_account` | — | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| `relation.act.shop` | — | — | — | — | — | — | — | — | ✓ | — | — | — | — | ✓ |
+| `relation.act.symbol` | — | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| `relation.act.friend` | ✓ | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| `room.members_read` | ✓ | — | ✓ | ✓ | — | — | — | — | — | — | — | — | — | ✓ |
+| `room.create` | ✓ | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| `room.leave` | ✓ | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| `room.members_add` | ✓ | — | ✓ | — | — | — | — | — | — | — | — | — | — | ✓ |
+| `room.members_remove` | ✓ | — | ✓ | ✓ | — | — | — | — | — | — | — | — | — | ✓ |
+| `room.moderate` | — | — | ✓ | ✓ | — | — | — | — | — | — | — | — | — | ✓ |
+| `messaging.history` | ✓ | — | ✓ | — | ✓ | — | — | — | — | ✓ | ✓ | ✓ | — | ✓ |
+| `messaging.search` | ✓ | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| `messaging.mark_read` | — | — | ✓ | — | ✓ | — | — | — | — | ✓ | — | ✓ | — | ✓ |
+| `messaging.typing` | — | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| `messaging.send` | ✓ | ✓ | ✓ | ✓ | ✓ | — | — | — | — | ✓ | ✓ | ✓ | — | ✓ |
+| `messaging.edit` | — | — | ✓ | ✓ | — | — | — | — | — | — | — | — | — | ✓ |
+| `messaging.forward` | ✓ | — | ✓ | ✓ | — | — | — | — | — | — | — | — | — | ✓ |
+| `content.read` | — | ✓ | — | — | ✓ | ✓ | ✓* | ✓* | ✓* | ✓ | ✓ | ✓* | ✓ | ✓ |
+| `content.search` | — | — | — | — | ✓ | — | ✓* | ✓* | — | ✓ | ✓ | ✓* | — | ✓ |
+| `comment.read` | — | ✓ | ✓ | — | ✓ | ✓ | ✓* | ✓* | ✓* | ✓ | ✓ | ✓* | — | ✓ |
+| `publish.remote_draft` | — | ✓ | — | — | ✓ | — | ✓ | — | — | — | — | — | ✓ | ✓ |
+| `publish.text` | — | — | ✓ | ✓ | — | — | — | ✓ | — | ✓ | ✓ | ✓ | — | ✓ |
+| `publish.image` | — | — | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓ | ✓ | — | ✓ |
+| `publish.gallery` | — | — | — | — | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓ | ✓ | — | ✓ |
+| `publish.video` | — | — | ✓ | ✓ | ✓ | ✓ | ✓ | — | — | — | ✓ | ✓ | ✓ | ✓ |
+| `publish.article_html` | — | ✓ | — | — | — | — | — | ✓ | — | — | — | — | — | ✓ |
+| `publish.review_shop` | — | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| `publish.remote_schedule` | — | — | — | — | ✓ | — | ✓ | — | — | — | — | ✓ | — | ✓ |
+| `comment.write` | — | ✓ | ✓ | — | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ |
+| `draft.local` | — | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| `schedule.local` | — | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| `watch.local` | — | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| `react.message` | — | — | ✓ | ✓ | — | — | — | — | — | — | — | — | — | ✓ |
+| `react.publication` | — | — | — | — | ✓ | — | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ |
+| `react.comment` | — | — | — | — | ✓ | — | ✓ | — | ✓ | — | — | — | — | ✓ |
+| `pin.conversation` | — | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| `pin.message` | — | — | ✓ | ✓ | — | — | — | — | — | — | — | — | — | ✓ |
+| `pin.publication` | — | — | — | — | ✓ | — | ✓ | ✓ | — | — | — | ✓ | — | ✓ |
+| `pin.comment` | — | ✓ | — | — | ✓ | ✓ | ✓ | — | — | — | — | — | — | ✓ |
+| `delete.message` | ✓ | — | ✓ | ✓ | — | — | — | — | — | — | — | — | — | ✓ |
+| `delete.publication` | — | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓ | ✓ | — | ✓ |
+| `delete.comment` | — | ✓ | ✓ | — | ✓ | — | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ |
+| `delete.collection` | — | — | — | — | ✓ | — | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ |
+| `collection.read` | — | — | — | — | ✓ | — | ✓ | ✓ | ✓* | ✓ | ✓ | ✓ | — | ✓ |
+| `collection.bookmark` | — | — | — | — | ✓ | — | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ |
+| `collection.note` | — | — | — | — | — | — | — | — | ✓ | — | — | — | — | ✓ |
+| `tag.read` | ✓ | ✓ | — | — | ✓ | — | — | — | ✓* | — | — | ✓ | — | ✓ |
+| `tag.manage` | ✓ | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| `tag.assign` | ✓ | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| `media.upload` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓ | ✓ | — | ✓ |
+| `media.download` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓* | ✓* | ✓* | ✓ | ✓ | ✓* | — | ✓ |
+| `insight.metrics.account` | — | ✓ | ✓ | — | ✓ | ✓ | ✓ | ✓ | ✓* | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `insight.metrics.content` | — | ✓ | ✓ | — | ✓ | ✓ | ✓* | ✓* | — | ✓ | ✓ | ✓* | ✓ | ✓ |
+| `insight.metrics.entity` | — | — | — | — | — | — | — | — | ✓* | — | — | — | — | ✓ |
+| `insight.article_extract` | — | — | — | — | — | — | — | ✓* | ✓* | — | — | ✓* | — | ✓ |
+| `webhook.inbound` | — | ✓ | — | ✓ | — | ✓ | — | — | — | — | — | — | ✓ | ✓ |
 
 </details>
 

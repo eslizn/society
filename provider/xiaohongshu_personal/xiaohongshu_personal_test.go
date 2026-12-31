@@ -2,9 +2,15 @@ package xiaohongshupersonal
 
 import (
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/des"
+	"crypto/ecdh"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/crc32"
@@ -549,5 +555,415 @@ func TestXiaohongshuQRPollingRefreshAndRiskFallback(t *testing.T) {
 	}
 	if cur, err := auth.GetAuth(ctx, ch4.SessionID); err != nil || cur.Kind != domain.AuthStepKindCanceled {
 		t.Fatalf("expected canceled state after CancelAuth, got cur=%+v err=%v", cur, err)
+	}
+}
+
+func encryptTestSSK(t *testing.T, serverPriv *ecdh.PrivateKey, clientPubB64 string, plain []byte) string {
+	t.Helper()
+	clientPubBytes, err := base64.StdEncoding.DecodeString(clientPubB64)
+	if err != nil {
+		t.Fatalf("decode client pub: %v", err)
+	}
+	clientPub, err := ecdh.X25519().NewPublicKey(clientPubBytes)
+	if err != nil {
+		t.Fatalf("parse client pub: %v", err)
+	}
+	shared, err := serverPriv.ECDH(clientPub)
+	if err != nil {
+		t.Fatalf("ecdh: %v", err)
+	}
+	block, err := aes.NewCipher(shared)
+	if err != nil {
+		t.Fatalf("aes: %v", err)
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		t.Fatalf("gcm: %v", err)
+	}
+	nonce := make([]byte, 12)
+	for i := range nonce {
+		nonce[i] = byte(i + 1)
+	}
+	sealed := gcm.Seal(nonce, nonce, plain, nil)
+	return base64.StdEncoding.EncodeToString(sealed)
+}
+
+func TestXhshowCryptoTiersSSKB1AndWebProfile(t *testing.T) {
+	cfg := DefaultCryptoConfig()
+	signer := NewXhshowSigner(cfg)
+	a1 := GenerateA1(time.Date(2026, 12, 31, 5, 0, 0, 0, time.UTC))
+	sm := NewSessionManager(cfg, time.Date(2026, 12, 31, 5, 0, 0, 0, time.UTC))
+
+	// 1. All 3 MNS tiers and x-s-common options (omitB1, x10, x12, omitTrace).
+	cases := []struct {
+		profile    string
+		wantPrefix string
+		omitB1     bool
+		omitTrace  bool
+		dslPair    string
+	}{
+		{"security_initial", "mns0201_", true, true, ""},
+		{"security_callback", "mns0101_", true, false, "1700000000000;98765"},
+		{"qrcode_create", "mns0301_", true, false, "1700000000000;98765"},
+	}
+	for idx, tc := range cases {
+		hdr, err := signer.SignHeaders(SignHeadersRequest{
+			Method:     http.MethodPost,
+			Host:       "edith.xiaohongshu.com",
+			URI:        "/api/sns/web/v1/login/qrcode/create",
+			Cookies:    map[string]string{"a1": a1},
+			Payload:    map[string]any{"qr_type": 1},
+			Timestamp:  time.Date(2026, 12, 31, 5, 0, idx, 0, time.UTC),
+			Session:    sm,
+			MNSProfile: tc.profile,
+			OmitB1:     tc.omitB1,
+			OmitTrace:  tc.omitTrace,
+			DSLPair:    tc.dslPair,
+		})
+		if err != nil {
+			t.Fatalf("SignHeaders(%s): %v", tc.profile, err)
+		}
+		xsDecoded, err := signer.DecodeXS(hdr.Get("x-s"))
+		if err != nil {
+			t.Fatalf("DecodeXS(%s): %v", tc.profile, err)
+		}
+		if got := xsDecoded["x3"].(string); !strings.HasPrefix(got, tc.wantPrefix) {
+			t.Fatalf("profile %s x3 = %q, want prefix %q", tc.profile, got, tc.wantPrefix)
+		}
+		xscRaw, err := signer.DecodeCustomB64(hdr.Get("x-s-common"))
+		if err != nil {
+			t.Fatalf("DecodeCustomB64(x-s-common): %v", err)
+		}
+		var xscObj map[string]any
+		if err := json.Unmarshal(xscRaw, &xscObj); err != nil {
+			t.Fatalf("unmarshal x-s-common: %v", err)
+		}
+		if tc.omitB1 {
+			if xscObj["x8"] != nil {
+				t.Fatalf("expected x8=null for omitB1, got %#v", xscObj["x8"])
+			}
+			if int32(xscObj["x9"].(float64)) != CRC32JSInt("null") {
+				t.Fatalf("expected x9=CRC32JSInt(null), got %v", xscObj["x9"])
+			}
+		}
+		if int(xscObj["x10"].(float64)) != idx+1 {
+			t.Fatalf("expected monotonic x10=%d, got %v", idx+1, xscObj["x10"])
+		}
+		if tc.dslPair != "" && xscObj["x12"] != tc.dslPair {
+			t.Fatalf("expected x12=%q, got %#v", tc.dslPair, xscObj["x12"])
+		}
+		if tc.omitTrace && (hdr.Get("x-b3-traceid") != "" || hdr.Get("x-xray-traceid") != "") {
+			t.Fatalf("expected trace headers omitted for %s", tc.profile)
+		}
+	}
+
+	// 2. B1 v3.5.6 RC4 + Latin-1->UTF-8 encoding round-trip.
+	b1 := signer.GenerateB1(map[string]string{"a1": a1}, cfg.DefaultUserAgent, 1790000000000)
+	b1UTF8, err := signer.DecodeCustomB64(b1)
+	if err != nil {
+		t.Fatalf("DecodeCustomB64(b1): %v", err)
+	}
+	// Convert UTF-8 back to Latin-1 raw bytes before RC4 decryption.
+	var b1Raw []byte
+	for _, r := range string(b1UTF8) {
+		b1Raw = append(b1Raw, byte(r))
+	}
+	b1Plain := string(rc4Bytes([]byte(cfg.B1SecretKey), b1Raw))
+	if !strings.Contains(b1Plain, `"x42":"3.5.6"`) || !strings.Contains(b1Plain, `"x84":""`) {
+		t.Fatalf("unexpected decoded b1 JSON: %s", b1Plain)
+	}
+
+	// 3. X25519 + AES-256-GCM webSsk handshake and x6/x7 envelope generation.
+	kp, err := GenerateSSKKeyPair()
+	if err != nil {
+		t.Fatalf("GenerateSSKKeyPair: %v", err)
+	}
+	serverPriv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("server keygen: %v", err)
+	}
+	serverPubHex := hex.EncodeToString(serverPriv.PublicKey().Bytes())
+	secret := []byte("0123456789abcdef0123456789abcdef")
+	encSSK := encryptTestSSK(t, serverPriv, kp.PublicB64, secret)
+	if len(encSSK) != 80 {
+		t.Fatalf("expected 80-char base64 encrypted SSK, got %d", len(encSSK))
+	}
+	decSSK, err := kp.DecryptSSK(encSSK, serverPubHex)
+	if err != nil {
+		t.Fatalf("DecryptSSK: %v", err)
+	}
+	if decSSK != base64.StdEncoding.EncodeToString(secret) {
+		t.Fatalf("DecryptSSK mismatch")
+	}
+	hdrSSK, err := signer.SignHeaders(SignHeadersRequest{
+		Method:    http.MethodPost,
+		URI:       "/api/sns/web/v1/login/qrcode/create",
+		Cookies:   map[string]string{"a1": a1},
+		Payload:   map[string]any{"qr_type": 1},
+		Timestamp: time.Date(2026, 12, 31, 5, 0, 0, 0, time.UTC),
+		WebSSK:    decSSK,
+		DeviceTag: "dev-tag-1",
+	})
+	if err != nil {
+		t.Fatalf("SignHeaders with webSsk: %v", err)
+	}
+	decodedSSKXS, err := signer.DecodeXS(hdrSSK.Get("x-s"))
+	if err != nil {
+		t.Fatalf("DecodeXS with webSsk: %v", err)
+	}
+	if decodedSSKXS["x5"] != "dev-tag-1" || decodedSSKXS["x6"] == nil || decodedSSKXS["x7"] == nil {
+		t.Fatalf("expected x5/x6/x7 in XYS_ envelope, got %#v", decodedSSKXS)
+	}
+
+	// 4. DES-ECB ZeroPadding webprofile builder.
+	wpBody, err := BuildWebProfilePayload(WebProfileRequest{
+		Cookies:   map[string]string{"a1": a1, "websectiga": "abcd", "sec_poison_id": "uuid-1"},
+		UserAgent: cfg.DefaultUserAgent,
+		PageURL:   "https://www.xiaohongshu.com/explore",
+		WebBuild:  "6.57.6",
+		Timestamp: time.UnixMilli(1790000000000),
+	})
+	if err != nil {
+		t.Fatalf("BuildWebProfilePayload: %v", err)
+	}
+	ctBytes, err := hex.DecodeString(wpBody["profileData"].(string))
+	if err != nil || len(ctBytes)%des.BlockSize != 0 {
+		t.Fatalf("invalid webprofile DES hex output: err=%v len=%d", err, len(ctBytes))
+	}
+	blk, _ := des.NewCipher([]byte(webProfileDESKey))
+	plainPadded := make([]byte, len(ctBytes))
+	for off := 0; off < len(ctBytes); off += des.BlockSize {
+		blk.Decrypt(plainPadded[off:off+des.BlockSize], ctBytes[off:off+des.BlockSize])
+	}
+	b64Str := strings.TrimRight(string(plainPadded), "\x00")
+	fieldsJSON, err := base64.StdEncoding.DecodeString(b64Str)
+	if err != nil {
+		t.Fatalf("base64 decode webprofile fields: %v", err)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(fieldsJSON, &fields); err != nil {
+		t.Fatalf("unmarshal webprofile fields: %v", err)
+	}
+	if fields["x42"] != "3.5.6" || !strings.Contains(fmt.Sprint(fields["x57"]), "websectiga=abcd") {
+		t.Fatalf("unexpected webprofile fields: x42=%v x57=%v", fields["x42"], fields["x57"])
+	}
+}
+
+func TestEvalWebSecTigaGoja(t *testing.T) {
+	ctx := context.Background()
+	want := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	script := fmt.Sprintf(`
+		if (navigator.webdriver !== false) throw new Error("webdriver");
+		if (navigator.platform !== "Win32") throw new Error("platform");
+		if (location.hostname !== "www.xiaohongshu.com") throw new Error("location");
+		if (Function.prototype.toString.call(document.createElement).indexOf("[native code]") === -1) throw new Error("native spoof");
+		var threw = false;
+		try { document.createElement("div").appendChild({}); } catch (e) { threw = e instanceof TypeError; }
+		if (!threw) throw new Error("appendChild");
+		if (btoa(atob("aGVsbG8=")) !== "aGVsbG8=") throw new Error("atob/btoa");
+		window.seccallback("%s");
+	`, want)
+	got, err := EvalWebSecTigaGoja(ctx, script, "https://www.xiaohongshu.com/explore", DefaultCryptoConfig().DefaultUserAgent)
+	if err != nil {
+		t.Fatalf("EvalWebSecTigaGoja: %v", err)
+	}
+	if got != want {
+		t.Fatalf("EvalWebSecTigaGoja = %q, want %q", got, want)
+	}
+
+	_, err = evalWebSecTigaGojaWithTimeout(ctx, "while (true) {}", "https://www.xiaohongshu.com/explore", "", 50*time.Millisecond)
+	if !errors.Is(err, domain.ErrUpstreamTemporary) {
+		t.Fatalf("expected ErrUpstreamTemporary on goja timeout, got %v", err)
+	}
+}
+
+func TestXiaohongshuFullColdStartQRChain(t *testing.T) {
+	serverPriv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("server keygen: %v", err)
+	}
+	serverPubHex := hex.EncodeToString(serverPriv.PublicKey().Bytes())
+	wantSecret := []byte("abcdefghijklmnopqrstuvwxyz012345")
+	wantSSKB64 := base64.StdEncoding.EncodeToString(wantSecret)
+	wantTiga := "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+	signer := NewXhshowSigner(DefaultCryptoConfig())
+
+	var (
+		mu             sync.Mutex
+		steps          []string
+		userinfoPolls  int
+		statusCalls    int
+		createCookie   string
+		createXSC      map[string]any
+		createHasSSK   bool
+		statusGotMode  bool
+		statusModeVal  string
+		statusClientPK string
+		persisted      = map[string]any{}
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		steps = append(steps, r.Method+" "+r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/", "/explore":
+			http.SetCookie(w, &http.Cookie{Name: "abRequestId", Value: "ab-req-1"})
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte("<html></html>"))
+		case "/api/p/pj", "/api/redcaptcha/v2/getconfig", "/api/sec/v1/sbtsource":
+			_, _ = w.Write([]byte(`{"success":true,"code":0,"data":{}}`))
+		case "/api/sec/v1/scripting":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body["type"] == "ds" {
+				_, _ = w.Write([]byte(`{"success":true,"code":0,"data":"function getdss(){return '123456'}"}`))
+			} else {
+				fmt.Fprintf(w, `{"success":true,"code":0,"data":{"data":"window.seccallback('%s');"}}`, wantTiga)
+			}
+		case "/api/sns/web/v1/login/activate":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if cpk, _ := body["client_public_key_base64"].(string); cpk != "" {
+				enc := encryptTestSSK(t, serverPriv, cpk, []byte("visitor-secret-0123456789abcdef!"))
+				fmt.Fprintf(w, `{"success":true,"code":0,"data":{"session":"visitor-ws","ssk":"%s","server_public_key":"%s"}}`, enc, serverPubHex)
+				return
+			}
+			_, _ = w.Write([]byte(`{"success":true,"code":0,"data":{}}`))
+		case "/api/sec/v1/shield/webprofile":
+			if !strings.Contains(r.Header.Get("Cookie"), "websectiga="+wantTiga) {
+				t.Errorf("expected websectiga cookie on webprofile, got %q", r.Header.Get("Cookie"))
+			}
+			_, _ = w.Write([]byte(`{"success":true,"code":0,"data":{"gid":"gid-from-profile"}}`))
+		case "/api/sns/web/v1/login/qrcode/create":
+			createCookie = r.Header.Get("Cookie")
+			if xscRaw, err := signer.DecodeCustomB64(r.Header.Get("x-s-common")); err == nil {
+				_ = json.Unmarshal(xscRaw, &createXSC)
+			}
+			if xsObj, err := signer.DecodeXS(r.Header.Get("x-s")); err == nil {
+				createHasSSK = xsObj["x6"] != nil && xsObj["x7"] != nil
+			}
+			_, _ = w.Write([]byte(`{"success":true,"code":0,"data":{"qr_id":"qr-cold","code":"code-cold","url":"https://www.xiaohongshu.com/mobile/login?qrId=qr-cold&xhs_code=code-cold"}}`))
+		case "/api/qrcode/userinfo":
+			userinfoPolls++
+			switch userinfoPolls {
+			case 1:
+				_, _ = w.Write([]byte(`{"success":true,"code":0,"data":{"codeStatus":0}}`))
+			case 2:
+				_, _ = w.Write([]byte(`{"success":true,"code":0,"data":{"codeStatus":1}}`))
+			default:
+				_, _ = w.Write([]byte(`{"success":true,"code":0,"data":{"codeStatus":2}}`))
+			}
+		case "/api/sns/web/v1/login/qrcode/status":
+			statusCalls++
+			_, statusGotMode = r.Header["X-Login-Mode"]
+			statusModeVal = r.Header.Get("X-Login-Mode")
+			statusClientPK = r.URL.Query().Get("client_public_key_base64")
+			enc := encryptTestSSK(t, serverPriv, statusClientPK, wantSecret)
+			fmt.Fprintf(w, `{"success":true,"code":0,"data":{"code_status":2,"login_info":{"user_id":"u-cold","session":"auth-ws","secure_session":"sec-cold","ssk":"%s","server_public_key":"%s"}}}`, enc, serverPubHex)
+		case "/api/sns/web/v2/user/me":
+			_, _ = w.Write([]byte(`{"success":true,"code":0,"data":{"user_id":"u-cold","nickname":"Cold User","guest":false}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	factory := NewFactory(WithHTTPClient(srv.Client()))
+	ctx := context.Background()
+	drv, err := factory.NewDriver(ctx, provider.AccountConfig{
+		AccountID: "xhs-cold-qr",
+		Config: map[string]any{
+			"api_base_url":          srv.URL,
+			"auth_poll_interval_ms": 20,
+			"max_qr_refreshes":      1,
+		},
+	}, provider.HostServices{
+		PersistSessionConfig: func(_ context.Context, patch map[string]any, _ []string) error {
+			mu.Lock()
+			for k, v := range patch {
+				persisted[k] = v
+			}
+			mu.Unlock()
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := drv.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = drv.Stop(ctx) }()
+
+	// Verify cold-start visitor session is never exposed as authenticated.
+	ht := drv.(*Driver).transport.(*HTTPTransport)
+	auth := drv.(provider.AuthPort)
+	ch, err := auth.StartAuth(ctx, provider.StartAuthRequest{Method: domain.AuthMethodQR})
+	if err != nil {
+		t.Fatalf("StartAuth(qr): %v", err)
+	}
+	if exp := ht.ExportCredentials(); exp.WebSession != "" {
+		t.Fatalf("visitor web_session must not be exported as authenticated, got %q", exp.WebSession)
+	}
+
+	stream, err := auth.WatchAuth(ctx, ch.SessionID)
+	if err != nil {
+		t.Fatalf("WatchAuth: %v", err)
+	}
+	var gotDone bool
+	for ev := range stream {
+		if ev.Kind == domain.AuthStepKindCompleted {
+			gotDone = true
+		}
+	}
+	if !gotDone {
+		t.Fatalf("expected QR flow to complete")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if !strings.Contains(createCookie, "gid=gid-from-profile") || !strings.Contains(createCookie, "websectiga="+wantTiga) {
+		t.Fatalf("expected gid and websectiga on qrcode/create, got %q", createCookie)
+	}
+	if createXSC["x8"] != nil || !strings.HasSuffix(fmt.Sprint(createXSC["x12"]), ";123456") {
+		t.Fatalf("expected x8=null and x12 ending with ;123456 on qrcode/create, got %#v", createXSC)
+	}
+	if !createHasSSK {
+		t.Fatalf("expected x6/x7 derived from activate webSsk on qrcode/create")
+	}
+	if userinfoPolls != 3 || statusCalls != 1 {
+		t.Fatalf("expected split polling (userinfo=3, status=1), got userinfo=%d status=%d", userinfoPolls, statusCalls)
+	}
+	if !statusGotMode || statusModeVal != "" || statusClientPK == "" {
+		t.Fatalf("expected x-login-mode='' and client_public_key_base64 on status call, got has=%v val=%q pk=%q", statusGotMode, statusModeVal, statusClientPK)
+	}
+	if persisted["web_ssk"] != wantSSKB64 {
+		t.Fatalf("expected persisted web_ssk=%q, got %#v", wantSSKB64, persisted["web_ssk"])
+	}
+	if !strings.Contains(fmt.Sprint(persisted["cookie"]), "auth-ws") {
+		t.Fatalf("expected auth-ws persisted in cookie, got %#v", persisted["cookie"])
+	}
+	for _, wantStep := range []string{
+		"GET /",
+		"GET /explore",
+		"POST /api/p/pj",
+		"POST /api/redcaptcha/v2/getconfig",
+		"POST /api/sec/v1/sbtsource",
+		"POST /api/sec/v1/shield/webprofile",
+		"POST /api/sns/web/v1/login/qrcode/create",
+		"POST /api/qrcode/userinfo",
+		"GET /api/sns/web/v1/login/qrcode/status",
+	} {
+		found := false
+		for _, s := range steps {
+			if s == wantStep {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("missing expected cold-start step %q in %v", wantStep, steps)
+		}
 	}
 }

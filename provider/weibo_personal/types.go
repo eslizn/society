@@ -13,7 +13,8 @@ import (
 
 const (
 	defaultAPIBaseURL    = "https://weibo.com"
-	defaultSSOBaseURL    = "https://login.sina.com.cn"
+	defaultSSOBaseURL    = "https://passport.weibo.com"
+	legacySSOBaseURL     = "https://login.sina.com.cn"
 	defaultIMBaseURL     = "https://api.weibo.com"
 	defaultUploadBaseURL = "https://picupload.weibo.com"
 	defaultUserAgent     = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -320,13 +321,15 @@ func isWeiboHost(rawURL string) bool {
 		h == "sinaimg.cn" || strings.HasSuffix(h, ".sinaimg.cn")
 }
 
-// QRSession describes a newly created Sina SSO QR login challenge.
+// QRSession describes a newly created Weibo Passport V2 or Sina SSO QR login challenge.
 type QRSession struct {
 	QRID      string
 	ImageURL  string
 	ScanURL   string
 	PNGBytes  []byte
 	ExpiresAt time.Time
+	Mode      string // "v2" | "v1"
+	SSOBase   string
 }
 
 // QRCheckResult captures the polled state of a Sina SSO QR login session.

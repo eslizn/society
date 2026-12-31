@@ -188,8 +188,18 @@ func checkModuleDependencies(root string) doctorCheck {
 		"google.golang.org/grpc",
 		"connectrpc.com/connect",
 		"github.com/argos-io/argos",
-		"github.com/dop251/goja",
 		"github.com/eslizn/cbs",
+	}
+
+	allowedProviderDeps := map[string]bool{
+		"github.com/eslizn/society/core":                true,
+		"github.com/eslizn/society/testing/societytest": true,
+		"github.com/dop251/goja":                        true,
+		"github.com/dlclark/regexp2":                    true,
+		"github.com/dlclark/regexp2/v2":                 true,
+		"github.com/go-sourcemap/sourcemap":             true,
+		"github.com/google/pprof":                       true,
+		"golang.org/x/text":                             true,
 	}
 
 	var violations []string
@@ -231,7 +241,7 @@ func checkModuleDependencies(root string) doctorCheck {
 			case "github.com/eslizn/society/tools/dev":
 				violations = append(violations, fmt.Sprintf("%s: tools/dev must have zero dependencies, found %q", modDir, dep))
 			case "github.com/eslizn/society/provider":
-				if dep != "github.com/eslizn/society/core" && dep != "github.com/eslizn/society/testing/societytest" {
+				if !allowedProviderDeps[dep] {
 					violations = append(violations, fmt.Sprintf("%s: %s forbids external dependency %q", modDir, parsed.Module, dep))
 				}
 			case "github.com/eslizn/society/provider/wechat_personal":
@@ -239,7 +249,8 @@ func checkModuleDependencies(root string) doctorCheck {
 				case "github.com/eslizn/society",
 					"github.com/eslizn/society/sdk",
 					"github.com/eslizn/society/provider",
-					"github.com/eslizn/society/tools/dev":
+					"github.com/eslizn/society/tools/dev",
+					"github.com/dop251/goja":
 					violations = append(violations, fmt.Sprintf("%s: isolated %s forbids dependency %q", modDir, parsed.Module, dep))
 				}
 			}

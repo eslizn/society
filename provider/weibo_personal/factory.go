@@ -50,7 +50,7 @@ var configSchema = json.RawMessage(`{
     "max_qr_refreshes": {"type": "integer", "title": "Max QR Auto-Refreshes", "default": 3},
     "user_agent": {"type": "string", "title": "User-Agent"},
     "api_base_url": {"type": "string", "title": "API Base URL", "default": "https://weibo.com"},
-    "sso_base_url": {"type": "string", "title": "SSO Base URL", "default": "https://login.sina.com.cn"},
+    "sso_base_url": {"type": "string", "title": "SSO Base URL", "default": "https://passport.weibo.com"},
     "im_base_url": {"type": "string", "title": "WebIM Base URL", "default": "https://api.weibo.com"},
     "upload_base_url": {"type": "string", "title": "Upload Base URL", "default": "https://picupload.weibo.com"}
   }

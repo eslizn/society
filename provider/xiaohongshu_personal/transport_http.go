@@ -3,12 +3,14 @@ package xiaohongshupersonal
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -23,6 +25,8 @@ const (
 	maxCachedXSecToks = 1024
 )
 
+var dsValuePattern = regexp.MustCompile(`function\s+getdss\s*\(\s*\)\s*\{\s*return\s+['"](\d+)['"]`)
+
 // HTTPTransport implements Transport against Xiaohongshu Web, Creator Center,
 // and an optional rnote.dev-compatible data gateway (inspired by mom-index).
 type HTTPTransport struct {
@@ -32,12 +36,18 @@ type HTTPTransport struct {
 	session *SessionManager
 	now     func() time.Time
 
-	mu         sync.RWMutex
-	cookies    map[string]string
-	b1         string
-	selfID     string
-	xsecTokens map[string]string
-	xsecOrder  []string
+	mu             sync.RWMutex
+	cookies        map[string]string
+	b1             string
+	webSSK         string
+	dslPair        string
+	deviceTag      string
+	visitorSession string
+	sskKeyPair     *SSKKeyPair
+	webSecTigaFn   WebSecTigaFunc
+	selfID         string
+	xsecTokens     map[string]string
+	xsecOrder      []string
 }
 
 // NewHTTPTransport creates a live signed HTTP transport for xiaohongshu.personal_web.
@@ -79,15 +89,28 @@ func NewHTTPTransport(cfg Config, client *http.Client, signer RequestSigner, now
 		cookies["webId"] = GenerateWebID(cookies["a1"])
 	}
 	return &HTTPTransport{
-		cfg:        cfg,
-		client:     client,
-		signer:     signer,
-		session:    NewSessionManager(cryptoCfg, now()),
-		now:        now,
-		cookies:    cookies,
-		b1:         cfg.B1,
-		xsecTokens: make(map[string]string),
+		cfg:          cfg,
+		client:       client,
+		signer:       signer,
+		session:      NewSessionManager(cryptoCfg, now()),
+		now:          now,
+		cookies:      cookies,
+		b1:           cfg.B1,
+		webSSK:       cfg.WebSSK,
+		webSecTigaFn: EvalWebSecTigaGoja,
+		xsecTokens:   make(map[string]string),
 	}
+}
+
+// SetWebSecTigaFunc overrides the dynamic scripting evaluator used during QR login.
+func (h *HTTPTransport) SetWebSecTigaFunc(fn WebSecTigaFunc) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if fn == nil {
+		h.webSecTigaFn = EvalWebSecTigaGoja
+		return
+	}
+	h.webSecTigaFn = fn
 }
 
 func (h *HTTPTransport) selfUserID() string {
@@ -133,6 +156,7 @@ func (h *HTTPTransport) SetCredentials(_ context.Context, creds Credentials) err
 			h.cookies[k] = v
 		}
 		h.selfID = ""
+		h.visitorSession = ""
 	}
 	if strings.TrimSpace(creds.A1) != "" {
 		h.cookies["a1"] = strings.TrimSpace(creds.A1)
@@ -140,11 +164,15 @@ func (h *HTTPTransport) SetCredentials(_ context.Context, creds Credentials) err
 	if strings.TrimSpace(creds.WebSession) != "" {
 		h.cookies["web_session"] = strings.TrimSpace(creds.WebSession)
 		h.selfID = ""
+		h.visitorSession = ""
 	}
 	if strings.TrimSpace(creds.B1) != "" {
 		b1 := strings.TrimSpace(creds.B1)
 		h.cookies["b1"] = b1
 		h.b1 = b1
+	}
+	if strings.TrimSpace(creds.WebSSK) != "" {
+		h.webSSK = strings.TrimSpace(creds.WebSSK)
 	}
 	if h.cookies["a1"] == "" {
 		h.cookies["a1"] = GenerateA1(h.now())
@@ -155,20 +183,28 @@ func (h *HTTPTransport) SetCredentials(_ context.Context, creds Credentials) err
 	return nil
 }
 
-// ExportCredentials returns a snapshot of the current cookies, web_session, a1, and b1.
+// ExportCredentials returns a snapshot of the current cookies, web_session, a1, b1, and webSsk.
+// An anonymous visitor web_session minted during login/activate is never exported as authenticated.
 func (h *HTTPTransport) ExportCredentials() Credentials {
 	snap := h.snapshotCookies()
 	h.mu.RLock()
 	b1 := h.b1
+	webSSK := h.webSSK
+	visitor := h.visitorSession
 	h.mu.RUnlock()
 	if b1 == "" {
 		b1 = snap["b1"]
 	}
+	ws := snap["web_session"]
+	if visitor != "" && ws == visitor {
+		ws = ""
+	}
 	return Credentials{
 		Cookie:     h.cookieString(snap),
-		WebSession: snap["web_session"],
+		WebSession: ws,
 		A1:         snap["a1"],
 		B1:         b1,
+		WebSSK:     webSSK,
 	}
 }
 
@@ -248,12 +284,31 @@ func needsXRap(uri string) bool {
 	}
 }
 
+type signedRequestOptions struct {
+	mnsProfile   string
+	tier         string
+	omitB1       bool
+	omitTrace    bool
+	skipSSK      bool
+	extraHeaders map[string]string
+}
+
 func (h *HTTPTransport) doSigned(ctx context.Context, method, baseURL, uri string, params map[string]any, payload any, out any) error {
+	return h.doSignedWithOptions(ctx, method, baseURL, uri, params, payload, out, signedRequestOptions{})
+}
+
+func (h *HTTPTransport) doSignedWithOptions(ctx context.Context, method, baseURL, uri string, params map[string]any, payload any, out any, opts signedRequestOptions) error {
 	cookies := h.snapshotCookies()
 	h.mu.RLock()
 	selfID := h.selfID
 	b1 := h.b1
+	webSSK := h.webSSK
+	dslPair := h.dslPair
+	deviceTag := h.deviceTag
 	h.mu.RUnlock()
+	if opts.skipSSK {
+		webSSK = ""
+	}
 
 	var host string
 	if parsedBase, pErr := url.Parse(baseURL); pErr == nil {
@@ -273,6 +328,13 @@ func (h *HTTPTransport) doSigned(ctx context.Context, method, baseURL, uri strin
 		UserID:     selfID,
 		XRap:       needsXRap(uri),
 		ExplicitB1: b1,
+		Tier:       opts.tier,
+		MNSProfile: opts.mnsProfile,
+		DeviceTag:  deviceTag,
+		WebSSK:     webSSK,
+		DSLPair:    dslPair,
+		OmitB1:     opts.omitB1,
+		OmitTrace:  opts.omitTrace,
 	})
 	if err != nil {
 		return err
@@ -299,11 +361,15 @@ func (h *HTTPTransport) doSigned(ctx context.Context, method, baseURL, uri strin
 	if err != nil {
 		return domain.WrapError(domain.ErrInvalidArgument, "invalid Xiaohongshu request")
 	}
+	origin := strings.TrimRight(h.cfg.WebBaseURL, "/")
+	if origin == "" {
+		origin = defaultWebBaseURL
+	}
 	req.Header.Set("User-Agent", h.cfg.UserAgent)
 	req.Header.Set("Accept", "application/json, text/plain, */*")
 	req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9")
-	req.Header.Set("Origin", "https://www.xiaohongshu.com")
-	req.Header.Set("Referer", "https://www.xiaohongshu.com/")
+	req.Header.Set("Origin", origin)
+	req.Header.Set("Referer", origin+"/")
 	req.Header.Set("Cookie", h.cookieString(cookies))
 	if method == http.MethodPost {
 		req.Header.Set("Content-Type", "application/json;charset=UTF-8")
@@ -312,6 +378,9 @@ func (h *HTTPTransport) doSigned(ctx context.Context, method, baseURL, uri strin
 		for _, v := range vs {
 			req.Header.Set(k, v)
 		}
+	}
+	for k, v := range opts.extraHeaders {
+		req.Header.Set(k, v)
 	}
 
 	resp, err := h.client.Do(req)
@@ -345,16 +414,282 @@ func (h *HTTPTransport) doSigned(ctx context.Context, method, baseURL, uri strin
 	return nil
 }
 
-func (h *HTTPTransport) CreateQRCode(ctx context.Context) (QRChallenge, error) {
-	// Purge stale auth-only cookies while keeping device identity (a1/webId/gid/b1),
-	// then bootstrap a clean guest session via login/activate before creating a QR code.
+func (h *HTTPTransport) doPlainGet(ctx context.Context, fullURL string) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL, nil)
+	if err != nil {
+		return
+	}
+	req.Header.Set("User-Agent", h.cfg.UserAgent)
+	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+	req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9")
+	cookies := h.snapshotCookies()
+	if len(cookies) > 0 {
+		req.Header.Set("Cookie", h.cookieString(cookies))
+	}
+	resp, err := h.client.Do(req)
+	if err != nil {
+		return
+	}
+	defer func() { _ = resp.Body.Close() }()
+	h.mergeSetCookies(resp.Header)
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+}
+
+func (h *HTTPTransport) doPlainPost(ctx context.Context, baseURL, uri string, payload any) {
+	body, err := marshalCompactNoEscape(defaultObj(payload))
+	if err != nil {
+		return
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+uri, strings.NewReader(body))
+	if err != nil {
+		return
+	}
+	origin := strings.TrimRight(h.cfg.WebBaseURL, "/")
+	if origin == "" {
+		origin = defaultWebBaseURL
+	}
+	req.Header.Set("User-Agent", h.cfg.UserAgent)
+	req.Header.Set("Content-Type", "application/json;charset=UTF-8")
+	req.Header.Set("Origin", origin)
+	req.Header.Set("Referer", origin+"/")
+	cookies := h.snapshotCookies()
+	if len(cookies) > 0 {
+		req.Header.Set("Cookie", h.cookieString(cookies))
+	}
+	resp, err := h.client.Do(req)
+	if err != nil {
+		return
+	}
+	defer func() { _ = resp.Body.Close() }()
+	h.mergeSetCookies(resp.Header)
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 256<<10))
+}
+
+func randomUUIDv4() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "00000000-0000-4000-8000-000000000000"
+	}
+	b[6] = (b[6] & 0x0F) | 0x40
+	b[8] = (b[8] & 0x3F) | 0x80
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+func (h *HTTPTransport) extractScriptingBody(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		return strings.TrimSpace(s)
+	}
+	var obj struct {
+		Data   string `json:"data"`
+		Script string `json:"script"`
+	}
+	if err := json.Unmarshal(raw, &obj); err == nil {
+		return strings.TrimSpace(defaultStr(obj.Data, obj.Script))
+	}
+	return ""
+}
+
+func (h *HTTPTransport) bootstrapColdLogin(ctx context.Context) (*SSKKeyPair, error) {
+	webBuild := h.cfg.WebBuild
+	if webBuild == "" {
+		webBuild = DefaultCryptoConfig().WebBuild
+	}
+	kp, err := GenerateSSKKeyPair()
+	if err != nil {
+		return nil, err
+	}
 	h.mu.Lock()
-	for _, k := range []string{"web_session", "secure_session", "id_token"} {
+	for _, k := range []string{"web_session", "secure_session", "id_token", "websectiga", "sec_poison_id", "gid"} {
 		delete(h.cookies, k)
 	}
+	if h.cookies["a1"] == "" {
+		h.cookies["a1"] = GenerateA1(h.now())
+	}
+	if h.cookies["webId"] == "" {
+		h.cookies["webId"] = GenerateWebID(h.cookies["a1"])
+	}
+	h.cookies["webBuild"] = webBuild
+	h.cookies["xsecappid"] = "xhs-pc-web"
+	h.cookies["loadts"] = strconv.FormatInt(h.now().UnixMilli(), 10)
 	h.selfID = ""
+	h.visitorSession = ""
+	h.webSSK = ""
+	h.dslPair = ""
+	h.sskKeyPair = kp
+	secFn := h.webSecTigaFn
 	h.mu.Unlock()
-	_ = h.doSigned(ctx, http.MethodPost, h.cfg.APIBaseURL, "/api/sns/web/v1/login/activate", nil, map[string]any{}, nil)
+
+	webBase := strings.TrimRight(h.cfg.WebBaseURL, "/")
+	secBase := strings.TrimRight(h.cfg.SecBaseURL, "/")
+	pageURL := webBase + "/explore"
+
+	// 1. Warm up web pages to collect abRequestId / initial cookies.
+	h.doPlainGet(ctx, webBase+"/")
+	h.doPlainGet(ctx, pageURL)
+
+	// 2. Best-effort security beacon.
+	h.doPlainPost(ctx, secBase, "/api/p/pj", map[string]any{})
+
+	// 3. Initial security config (MNS 0201, omit b1).
+	_ = h.doSignedWithOptions(ctx, http.MethodPost, h.cfg.APIBaseURL, "/api/redcaptcha/v2/getconfig", nil, map[string]any{}, nil, signedRequestOptions{
+		mnsProfile: "security_initial",
+		omitB1:     true,
+		skipSSK:    true,
+	})
+
+	// 4. Fetch _dsl challenge via scripting API (fallback GET /api/sec/v1/ds).
+	var dsResp struct {
+		Data json.RawMessage `json:"data"`
+	}
+	if err := h.doSignedWithOptions(ctx, http.MethodPost, secBase, "/api/sec/v1/scripting", nil, map[string]any{
+		"callFrom": "web",
+		"callback": "",
+		"type":     "ds",
+		"appId":    "xhs-pc-web",
+	}, &dsResp, signedRequestOptions{
+		mnsProfile: "security_initial",
+		omitB1:     true,
+		skipSSK:    true,
+	}); err == nil {
+		scriptText := h.extractScriptingBody(dsResp.Data)
+		if m := dsValuePattern.FindStringSubmatch(scriptText); len(m) == 2 {
+			h.mu.Lock()
+			h.dslPair = fmt.Sprintf("%d;%s", h.now().UnixMilli(), m[1])
+			h.mu.Unlock()
+		}
+	}
+	h.mu.RLock()
+	hasDSL := h.dslPair != ""
+	h.mu.RUnlock()
+	if !hasDSL {
+		var dsFallback struct {
+			Data struct {
+				DS    string `json:"ds"`
+				DSL   string `json:"_dsl"`
+				DSLLT string `json:"dsllt"`
+			} `json:"data"`
+		}
+		if err := h.doSignedWithOptions(ctx, http.MethodGet, secBase, "/api/sec/v1/ds", map[string]any{"appId": "xhs-pc-web"}, nil, &dsFallback, signedRequestOptions{
+			mnsProfile: "security_initial",
+			omitB1:     true,
+			skipSSK:    true,
+		}); err == nil {
+			dsl := defaultStr(dsFallback.Data.DSL, dsFallback.Data.DS)
+			if dsl != "" {
+				dsllt := defaultStr(dsFallback.Data.DSLLT, strconv.FormatInt(h.now().UnixMilli(), 10))
+				h.mu.Lock()
+				h.dslPair = dsllt + ";" + dsl
+				h.mu.Unlock()
+			}
+		}
+	}
+
+	// 5. Security bootstrap source (MNS 0201, omit trace).
+	_ = h.doSignedWithOptions(ctx, http.MethodPost, secBase, "/api/sec/v1/sbtsource", nil, map[string]any{"type": "xhs-pc-web"}, nil, signedRequestOptions{
+		mnsProfile: "security_initial",
+		omitB1:     true,
+		omitTrace:  true,
+		skipSSK:    true,
+	})
+
+	// 6. Dynamic websectiga scripting challenge evaluated in sandboxed goja VM (MNS 0101).
+	var wtResp struct {
+		Data json.RawMessage `json:"data"`
+	}
+	if err := h.doSignedWithOptions(ctx, http.MethodPost, secBase, "/api/sec/v1/scripting", nil, map[string]any{
+		"callFrom": "web",
+		"callback": "seccallback",
+	}, &wtResp, signedRequestOptions{
+		mnsProfile: "security_callback",
+		omitB1:     true,
+		skipSSK:    true,
+	}); err == nil {
+		scriptText := h.extractScriptingBody(wtResp.Data)
+		if scriptText != "" && secFn != nil {
+			token, evalErr := secFn(ctx, scriptText, pageURL, h.cfg.UserAgent)
+			if evalErr == nil && strings.TrimSpace(token) != "" {
+				h.mu.Lock()
+				h.cookies["websectiga"] = strings.TrimSpace(token)
+				if h.cookies["sec_poison_id"] == "" {
+					h.cookies["sec_poison_id"] = randomUUIDv4()
+				}
+				h.mu.Unlock()
+			}
+		}
+	}
+
+	// 7. Activate visitor session & perform ephemeral X25519 webSsk handshake (MNS 0101).
+	var activateResp struct {
+		Data struct {
+			Session         string `json:"session"`
+			SSK             string `json:"ssk"`
+			EncSSK          string `json:"enc_ssk"`
+			WebSSK          string `json:"web_ssk"`
+			ServerPublicKey string `json:"server_public_key"`
+		} `json:"data"`
+	}
+	if err := h.doSignedWithOptions(ctx, http.MethodPost, h.cfg.APIBaseURL, "/api/sns/web/v1/login/activate", nil, map[string]any{
+		"client_public_key_base64": kp.PublicB64,
+	}, &activateResp, signedRequestOptions{
+		mnsProfile: "activate",
+		omitB1:     true,
+		skipSSK:    true,
+	}); err == nil {
+		encSSK := defaultStr(activateResp.Data.SSK, defaultStr(activateResp.Data.EncSSK, activateResp.Data.WebSSK))
+		var decryptedSSK string
+		if encSSK != "" {
+			if ssk, decErr := kp.DecryptSSK(encSSK, activateResp.Data.ServerPublicKey); decErr == nil {
+				decryptedSSK = ssk
+			}
+		}
+		h.mu.Lock()
+		if activateResp.Data.Session != "" {
+			h.cookies["web_session"] = activateResp.Data.Session
+		}
+		if ws := h.cookies["web_session"]; ws != "" {
+			h.visitorSession = ws
+		}
+		if decryptedSSK != "" {
+			h.webSSK = decryptedSSK
+		}
+		h.mu.Unlock()
+	}
+
+	// 8. Register DES-ECB webprofile fingerprint to obtain gid (MNS 0301, with b1, omit trace).
+	if wpBody, wpErr := BuildWebProfilePayload(WebProfileRequest{
+		Cookies:   h.snapshotCookies(),
+		UserAgent: h.cfg.UserAgent,
+		PageURL:   pageURL,
+		WebBuild:  webBuild,
+		Timestamp: h.now(),
+		B1:        h.b1,
+	}); wpErr == nil {
+		var wpResp struct {
+			Data struct {
+				GID string `json:"gid"`
+			} `json:"data"`
+		}
+		if err := h.doSignedWithOptions(ctx, http.MethodPost, secBase, "/api/sec/v1/shield/webprofile", nil, wpBody, &wpResp, signedRequestOptions{
+			mnsProfile: "webprofile",
+			omitTrace:  true,
+		}); err == nil && strings.TrimSpace(wpResp.Data.GID) != "" {
+			h.mu.Lock()
+			h.cookies["gid"] = strings.TrimSpace(wpResp.Data.GID)
+			h.mu.Unlock()
+		}
+	}
+
+	return kp, nil
+}
+
+func (h *HTTPTransport) CreateQRCode(ctx context.Context) (QRChallenge, error) {
+	if _, err := h.bootstrapColdLogin(ctx); err != nil {
+		return QRChallenge{}, err
+	}
 
 	var resp struct {
 		Data struct {
@@ -363,7 +698,10 @@ func (h *HTTPTransport) CreateQRCode(ctx context.Context) (QRChallenge, error) {
 			URL  string `json:"url"`
 		} `json:"data"`
 	}
-	if err := h.doSigned(ctx, http.MethodPost, h.cfg.APIBaseURL, "/api/sns/web/v1/login/qrcode/create", nil, map[string]any{"qr_type": 1}, &resp); err != nil {
+	if err := h.doSignedWithOptions(ctx, http.MethodPost, h.cfg.APIBaseURL, "/api/sns/web/v1/login/qrcode/create", nil, map[string]any{"qr_type": 1}, &resp, signedRequestOptions{
+		mnsProfile: "qrcode_create",
+		omitB1:     true,
+	}); err != nil {
 		return QRChallenge{}, err
 	}
 	return QRChallenge{
@@ -375,29 +713,85 @@ func (h *HTTPTransport) CreateQRCode(ctx context.Context) (QRChallenge, error) {
 }
 
 func (h *HTTPTransport) CheckQRCode(ctx context.Context, qrID, code string) (QRStatus, error) {
+	// Split polling: poll /api/qrcode/userinfo first; only hit /qrcode/status once
+	// when codeStatus == 2 (confirmed) so we don't trip QR status rate limits.
+	var pollResp struct {
+		Data struct {
+			CodeStatusSnake *int `json:"code_status"`
+			CodeStatusCamel *int `json:"codeStatus"`
+		} `json:"data"`
+	}
+	pollErr := h.doSignedWithOptions(ctx, http.MethodPost, h.cfg.APIBaseURL, "/api/qrcode/userinfo", nil, map[string]any{
+		"qrId": qrID,
+		"code": code,
+	}, &pollResp, signedRequestOptions{
+		mnsProfile: "qrcode_poll",
+	})
+	if pollErr != nil && !errors.Is(pollErr, domain.ErrNotFound) {
+		return QRStatus{}, pollErr
+	}
+	if pollErr == nil {
+		statusPtr := pollResp.Data.CodeStatusCamel
+		if statusPtr == nil {
+			statusPtr = pollResp.Data.CodeStatusSnake
+		}
+		if statusPtr != nil && *statusPtr != 2 {
+			return h.buildQRStatus(*statusPtr, "", "", "", "", ""), nil
+		}
+	}
+
+	h.mu.RLock()
+	kp := h.sskKeyPair
+	h.mu.RUnlock()
+
 	params := map[string]any{"qr_id": qrID, "code": code}
+	if kp != nil && kp.PublicB64 != "" {
+		params["client_public_key_base64"] = kp.PublicB64
+	}
 	var resp struct {
 		Data struct {
-			CodeStatus int `json:"code_status"`
-			LoginInfo  struct {
-				UserID        string `json:"user_id"`
-				Session       string `json:"session"`
-				SecureSession string `json:"secure_session"`
+			CodeStatus      int    `json:"code_status"`
+			SSK             string `json:"ssk"`
+			EncSSK          string `json:"enc_ssk"`
+			ServerPublicKey string `json:"server_public_key"`
+			LoginInfo       struct {
+				UserID          string `json:"user_id"`
+				Session         string `json:"session"`
+				SecureSession   string `json:"secure_session"`
+				SSK             string `json:"ssk"`
+				EncSSK          string `json:"enc_ssk"`
+				ServerPublicKey string `json:"server_public_key"`
 			} `json:"login_info"`
 		} `json:"data"`
 	}
-	if err := h.doSigned(ctx, http.MethodGet, h.cfg.APIBaseURL, "/api/sns/web/v1/login/qrcode/status", params, nil, &resp); err != nil {
+	if err := h.doSignedWithOptions(ctx, http.MethodGet, h.cfg.APIBaseURL, "/api/sns/web/v1/login/qrcode/status", params, nil, &resp, signedRequestOptions{
+		mnsProfile:   "qrcode_poll",
+		extraHeaders: map[string]string{"x-login-mode": ""},
+	}); err != nil {
 		return QRStatus{}, err
 	}
+
 	userID := resp.Data.LoginInfo.UserID
 	nickname := ""
+	decryptedSSK := ""
 	if resp.Data.CodeStatus == 2 {
+		encSSK := defaultStr(resp.Data.LoginInfo.SSK, defaultStr(resp.Data.LoginInfo.EncSSK, defaultStr(resp.Data.SSK, resp.Data.EncSSK)))
+		serverPub := defaultStr(resp.Data.LoginInfo.ServerPublicKey, resp.Data.ServerPublicKey)
+		if encSSK != "" && kp != nil {
+			if ssk, decErr := kp.DecryptSSK(encSSK, serverPub); decErr == nil {
+				decryptedSSK = ssk
+			}
+		}
 		h.mu.Lock()
 		if resp.Data.LoginInfo.Session != "" {
 			h.cookies["web_session"] = resp.Data.LoginInfo.Session
 		}
 		if resp.Data.LoginInfo.SecureSession != "" {
 			h.cookies["secure_session"] = resp.Data.LoginInfo.SecureSession
+		}
+		h.visitorSession = ""
+		if decryptedSSK != "" {
+			h.webSSK = decryptedSSK
 		}
 		if userID != "" {
 			h.selfID = userID
@@ -412,23 +806,37 @@ func (h *HTTPTransport) CheckQRCode(ctx context.Context, qrID, code string) (QRS
 			nickname = prof.Nickname
 		}
 	}
+	return h.buildQRStatus(resp.Data.CodeStatus, resp.Data.LoginInfo.Session, resp.Data.LoginInfo.SecureSession, decryptedSSK, userID, nickname), nil
+}
+
+func (h *HTTPTransport) buildQRStatus(codeStatus int, loginSession, secureSession, webSSK, userID, nickname string) QRStatus {
 	snap := h.snapshotCookies()
 	h.mu.RLock()
 	b1 := h.b1
+	curSSK := h.webSSK
+	visitor := h.visitorSession
 	h.mu.RUnlock()
 	if b1 == "" {
 		b1 = snap["b1"]
 	}
+	if webSSK == "" && codeStatus == 2 {
+		webSSK = curSSK
+	}
+	ws := defaultStr(loginSession, snap["web_session"])
+	if codeStatus != 2 && visitor != "" && ws == visitor {
+		ws = ""
+	}
 	return QRStatus{
-		CodeStatus:    resp.Data.CodeStatus,
-		WebSession:    defaultStr(resp.Data.LoginInfo.Session, snap["web_session"]),
-		SecureSession: defaultStr(resp.Data.LoginInfo.SecureSession, snap["secure_session"]),
+		CodeStatus:    codeStatus,
+		WebSession:    ws,
+		SecureSession: defaultStr(secureSession, snap["secure_session"]),
 		A1:            snap["a1"],
 		B1:            b1,
+		WebSSK:        webSSK,
 		UserID:        userID,
 		Nickname:      nickname,
 		Cookie:        h.cookieString(snap),
-	}, nil
+	}
 }
 
 func (h *HTTPTransport) SendSMSCode(ctx context.Context, phone string) error {
@@ -445,19 +853,59 @@ func (h *HTTPTransport) LoginSMSCode(ctx context.Context, phone, code string) (U
 	if err := h.doSigned(ctx, http.MethodGet, h.cfg.APIBaseURL, "/api/sns/web/v1/login/check_code", map[string]any{"phone": phone, "code": code, "zone": "86"}, nil, &checkResp); err != nil {
 		return UserProfile{}, err
 	}
+	h.mu.Lock()
+	kp := h.sskKeyPair
+	if kp == nil {
+		if gen, err := GenerateSSKKeyPair(); err == nil {
+			kp = gen
+			h.sskKeyPair = gen
+		}
+	}
+	h.mu.Unlock()
+
+	body := map[string]any{
+		"phone":        phone,
+		"mobile_token": checkResp.Data.MobileToken,
+		"zone":         "86",
+	}
+	if kp != nil && kp.PublicB64 != "" {
+		body["client_public_key_base64"] = kp.PublicB64
+	}
 	var loginResp struct {
 		Data struct {
-			UserID  string `json:"user_id"`
-			Session string `json:"session"`
+			UserID          string `json:"user_id"`
+			Session         string `json:"session"`
+			SSK             string `json:"ssk"`
+			EncSSK          string `json:"enc_ssk"`
+			ServerPublicKey string `json:"server_public_key"`
 		} `json:"data"`
 	}
-	if err := h.doSigned(ctx, http.MethodPost, h.cfg.APIBaseURL, "/api/sns/web/v1/login/code", nil, map[string]any{"phone": phone, "mobile_token": checkResp.Data.MobileToken, "zone": "86"}, &loginResp); err != nil {
+	err := h.doSigned(ctx, http.MethodPost, h.cfg.APIBaseURL, "/api/sns/web/v2/login/code", nil, body, &loginResp)
+	if errors.Is(err, domain.ErrNotFound) {
+		err = h.doSigned(ctx, http.MethodPost, h.cfg.APIBaseURL, "/api/sns/web/v1/login/code", nil, body, &loginResp)
+	}
+	if err != nil {
 		return UserProfile{}, err
 	}
-	if loginResp.Data.Session != "" {
+	encSSK := defaultStr(loginResp.Data.SSK, loginResp.Data.EncSSK)
+	var decryptedSSK string
+	if encSSK != "" && kp != nil {
+		if ssk, decErr := kp.DecryptSSK(encSSK, loginResp.Data.ServerPublicKey); decErr == nil {
+			decryptedSSK = ssk
+		}
+	}
+	if loginResp.Data.Session != "" || decryptedSSK != "" {
 		h.mu.Lock()
-		h.cookies["web_session"] = loginResp.Data.Session
-		h.selfID = loginResp.Data.UserID
+		if loginResp.Data.Session != "" {
+			h.cookies["web_session"] = loginResp.Data.Session
+			h.visitorSession = ""
+		}
+		if decryptedSSK != "" {
+			h.webSSK = decryptedSSK
+		}
+		if loginResp.Data.UserID != "" {
+			h.selfID = loginResp.Data.UserID
+		}
 		h.mu.Unlock()
 	}
 	return UserProfile{UserID: loginResp.Data.UserID}, nil
@@ -486,6 +934,10 @@ func (h *HTTPTransport) Logout(_ context.Context) error {
 		delete(h.cookies, k)
 	}
 	h.selfID = ""
+	h.visitorSession = ""
+	h.webSSK = ""
+	h.dslPair = ""
+	h.sskKeyPair = nil
 	h.mu.Unlock()
 	return nil
 }
@@ -842,7 +1294,8 @@ func (h *HTTPTransport) listUserPostedViaGateway(ctx context.Context, userID str
 func (h *HTTPTransport) hasSessionCookie() bool {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	return h.cookies["web_session"] != ""
+	ws := h.cookies["web_session"]
+	return ws != "" && ws != h.visitorSession
 }
 
 func (h *HTTPTransport) shouldFallbackGateway(err error) bool {

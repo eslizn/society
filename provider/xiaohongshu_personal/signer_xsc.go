@@ -35,26 +35,75 @@ func CRC32JSInt(data string) int32 {
 	return int32(u)
 }
 
-// GenerateB1 constructs a deterministic RC4+custom-base64 b1 fingerprint payload
-// when no real browser b1 value is supplied.
+// GenerateB1 constructs a deterministic 19-field SDK 3.5.6 RC4+UTF-8+custom-base64
+// b1 fingerprint payload when no real browser b1 value is supplied.
 func (s *XhshowSigner) GenerateB1(cookies map[string]string, userAgent string, tsMS int64) string {
 	_ = cookies
 	_ = userAgent
-	fpJSON := fmt.Sprintf(
-		`{"x33":"0","x34":"0","x35":"0","x36":"1","x37":"0|0|0|0|0|0|0|0|0|1|0|0|0|0|0|0|0|0|1|0|0|0|0|0","x38":"0|0|1|0|1|0|0|0|0|0|1|0|1|0|1|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0","x39":0,"x42":"3.4.4","x43":"0","x44":"%d","x45":"__SEC_CAV__1-1-1-1-1|__SEC_WSA__|","x46":"false","x48":"","x49":"{list:[],type:}","x50":"","x51":"","x52":"","x82":"_0x17a2|_0x1954"}`,
-		tsMS,
-	)
-	ct := rc4Bytes([]byte(s.cfg.B1SecretKey), []byte(fpJSON))
-	return s.EncodeCustomB64(ct)
+	fp := []struct {
+		k string
+		v string
+	}{
+		{"x33", "0"},
+		{"x34", "0"},
+		{"x35", "0"},
+		{"x36", "2"},
+		{"x37", "0|0|0|0|0|0|0|0|0|1|0|0|1|0|0|0|0|1|1|0|0|0|0|0"},
+		{"x38", "0|0|1|0|1|0|0|0|0|0|1|0|1|0|1|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0"},
+		{"x39", "22"},
+		{"x42", xhsB1SDKVersion},
+		{"x43", "Canvas not supported"},
+		{"x44", strconv.FormatInt(tsMS, 10)},
+		{"x45", "__SEC_CAV__1-1-1-1-1|"},
+		{"x46", "false"},
+		{"x48", ""},
+		{"x49", "{list:[],type:}"},
+		{"x50", "131,88,103"},
+		{"x51", ""},
+		{"x52", ""},
+		{"x82", "1|_BHjFmfUMEtxhI|_AUuXfEG27Xa3x|__xhsPendingNotePoint25300ReportMap|__xhsReportedNotePoint25300RecordMap|setImDebugMode|anti_hp_sign_config|__rap_app_id__|__rap_report__|__rap_last_sign_cost__|__rap_last_transform_cost__|__rap_hijack_installed__|__ed1a7dddf7c818e4bd|__hp_xhs_search_input_state__|__h"},
+		{"x84", ""},
+	}
+	var sb strings.Builder
+	sb.WriteByte('{')
+	for i, kv := range fp {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		sb.WriteByte('"')
+		sb.WriteString(kv.k)
+		sb.WriteString(`":"`)
+		sb.WriteString(kv.v)
+		sb.WriteByte('"')
+	}
+	sb.WriteByte('}')
+	ct := rc4Bytes([]byte(s.cfg.B1SecretKey), []byte(sb.String()))
+	return s.EncodeCustomB64(latin1ToUTF8(ct))
+}
+
+func latin1ToUTF8(raw []byte) []byte {
+	out := make([]byte, 0, len(raw)*2)
+	for _, b := range raw {
+		if b < 0x80 {
+			out = append(out, b)
+		} else {
+			out = append(out, 0xC0|(b>>6), 0x80|(b&0x3F))
+		}
+	}
+	return out
 }
 
 // SignXSCommon generates the x-s-common header matching Cloxl/xhshow/core/common_sign.py.
 // If explicitB1 (or cookies["b1"]) is provided, that real browser fingerprint is preserved.
 func (s *XhshowSigner) SignXSCommon(cookies map[string]string, explicitB1 string) (string, error) {
-	return s.signXSCommonAt(cookies, explicitB1, s.now())
+	return s.signXSCommonWithOptions(cookies, explicitB1, s.now(), false, 0, "")
 }
 
 func (s *XhshowSigner) signXSCommonAt(cookies map[string]string, explicitB1 string, ts time.Time) (string, error) {
+	return s.signXSCommonWithOptions(cookies, explicitB1, ts, false, 0, "")
+}
+
+func (s *XhshowSigner) signXSCommonWithOptions(cookies map[string]string, explicitB1 string, ts time.Time, omitB1 bool, signCount int, dslPair string) (string, error) {
 	if ts.IsZero() {
 		ts = s.now()
 	}
@@ -62,36 +111,46 @@ func (s *XhshowSigner) signXSCommonAt(cookies map[string]string, explicitB1 stri
 	if a1 == "" {
 		return "", domain.WrapError(domain.ErrInvalidArgument, "missing 'a1' in cookies for x-s-common")
 	}
-	b1 := strings.TrimSpace(explicitB1)
-	if b1 == "" {
-		b1 = strings.TrimSpace(cookies["b1"])
+	var (
+		x8 *string
+		x9 int32
+	)
+	if omitB1 {
+		x9 = CRC32JSInt("null")
+	} else {
+		b1 := strings.TrimSpace(explicitB1)
+		if b1 == "" {
+			b1 = strings.TrimSpace(cookies["b1"])
+		}
+		if b1 == "" {
+			b1 = s.GenerateB1(cookies, s.cfg.DefaultUserAgent, ts.UnixMilli())
+		}
+		x8 = &b1
+		x9 = CRC32JSInt(b1)
 	}
-	if b1 == "" {
-		b1 = s.GenerateB1(cookies, s.cfg.DefaultUserAgent, ts.UnixMilli())
-	}
-	x9 := CRC32JSInt(b1)
 	webBuild := s.cfg.WebBuild
 	if wb := strings.TrimSpace(cookies["webBuild"]); wb != "" {
 		webBuild = wb
 	}
 	payload := struct {
-		S0  int    `json:"s0"`
-		S1  string `json:"s1"`
-		X0  string `json:"x0"`
-		X1  string `json:"x1"`
-		X2  string `json:"x2"`
-		X3  string `json:"x3"`
-		X4  string `json:"x4"`
-		X5  string `json:"x5"`
-		X6  string `json:"x6"`
-		X7  string `json:"x7"`
-		X8  string `json:"x8"`
-		X9  int32  `json:"x9"`
-		X10 int    `json:"x10"`
-		X11 string `json:"x11"`
+		S0  int     `json:"s0"`
+		S1  string  `json:"s1"`
+		X0  string  `json:"x0"`
+		X1  string  `json:"x1"`
+		X2  string  `json:"x2"`
+		X3  string  `json:"x3"`
+		X4  string  `json:"x4"`
+		X5  string  `json:"x5"`
+		X6  string  `json:"x6"`
+		X7  string  `json:"x7"`
+		X8  *string `json:"x8"`
+		X9  int32   `json:"x9"`
+		X10 int     `json:"x10"`
+		X11 string  `json:"x11"`
+		X12 string  `json:"x12,omitempty"`
 	}{
 		S0: 5, S1: "", X0: "1", X1: s.cfg.SDKVersion, X2: "Windows", X3: "xhs-pc-web",
-		X4: webBuild, X5: a1, X6: "", X7: "", X8: b1, X9: x9, X10: 0, X11: "normal",
+		X4: webBuild, X5: a1, X6: "", X7: "", X8: x8, X9: x9, X10: signCount, X11: "normal", X12: strings.TrimSpace(dslPair),
 	}
 	raw, err := marshalCompactNoEscape(payload)
 	if err != nil {

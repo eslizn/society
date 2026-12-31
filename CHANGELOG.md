@@ -16,6 +16,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Weibo Passport V2 QR login & domain-prioritized SSO cookie capture (`provider/weibo_personal`)**
+  - Upgraded default `sso_base_url` to `https://passport.weibo.com` with `/sso/signin` CSRF warmup and `/sso/v2/qrcode/*` endpoints, retaining automatic fallback to legacy `https://login.sina.com.cn/sso/qrcode/*` JSONP.
+  - Added `data.url` direct callback and `data.alt` exchange handling, JS redirect (`location.replace`/`location.href`) following, `50114003`/`50114004`/`50114015`/keyword expiry mapping, domain-prioritized hop-by-hop `302` `Set-Cookie` capture (`.weibo.com` over subdomains and `.krcom.cn`/`.sina.com.cn`), `XSRF-TOKEN` warmup, and self UID hydration.
+- **Xiaohongshu 2026 cold-start PC QR login chain (`provider/xiaohongshu_personal`)**
+  - Added `web_base_url`, `sec_base_url`, encrypted `web_ssk`, `web_build` default `6.57.6`, and `WithWebSecTigaFunc` option; permitted pure-Go `github.com/dop251/goja` exclusively inside `github.com/eslizn/society/provider` via `tools/dev/doctor.go` (other modules remain zero-external-dependency).
+  - Implemented 3-tier MNS signing (`0101` Base58, `0201` XXTEA, `0301` 256-byte XOR), `x-s-common` v4.4.3 (`x8: null` cold start, 19-field SDK `3.5.6` `b1`, monotonic `x10`, `x12` `_dsl`), X25519 + AES-256-GCM `webSsk` exchange (`x6`/`x7`), sandboxed `goja` `websectiga` evaluation (5s hard timeout, zero host I/O globals), DES-ECB ZeroPadding `shield/webprofile` (`gid`), anonymous `visitorSession` isolation, and split polling (`POST /api/qrcode/userinfo` -> single-shot `GET /api/sns/web/v1/login/qrcode/status` with `x-login-mode: ""`).
 - **Universal multi-method authentication, QR session lifecycle & pure-Go QR PNG encoding**
   - Renamed `capability.AuthCookie` (`"auth.cookie"`) to `capability.AuthTicket` (`"auth.ticket"`) and `domain.AuthStepKindCookie` to `domain.AuthStepKindTicket`; added `domain.AuthMethod` (`""`, `"qr"`, `"code"`, `"oauth"`, `"ticket"`), `domain.AuthStepKindCanceled`, `IsTerminal()`, and `AuthChallenge` metadata (`Method`, `RefreshCount`, `PollInterval`, `FallbackMethods`).
   - Expanded `AuthPort` from 5 to **7 methods** (13 ports total **48 methods**): added `GetAuth` and `CancelAuth`. Extended `sdk.AuthClient` with `Methods`, `Get`, `SetTicket`, and `Cancel`.

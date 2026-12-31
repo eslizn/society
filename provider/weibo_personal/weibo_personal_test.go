@@ -556,3 +556,159 @@ func TestWeiboVisitorRedirectMapsToErrAuthRequired(t *testing.T) {
 		t.Fatalf("expected ErrAuthRequired on visitor redirect, got %v", err)
 	}
 }
+
+func TestWeiboPassportV2QRRedirectHopCookiesAndExpiry50114003(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		signinHit      bool
+		gotCSRF        string
+		checkStep      int
+		qrCreateCount  int
+		persistedPatch map[string]any
+		srvURL         string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/sso/signin":
+			mu.Lock()
+			signinHit = true
+			mu.Unlock()
+			http.SetCookie(w, &http.Cookie{Name: "csrf-token", Value: "wb-csrf-1"})
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("signin ok"))
+		case "/sso/v2/qrcode/image":
+			mu.Lock()
+			gotCSRF = r.Header.Get("X-CSRF-TOKEN")
+			qrCreateCount++
+			n := qrCreateCount
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"retcode": 20000000,
+				"msg":     "succ",
+				"data": map[string]any{
+					"qrid":  fmt.Sprintf("v2-qr-%d", n),
+					"image": fmt.Sprintf("%s/qr.png?data=https%%3A%%2F%%2Fpassport.weibo.cn%%2Fsignin%%2Fqrcode%%2Fscan%%3Fqr%%3Dv2-qr-%d", srvURL, n),
+				},
+			})
+		case "/qr.png":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(tinyPNGBytes)
+		case "/sso/v2/qrcode/check":
+			mu.Lock()
+			checkStep++
+			step := checkStep
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			switch step {
+			case 1:
+				_ = json.NewEncoder(w).Encode(map[string]any{"retcode": 50114003, "msg": "二维码已失效"})
+			case 2:
+				_ = json.NewEncoder(w).Encode(map[string]any{"retcode": 50114002, "msg": "scanned"})
+			default:
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"retcode": 20000000,
+					"msg":     "succ",
+					"data":    map[string]any{"url": srvURL + "/wbsso/login?ticket=ST-1"},
+				})
+			}
+		case "/wbsso/login":
+			// Primary SUB lives on the 302 hop with Domain=.weibo.com.
+			http.SetCookie(w, &http.Cookie{Name: "SUB", Value: "sub-from-302", Domain: ".weibo.com"})
+			http.SetCookie(w, &http.Cookie{Name: "SUBP", Value: "subp-from-302", Domain: ".weibo.com"})
+			http.Redirect(w, r, srvURL+"/js-hop", http.StatusFound)
+		case "/js-hop":
+			// Lower-priority domain cookie must not clobber .weibo.com SUB.
+			http.SetCookie(w, &http.Cookie{Name: "SUB", Value: "sub-from-krcom", Domain: ".krcom.cn"})
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = fmt.Fprintf(w, `<script>location.replace("%s/landing");</script>`, srvURL)
+		case "/landing":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("landed"))
+		case "/":
+			http.SetCookie(w, &http.Cookie{Name: "XSRF-TOKEN", Value: "xsrf-v2-ok", Domain: ".weibo.com"})
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("home"))
+		case "/ajax/profile/info":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok": 1,
+				"data": map[string]any{
+					"user": map[string]any{"idstr": "778899", "screen_name": "V2User"},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	fac := weibopersonal.NewFactory(weibopersonal.WithHTTPClient(srv.Client()))
+	drv, err := fac.NewDriver(context.Background(), provider.AccountConfig{
+		AccountID: "wb-v2-qr",
+		Config: map[string]any{
+			"api_base_url":               srv.URL,
+			"sso_base_url":               srv.URL,
+			"im_base_url":                srv.URL,
+			"auth_poll_interval_ms":      20,
+			"max_qr_refreshes":           2,
+			"dm_poll_interval_seconds":   0,
+			"keepalive_interval_seconds": 0,
+		},
+	}, provider.HostServices{
+		PersistSessionConfig: func(_ context.Context, patch map[string]any, _ []string) error {
+			mu.Lock()
+			persistedPatch = patch
+			mu.Unlock()
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewDriver: %v", err)
+	}
+	if err := drv.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = drv.Stop(context.Background()) }()
+
+	auth := drv.(provider.AuthPort)
+	ch, err := auth.StartAuth(context.Background(), provider.StartAuthRequest{Method: domain.AuthMethodQR})
+	if err != nil {
+		t.Fatalf("StartAuth(qr): %v", err)
+	}
+	stream, err := auth.WatchAuth(context.Background(), ch.SessionID)
+	if err != nil {
+		t.Fatalf("WatchAuth: %v", err)
+	}
+	var gotRefresh, gotConfirm, gotDone bool
+	for ev := range stream {
+		if ev.SessionID != ch.SessionID {
+			t.Fatalf("expected stable SessionID %q, got %q", ch.SessionID, ev.SessionID)
+		}
+		if ev.RefreshCount == 1 {
+			gotRefresh = true
+		}
+		if ev.Kind == domain.AuthStepKindConfirmDevice {
+			gotConfirm = true
+		}
+		if ev.Kind == domain.AuthStepKindCompleted {
+			gotDone = true
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !signinHit || gotCSRF != "wb-csrf-1" {
+		t.Fatalf("expected /sso/signin CSRF warmup, signinHit=%v gotCSRF=%q", signinHit, gotCSRF)
+	}
+	if !gotRefresh || !gotConfirm || !gotDone {
+		t.Fatalf("unexpected QR transitions: refresh=%v confirm=%v done=%v", gotRefresh, gotConfirm, gotDone)
+	}
+	cookieStr := fmt.Sprint(persistedPatch["cookie"])
+	if !strings.Contains(cookieStr, "SUB=sub-from-302") || strings.Contains(cookieStr, "sub-from-krcom") {
+		t.Fatalf("expected .weibo.com 302 SUB preserved over .krcom.cn, got %q", cookieStr)
+	}
+	if persistedPatch["xsrf_token"] != "xsrf-v2-ok" || persistedPatch["uid"] != "778899" {
+		t.Fatalf("expected hydrated uid and xsrf_token, got %#v", persistedPatch)
+	}
+}

@@ -8,6 +8,7 @@ type Credentials struct {
 	WebSession string
 	A1         string
 	B1         string
+	WebSSK     string
 }
 
 // Config captures explicit settings for xiaohongshu.personal_web (zero env reads).
@@ -16,6 +17,7 @@ type Config struct {
 	A1                 string
 	WebSession         string
 	B1                 string
+	WebSSK             string
 	SignFormat         string // "auto" | "xys" | "xyw"
 	UserAgent          string
 	SDKVersion         string
@@ -23,6 +25,8 @@ type Config struct {
 	AuthPollIntervalMS int
 	MaxQRRefreshes     *int
 	APIBaseURL         string
+	WebBaseURL         string
+	SecBaseURL         string
 	CreatorBaseURL     string
 	UploadBaseURL      string
 	DataGatewayURL     string
@@ -31,6 +35,8 @@ type Config struct {
 
 const (
 	defaultAPIBaseURL     = "https://edith.xiaohongshu.com"
+	defaultWebBaseURL     = "https://www.xiaohongshu.com"
+	defaultSecBaseURL     = "https://as.xiaohongshu.com"
 	defaultCreatorBaseURL = "https://creator.xiaohongshu.com"
 	defaultUploadBaseURL  = "https://ros-upload.xiaohongshu.com"
 )
@@ -41,12 +47,15 @@ func parseConfig(raw map[string]any) Config {
 		A1:                 configString(raw, "a1"),
 		WebSession:         configString(raw, "web_session"),
 		B1:                 configString(raw, "b1"),
+		WebSSK:             configString(raw, "web_ssk"),
 		SignFormat:         configString(raw, "sign_format"),
 		UserAgent:          configString(raw, "user_agent"),
 		SDKVersion:         configString(raw, "sdk_version"),
 		WebBuild:           configString(raw, "web_build"),
 		AuthPollIntervalMS: configInt(raw, "auth_poll_interval_ms", 0),
 		APIBaseURL:         configString(raw, "api_base_url"),
+		WebBaseURL:         configString(raw, "web_base_url"),
+		SecBaseURL:         configString(raw, "sec_base_url"),
 		CreatorBaseURL:     configString(raw, "creator_base_url"),
 		UploadBaseURL:      configString(raw, "upload_base_url"),
 		DataGatewayURL:     configString(raw, "data_gateway_url"),
@@ -67,6 +76,20 @@ func parseConfig(raw map[string]any) Config {
 	if cfg.APIBaseURL == "" {
 		cfg.APIBaseURL = defaultAPIBaseURL
 	}
+	if cfg.WebBaseURL == "" {
+		if cfg.APIBaseURL != defaultAPIBaseURL {
+			cfg.WebBaseURL = cfg.APIBaseURL
+		} else {
+			cfg.WebBaseURL = defaultWebBaseURL
+		}
+	}
+	if cfg.SecBaseURL == "" {
+		if cfg.APIBaseURL != defaultAPIBaseURL {
+			cfg.SecBaseURL = cfg.APIBaseURL
+		} else {
+			cfg.SecBaseURL = defaultSecBaseURL
+		}
+	}
 	if cfg.CreatorBaseURL == "" {
 		cfg.CreatorBaseURL = defaultCreatorBaseURL
 	}
@@ -84,13 +107,14 @@ type QRChallenge struct {
 	ExpiresAt time.Time
 }
 
-// QRStatus represents a poll result from /api/sns/web/v1/login/qrcode/status.
+// QRStatus represents a poll result from /api/qrcode/userinfo or /api/sns/web/v1/login/qrcode/status.
 type QRStatus struct {
 	CodeStatus    int // 0 waiting, 1 scanned, 2 confirmed, 3 expired
 	WebSession    string
 	SecureSession string
 	A1            string
 	B1            string
+	WebSSK        string
 	UserID        string
 	Nickname      string
 	Cookie        string

@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/textproto"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,7 +24,15 @@ import (
 	"github.com/eslizn/society/core/providerkit"
 )
 
-// HTTPTransport executes Sina SSO QR login, Weibo PC Web AJAX, and WebIM HTTP calls.
+type qrMeta struct {
+	mode          string
+	ssoBase       string
+	signinURL     string
+	csrfToken     string
+	warmupCookies string
+}
+
+// HTTPTransport executes Sina SSO / Passport V2 QR login, Weibo PC Web AJAX, and WebIM HTTP calls.
 type HTTPTransport struct {
 	client        *http.Client
 	now           func() time.Time
@@ -33,10 +42,12 @@ type HTTPTransport struct {
 	uploadBaseURL string
 	userAgent     string
 
-	mu        sync.Mutex
-	cookie    string
-	uid       string
-	xsrfToken string
+	mu         sync.Mutex
+	cookie     string
+	uid        string
+	xsrfToken  string
+	qrSessions map[string]qrMeta
+	qrOrder    []string
 }
 
 // NewHTTPTransport builds an HTTPTransport backed by client (or providerkit.NewHTTPClient if nil).
@@ -340,39 +351,310 @@ func firstNonEmpty(vals ...string) string {
 }
 
 // -----------------------------------------------------------------------------
-// Auth: Sina SSO QR Code Login & Rolling Session Keepalive
+// Auth: Passport V2 + Legacy Sina SSO QR Login & Rolling Session Keepalive
 // -----------------------------------------------------------------------------
 
-func (t *HTTPTransport) GetQRCode(ctx context.Context) (QRSession, error) {
-	cb := "STK_" + strconv.FormatInt(t.now().UnixMilli(), 10)
-	q := url.Values{}
-	q.Set("entry", "miniblog")
-	q.Set("size", "180")
-	q.Set("callback", cb)
-	fullURL := t.ssoBaseURL + "/sso/qrcode/image?" + q.Encode()
+const (
+	weiboLoginTargetURL = "https://weibo.com/"
+	maxQRSessions       = 32
+	maxSSOHops          = 10
+)
 
-	resp, data, err := t.doRaw(ctx, http.MethodGet, fullURL, t.apiBaseURL+"/", "", "", nil, false, false)
+var (
+	jsLocationReplaceRe = regexp.MustCompile(`(?i)location\.replace\(\s*['"]([^'"]+)['"]\s*\)`)
+	jsLocationHrefRe    = regexp.MustCompile(`(?i)(?:window\.)?location(?:\.href)?\s*=\s*['"]([^'"]+)['"]`)
+	altCallbackURLRe    = regexp.MustCompile(`https?://[^'"\s)]+`)
+)
+
+type weiboCookieAccumulator struct {
+	order []string
+	vals  map[string]string
+	prio  map[string]int
+}
+
+func newWeiboCookieAccumulator() *weiboCookieAccumulator {
+	return &weiboCookieAccumulator{
+		vals: make(map[string]string),
+		prio: make(map[string]int),
+	}
+}
+
+func (a *weiboCookieAccumulator) seedHeader(header string, prio int) {
+	for _, part := range strings.Split(header, ";") {
+		k, v, ok := strings.Cut(strings.TrimSpace(part), "=")
+		if ok {
+			a.addWithPriority(strings.TrimSpace(k), strings.TrimSpace(v), prio)
+		}
+	}
+}
+
+func (a *weiboCookieAccumulator) addWithPriority(name, val string, p int) {
+	if name == "" || val == "" {
+		return
+	}
+	if prev, exists := a.prio[name]; exists {
+		if p < prev {
+			return
+		}
+	} else {
+		a.order = append(a.order, name)
+	}
+	a.vals[name] = val
+	a.prio[name] = p
+}
+
+func (a *weiboCookieAccumulator) get(name string) string {
+	return a.vals[name]
+}
+
+func (a *weiboCookieAccumulator) header() string {
+	parts := make([]string, 0, len(a.order))
+	for _, k := range a.order {
+		if v := a.vals[k]; v != "" {
+			parts = append(parts, k+"="+v)
+		}
+	}
+	return strings.Join(parts, "; ")
+}
+
+func (a *weiboCookieAccumulator) collectResponse(resp *http.Response, reqHost string, apiHost string) {
+	if resp == nil {
+		return
+	}
+	for _, c := range resp.Cookies() {
+		name := strings.TrimSpace(c.Name)
+		val := strings.TrimSpace(c.Value)
+		if name == "" || val == "" || c.MaxAge < 0 {
+			continue
+		}
+		dom := strings.ToLower(strings.TrimSpace(c.Domain))
+		if dom == "" {
+			dom = strings.ToLower(strings.TrimSpace(reqHost))
+		}
+		a.addWithPriority(name, val, weiboCookieDomainPriority(dom, apiHost))
+	}
+}
+
+func weiboCookieDomainPriority(domain, apiHost string) int {
+	d := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(domain)), ".")
+	ah := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(apiHost)), ".")
+	if d == "weibo.com" || (ah != "" && d == ah) {
+		return 3
+	}
+	if strings.HasSuffix(d, ".weibo.com") {
+		return 2
+	}
+	return 1
+}
+
+func (t *HTTPTransport) baseHost(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil {
-		return QRSession{}, err
+		return ""
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return QRSession{}, mapWeiboHTTPError(resp.StatusCode, "", "failed to fetch Weibo QR code", resp.Header, t.now().UTC())
+	return strings.ToLower(u.Hostname())
+}
+
+func (t *HTTPTransport) isAllowedWeiboSSOHost(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
 	}
-	var parsed struct {
-		RetCode int64  `json:"retcode"`
-		Msg     string `json:"msg"`
-		Data    struct {
-			QRID  string `json:"qrid"`
-			Image string `json:"image"`
-		} `json:"data"`
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
 	}
-	if err := json.Unmarshal(parseJSONP(data), &parsed); err != nil {
-		return QRSession{}, domain.WrapError(domain.ErrUpstreamTemporary, "invalid Weibo SSO QR image response")
+	h := strings.ToLower(u.Hostname())
+	if h == "" {
+		return false
 	}
-	if parsed.RetCode != 20000000 || strings.TrimSpace(parsed.Data.QRID) == "" {
-		return QRSession{}, mapWeiboHTTPError(resp.StatusCode, strconv.FormatInt(parsed.RetCode, 10), parsed.Msg, resp.Header, t.now().UTC())
+	if h == "weibo.com" || strings.HasSuffix(h, ".weibo.com") ||
+		h == "weibo.cn" || strings.HasSuffix(h, ".weibo.cn") ||
+		h == "sina.com.cn" || strings.HasSuffix(h, ".sina.com.cn") ||
+		h == "krcom.cn" || strings.HasSuffix(h, ".krcom.cn") {
+		return true
 	}
-	imgURL := strings.TrimSpace(parsed.Data.Image)
+	if apiHost := t.baseHost(t.apiBaseURL); apiHost != "" && h == apiHost {
+		return true
+	}
+	if ssoHost := t.baseHost(t.ssoBaseURL); ssoHost != "" && h == ssoHost {
+		return true
+	}
+	return false
+}
+
+func (t *HTTPTransport) noRedirectClient() *http.Client {
+	cloned := *t.client
+	cloned.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	return &cloned
+}
+
+func extractJSRedirectURL(body []byte, baseURL string) string {
+	text := string(body)
+	var candidate string
+	if m := jsLocationReplaceRe.FindStringSubmatch(text); len(m) == 2 {
+		candidate = m[1]
+	} else if m := jsLocationHrefRe.FindStringSubmatch(text); len(m) == 2 {
+		candidate = m[1]
+	}
+	if candidate == "" {
+		return ""
+	}
+	candidate = strings.ReplaceAll(strings.TrimSpace(candidate), `\/`, "/")
+	candidate = strings.ReplaceAll(candidate, `\u0026`, "&")
+	if strings.HasPrefix(candidate, "//") {
+		candidate = "https:" + candidate
+	}
+	base, err := url.Parse(baseURL)
+	if err != nil {
+		return candidate
+	}
+	rel, err := url.Parse(candidate)
+	if err != nil {
+		return ""
+	}
+	return base.ResolveReference(rel).String()
+}
+
+func (t *HTTPTransport) followSSORedirects(ctx context.Context, startURL, referer string, jar *weiboCookieAccumulator) (*http.Response, []byte, string, error) {
+	if !t.isAllowedWeiboSSOHost(startURL) {
+		return nil, nil, "", domain.WrapError(domain.ErrPermissionDenied, "disallowed Weibo SSO redirect host")
+	}
+	apiHost := t.baseHost(t.apiBaseURL)
+	cli := t.noRedirectClient()
+	curURL := startURL
+	curRef := referer
+	jsFollowed := false
+	visited := make(map[string]bool)
+
+	for range maxSSOHops {
+		if visited[curURL] {
+			break
+		}
+		visited[curURL] = true
+
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, curURL, nil)
+		if err != nil {
+			return nil, nil, curURL, providerkit.MapTransportError(err)
+		}
+		req.Header.Set("User-Agent", t.userAgent)
+		req.Header.Set("Accept", "text/html,application/xhtml+xml,application/json,text/plain,*/*")
+		if curRef != "" {
+			req.Header.Set("Referer", curRef)
+		}
+		if jar != nil {
+			if ck := jar.header(); ck != "" {
+				req.Header.Set("Cookie", ck)
+			}
+		}
+
+		resp, err := cli.Do(req)
+		if err != nil {
+			return nil, nil, curURL, providerkit.MapTransportError(err)
+		}
+		data, readErr := providerkit.ReadBounded(resp.Body, maxResponseBytes)
+		_ = resp.Body.Close()
+		if jar != nil {
+			jar.collectResponse(resp, req.URL.Hostname(), apiHost)
+		}
+		if readErr != nil {
+			return resp, nil, curURL, readErr
+		}
+
+		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+			loc := strings.TrimSpace(resp.Header.Get("Location"))
+			if loc == "" {
+				return resp, data, curURL, nil
+			}
+			if strings.HasPrefix(loc, "//") {
+				loc = "https:" + loc
+			}
+			nextURL := loc
+			if rel, perr := url.Parse(loc); perr == nil {
+				nextURL = req.URL.ResolveReference(rel).String()
+			}
+			if !t.isAllowedWeiboSSOHost(nextURL) {
+				return resp, data, curURL, nil
+			}
+			curRef = curURL
+			curURL = nextURL
+			continue
+		}
+
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 && !jsFollowed {
+			if jsURL := extractJSRedirectURL(data, curURL); jsURL != "" && jsURL != curURL && t.isAllowedWeiboSSOHost(jsURL) {
+				jsFollowed = true
+				curRef = curURL
+				curURL = jsURL
+				continue
+			}
+		}
+		return resp, data, curURL, nil
+	}
+	return nil, nil, curURL, domain.WrapError(domain.ErrUpstreamTemporary, "too many Weibo SSO redirects")
+}
+
+func (t *HTTPTransport) saveQRMeta(qrid string, meta qrMeta) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.qrSessions == nil {
+		t.qrSessions = make(map[string]qrMeta)
+	}
+	if _, exists := t.qrSessions[qrid]; !exists {
+		t.qrOrder = append(t.qrOrder, qrid)
+		for len(t.qrOrder) > maxQRSessions {
+			evict := t.qrOrder[0]
+			t.qrOrder = t.qrOrder[1:]
+			delete(t.qrSessions, evict)
+		}
+	}
+	t.qrSessions[qrid] = meta
+}
+
+func (t *HTTPTransport) loadQRMeta(qrid string) (qrMeta, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.qrSessions == nil {
+		return qrMeta{}, false
+	}
+	m, ok := t.qrSessions[qrid]
+	return m, ok
+}
+
+func (t *HTTPTransport) doSSOGet(ctx context.Context, fullURL, referer, csrfToken, cookieHeader string, xhr bool) (*http.Response, []byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL, nil)
+	if err != nil {
+		return nil, nil, providerkit.MapTransportError(err)
+	}
+	req.Header.Set("User-Agent", t.userAgent)
+	req.Header.Set("Accept", "application/json, text/plain, */*")
+	if referer != "" {
+		req.Header.Set("Referer", referer)
+	}
+	if xhr {
+		req.Header.Set("X-Requested-With", "XMLHttpRequest")
+	}
+	if csrfToken != "" {
+		req.Header.Set("X-CSRF-TOKEN", csrfToken)
+	}
+	if cookieHeader != "" {
+		req.Header.Set("Cookie", cookieHeader)
+	}
+	resp, err := t.noRedirectClient().Do(req)
+	if err != nil {
+		return nil, nil, providerkit.MapTransportError(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	data, readErr := providerkit.ReadBounded(resp.Body, maxResponseBytes)
+	if readErr != nil {
+		return resp, nil, readErr
+	}
+	return resp, data, nil
+}
+
+func (t *HTTPTransport) buildQRSession(ctx context.Context, qrid, imgURL, mode, ssoBase string) QRSession {
+	imgURL = strings.TrimSpace(imgURL)
 	if strings.HasPrefix(imgURL, "//") {
 		imgURL = "https:" + imgURL
 	}
@@ -380,7 +662,6 @@ func (t *HTTPTransport) GetQRCode(ctx context.Context) (QRSession, error) {
 	if scanURL == "" {
 		scanURL = imgURL
 	}
-
 	var pngBytes []byte
 	if isValidHTTPURL(imgURL) {
 		if _, imgData, dlErr := t.doRaw(ctx, http.MethodGet, imgURL, t.apiBaseURL+"/", "", "", nil, false, false); dlErr == nil && isPNGBytes(imgData) {
@@ -393,12 +674,170 @@ func (t *HTTPTransport) GetQRCode(ctx context.Context) (QRSession, error) {
 		}
 	}
 	return QRSession{
-		QRID:      strings.TrimSpace(parsed.Data.QRID),
+		QRID:      strings.TrimSpace(qrid),
 		ImageURL:  imgURL,
 		ScanURL:   scanURL,
 		PNGBytes:  pngBytes,
 		ExpiresAt: t.now().UTC().Add(3 * time.Minute),
-	}, nil
+		Mode:      mode,
+		SSOBase:   ssoBase,
+	}
+}
+
+func (t *HTTPTransport) GetQRCode(ctx context.Context) (QRSession, error) {
+	if strings.Contains(strings.ToLower(t.ssoBaseURL), "sina.com.cn") {
+		return t.getQRCodeV1(ctx, t.ssoBaseURL)
+	}
+	sess, err := t.getQRCodeV2(ctx, t.ssoBaseURL)
+	if err == nil {
+		return sess, nil
+	}
+	fallbackBase := legacySSOBaseURL
+	if t.ssoBaseURL != defaultSSOBaseURL {
+		fallbackBase = t.ssoBaseURL
+	}
+	if v1Sess, v1Err := t.getQRCodeV1(ctx, fallbackBase); v1Err == nil {
+		return v1Sess, nil
+	}
+	return QRSession{}, err
+}
+
+func (t *HTTPTransport) getQRCodeV2(ctx context.Context, ssoBase string) (QRSession, error) {
+	jar := newWeiboCookieAccumulator()
+	signinQ := url.Values{}
+	signinQ.Set("entry", "miniblog")
+	signinQ.Set("source", "miniblog")
+	signinQ.Set("disp", "popup")
+	signinQ.Set("url", weiboLoginTargetURL)
+	signinQ.Set("from", "weibopro")
+	signinURL := ssoBase + "/sso/signin?" + signinQ.Encode()
+	finalSigninURL := signinURL
+	if _, _, landed, werr := t.followSSORedirects(ctx, signinURL, t.apiBaseURL+"/", jar); werr == nil && landed != "" {
+		finalSigninURL = landed
+	}
+	csrf := firstNonEmpty(jar.get("csrf-token"), jar.get("CSRF-TOKEN"), jar.get("XSRF-TOKEN"))
+
+	q := url.Values{}
+	q.Set("entry", "miniblog")
+	q.Set("size", "180")
+	fullURL := ssoBase + "/sso/v2/qrcode/image?" + q.Encode()
+
+	resp, data, err := t.doSSOGet(ctx, fullURL, finalSigninURL, csrf, jar.header(), true)
+	if err != nil {
+		return QRSession{}, err
+	}
+	jar.collectResponse(resp, t.baseHost(fullURL), t.baseHost(t.apiBaseURL))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return QRSession{}, mapWeiboHTTPError(resp.StatusCode, "", "failed to fetch Weibo Passport V2 QR code", resp.Header, t.now().UTC())
+	}
+	var parsed struct {
+		RetCode any    `json:"retcode"`
+		Msg     string `json:"msg"`
+		Data    struct {
+			QRID  string `json:"qrid"`
+			Image string `json:"image"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(parseJSONP(data), &parsed); err != nil {
+		return QRSession{}, domain.WrapError(domain.ErrUpstreamTemporary, "invalid Weibo Passport V2 QR image response")
+	}
+	rc := parseWeiboRetCode(parsed.RetCode)
+	qrid := strings.TrimSpace(parsed.Data.QRID)
+	if rc != 20000000 || qrid == "" {
+		return QRSession{}, mapWeiboHTTPError(resp.StatusCode, strconv.FormatInt(rc, 10), parsed.Msg, resp.Header, t.now().UTC())
+	}
+	csrf = firstNonEmpty(jar.get("csrf-token"), jar.get("CSRF-TOKEN"), jar.get("XSRF-TOKEN"), csrf)
+	t.saveQRMeta(qrid, qrMeta{
+		mode:          "v2",
+		ssoBase:       ssoBase,
+		signinURL:     finalSigninURL,
+		csrfToken:     csrf,
+		warmupCookies: jar.header(),
+	})
+	return t.buildQRSession(ctx, qrid, parsed.Data.Image, "v2", ssoBase), nil
+}
+
+func (t *HTTPTransport) getQRCodeV1(ctx context.Context, ssoBase string) (QRSession, error) {
+	cb := "STK_" + strconv.FormatInt(t.now().UnixMilli(), 10)
+	q := url.Values{}
+	q.Set("entry", "miniblog")
+	q.Set("size", "180")
+	q.Set("callback", cb)
+	fullURL := ssoBase + "/sso/qrcode/image?" + q.Encode()
+
+	resp, data, err := t.doRaw(ctx, http.MethodGet, fullURL, t.apiBaseURL+"/", "", "", nil, false, false)
+	if err != nil {
+		return QRSession{}, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return QRSession{}, mapWeiboHTTPError(resp.StatusCode, "", "failed to fetch Weibo QR code", resp.Header, t.now().UTC())
+	}
+	var parsed struct {
+		RetCode any    `json:"retcode"`
+		Msg     string `json:"msg"`
+		Data    struct {
+			QRID  string `json:"qrid"`
+			Image string `json:"image"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(parseJSONP(data), &parsed); err != nil {
+		return QRSession{}, domain.WrapError(domain.ErrUpstreamTemporary, "invalid Weibo SSO QR image response")
+	}
+	rc := parseWeiboRetCode(parsed.RetCode)
+	qrid := strings.TrimSpace(parsed.Data.QRID)
+	if rc != 20000000 || qrid == "" {
+		return QRSession{}, mapWeiboHTTPError(resp.StatusCode, strconv.FormatInt(rc, 10), parsed.Msg, resp.Header, t.now().UTC())
+	}
+	t.saveQRMeta(qrid, qrMeta{
+		mode:    "v1",
+		ssoBase: ssoBase,
+	})
+	return t.buildQRSession(ctx, qrid, parsed.Data.Image, "v1", ssoBase), nil
+}
+
+func parseWeiboRetCode(v any) int64 {
+	s := flexID(v)
+	if s == "" {
+		return -1
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return -1
+	}
+	return n
+}
+
+func isWeiboQRExpired(rc int64, msg string) bool {
+	if rc == 50114003 || rc == 50114004 || rc == 50114015 {
+		return true
+	}
+	lower := strings.ToLower(msg)
+	return strings.Contains(msg, "失效") ||
+		strings.Contains(msg, "过期") ||
+		strings.Contains(msg, "超时") ||
+		strings.Contains(lower, "expired")
+}
+
+func extractDirectCallbackURL(data struct {
+	URL            string `json:"url"`
+	Redirect       string `json:"redirect"`
+	RedirectURL    string `json:"redirect_url"`
+	CrossDomainURL string `json:"crossDomainUrl"`
+	Alt            string `json:"alt"`
+}) string {
+	for _, raw := range []string{data.URL, data.Redirect, data.RedirectURL, data.CrossDomainURL} {
+		if s := strings.TrimSpace(raw); s != "" && isValidHTTPURL(strings.ReplaceAll(s, `\/`, "/")) {
+			return strings.ReplaceAll(s, `\/`, "/")
+		}
+	}
+	alt := strings.TrimSpace(data.Alt)
+	if strings.Contains(alt, "http://") || strings.Contains(alt, "https://") {
+		altUnesc := strings.ReplaceAll(alt, `\/`, "/")
+		if m := altCallbackURLRe.FindString(altUnesc); m != "" && isValidHTTPURL(m) {
+			return m
+		}
+	}
+	return ""
 }
 
 func (t *HTTPTransport) CheckQRCode(ctx context.Context, qrid string) (QRCheckResult, error) {
@@ -406,49 +845,177 @@ func (t *HTTPTransport) CheckQRCode(ctx context.Context, qrid string) (QRCheckRe
 	if qrid == "" {
 		return QRCheckResult{}, domain.WrapError(domain.ErrInvalidArgument, "qrid is required")
 	}
-	cb := "STK_" + strconv.FormatInt(t.now().UnixMilli(), 10)
-	q := url.Values{}
-	q.Set("entry", "sso")
-	q.Set("qrid", qrid)
-	q.Set("callback", cb)
-	fullURL := t.ssoBaseURL + "/sso/qrcode/check?" + q.Encode()
-
-	resp, data, err := t.doRaw(ctx, http.MethodGet, fullURL, t.apiBaseURL+"/", "", "", nil, false, false)
-	if err != nil {
-		return QRCheckResult{}, err
+	meta, hasMeta := t.loadQRMeta(qrid)
+	if !hasMeta {
+		meta = qrMeta{ssoBase: t.ssoBaseURL}
+		if strings.Contains(strings.ToLower(t.ssoBaseURL), "sina.com.cn") {
+			meta.mode = "v1"
+		} else {
+			meta.mode = "v2"
+		}
 	}
+
+	var (
+		resp *http.Response
+		data []byte
+		err  error
+	)
+	jar := newWeiboCookieAccumulator()
+	if meta.warmupCookies != "" {
+		jar.seedHeader(meta.warmupCookies, 2)
+	}
+	if meta.mode == "v2" {
+		q := url.Values{}
+		q.Set("entry", "miniblog")
+		q.Set("source", "miniblog")
+		q.Set("url", weiboLoginTargetURL)
+		q.Set("qrid", qrid)
+		q.Set("disp", "popup")
+		fullURL := meta.ssoBase + "/sso/v2/qrcode/check?" + q.Encode()
+		ref := defaultStr(meta.signinURL, t.apiBaseURL+"/")
+		resp, data, err = t.doSSOGet(ctx, fullURL, ref, meta.csrfToken, jar.header(), true)
+		if err == nil && resp.StatusCode == http.StatusNotFound && !hasMeta {
+			meta.mode = "v1"
+		} else if err != nil {
+			return QRCheckResult{}, err
+		} else {
+			jar.collectResponse(resp, t.baseHost(fullURL), t.baseHost(t.apiBaseURL))
+		}
+	}
+	if meta.mode == "v1" {
+		cb := "STK_" + strconv.FormatInt(t.now().UnixMilli(), 10)
+		q := url.Values{}
+		q.Set("entry", "sso")
+		q.Set("qrid", qrid)
+		q.Set("callback", cb)
+		fullURL := meta.ssoBase + "/sso/qrcode/check?" + q.Encode()
+		resp, data, err = t.doSSOGet(ctx, fullURL, t.apiBaseURL+"/", "", jar.header(), false)
+		if err != nil {
+			return QRCheckResult{}, err
+		}
+		jar.collectResponse(resp, t.baseHost(fullURL), t.baseHost(t.apiBaseURL))
+	}
+
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return QRCheckResult{}, mapWeiboHTTPError(resp.StatusCode, "", "failed to poll Weibo QR status", resp.Header, t.now().UTC())
 	}
 	var parsed struct {
-		RetCode int64  `json:"retcode"`
+		RetCode any    `json:"retcode"`
 		Msg     string `json:"msg"`
 		Data    struct {
-			Alt string `json:"alt"`
+			URL            string `json:"url"`
+			Redirect       string `json:"redirect"`
+			RedirectURL    string `json:"redirect_url"`
+			CrossDomainURL string `json:"crossDomainUrl"`
+			Alt            string `json:"alt"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(parseJSONP(data), &parsed); err != nil {
 		return QRCheckResult{}, domain.WrapError(domain.ErrUpstreamTemporary, "invalid Weibo SSO QR check response")
 	}
-	switch parsed.RetCode {
-	case 50114001:
+	rc := parseWeiboRetCode(parsed.RetCode)
+	if directURL := extractDirectCallbackURL(parsed.Data); directURL != "" {
+		return t.exchangeSSOCallbackURL(ctx, directURL, jar)
+	}
+	switch {
+	case rc == 50114001:
 		return QRCheckResult{Status: "pending", StatusDesc: parsed.Msg}, nil
-	case 50114002:
+	case rc == 50114002:
 		return QRCheckResult{Status: "scanned", StatusDesc: parsed.Msg}, nil
-	case 50114004, 50114015:
+	case isWeiboQRExpired(rc, parsed.Msg):
 		return QRCheckResult{Status: "expired", StatusDesc: parsed.Msg}, nil
-	case 20000000:
+	case rc == 20000000:
 		alt := strings.TrimSpace(parsed.Data.Alt)
 		if alt == "" {
-			return QRCheckResult{}, domain.WrapError(domain.ErrAuthRequired, "Weibo QR confirmed without alt ticket")
+			return QRCheckResult{}, domain.WrapError(domain.ErrAuthRequired, "Weibo QR confirmed without callback url or alt ticket")
 		}
-		return t.exchangeSSOAlt(ctx, alt)
+		return t.exchangeSSOAlt(ctx, meta.ssoBase, alt, jar)
 	default:
-		return QRCheckResult{}, mapWeiboHTTPError(resp.StatusCode, strconv.FormatInt(parsed.RetCode, 10), parsed.Msg, resp.Header, t.now().UTC())
+		return QRCheckResult{}, mapWeiboHTTPError(resp.StatusCode, strconv.FormatInt(rc, 10), parsed.Msg, resp.Header, t.now().UTC())
 	}
 }
 
-func (t *HTTPTransport) exchangeSSOAlt(ctx context.Context, alt string) (QRCheckResult, error) {
+func (t *HTTPTransport) finalizeSSOSession(ctx context.Context, jar *weiboCookieAccumulator, uid, nick string) (QRCheckResult, error) {
+	// Touch home page once to capture/refresh XSRF-TOKEN cookie if SSO didn't return it directly.
+	if jar.get("XSRF-TOKEN") == "" {
+		if homeResp, homeBody, _, herr := t.followSSORedirects(ctx, t.apiBaseURL+"/", t.apiBaseURL+"/", jar); herr == nil && homeResp != nil && homeResp.StatusCode >= 200 && homeResp.StatusCode < 300 && !isVisitorBody(homeBody) {
+			// cookies already merged into jar by followSSORedirects
+		}
+	}
+	merged := jar.header()
+	if !hasLoginCookie(merged) {
+		return QRCheckResult{}, domain.WrapError(domain.ErrAuthRequired, "Weibo SSO exchange completed without SUB session cookie",
+			domain.WithRemediation("retry QR login or import a logged-in browser Cookie header (SUB, SUBP, XSRF-TOKEN)"))
+	}
+	xsrf := jar.get("XSRF-TOKEN")
+	t.SetSession(merged, uid, xsrf)
+	if strings.TrimSpace(uid) == "" {
+		if hydratedUID, hydratedNick := t.hydrateSelfUID(ctx); hydratedUID != "" {
+			uid = hydratedUID
+			if nick == "" {
+				nick = hydratedNick
+			}
+			t.SetSession(merged, uid, xsrf)
+		}
+	}
+	snap := t.SessionSnapshot()
+	return QRCheckResult{
+		Status:     "confirmed",
+		StatusDesc: "Weibo QR login completed",
+		UID:        snap.UID,
+		Nick:       strings.TrimSpace(nick),
+		Cookie:     snap.Cookie,
+		XSRFToken:  snap.XSRFToken,
+	}, nil
+}
+
+func (t *HTTPTransport) hydrateSelfUID(ctx context.Context) (string, string) {
+	var infoResp struct {
+		OK   int `json:"ok"`
+		Data struct {
+			User weiboUserDTO `json:"user"`
+		} `json:"data"`
+	}
+	if err := t.doAjaxJSON(ctx, http.MethodGet, "/ajax/profile/info", nil, nil, false, &infoResp); err == nil {
+		u := infoResp.Data.User.toWebUser()
+		if u.UID != "" {
+			return u.UID, u.ScreenName
+		}
+	}
+	var setResp struct {
+		OK   int `json:"ok"`
+		Data struct {
+			UID        any    `json:"uid"`
+			IDStr      string `json:"idstr"`
+			ScreenName string `json:"screen_name"`
+		} `json:"data"`
+	}
+	if err := t.doAjaxJSON(ctx, http.MethodGet, "/ajax/setting/getUserInfo", nil, nil, false, &setResp); err == nil {
+		uid := firstNonEmpty(setResp.Data.IDStr, flexID(setResp.Data.UID))
+		if uid != "" {
+			return uid, setResp.Data.ScreenName
+		}
+	}
+	return "", ""
+}
+
+func (t *HTTPTransport) exchangeSSOCallbackURL(ctx context.Context, callbackURL string, jar *weiboCookieAccumulator) (QRCheckResult, error) {
+	if jar == nil {
+		jar = newWeiboCookieAccumulator()
+	}
+	if _, _, _, err := t.followSSORedirects(ctx, callbackURL, t.apiBaseURL+"/", jar); err != nil {
+		return QRCheckResult{}, err
+	}
+	return t.finalizeSSOSession(ctx, jar, "", "")
+}
+
+func (t *HTTPTransport) exchangeSSOAlt(ctx context.Context, ssoBase, alt string, jar *weiboCookieAccumulator) (QRCheckResult, error) {
+	if jar == nil {
+		jar = newWeiboCookieAccumulator()
+	}
+	if strings.TrimSpace(ssoBase) == "" {
+		ssoBase = t.ssoBaseURL
+	}
 	cb := "STK_" + strconv.FormatInt(t.now().UnixMilli(), 10)
 	q := url.Values{}
 	q.Set("entry", "miniblog")
@@ -459,34 +1026,24 @@ func (t *HTTPTransport) exchangeSSOAlt(ctx context.Context, alt string) (QRCheck
 	q.Set("alt", alt)
 	q.Set("savestate", "30")
 	q.Set("callback", cb)
-	fullURL := t.ssoBaseURL + "/sso/login.php?" + q.Encode()
+	fullURL := ssoBase + "/sso/login.php?" + q.Encode()
 
-	resp, data, err := t.doRaw(ctx, http.MethodGet, fullURL, t.apiBaseURL+"/", "", "", nil, false, false)
+	resp, data, err := t.doSSOGet(ctx, fullURL, t.apiBaseURL+"/", "", jar.header(), false)
 	if err != nil {
 		return QRCheckResult{}, err
 	}
+	jar.collectResponse(resp, t.baseHost(fullURL), t.baseHost(t.apiBaseURL))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return QRCheckResult{}, mapWeiboHTTPError(resp.StatusCode, "", "Weibo SSO login exchange failed", resp.Header, t.now().UTC())
 	}
-
-	cookieMap := make(map[string]string)
-	collect := func(r *http.Response) {
-		if r == nil {
-			return
-		}
-		for _, c := range r.Cookies() {
-			if c.MaxAge >= 0 && strings.TrimSpace(c.Name) != "" && strings.TrimSpace(c.Value) != "" {
-				cookieMap[strings.TrimSpace(c.Name)] = strings.TrimSpace(c.Value)
-			}
-		}
-	}
-	collect(resp)
 
 	var loginResp struct {
 		RetCode            any      `json:"retcode"`
 		Reason             string   `json:"reason"`
 		UID                any      `json:"uid"`
 		Nick               string   `json:"nick"`
+		URL                string   `json:"url"`
+		CrossDomainURL     string   `json:"crossDomainUrl"`
 		CrossDomainURLList []string `json:"crossDomainUrlList"`
 	}
 	if err := json.Unmarshal(parseJSONP(data), &loginResp); err != nil {
@@ -496,40 +1053,22 @@ func (t *HTTPTransport) exchangeSSOAlt(ctx context.Context, alt string) (QRCheck
 		return QRCheckResult{}, mapWeiboHTTPError(resp.StatusCode, rc, loginResp.Reason, resp.Header, t.now().UTC())
 	}
 
-	for _, cdURL := range loginResp.CrossDomainURLList {
-		u := strings.TrimSpace(cdURL)
-		if u == "" || !isValidHTTPURL(u) {
+	targets := make([]string, 0, len(loginResp.CrossDomainURLList)+2)
+	targets = append(targets, loginResp.CrossDomainURLList...)
+	if u := strings.TrimSpace(loginResp.CrossDomainURL); u != "" {
+		targets = append(targets, u)
+	}
+	if u := strings.TrimSpace(loginResp.URL); u != "" {
+		targets = append(targets, u)
+	}
+	for _, cdURL := range targets {
+		u := strings.ReplaceAll(strings.TrimSpace(cdURL), `\/`, "/")
+		if u == "" || !t.isAllowedWeiboSSOHost(u) {
 			continue
 		}
-		if r, _, cerr := t.doRaw(ctx, http.MethodGet, u, t.apiBaseURL+"/", "", "", nil, false, false); cerr == nil {
-			collect(r)
-		}
+		_, _, _, _ = t.followSSORedirects(ctx, u, t.apiBaseURL+"/", jar)
 	}
-
-	merged := mergeCookieHeader("", cookieMap)
-	uid := flexID(loginResp.UID)
-	xsrf := cookieMap["XSRF-TOKEN"]
-	t.SetSession(merged, uid, xsrf)
-
-	// Touch home page once to capture/refresh XSRF-TOKEN cookie if SSO didn't return it directly.
-	if xsrf == "" {
-		if homeResp, homeBody, herr := t.doRaw(ctx, http.MethodGet, t.apiBaseURL+"/", t.apiBaseURL+"/", "", "", nil, true, false); herr == nil && homeResp.StatusCode >= 200 && homeResp.StatusCode < 300 && !isVisitorBody(homeBody) {
-			t.mergeResponseCookies(homeResp)
-		}
-	}
-	snap := t.SessionSnapshot()
-	if !hasLoginCookie(snap.Cookie) {
-		return QRCheckResult{}, domain.WrapError(domain.ErrAuthRequired, "Weibo SSO exchange completed without SUB session cookie",
-			domain.WithRemediation("retry QR login or import a logged-in browser Cookie header (SUB, SUBP, XSRF-TOKEN)"))
-	}
-	return QRCheckResult{
-		Status:     "confirmed",
-		StatusDesc: "Weibo QR login completed",
-		UID:        snap.UID,
-		Nick:       strings.TrimSpace(loginResp.Nick),
-		Cookie:     snap.Cookie,
-		XSRFToken:  snap.XSRFToken,
-	}, nil
+	return t.finalizeSSOSession(ctx, jar, flexID(loginResp.UID), loginResp.Nick)
 }
 
 func (t *HTTPTransport) CheckSession(ctx context.Context) (WebUser, bool, error) {

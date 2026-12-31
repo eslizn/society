@@ -7,7 +7,7 @@ This document describes the layered in-process Go SDK architecture of Society v2
 ## 1. Design Principles
 
 1. **Subject-Addressed Capability Abstraction**: `AccountDriver` defines only minimal lifecycle and event streaming. All platform interactions are modeled across 13 real-protocol-backed orthogonal optional ports (48 methods), unified `domain.SubjectRef` addressing, typed `domain.Entity` facets, namespaced `Extras`, and dual-layer capability resolution.
-2. **7-Module Workspace with Zero-Dependency Core & Shared Provider Module**: The root facade, `core/` (including `core/providerkit`), `provider/` (12 flat single-`NewFactory()` providers + `internal/`), `sdk/`, `testing/societytest/`, and `tools/dev/` all maintain **0 third-party dependencies** (Go stdlib only). Only `provider/wechat_personal/` uses an isolated nested `go.mod` for its pure-Go native MMTLS protocol dependencies.
+2. **7-Module Workspace with Zero-Dependency Core**: The root facade, `core/` (including `core/providerkit`), `sdk/`, `testing/societytest/`, and `tools/dev/` all maintain **0 third-party dependencies** (Go stdlib only). `provider/` (13 flat single-`NewFactory()` providers + `internal/`) permits only pure-Go `github.com/dop251/goja` (for sandboxed web challenge evaluation with no host I/O globals and a hard timeout). `provider/wechat_personal/` uses an isolated nested `go.mod` for its pure-Go native MMTLS protocol dependencies.
 3. **Safe-by-Default Guardrails**: Account `WriteEnabled`, bucketed cooldown windows (`interactive` / `public` / `none`), atomic 24-hour `CompareAndSwapIdempotency`, `SecretBox` encryption, HMAC `MediaSigner`, universal Waterfall hooks, and `ReentrancyGuard` live directly inside `core/engine`.
 4. **Zero Environment Variables & Explicit Wiring**: Zero `os.Getenv`/`os.LookupEnv` calls exist in non-test `.go` files. Default HTTP transports set `Proxy: nil`. All dependencies, credentials, clocks, and stores are injected explicitly.
 5. **Reversible Lifecycle Scopes**: `core/scope` enforces LIFO teardown of registered providers, event streams, Waterfall hooks, schedulers, and dynamic webhook routes.
@@ -24,8 +24,8 @@ flowchart TD
     TCK["testing/societytest/ (only society/core)"]
     DEV["tools/dev/ (stdlib only)"]
 
-    subgraph Providers["Platform Providers (13 flat single-NewFactory)"]
-        PSTD["provider/ (0 external deps: 12 providers + internal/)"]
+    subgraph Providers["Platform Providers (14 flat single-NewFactory)"]
+        PSTD["provider/ (13 providers + internal/; pure-Go goja only)"]
         PWXP["provider/wechat_personal/ (isolated nested go.mod)"]
     end
 

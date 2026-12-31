@@ -24,13 +24,16 @@ var configSchema = json.RawMessage(`{
     "a1": {"type": "string", "title": "a1 Cookie", "description": "Device identifier cookie (52 chars)"},
     "web_session": {"type": "string", "title": "web_session", "secret": true, "description": "Authenticated web_session cookie"},
     "b1": {"type": "string", "title": "b1 Fingerprint", "description": "Optional browser-captured b1 fingerprint for x-s-common"},
+    "web_ssk": {"type": "string", "title": "webSsk Session Key", "secret": true, "description": "Optional decrypted X25519 session signing key (base64)"},
     "sign_format": {"type": "string", "title": "Signature Format", "enum": ["auto", "xys", "xyw"], "default": "auto"},
     "user_agent": {"type": "string", "title": "User-Agent"},
     "sdk_version": {"type": "string", "title": "XHS Sign SDK Version", "default": "4.4.3"},
-    "web_build": {"type": "string", "title": "XHS Web Build Version", "default": "6.56.3"},
+    "web_build": {"type": "string", "title": "XHS Web Build Version", "default": "6.57.6"},
     "auth_poll_interval_ms": {"type": "integer", "title": "QR Poll Interval (ms)", "default": 2000},
     "max_qr_refreshes": {"type": "integer", "title": "Max QR Auto-Refreshes", "default": 3},
     "api_base_url": {"type": "string", "title": "Edith API Base URL", "default": "https://edith.xiaohongshu.com"},
+    "web_base_url": {"type": "string", "title": "Web Base URL", "default": "https://www.xiaohongshu.com"},
+    "sec_base_url": {"type": "string", "title": "Security Base URL", "default": "https://as.xiaohongshu.com"},
     "creator_base_url": {"type": "string", "title": "Creator API Base URL", "default": "https://creator.xiaohongshu.com"},
     "upload_base_url": {"type": "string", "title": "Upload Base URL", "default": "https://ros-upload.xiaohongshu.com"},
     "data_gateway_url": {"type": "string", "title": "Data Gateway URL", "description": "Optional rnote.dev-compatible API base URL fallback (e.g. https://rnote.dev/api/v2)"},
@@ -61,12 +64,13 @@ var authMethods = []provider.AuthMethodSpec{
 	{
 		Method:      domain.AuthMethodTicket,
 		Title:       i18n.Text{Key: "xhs.auth.ticket.title", Literal: "Browser Cookie / Ticket"},
-		Description: i18n.Text{Key: "xhs.auth.ticket.desc", Literal: "Directly inject a logged-in Cookie header or web_session with optional a1/b1 fingerprints"},
+		Description: i18n.Text{Key: "xhs.auth.ticket.desc", Literal: "Directly inject a logged-in Cookie header or web_session with optional a1/b1/web_ssk values"},
 		Fields: []provider.AuthFieldSpec{
 			{Key: "cookie", Stage: provider.AuthFieldStageSubmit, Secret: true, Title: i18n.Text{Key: "xhs.auth.cookie", Literal: "Cookie Header"}},
 			{Key: "web_session", Stage: provider.AuthFieldStageSubmit, Secret: true, Title: i18n.Text{Key: "xhs.auth.web_session", Literal: "web_session"}},
 			{Key: "a1", Stage: provider.AuthFieldStageSubmit, Title: i18n.Text{Key: "xhs.auth.a1", Literal: "a1 Device Cookie"}},
 			{Key: "b1", Stage: provider.AuthFieldStageSubmit, Title: i18n.Text{Key: "xhs.auth.b1", Literal: "b1 Fingerprint"}},
+			{Key: "web_ssk", Stage: provider.AuthFieldStageSubmit, Secret: true, Title: i18n.Text{Key: "xhs.auth.web_ssk", Literal: "webSsk Session Key"}},
 		},
 	},
 }
@@ -166,10 +170,19 @@ func WithSigner(signer RequestSigner) FactoryOption {
 	}
 }
 
+// WithWebSecTigaFunc overrides the default sandboxed goja evaluator used to
+// solve /api/sec/v1/scripting websectiga challenges during cold-start QR login.
+func WithWebSecTigaFunc(fn WebSecTigaFunc) FactoryOption {
+	return func(f *Factory) {
+		f.webSecTigaFn = fn
+	}
+}
+
 // Factory implements provider.ProviderFactory for xiaohongshu.personal_web.
 type Factory struct {
-	httpClient *http.Client
-	signer     RequestSigner
+	httpClient   *http.Client
+	signer       RequestSigner
+	webSecTigaFn WebSecTigaFunc
 }
 
 var _ provider.ProviderFactory = (*Factory)(nil)
@@ -193,7 +206,7 @@ func (f *Factory) Descriptor() provider.ProviderDescriptor {
 		AccessChannel: provider.AccessChannelPrivate,
 		AccountKind:   provider.AccountKindPersonal,
 		DisplayName:   "Xiaohongshu Personal Web (Private Protocol)",
-		Description:   "Pure-Go Xiaohongshu Web & Creator Center adapter with xhshow XYS_/XYW_/x-s-common/x-rap-param signing and optional rnote.dev data gateway fallback",
+		Description:   "Pure-Go Xiaohongshu Web & Creator Center adapter with 3-tier MNS signing, X25519 webSsk handshake, sandboxed goja websectiga, DES-ECB webprofile, and optional rnote.dev data gateway fallback",
 		Version:       "2.0.0",
 		StaticCaps:    StaticCaps(),
 		AuthMethods:   slices.Clone(authMethods),
@@ -218,5 +231,8 @@ func (f *Factory) NewDriver(ctx context.Context, cfg provider.AccountConfig, hos
 		client = providerkit.NewHTTPClient(30 * time.Second)
 	}
 	tr := NewHTTPTransport(parsed, client, f.signer, host.Now)
+	if f.webSecTigaFn != nil {
+		tr.SetWebSecTigaFunc(f.webSecTigaFn)
+	}
 	return newDriver(f.Descriptor(), cfg, parsed, host, tr), nil
 }

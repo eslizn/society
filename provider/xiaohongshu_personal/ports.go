@@ -64,6 +64,11 @@ func (d *Driver) applyAuthenticatedSnapshot(ctx context.Context, userID string, 
 	} else if fallbackCreds.B1 != "" {
 		d.xhsCfg.B1 = fallbackCreds.B1
 	}
+	if exp.WebSSK != "" {
+		d.xhsCfg.WebSSK = exp.WebSSK
+	} else if fallbackCreds.WebSSK != "" {
+		d.xhsCfg.WebSSK = fallbackCreds.WebSSK
+	}
 	d.mu.Unlock()
 	d.refreshTier("authenticated")
 	if ss, err := d.SessionState(ctx); err == nil && len(ss.Patch) > 0 {
@@ -86,7 +91,7 @@ func (d *Driver) StartAuth(ctx context.Context, req provider.StartAuthRequest) (
 			AccountID: d.Config().AccountID,
 			Method:    domain.AuthMethodTicket,
 			Kind:      domain.AuthStepKindTicket,
-			Prompt:    "Submit a logged-in Xiaohongshu Cookie header (or fields[cookie]/fields[web_session] with optional a1/b1)",
+			Prompt:    "Submit a logged-in Xiaohongshu Cookie header (or fields[cookie]/fields[web_session] with optional a1/b1/web_ssk)",
 			ExpiresAt: d.Now().Add(10 * time.Minute),
 		}
 		return d.authMgr.StartInteractive(ch), nil
@@ -173,6 +178,7 @@ func (d *Driver) StartAuth(ctx context.Context, req provider.StartAuthRequest) (
 						WebSession: st.WebSession,
 						A1:         st.A1,
 						B1:         st.B1,
+						WebSSK:     st.WebSSK,
 					})
 					cancel()
 					return providerkit.AuthPollOutcome{
@@ -266,6 +272,7 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 			creds.WebSession = strings.TrimSpace(sub.Fields["web_session"])
 			creds.A1 = strings.TrimSpace(sub.Fields["a1"])
 			creds.B1 = strings.TrimSpace(sub.Fields["b1"])
+			creds.WebSSK = strings.TrimSpace(sub.Fields["web_ssk"])
 		}
 		// Validate ticket BEFORE mutating transport cookies or preempting any active QR session.
 		parsed := parseCookieHeader(creds.Cookie)
@@ -323,8 +330,9 @@ func (d *Driver) Logout(ctx context.Context) error {
 	d.qrCode = ""
 	d.xhsCfg.Cookie = ""
 	d.xhsCfg.WebSession = ""
+	d.xhsCfg.WebSSK = ""
 	d.mu.Unlock()
-	d.persistSession(ctx, nil, []string{"cookie", "web_session"})
+	d.persistSession(ctx, nil, []string{"cookie", "web_session", "web_ssk"})
 	d.refreshTier("")
 	return nil
 }
@@ -345,10 +353,13 @@ func (d *Driver) SessionState(_ context.Context) (provider.SessionState, error) 
 		if d.xhsCfg.B1 != "" {
 			patch["b1"] = d.xhsCfg.B1
 		}
+		if d.xhsCfg.WebSSK != "" {
+			patch["web_ssk"] = d.xhsCfg.WebSSK
+		}
 	}
 	return provider.SessionState{
 		Patch:     patch,
-		ClearKeys: []string{"cookie", "web_session"},
+		ClearKeys: []string{"cookie", "web_session", "web_ssk"},
 	}, nil
 }
 
