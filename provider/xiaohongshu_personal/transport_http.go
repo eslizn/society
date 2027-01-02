@@ -49,6 +49,7 @@ type HTTPTransport struct {
 	sskKeyPair     *SSKKeyPair
 	webSecTigaFn   WebSecTigaFunc
 	selfID         string
+	selfProfile    UserProfile
 	xsecTokens     map[string]string
 	xsecOrder      []string
 }
@@ -62,6 +63,7 @@ type transportStateSnapshot struct {
 	visitorSession string
 	sskKeyPair     *SSKKeyPair
 	selfID         string
+	selfProfile    UserProfile
 }
 
 func (h *HTTPTransport) safeMediaClient() *http.Client {
@@ -87,6 +89,7 @@ func (h *HTTPTransport) snapshotState() transportStateSnapshot {
 		visitorSession: h.visitorSession,
 		sskKeyPair:     h.sskKeyPair,
 		selfID:         h.selfID,
+		selfProfile:    h.selfProfile,
 	}
 }
 
@@ -101,6 +104,7 @@ func (h *HTTPTransport) restoreState(s transportStateSnapshot) {
 	h.visitorSession = s.visitorSession
 	h.sskKeyPair = s.sskKeyPair
 	h.selfID = s.selfID
+	h.selfProfile = s.selfProfile
 }
 
 // NewHTTPTransport creates a live signed HTTP transport for xiaohongshu.personal_web.
@@ -141,6 +145,7 @@ func NewHTTPTransport(cfg Config, client *http.Client, signer RequestSigner, now
 	if cookies["webId"] == "" {
 		cookies["webId"] = GenerateWebID(cookies["a1"])
 	}
+	initUID := defaultStr(strings.TrimSpace(cfg.UserID), strings.TrimSpace(cookies["x-user-id-creator.xiaohongshu.com"]))
 	return &HTTPTransport{
 		cfg:          cfg,
 		client:       client,
@@ -151,6 +156,8 @@ func NewHTTPTransport(cfg Config, client *http.Client, signer RequestSigner, now
 		b1:           cfg.B1,
 		webSSK:       cfg.WebSSK,
 		webSecTigaFn: EvalWebSecTigaGoja,
+		selfID:       initUID,
+		selfProfile:  UserProfile{UserID: initUID},
 		xsecTokens:   make(map[string]string),
 	}
 }
@@ -170,6 +177,47 @@ func (h *HTTPTransport) selfUserID() string {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	return h.selfID
+}
+
+func (h *HTTPTransport) lastSelfProfile() UserProfile {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.selfProfile
+}
+
+func (h *HTTPTransport) recordSelfProfile(prof UserProfile) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if uid := strings.TrimSpace(prof.UserID); uid != "" {
+		h.selfID = uid
+		h.selfProfile.UserID = uid
+	} else if h.selfID != "" && h.selfProfile.UserID == "" {
+		h.selfProfile.UserID = h.selfID
+	}
+	if red := strings.TrimSpace(prof.RedID); red != "" {
+		h.selfProfile.RedID = red
+	}
+	if nick := strings.TrimSpace(prof.Nickname); nick != "" {
+		h.selfProfile.Nickname = nick
+	}
+	if desc := strings.TrimSpace(prof.Desc); desc != "" {
+		h.selfProfile.Desc = desc
+	}
+	if av := strings.TrimSpace(prof.AvatarURL); av != "" {
+		h.selfProfile.AvatarURL = av
+	}
+	if prof.FollowerCount > 0 {
+		h.selfProfile.FollowerCount = prof.FollowerCount
+	}
+	if prof.FollowingCount > 0 {
+		h.selfProfile.FollowingCount = prof.FollowingCount
+	}
+	if prof.LikedCount > 0 {
+		h.selfProfile.LikedCount = prof.LikedCount
+	}
+	if prof.CollectedCount > 0 {
+		h.selfProfile.CollectedCount = prof.CollectedCount
+	}
 }
 
 func (h *HTTPTransport) cacheNoteToken(note Note) {
@@ -209,6 +257,7 @@ func (h *HTTPTransport) SetCredentials(_ context.Context, creds Credentials) err
 			h.cookies[k] = v
 		}
 		h.selfID = ""
+		h.selfProfile = UserProfile{}
 		h.visitorSession = ""
 	}
 	if strings.TrimSpace(creds.A1) != "" {
@@ -217,6 +266,7 @@ func (h *HTTPTransport) SetCredentials(_ context.Context, creds Credentials) err
 	if strings.TrimSpace(creds.WebSession) != "" {
 		h.cookies["web_session"] = strings.TrimSpace(creds.WebSession)
 		h.selfID = ""
+		h.selfProfile = UserProfile{}
 		h.visitorSession = ""
 	}
 	if strings.TrimSpace(creds.B1) != "" {
@@ -227,6 +277,15 @@ func (h *HTTPTransport) SetCredentials(_ context.Context, creds Credentials) err
 	if strings.TrimSpace(creds.WebSSK) != "" {
 		h.webSSK = strings.TrimSpace(creds.WebSSK)
 	}
+	if uid := strings.TrimSpace(creds.UserID); uid != "" {
+		h.selfID = uid
+		h.selfProfile.UserID = uid
+	} else if h.selfID == "" {
+		if cuid := strings.TrimSpace(h.cookies["x-user-id-creator.xiaohongshu.com"]); cuid != "" {
+			h.selfID = cuid
+			h.selfProfile.UserID = cuid
+		}
+	}
 	if h.cookies["a1"] == "" {
 		h.cookies["a1"] = GenerateA1(h.now())
 	}
@@ -236,7 +295,7 @@ func (h *HTTPTransport) SetCredentials(_ context.Context, creds Credentials) err
 	return nil
 }
 
-// ExportCredentials returns a snapshot of the current cookies, web_session, a1, b1, and webSsk.
+// ExportCredentials returns a snapshot of the current cookies, web_session, a1, b1, webSsk, and user_id.
 // An anonymous visitor web_session minted during login/activate is never exported as authenticated.
 func (h *HTTPTransport) ExportCredentials() Credentials {
 	snap := h.snapshotCookies()
@@ -244,6 +303,7 @@ func (h *HTTPTransport) ExportCredentials() Credentials {
 	b1 := h.b1
 	webSSK := h.webSSK
 	visitor := h.visitorSession
+	selfID := h.selfID
 	h.mu.RUnlock()
 	if b1 == "" {
 		b1 = snap["b1"]
@@ -258,6 +318,7 @@ func (h *HTTPTransport) ExportCredentials() Credentials {
 		A1:         snap["a1"],
 		B1:         b1,
 		WebSSK:     webSSK,
+		UserID:     selfID,
 	}
 }
 
@@ -296,21 +357,28 @@ func (h *HTTPTransport) cookieString(cookies map[string]string) string {
 }
 
 func (h *HTTPTransport) mergeSetCookies(hdr http.Header) {
-	if hdr == nil {
+	if hdr == nil || len(hdr.Values("Set-Cookie")) == 0 {
 		return
 	}
-	scs := hdr.Values("Set-Cookie")
-	if len(scs) == 0 {
+	parsed := (&http.Response{Header: hdr}).Cookies()
+	if len(parsed) == 0 {
 		return
 	}
+	now := h.now()
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	for _, sc := range scs {
-		pair, _, _ := strings.Cut(sc, ";")
-		k, v, ok := strings.Cut(strings.TrimSpace(pair), "=")
-		if ok && k != "" {
-			h.cookies[k] = v
+	for _, sc := range parsed {
+		name := strings.TrimSpace(sc.Name)
+		if name == "" {
+			continue
 		}
+		if sc.MaxAge < 0 || (!sc.Expires.IsZero() && !now.Before(sc.Expires)) || (sc.MaxAge == 0 && strings.TrimSpace(sc.Value) == "") {
+			continue
+		}
+		if name == "web_session" && strings.TrimSpace(sc.Value) == "" && h.cookies["web_session"] != "" {
+			continue
+		}
+		h.cookies[name] = sc.Value
 	}
 }
 
@@ -340,6 +408,7 @@ func needsXRap(uri string) bool {
 type signedRequestOptions struct {
 	mnsProfile   string
 	tier         string
+	signFormat   string
 	omitB1       bool
 	omitTrace    bool
 	skipSSK      bool
@@ -368,6 +437,11 @@ func (h *HTTPTransport) doSignedWithOptions(ctx context.Context, method, baseURL
 		host = parsedBase.Host
 	}
 
+	signFmt := strings.TrimSpace(opts.signFormat)
+	if signFmt == "" {
+		signFmt = h.pickSignFormat(uri)
+	}
+
 	sigHdr, err := h.signer.SignHeaders(SignHeadersRequest{
 		Method:     method,
 		Host:       host,
@@ -377,7 +451,7 @@ func (h *HTTPTransport) doSignedWithOptions(ctx context.Context, method, baseURL
 		Payload:    payload,
 		Timestamp:  h.now(),
 		Session:    h.session,
-		SignFormat: h.pickSignFormat(uri),
+		SignFormat: signFmt,
 		UserID:     selfID,
 		XRap:       needsXRap(uri),
 		ExplicitB1: b1,
@@ -569,6 +643,7 @@ func (h *HTTPTransport) bootstrapColdLogin(ctx context.Context) (*SSKKeyPair, er
 	h.cookies["xsecappid"] = "xhs-pc-web"
 	h.cookies["loadts"] = strconv.FormatInt(h.now().UnixMilli(), 10)
 	h.selfID = ""
+	h.selfProfile = UserProfile{}
 	h.visitorSession = ""
 	h.webSSK = ""
 	h.dslPair = ""
@@ -773,8 +848,11 @@ func (h *HTTPTransport) CheckQRCode(ctx context.Context, qrID, code string) (QRS
 	// when codeStatus == 2 (confirmed) so we don't trip QR status rate limits.
 	var pollResp struct {
 		Data struct {
-			CodeStatusSnake *int `json:"code_status"`
-			CodeStatusCamel *int `json:"codeStatus"`
+			CodeStatusSnake *int   `json:"code_status"`
+			CodeStatusCamel *int   `json:"codeStatus"`
+			UserID          string `json:"user_id"`
+			UserIDCamel     string `json:"userId"`
+			Nickname        string `json:"nickname"`
 		} `json:"data"`
 	}
 	pollErr := h.doSignedWithOptions(ctx, http.MethodPost, h.cfg.APIBaseURL, "/api/qrcode/userinfo", nil, map[string]any{
@@ -807,16 +885,24 @@ func (h *HTTPTransport) CheckQRCode(ctx context.Context, qrID, code string) (QRS
 	var resp struct {
 		Data struct {
 			CodeStatus      int    `json:"code_status"`
+			UserID          string `json:"user_id"`
+			UserIDCamel     string `json:"userId"`
+			Session         string `json:"session"`
 			SSK             string `json:"ssk"`
 			EncSSK          string `json:"enc_ssk"`
+			WebSSK          string `json:"web_ssk"`
 			ServerPublicKey string `json:"server_public_key"`
+			Nickname        string `json:"nickname"`
 			LoginInfo       struct {
 				UserID          string `json:"user_id"`
+				UserIDCamel     string `json:"userId"`
 				Session         string `json:"session"`
 				SecureSession   string `json:"secure_session"`
 				SSK             string `json:"ssk"`
 				EncSSK          string `json:"enc_ssk"`
+				WebSSK          string `json:"web_ssk"`
 				ServerPublicKey string `json:"server_public_key"`
+				Nickname        string `json:"nickname"`
 			} `json:"login_info"`
 		} `json:"data"`
 	}
@@ -827,11 +913,34 @@ func (h *HTTPTransport) CheckQRCode(ctx context.Context, qrID, code string) (QRS
 		return QRStatus{}, err
 	}
 
-	userID := resp.Data.LoginInfo.UserID
-	nickname := ""
+	pollUID := defaultStr(strings.TrimSpace(pollResp.Data.UserID), strings.TrimSpace(pollResp.Data.UserIDCamel))
+	userID := defaultStr(
+		strings.TrimSpace(resp.Data.LoginInfo.UserID),
+		defaultStr(
+			strings.TrimSpace(resp.Data.LoginInfo.UserIDCamel),
+			defaultStr(
+				strings.TrimSpace(resp.Data.UserID),
+				defaultStr(strings.TrimSpace(resp.Data.UserIDCamel), pollUID),
+			),
+		),
+	)
+	nickname := defaultStr(
+		strings.TrimSpace(resp.Data.LoginInfo.Nickname),
+		defaultStr(strings.TrimSpace(resp.Data.Nickname), strings.TrimSpace(pollResp.Data.Nickname)),
+	)
+	authSession := defaultStr(strings.TrimSpace(resp.Data.LoginInfo.Session), strings.TrimSpace(resp.Data.Session))
 	decryptedSSK := ""
 	if resp.Data.CodeStatus == 2 {
-		encSSK := defaultStr(resp.Data.LoginInfo.SSK, defaultStr(resp.Data.LoginInfo.EncSSK, defaultStr(resp.Data.SSK, resp.Data.EncSSK)))
+		encSSK := defaultStr(
+			resp.Data.LoginInfo.SSK,
+			defaultStr(
+				resp.Data.LoginInfo.EncSSK,
+				defaultStr(
+					resp.Data.LoginInfo.WebSSK,
+					defaultStr(resp.Data.SSK, defaultStr(resp.Data.EncSSK, resp.Data.WebSSK)),
+				),
+			),
+		)
 		serverPub := defaultStr(resp.Data.LoginInfo.ServerPublicKey, resp.Data.ServerPublicKey)
 		if encSSK != "" && kp != nil {
 			if ssk, decErr := kp.DecryptSSK(encSSK, serverPub); decErr == nil {
@@ -839,30 +948,40 @@ func (h *HTTPTransport) CheckQRCode(ctx context.Context, qrID, code string) (QRS
 			}
 		}
 		h.mu.Lock()
-		if resp.Data.LoginInfo.Session != "" {
-			h.cookies["web_session"] = resp.Data.LoginInfo.Session
+		if authSession != "" {
+			h.cookies["web_session"] = authSession
 		}
 		if resp.Data.LoginInfo.SecureSession != "" {
 			h.cookies["secure_session"] = resp.Data.LoginInfo.SecureSession
 		}
 		h.visitorSession = ""
-		if decryptedSSK != "" {
-			h.webSSK = decryptedSSK
-		}
+		// Always replace visitor web_ssk; clear it if qrcode/status did not issue a new authenticated SSK.
+		h.webSSK = decryptedSSK
 		if userID != "" {
 			h.selfID = userID
 		}
 		h.mu.Unlock()
-		// Trigger post-login activation and best-effort profile hydration.
-		_ = h.doSigned(ctx, http.MethodPost, h.cfg.APIBaseURL, "/api/sns/web/v1/login/activate", nil, map[string]any{}, nil)
+		h.recordSelfProfile(UserProfile{UserID: userID, Nickname: nickname})
+
 		if prof, err := h.GetSelfInfo(ctx); err == nil {
 			if prof.UserID != "" {
 				userID = prof.UserID
 			}
-			nickname = prof.Nickname
+			if prof.Nickname != "" {
+				nickname = prof.Nickname
+			}
+			h.recordSelfProfile(prof)
+		}
+		if nickname == "" && userID != "" {
+			if uProf, err := h.GetUserInfo(ctx, userID); err == nil {
+				if uProf.Nickname != "" {
+					nickname = uProf.Nickname
+				}
+				h.recordSelfProfile(uProf)
+			}
 		}
 	}
-	return h.buildQRStatus(resp.Data.CodeStatus, resp.Data.LoginInfo.Session, resp.Data.LoginInfo.SecureSession, decryptedSSK, userID, nickname), nil
+	return h.buildQRStatus(resp.Data.CodeStatus, authSession, resp.Data.LoginInfo.SecureSession, decryptedSSK, userID, nickname), nil
 }
 
 func (h *HTTPTransport) buildQRStatus(codeStatus int, loginSession, secureSession, webSSK, userID, nickname string) QRStatus {
@@ -990,6 +1109,7 @@ func (h *HTTPTransport) Logout(_ context.Context) error {
 		delete(h.cookies, k)
 	}
 	h.selfID = ""
+	h.selfProfile = UserProfile{}
 	h.visitorSession = ""
 	h.webSSK = ""
 	h.dslPair = ""
@@ -998,35 +1118,110 @@ func (h *HTTPTransport) Logout(_ context.Context) error {
 	return nil
 }
 
-func (h *HTTPTransport) GetSelfInfo(ctx context.Context) (UserProfile, error) {
+func (h *HTTPTransport) fetchSelfProfileEndpoint(ctx context.Context, uri string, opts signedRequestOptions) (UserProfile, bool, error) {
 	var resp struct {
 		Data struct {
-			UserID   string `json:"user_id"`
-			RedID    string `json:"red_id"`
-			Nickname string `json:"nickname"`
-			Desc     string `json:"desc"`
-			Images   string `json:"images"`
-			Guest    bool   `json:"guest"`
+			UserID    string `json:"user_id"`
+			RedID     string `json:"red_id"`
+			Nickname  string `json:"nickname"`
+			Desc      string `json:"desc"`
+			Images    string `json:"images"`
+			ImageB    string `json:"imageb"`
+			Guest     bool   `json:"guest"`
+			BasicInfo struct {
+				UserID   string `json:"user_id"`
+				RedID    string `json:"red_id"`
+				Nickname string `json:"nickname"`
+				Desc     string `json:"desc"`
+				Images   string `json:"images"`
+				ImageB   string `json:"imageb"`
+			} `json:"basic_info"`
 		} `json:"data"`
 	}
-	if err := h.doSigned(ctx, http.MethodGet, h.cfg.APIBaseURL, "/api/sns/web/v2/user/me", nil, nil, &resp); err != nil {
-		return UserProfile{}, err
+	if err := h.doSignedWithOptions(ctx, http.MethodGet, h.cfg.APIBaseURL, uri, nil, nil, &resp, opts); err != nil {
+		return UserProfile{}, false, err
 	}
 	if resp.Data.Guest {
+		return UserProfile{}, true, nil
+	}
+	prof := UserProfile{
+		UserID:    defaultStr(strings.TrimSpace(resp.Data.UserID), strings.TrimSpace(resp.Data.BasicInfo.UserID)),
+		RedID:     defaultStr(strings.TrimSpace(resp.Data.RedID), strings.TrimSpace(resp.Data.BasicInfo.RedID)),
+		Nickname:  defaultStr(strings.TrimSpace(resp.Data.Nickname), strings.TrimSpace(resp.Data.BasicInfo.Nickname)),
+		Desc:      defaultStr(strings.TrimSpace(resp.Data.Desc), strings.TrimSpace(resp.Data.BasicInfo.Desc)),
+		AvatarURL: defaultStr(strings.TrimSpace(resp.Data.Images), defaultStr(strings.TrimSpace(resp.Data.ImageB), defaultStr(strings.TrimSpace(resp.Data.BasicInfo.Images), strings.TrimSpace(resp.Data.BasicInfo.ImageB)))),
+	}
+	return prof, false, nil
+}
+
+func (h *HTTPTransport) GetSelfInfo(ctx context.Context) (UserProfile, error) {
+	h.mu.RLock()
+	hasSSK := strings.TrimSpace(h.webSSK) != ""
+	knownID := strings.TrimSpace(h.selfID)
+	h.mu.RUnlock()
+
+	prof, guest, primaryErr := h.fetchSelfProfileEndpoint(ctx, "/api/sns/web/v2/user/me", signedRequestOptions{
+		mnsProfile: "steadyContent",
+	})
+	if primaryErr == nil && !guest && (strings.TrimSpace(prof.UserID) != "" || strings.TrimSpace(prof.Nickname) != "") {
+		h.recordSelfProfile(prof)
+		return prof, nil
+	}
+
+	if (guest || primaryErr != nil) && hasSSK {
+		retryProf, retryGuest, retryErr := h.fetchSelfProfileEndpoint(ctx, "/api/sns/web/v2/user/me", signedRequestOptions{
+			mnsProfile: "steadyContent",
+			skipSSK:    true,
+		})
+		if retryErr == nil && !retryGuest && (strings.TrimSpace(retryProf.UserID) != "" || strings.TrimSpace(retryProf.Nickname) != "") {
+			h.mu.Lock()
+			h.webSSK = ""
+			h.mu.Unlock()
+			h.recordSelfProfile(retryProf)
+			return retryProf, nil
+		}
+		if retryGuest {
+			guest = true
+		}
+	}
+
+	if guest {
 		return UserProfile{}, mapAPIError(http.StatusUnauthorized, -100, "guest session requires login", nil, h.now())
 	}
-	if resp.Data.UserID != "" {
-		h.mu.Lock()
-		h.selfID = resp.Data.UserID
-		h.mu.Unlock()
+
+	if !errors.Is(primaryErr, domain.ErrAuthRequired) {
+		for _, opts := range []signedRequestOptions{
+			{mnsProfile: "steadyContent", skipSSK: true},
+			{signFormat: "xyw", skipSSK: true},
+		} {
+			fbProf, fbGuest, fbErr := h.fetchSelfProfileEndpoint(ctx, "/api/sns/web/v1/user/selfinfo", opts)
+			if fbErr == nil && !fbGuest && (strings.TrimSpace(fbProf.UserID) != "" || strings.TrimSpace(fbProf.Nickname) != "") {
+				h.recordSelfProfile(fbProf)
+				return fbProf, nil
+			}
+			if errors.Is(fbErr, domain.ErrAuthRequired) {
+				primaryErr = fbErr
+				break
+			}
+		}
 	}
-	return UserProfile{
-		UserID:    resp.Data.UserID,
-		RedID:     resp.Data.RedID,
-		Nickname:  resp.Data.Nickname,
-		Desc:      resp.Data.Desc,
-		AvatarURL: resp.Data.Images,
-	}, nil
+
+	if !errors.Is(primaryErr, domain.ErrAuthRequired) && knownID != "" && h.hasSessionCookie() {
+		if uProf, uErr := h.GetUserInfo(ctx, knownID); uErr == nil &&
+			(strings.TrimSpace(uProf.Nickname) != "" || strings.TrimSpace(uProf.RedID) != "") {
+			uProf.UserID = defaultStr(strings.TrimSpace(uProf.UserID), knownID)
+			h.recordSelfProfile(uProf)
+			return uProf, nil
+		}
+	}
+
+	if primaryErr != nil {
+		return UserProfile{}, primaryErr
+	}
+	if knownID != "" {
+		return UserProfile{UserID: knownID}, nil
+	}
+	return UserProfile{}, nil
 }
 
 func (h *HTTPTransport) UpdateSelfProfile(ctx context.Context, displayName, bio, avatarURL string) (UserProfile, error) {
@@ -1128,6 +1323,12 @@ func (h *HTTPTransport) GetUserInfo(ctx context.Context, userID string) (UserPro
 		if h.shouldFallbackGateway(err) {
 			return h.getUserInfoViaGateway(ctx, userID)
 		}
+		if !errors.Is(err, domain.ErrNotFound) && strings.TrimSpace(h.cfg.WebBaseURL) != "" && strings.TrimSpace(userID) != "" {
+			if htmlProf, htmlErr := h.getUserInfoFromProfileHTML(ctx, userID); htmlErr == nil &&
+				(strings.TrimSpace(htmlProf.Nickname) != "" || strings.TrimSpace(htmlProf.RedID) != "") {
+				return htmlProf, nil
+			}
+		}
 		return UserProfile{}, err
 	}
 	prof := UserProfile{
@@ -1139,6 +1340,104 @@ func (h *HTTPTransport) GetUserInfo(ctx context.Context, userID string) (UserPro
 	}
 	for _, inter := range resp.Data.Interactions {
 		v := parseCount(inter.Count)
+		switch inter.Type {
+		case "fans":
+			prof.FollowerCount = v
+		case "follows":
+			prof.FollowingCount = v
+		case "interaction":
+			prof.LikedCount = v
+		}
+	}
+	return prof, nil
+}
+
+var (
+	initialStateMarker         = "window.__INITIAL_STATE__="
+	initialStateColonUndefined = regexp.MustCompile(`:\s*undefined\b`)
+	initialStateCommaUndefined = regexp.MustCompile(`,\s*undefined\b`)
+)
+
+func (h *HTTPTransport) getUserInfoFromProfileHTML(ctx context.Context, userID string) (UserProfile, error) {
+	webBase := strings.TrimRight(h.cfg.WebBaseURL, "/")
+	if webBase == "" {
+		return UserProfile{}, domain.WrapError(domain.ErrInvalidArgument, "missing web_base_url")
+	}
+	pageURL := webBase + "/user/profile/" + url.PathEscape(strings.TrimSpace(userID))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, pageURL, nil)
+	if err != nil {
+		return UserProfile{}, domain.WrapError(domain.ErrInvalidArgument, "invalid profile page URL")
+	}
+	req.Header.Set("User-Agent", h.cfg.UserAgent)
+	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+	req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9")
+	req.Header.Set("Referer", webBase+"/")
+	cookies := h.snapshotCookies()
+	if len(cookies) > 0 {
+		req.Header.Set("Cookie", h.cookieString(cookies))
+	}
+	resp, err := h.client.Do(req)
+	if err != nil {
+		return UserProfile{}, wrapTransportError("GET /user/profile", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	h.mergeSetCookies(resp.Header)
+	if resp.StatusCode >= 400 {
+		return UserProfile{}, mapAPIError(resp.StatusCode, 0, "profile page request failed", resp.Header, h.now())
+	}
+	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return UserProfile{}, wrapTransportError("read /user/profile", err)
+	}
+	htmlStr := string(bodyBytes)
+	idx := strings.Index(htmlStr, initialStateMarker)
+	if idx < 0 {
+		return UserProfile{}, domain.WrapError(domain.ErrUpstreamTemporary, "missing __INITIAL_STATE__ in profile HTML")
+	}
+	rest := htmlStr[idx+len(initialStateMarker):]
+	endIdx := strings.Index(rest, "</script>")
+	if endIdx < 0 {
+		return UserProfile{}, domain.WrapError(domain.ErrUpstreamTemporary, "unterminated __INITIAL_STATE__ script")
+	}
+	rawJSON := strings.TrimSpace(rest[:endIdx])
+	rawJSON = strings.TrimSuffix(rawJSON, ";")
+	rawJSON = initialStateColonUndefined.ReplaceAllString(rawJSON, ":null")
+	rawJSON = initialStateCommaUndefined.ReplaceAllString(rawJSON, ",null")
+
+	type rawBasicInfo struct {
+		Nickname string `json:"nickname"`
+		RedID    string `json:"redId"`
+		RedIDSn  string `json:"red_id"`
+		Desc     string `json:"desc"`
+		Images   string `json:"images"`
+		ImageB   string `json:"imageb"`
+	}
+	var state struct {
+		User struct {
+			UserPageData struct {
+				BasicInfo      rawBasicInfo `json:"basicInfo"`
+				BasicInfoSnake rawBasicInfo `json:"basic_info"`
+				Interactions   []struct {
+					Type  string `json:"type"`
+					Count any    `json:"count"`
+				} `json:"interactions"`
+			} `json:"userPageData"`
+		} `json:"user"`
+	}
+	if err := json.Unmarshal([]byte(rawJSON), &state); err != nil {
+		return UserProfile{}, domain.WrapError(domain.ErrUpstreamTemporary, "failed to decode __INITIAL_STATE__")
+	}
+	bi := state.User.UserPageData.BasicInfo
+	biSnake := state.User.UserPageData.BasicInfoSnake
+	prof := UserProfile{
+		UserID:    strings.TrimSpace(userID),
+		RedID:     defaultStr(strings.TrimSpace(bi.RedID), defaultStr(strings.TrimSpace(bi.RedIDSn), defaultStr(strings.TrimSpace(biSnake.RedID), strings.TrimSpace(biSnake.RedIDSn)))),
+		Nickname:  defaultStr(strings.TrimSpace(bi.Nickname), strings.TrimSpace(biSnake.Nickname)),
+		Desc:      defaultStr(strings.TrimSpace(bi.Desc), strings.TrimSpace(biSnake.Desc)),
+		AvatarURL: defaultStr(strings.TrimSpace(bi.Images), defaultStr(strings.TrimSpace(bi.ImageB), defaultStr(strings.TrimSpace(biSnake.Images), strings.TrimSpace(biSnake.ImageB)))),
+	}
+	for _, inter := range state.User.UserPageData.Interactions {
+		v := parseAnyCount(inter.Count)
 		switch inter.Type {
 		case "fans":
 			prof.FollowerCount = v

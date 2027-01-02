@@ -45,13 +45,53 @@ func isRiskControlError(err error) bool {
 		strings.Contains(msg, "security verification")
 }
 
+func (d *Driver) mergeSelfProfileLocked(prof UserProfile) {
+	if uid := strings.TrimSpace(prof.UserID); uid != "" {
+		d.selfID = uid
+		d.xhsCfg.UserID = uid
+		d.selfProfile.UserID = uid
+	} else if d.selfID != "" && d.selfProfile.UserID == "" {
+		d.selfProfile.UserID = d.selfID
+	}
+	if red := strings.TrimSpace(prof.RedID); red != "" {
+		d.selfProfile.RedID = red
+	}
+	if nick := strings.TrimSpace(prof.Nickname); nick != "" {
+		d.selfProfile.Nickname = nick
+	}
+	if desc := strings.TrimSpace(prof.Desc); desc != "" {
+		d.selfProfile.Desc = desc
+	}
+	if av := strings.TrimSpace(prof.AvatarURL); av != "" {
+		d.selfProfile.AvatarURL = av
+	}
+	if prof.FollowerCount > 0 {
+		d.selfProfile.FollowerCount = prof.FollowerCount
+	}
+	if prof.FollowingCount > 0 {
+		d.selfProfile.FollowingCount = prof.FollowingCount
+	}
+	if prof.LikedCount > 0 {
+		d.selfProfile.LikedCount = prof.LikedCount
+	}
+	if prof.CollectedCount > 0 {
+		d.selfProfile.CollectedCount = prof.CollectedCount
+	}
+}
+
 func (d *Driver) applyAuthenticatedSnapshot(ctx context.Context, userID string, fallbackCreds Credentials) {
 	exp := d.transport.ExportCredentials()
+	var htProf UserProfile
+	if ht, okHT := d.transport.(*HTTPTransport); okHT {
+		htProf = ht.lastSelfProfile()
+	}
+	uid := defaultStr(strings.TrimSpace(userID), defaultStr(strings.TrimSpace(exp.UserID), defaultStr(strings.TrimSpace(fallbackCreds.UserID), strings.TrimSpace(htProf.UserID))))
 	d.mu.Lock()
 	d.authed = true
-	if userID != "" {
-		d.selfID = userID
+	if uid != "" {
+		htProf.UserID = defaultStr(strings.TrimSpace(htProf.UserID), uid)
 	}
+	d.mergeSelfProfileLocked(htProf)
 	if exp.Cookie != "" {
 		d.xhsCfg.Cookie = exp.Cookie
 	} else if fallbackCreds.Cookie != "" {
@@ -181,6 +221,11 @@ func (d *Driver) StartAuth(ctx context.Context, req provider.StartAuthRequest) (
 						},
 					}, nil
 				case 2:
+					if strings.TrimSpace(st.Nickname) != "" {
+						d.mu.Lock()
+						d.mergeSelfProfileLocked(UserProfile{UserID: st.UserID, Nickname: st.Nickname})
+						d.mu.Unlock()
+					}
 					pSaveCtx, cancel := context.WithTimeout(context.WithoutCancel(pCtx), 5*time.Second)
 					d.applyAuthenticatedSnapshot(pSaveCtx, st.UserID, Credentials{
 						Cookie:     st.Cookie,
@@ -188,6 +233,7 @@ func (d *Driver) StartAuth(ctx context.Context, req provider.StartAuthRequest) (
 						A1:         st.A1,
 						B1:         st.B1,
 						WebSSK:     st.WebSSK,
+						UserID:     st.UserID,
 					})
 					cancel()
 					return providerkit.AuthPollOutcome{
@@ -372,13 +418,15 @@ func (d *Driver) Logout(ctx context.Context) error {
 	d.mu.Lock()
 	d.authed = false
 	d.selfID = ""
+	d.selfProfile = UserProfile{}
 	d.qrID = ""
 	d.qrCode = ""
 	d.xhsCfg.Cookie = ""
 	d.xhsCfg.WebSession = ""
 	d.xhsCfg.WebSSK = ""
+	d.xhsCfg.UserID = ""
 	d.mu.Unlock()
-	d.persistSession(ctx, nil, []string{"cookie", "web_session", "web_ssk"})
+	d.persistSession(ctx, nil, []string{"cookie", "web_session", "web_ssk", "user_id"})
 	d.refreshTier("")
 	return nil
 }
@@ -402,10 +450,13 @@ func (d *Driver) SessionState(_ context.Context) (provider.SessionState, error) 
 		if d.xhsCfg.WebSSK != "" {
 			patch["web_ssk"] = d.xhsCfg.WebSSK
 		}
+		if uid := defaultStr(strings.TrimSpace(d.selfID), strings.TrimSpace(d.xhsCfg.UserID)); uid != "" {
+			patch["user_id"] = uid
+		}
 	}
 	return provider.SessionState{
 		Patch:     patch,
-		ClearKeys: []string{"cookie", "web_session", "web_ssk"},
+		ClearKeys: []string{"cookie", "web_session", "web_ssk", "user_id"},
 	}, nil
 }
 
@@ -445,13 +496,50 @@ func (d *Driver) GetEntity(ctx context.Context, req provider.GetEntityRequest) (
 			return domain.Entity{}, err
 		}
 		prof, err := d.transport.GetSelfInfo(ctx)
+		if err == nil && (strings.TrimSpace(prof.UserID) != "" || strings.TrimSpace(prof.Nickname) != "") {
+			d.mu.Lock()
+			prevUID := strings.TrimSpace(d.xhsCfg.UserID)
+			prof.UserID = defaultStr(strings.TrimSpace(prof.UserID), defaultStr(strings.TrimSpace(d.selfID), prevUID))
+			d.mergeSelfProfileLocked(prof)
+			merged := d.selfProfile
+			needPersistUID := merged.UserID != "" && prevUID != merged.UserID
+			d.mu.Unlock()
+			if needPersistUID {
+				d.persistSession(ctx, map[string]any{"user_id": merged.UserID}, nil)
+			}
+			return d.toEntity(merged, true), nil
+		}
+		d.mu.RLock()
+		knownID := defaultStr(strings.TrimSpace(d.selfID), strings.TrimSpace(d.xhsCfg.UserID))
+		cached := d.selfProfile
+		d.mu.RUnlock()
+		if knownID == "" {
+			if ht, okHT := d.transport.(*HTTPTransport); okHT {
+				knownID = strings.TrimSpace(ht.selfUserID())
+			}
+		}
+		if knownID != "" {
+			if !errors.Is(err, domain.ErrAuthRequired) {
+				if uProf, uErr := d.transport.GetUserInfo(ctx, knownID); uErr == nil &&
+					(strings.TrimSpace(uProf.Nickname) != "" || strings.TrimSpace(uProf.RedID) != "" || strings.TrimSpace(uProf.AvatarURL) != "") {
+					uProf.UserID = defaultStr(strings.TrimSpace(uProf.UserID), knownID)
+					d.mu.Lock()
+					prevUID := strings.TrimSpace(d.xhsCfg.UserID)
+					d.mergeSelfProfileLocked(uProf)
+					merged := d.selfProfile
+					needPersistUID := merged.UserID != "" && prevUID != merged.UserID
+					d.mu.Unlock()
+					if needPersistUID {
+						d.persistSession(ctx, map[string]any{"user_id": merged.UserID}, nil)
+					}
+					return d.toEntity(merged, true), nil
+				}
+			}
+			cached.UserID = defaultStr(strings.TrimSpace(cached.UserID), knownID)
+			return d.toEntity(cached, true), nil
+		}
 		if err != nil {
 			return domain.Entity{}, err
-		}
-		if prof.UserID != "" {
-			d.mu.Lock()
-			d.selfID = prof.UserID
-			d.mu.Unlock()
 		}
 		return d.toEntity(prof, true), nil
 	case domain.SubjectUser:

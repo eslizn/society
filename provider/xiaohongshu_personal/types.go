@@ -9,6 +9,7 @@ type Credentials struct {
 	A1         string
 	B1         string
 	WebSSK     string
+	UserID     string
 }
 
 // Config captures explicit settings for xiaohongshu.personal_web (zero env reads).
@@ -18,6 +19,7 @@ type Config struct {
 	WebSession         string
 	B1                 string
 	WebSSK             string
+	UserID             string
 	SignFormat         string // "auto" | "xys" | "xyw"
 	UserAgent          string
 	SDKVersion         string
@@ -48,6 +50,7 @@ func parseConfig(raw map[string]any) Config {
 		WebSession:         configString(raw, "web_session"),
 		B1:                 configString(raw, "b1"),
 		WebSSK:             configString(raw, "web_ssk"),
+		UserID:             configString(raw, "user_id"),
 		SignFormat:         configString(raw, "sign_format"),
 		UserAgent:          configString(raw, "user_agent"),
 		SDKVersion:         configString(raw, "sdk_version"),

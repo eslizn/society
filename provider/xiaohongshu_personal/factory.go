@@ -25,6 +25,7 @@ var configSchema = json.RawMessage(`{
     "web_session": {"type": "string", "title": "web_session", "secret": true, "description": "Authenticated web_session cookie"},
     "b1": {"type": "string", "title": "b1 Fingerprint", "description": "Optional browser-captured b1 fingerprint for x-s-common"},
     "web_ssk": {"type": "string", "title": "webSsk Session Key", "secret": true, "description": "Optional decrypted X25519 session signing key (base64)"},
+    "user_id": {"type": "string", "title": "User ID", "description": "Optional Xiaohongshu user_id (auto-populated after login)"},
     "sign_format": {"type": "string", "title": "Signature Format", "enum": ["auto", "xys", "xyw"], "default": "auto"},
     "user_agent": {"type": "string", "title": "User-Agent"},
     "sdk_version": {"type": "string", "title": "XHS Sign SDK Version", "default": "4.4.3"},

@@ -1290,3 +1290,375 @@ func TestXiaohongshuReviewRemediation(t *testing.T) {
 		}
 	}
 }
+
+func TestXiaohongshuColdStartQRPersistsUserIDAndClearsVisitorSSK(t *testing.T) {
+	serverPriv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverPubHex := hex.EncodeToString(serverPriv.PublicKey().Bytes())
+
+	var (
+		mu        sync.Mutex
+		activates int
+		persisted = map[string]any{}
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.URL.Path {
+		case "/", "/explore":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte("<html></html>"))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/p/pj", "/api/redcaptcha/v2/getconfig", "/api/sec/v1/sbtsource":
+			_, _ = w.Write([]byte(`{"success":true,"code":0,"data":{}}`))
+		case "/api/sec/v1/scripting":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body["type"] == "ds" {
+				_, _ = w.Write([]byte(`{"success":true,"code":0,"data":"function getdss(){return '123456'}"}`))
+			} else {
+				_, _ = w.Write([]byte(`{"success":true,"code":0,"data":{"data":"window.seccallback('abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789');"}}`))
+			}
+		case "/api/sns/web/v1/login/activate":
+			activates++
+			if activates > 1 {
+				http.SetCookie(w, &http.Cookie{Name: "web_session", Value: "guest-clobber"})
+				t.Errorf("post-QR /login/activate must not be called (call #%d)", activates)
+				_, _ = w.Write([]byte(`{"success":true,"code":0,"data":{"session":"guest-clobber"}}`))
+				return
+			}
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			cpk, _ := body["client_public_key_base64"].(string)
+			enc := encryptTestSSK(t, serverPriv, cpk, []byte("visitor-secret-0123456789abcdef!"))
+			fmt.Fprintf(w, `{"success":true,"code":0,"data":{"session":"visitor-ws","ssk":"%s","server_public_key":"%s"}}`, enc, serverPubHex)
+		case "/api/sec/v1/shield/webprofile":
+			_, _ = w.Write([]byte(`{"success":true,"code":0,"data":{"gid":"gid-1"}}`))
+		case "/api/sns/web/v1/login/qrcode/create":
+			_, _ = w.Write([]byte(`{"success":true,"code":0,"data":{"qr_id":"qr-1","code":"code-1","url":"https://www.xiaohongshu.com/mobile/login?qrId=qr-1&xhs_code=code-1"}}`))
+		case "/api/qrcode/userinfo":
+			_, _ = w.Write([]byte(`{"success":true,"code":0,"data":{"codeStatus":2}}`))
+		case "/api/sns/web/v1/login/qrcode/status":
+			// Confirmed with user_id & session, intentionally NO ssk.
+			_, _ = w.Write([]byte(`{"success":true,"code":0,"data":{"code_status":2,"login_info":{"user_id":"u-no-ssk","session":"auth-ws-live"}}}`))
+		case "/api/sns/web/v2/user/me":
+			w.WriteHeader(http.StatusNotAcceptable)
+			_, _ = w.Write([]byte(`{"success":false,"code":406,"msg":"signature rejected"}`))
+		case "/api/sns/web/v1/user/selfinfo":
+			if !strings.Contains(r.Header.Get("Cookie"), "web_session=auth-ws-live") {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"success":false,"code":-100,"msg":"missing session"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"success":true,"code":0,"data":{"basic_info":{"user_id":"u-no-ssk","red_id":"red_88","nickname":"SelfInfo Nick","images":"https://sns-avatar-qc.xhscdn.com/a.jpg"}}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	drv, err := NewFactory(WithHTTPClient(srv.Client())).NewDriver(ctx, provider.AccountConfig{
+		AccountID: "xhs-no-ssk",
+		Config: map[string]any{
+			"api_base_url":          srv.URL,
+			"auth_poll_interval_ms": 20,
+			"max_qr_refreshes":      0,
+		},
+	}, provider.HostServices{
+		PersistSessionConfig: func(_ context.Context, patch map[string]any, _ []string) error {
+			mu.Lock()
+			for k, v := range patch {
+				persisted[k] = v
+			}
+			mu.Unlock()
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := drv.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = drv.Stop(ctx) }()
+
+	auth := drv.(provider.AuthPort)
+	ch, err := auth.StartAuth(ctx, provider.StartAuthRequest{Method: domain.AuthMethodQR})
+	if err != nil {
+		t.Fatalf("StartAuth: %v", err)
+	}
+	stream, err := auth.WatchAuth(ctx, ch.SessionID)
+	if err != nil {
+		t.Fatalf("WatchAuth: %v", err)
+	}
+	var gotDone bool
+	for ev := range stream {
+		if ev.Kind == domain.AuthStepKindCompleted {
+			gotDone = true
+		}
+	}
+	if !gotDone {
+		t.Fatal("expected QR login to complete")
+	}
+
+	ht := drv.(*Driver).transport.(*HTTPTransport)
+	exp := ht.ExportCredentials()
+	if exp.WebSSK != "" {
+		t.Fatalf("expected stale visitor web_ssk cleared when qrcode/status omitted ssk, got %q", exp.WebSSK)
+	}
+	if exp.UserID != "u-no-ssk" || exp.WebSession != "auth-ws-live" {
+		t.Fatalf("unexpected exported credentials: %+v", exp)
+	}
+
+	mu.Lock()
+	actCount := activates
+	gotUID := persisted["user_id"]
+	gotCookie := fmt.Sprint(persisted["cookie"])
+	gotSSK, hasSSK := persisted["web_ssk"]
+	mu.Unlock()
+	if actCount != 1 {
+		t.Fatalf("expected exactly 1 pre-QR activate call, got %d", actCount)
+	}
+	if gotUID != "u-no-ssk" {
+		t.Fatalf("expected user_id=u-no-ssk persisted, got %#v", gotUID)
+	}
+	if !strings.Contains(gotCookie, "web_session=auth-ws-live") {
+		t.Fatalf("expected auth-ws-live in persisted cookie, got %q", gotCookie)
+	}
+	if hasSSK && fmt.Sprint(gotSSK) != "" {
+		t.Fatalf("expected no stale visitor web_ssk persisted, got %#v", gotSSK)
+	}
+
+	ent, err := drv.(provider.EntityPort).GetEntity(ctx, provider.GetEntityRequest{Subject: domain.SelfSubject()})
+	if err != nil {
+		t.Fatalf("GetEntity(SubjectSelf) failed: %v", err)
+	}
+	if uid, _ := ent.Extras.GetString("xiaohongshu.user_id"); uid != "u-no-ssk" || ent.Name != "SelfInfo Nick" || ent.Handle != "red_88" {
+		t.Fatalf("unexpected self entity from v1/user/selfinfo fallback: %+v", ent)
+	}
+}
+
+func TestXiaohongshuQRSelfProfileFallbacksAndKnownIDPreservation(t *testing.T) {
+	t.Run("HTMLInitialStateFallback", func(t *testing.T) {
+		const uid = "65f00000000000000000abcd"
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/", "/explore":
+				w.Header().Set("Content-Type", "text/html")
+				_, _ = w.Write([]byte("<html></html>"))
+			case "/api/p/pj", "/api/redcaptcha/v2/getconfig", "/api/sec/v1/sbtsource":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"success":true,"code":0,"data":{}}`))
+			case "/api/sec/v1/scripting":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"success":true,"code":0,"data":"function getdss(){return '123456'}"}`))
+			case "/api/sns/web/v1/login/activate":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"success":true,"code":0,"data":{}}`))
+			case "/api/sec/v1/shield/webprofile":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"success":true,"code":0,"data":{"gid":"gid-html"}}`))
+			case "/api/sns/web/v1/login/qrcode/create":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"success":true,"code":0,"data":{"qr_id":"qr-h","code":"code-h","url":"https://www.xiaohongshu.com/mobile/login?qrId=qr-h&xhs_code=code-h"}}`))
+			case "/api/qrcode/userinfo":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"success":true,"code":0,"data":{"codeStatus":2}}`))
+			case "/api/sns/web/v1/login/qrcode/status":
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprintf(w, `{"success":true,"code":0,"data":{"code_status":2,"login_info":{"user_id":%q,"session":"ws-html"}}}`, uid)
+			case "/api/sns/web/v2/user/me", "/api/sns/web/v1/user/selfinfo":
+				w.WriteHeader(461)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"success":false,"code":300012,"msg":"captcha"}`))
+			case "/api/sns/web/v1/user/otherinfo":
+				w.WriteHeader(http.StatusNotAcceptable)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"success":false,"code":406,"msg":"blocked"}`))
+			case "/user/profile/" + uid:
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				_, _ = w.Write([]byte(`<html><script>window.__INITIAL_STATE__={"user":{"userPageData":{"basicInfo":{"nickname":"HTML昵称","redId":"html_red_99","images":"https://sns-avatar-qc.xhscdn.com/html.jpg","desc":"hi"},"extra":undefined,"interactions":[{"type":"fans","count":"12"}]}}}</script></html>`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		ctx := context.Background()
+		drv, err := NewFactory(WithHTTPClient(srv.Client())).NewDriver(ctx, provider.AccountConfig{
+			AccountID: "xhs-html-fb",
+			Config: map[string]any{
+				"api_base_url":          srv.URL,
+				"web_base_url":          srv.URL,
+				"auth_poll_interval_ms": 20,
+				"max_qr_refreshes":      0,
+			},
+		}, provider.HostServices{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := drv.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = drv.Stop(ctx) }()
+
+		auth := drv.(provider.AuthPort)
+		ch, err := auth.StartAuth(ctx, provider.StartAuthRequest{Method: domain.AuthMethodQR})
+		if err != nil {
+			t.Fatal(err)
+		}
+		stream, err := auth.WatchAuth(ctx, ch.SessionID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range stream {
+		}
+
+		ent, err := drv.(provider.EntityPort).GetEntity(ctx, provider.GetEntityRequest{Subject: domain.SelfSubject()})
+		if err != nil {
+			t.Fatalf("GetEntity(SubjectSelf) failed: %v", err)
+		}
+		gotUID, _ := ent.Extras.GetString("xiaohongshu.user_id")
+		if gotUID != uid || ent.Name != "HTML昵称" || ent.Handle != "html_red_99" || ent.AvatarURL != "https://sns-avatar-qc.xhscdn.com/html.jpg" {
+			t.Fatalf("unexpected self entity from HTML fallback: %+v", ent)
+		}
+
+		// Restart with persisted user_id & cookie; Start() CheckSession must succeed via HTML fallback.
+		drvRestart, err := NewFactory(WithHTTPClient(srv.Client())).NewDriver(ctx, provider.AccountConfig{
+			AccountID: "xhs-html-fb-2",
+			Config: map[string]any{
+				"api_base_url": srv.URL,
+				"web_base_url": srv.URL,
+				"cookie":       "web_session=ws-html; a1=a1test",
+				"user_id":      uid,
+			},
+		}, provider.HostServices{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := drvRestart.Start(ctx); err != nil {
+			t.Fatalf("restart Start failed: %v", err)
+		}
+		defer func() { _ = drvRestart.Stop(ctx) }()
+		if h := drvRestart.Health(ctx); h.Status != domain.AccountStatusOnline || h.SessionTier != domain.SessionTierAuthenticated {
+			t.Fatalf("expected online+authenticated after restart via HTML fallback, got %+v", h)
+		}
+	})
+
+	t.Run("AllProfileEndpointsBlockedPreservesKnownID", func(t *testing.T) {
+		const uid = "65f99999999999999999eeee"
+		persisted := map[string]any{}
+		var mu sync.Mutex
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/", "/explore":
+				w.Header().Set("Content-Type", "text/html")
+				_, _ = w.Write([]byte("<html></html>"))
+			case "/api/p/pj", "/api/redcaptcha/v2/getconfig", "/api/sec/v1/sbtsource", "/api/sns/web/v1/login/activate":
+				_, _ = w.Write([]byte(`{"success":true,"code":0,"data":{}}`))
+			case "/api/sec/v1/scripting":
+				_, _ = w.Write([]byte(`{"success":true,"code":0,"data":"function getdss(){return '123456'}"}`))
+			case "/api/sec/v1/shield/webprofile":
+				_, _ = w.Write([]byte(`{"success":true,"code":0,"data":{"gid":"gid-blk"}}`))
+			case "/api/sns/web/v1/login/qrcode/create":
+				_, _ = w.Write([]byte(`{"success":true,"code":0,"data":{"qr_id":"qr-b","code":"code-b","url":"https://www.xiaohongshu.com/mobile/login?qrId=qr-b&xhs_code=code-b"}}`))
+			case "/api/qrcode/userinfo":
+				_, _ = w.Write([]byte(`{"success":true,"code":0,"data":{"codeStatus":2}}`))
+			case "/api/sns/web/v1/login/qrcode/status":
+				fmt.Fprintf(w, `{"success":true,"code":0,"data":{"code_status":2,"login_info":{"user_id":%q,"session":"ws-blk"}}}`, uid)
+			default:
+				w.WriteHeader(461)
+				_, _ = w.Write([]byte(`{"success":false,"code":300012,"msg":"captcha"}`))
+			}
+		}))
+		defer srv.Close()
+
+		ctx := context.Background()
+		drv, err := NewFactory(WithHTTPClient(srv.Client())).NewDriver(ctx, provider.AccountConfig{
+			AccountID: "xhs-all-blocked",
+			Config: map[string]any{
+				"api_base_url":          srv.URL,
+				"web_base_url":          srv.URL,
+				"auth_poll_interval_ms": 20,
+				"max_qr_refreshes":      0,
+			},
+		}, provider.HostServices{
+			PersistSessionConfig: func(_ context.Context, patch map[string]any, _ []string) error {
+				mu.Lock()
+				for k, v := range patch {
+					persisted[k] = v
+				}
+				mu.Unlock()
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := drv.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = drv.Stop(ctx) }()
+
+		auth := drv.(provider.AuthPort)
+		ch, err := auth.StartAuth(ctx, provider.StartAuthRequest{Method: domain.AuthMethodQR})
+		if err != nil {
+			t.Fatal(err)
+		}
+		stream, err := auth.WatchAuth(ctx, ch.SessionID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range stream {
+		}
+
+		ss, err := auth.SessionState(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ss.Patch["user_id"] != uid {
+			t.Fatalf("expected SessionState Patch user_id=%q, got %#v", uid, ss.Patch)
+		}
+		mu.Lock()
+		pUID := persisted["user_id"]
+		mu.Unlock()
+		if pUID != uid {
+			t.Fatalf("expected persisted user_id=%q, got %#v", uid, pUID)
+		}
+
+		ent, err := drv.(provider.EntityPort).GetEntity(ctx, provider.GetEntityRequest{Subject: domain.SelfSubject()})
+		if err != nil {
+			t.Fatalf("expected minimal self entity fallback when all endpoints return 461, got err: %v", err)
+		}
+		gotUID, _ := ent.Extras.GetString("xiaohongshu.user_id")
+		if gotUID != uid {
+			t.Fatalf("expected xiaohongshu.user_id=%q in fallback entity, got %+v", uid, ent)
+		}
+	})
+}
+
+func TestXiaohongshuMergeSetCookiesIgnoresExpiredClear(t *testing.T) {
+	ht := NewHTTPTransport(Config{Cookie: "web_session=active-session; a1=testa1"}, nil, nil, nil)
+	hdr := http.Header{}
+	hdr.Add("Set-Cookie", "web_session=; Max-Age=0; Path=/")
+	hdr.Add("Set-Cookie", "web_session=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/")
+	hdr.Add("Set-Cookie", "web_session=; Path=/")
+	hdr.Add("Set-Cookie", "gid=new-gid; Path=/")
+	ht.mergeSetCookies(hdr)
+
+	snap := ht.snapshotCookies()
+	if snap["web_session"] != "active-session" {
+		t.Fatalf("expected active-session preserved, got %q", snap["web_session"])
+	}
+	if snap["gid"] != "new-gid" {
+		t.Fatalf("expected gid updated to new-gid, got %q", snap["gid"])
+	}
+}
+

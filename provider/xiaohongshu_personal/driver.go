@@ -23,10 +23,11 @@ type Driver struct {
 	xhsCfg    Config
 	transport Transport
 	authMgr   *providerkit.AuthSessionManager
-	qrID      string
-	qrCode    string
-	selfID    string
-	authed    bool
+	qrID        string
+	qrCode      string
+	selfID      string
+	selfProfile UserProfile
+	authed      bool
 }
 
 var (
@@ -50,11 +51,14 @@ func newDriver(desc provider.ProviderDescriptor, cfg provider.AccountConfig, xhs
 		cfg.Platform = Platform
 	}
 	base := providerkit.NewDriverBase(cfg, host, desc, 64)
+	initUID := strings.TrimSpace(xhsCfg.UserID)
 	return &Driver{
-		DriverBase: base,
-		xhsCfg:     xhsCfg,
-		transport:  tr,
-		authMgr:    providerkit.NewAuthSessionManager(cfg.AccountID, base.Now),
+		DriverBase:  base,
+		xhsCfg:      xhsCfg,
+		transport:   tr,
+		authMgr:     providerkit.NewAuthSessionManager(cfg.AccountID, base.Now),
+		selfID:      initUID,
+		selfProfile: UserProfile{UserID: initUID},
 	}
 }
 
@@ -98,16 +102,29 @@ func (d *Driver) Start(ctx context.Context) error {
 			return domain.WrapError(domain.ErrAccountNotReady, "xiaohongshu.personal_web stopped during start")
 		}
 		if err == nil && ok {
-			var resolvedSelfID string
+			var (
+				resolvedSelfID string
+				resolvedProf   UserProfile
+			)
 			if ht, okHT := d.transport.(*HTTPTransport); okHT {
-				resolvedSelfID = ht.selfUserID()
+				resolvedSelfID = strings.TrimSpace(ht.selfUserID())
+				resolvedProf = ht.lastSelfProfile()
+				if resolvedSelfID == "" {
+					resolvedSelfID = strings.TrimSpace(resolvedProf.UserID)
+				}
 			}
 			d.mu.Lock()
+			prevUID := strings.TrimSpace(d.xhsCfg.UserID)
 			d.authed = true
 			if resolvedSelfID != "" {
-				d.selfID = resolvedSelfID
+				resolvedProf.UserID = defaultStr(strings.TrimSpace(resolvedProf.UserID), resolvedSelfID)
 			}
+			d.mergeSelfProfileLocked(resolvedProf)
+			needPersistUID := resolvedSelfID != "" && prevUID != resolvedSelfID
 			d.mu.Unlock()
+			if needPersistUID {
+				d.persistSession(ctx, map[string]any{"user_id": resolvedSelfID}, nil)
+			}
 			d.SetState(domain.AccountStatusOnline, domain.SessionTierAuthenticated, "authenticated")
 			return nil
 		}
