@@ -1661,4 +1661,3 @@ func TestXiaohongshuMergeSetCookiesIgnoresExpiredClear(t *testing.T) {
 		t.Fatalf("expected gid updated to new-gid, got %q", snap["gid"])
 	}
 }
-

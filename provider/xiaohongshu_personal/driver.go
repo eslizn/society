@@ -19,10 +19,10 @@ type Driver struct {
 	providerkit.UnimplementedCollectionPort
 	providerkit.UnimplementedInsightPort
 
-	mu        sync.RWMutex
-	xhsCfg    Config
-	transport Transport
-	authMgr   *providerkit.AuthSessionManager
+	mu          sync.RWMutex
+	xhsCfg      Config
+	transport   Transport
+	authMgr     *providerkit.AuthSessionManager
 	qrID        string
 	qrCode      string
 	selfID      string
