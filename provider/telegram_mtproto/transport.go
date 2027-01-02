@@ -254,6 +254,9 @@ func (j *JSONBridgeMTProtoTransport) AddChatMembers(ctx context.Context, chatID 
 func (j *JSONBridgeMTProtoTransport) RemoveChatMembers(ctx context.Context, chatID string, userIDs []string) error {
 	return j.rpc(ctx, "remove_chat_members", map[string]any{"chat_id": chatID, "user_ids": userIDs}, nil)
 }
+func (j *JSONBridgeMTProtoTransport) PromoteChatMember(ctx context.Context, chatID, userID string, isAdmin bool) error {
+	return j.rpc(ctx, "promote_chat_member", map[string]any{"chat_id": chatID, "user_id": userID, "is_admin": isAdmin}, nil)
+}
 func (j *JSONBridgeMTProtoTransport) SetChatTitle(ctx context.Context, chatID, title string) (MTProtoChat, error) {
 	var out MTProtoChat
 	return out, j.rpc(ctx, "set_chat_title", map[string]any{"chat_id": chatID, "title": title}, &out)

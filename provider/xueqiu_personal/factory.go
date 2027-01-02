@@ -35,6 +35,7 @@ var configSchema = json.RawMessage(`{
     "allow_anonymous_fallback": {"type": "boolean", "title": "Allow Anonymous Fallback", "default": true, "description": "Degrade cleanly to 10 read-only capabilities when unauthenticated"},
     "user_agent": {"type": "string", "title": "User-Agent"},
     "api_base_url": {"type": "string", "title": "API Base URL", "default": "https://api.xueqiu.com"},
+    "stock_base_url": {"type": "string", "title": "Stock Base URL", "default": "https://stock.xueqiu.com"},
     "web_base_url": {"type": "string", "title": "Web Base URL", "default": "https://xueqiu.com"}
   }
 }`)
@@ -127,6 +128,7 @@ func WithHTTPClient(client *http.Client) FactoryOption {
 	return func(f *Factory) {
 		if client != nil {
 			f.httpClient = client
+			f.customHTTP = true
 		}
 	}
 }
@@ -134,6 +136,7 @@ func WithHTTPClient(client *http.Client) FactoryOption {
 // Factory implements provider.ProviderFactory for xueqiu.personal_web.
 type Factory struct {
 	httpClient *http.Client
+	customHTTP bool
 }
 
 var _ provider.ProviderFactory = (*Factory)(nil)
@@ -182,5 +185,9 @@ func (f *Factory) NewDriver(ctx context.Context, cfg provider.AccountConfig, hos
 		client = providerkit.NewHTTPClient(30 * time.Second)
 	}
 	tr := NewHTTPTransport(parsed, client, host.Now)
-	return newDriver(f.Descriptor(), cfg, parsed, host, tr), nil
+	tr.customHTTP = f.customHTTP
+	drv := newDriver(f.Descriptor(), cfg, parsed, host, tr)
+	drv.httpClient = f.httpClient
+	drv.customHTTP = f.customHTTP
+	return drv, nil
 }

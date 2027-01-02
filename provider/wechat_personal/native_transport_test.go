@@ -1285,3 +1285,109 @@ func TestNativeSyncPopulatesSenderName(t *testing.T) {
 		t.Fatalf("unknown contact should not leak raw wxid as SenderName: ok=%v senderID=%q senderName=%q", ok, unknown.SenderID, unknown.SenderName)
 	}
 }
+
+func TestNativeWave2Fixes(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Failed Start stays Stopped with 0 active caps.
+	badStore, err := NewNativeLocalStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewNativeLocalStore: %v", err)
+	}
+	badTr, err := NewNativeTransport(NativeTransportConfig{
+		AccountID: "wx-bad-start",
+		NativeTransportOptions: NativeTransportOptions{
+			Store: badStore,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewNativeTransport(bad): %v", err)
+	}
+	badDrv := newDriver(provider.AccountConfig{AccountID: "wx-bad-start"}, provider.HostServices{}, badTr, NewFactory().Descriptor())
+	if err := badDrv.Start(ctx); err == nil {
+		t.Fatalf("expected Start failure without KeyProvider for custom Store")
+	}
+	if badDrv.Health(ctx).Status != domain.AccountStatusStopped || badDrv.ResolveCapabilities(ctx).ActiveCaps.Len() != 0 {
+		t.Fatalf("failed Start must stay Stopped with 0 active caps: health=%+v caps=%d", badDrv.Health(ctx), badDrv.ResolveCapabilities(ctx).ActiveCaps.Len())
+	}
+
+	// 2. Post-Stop StartAuth rejection and StartLogin rejection on closed transport.
+	sess := newFakeNativeSession()
+	tr, err := NewNativeTransport(NativeTransportConfig{
+		AccountID:              "wx-wave2",
+		NativeTransportOptions: NativeTransportOptions{DisablePersistence: true, DisableSync: true},
+		initialSession:         sess,
+		loginService:           &fakeLoginService{attempts: []*fakeLoginAttempt{{session: sess}}},
+	})
+	if err != nil {
+		t.Fatalf("NewNativeTransport: %v", err)
+	}
+	drv := newDriver(provider.AccountConfig{AccountID: "wx-wave2"}, provider.HostServices{}, tr, NewFactory().Descriptor())
+	if err := drv.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	// 3. ListEntities(SubjectSelf) returns self entity.
+	selfList, err := drv.ListEntities(ctx, provider.ListEntitiesRequest{Kind: domain.SubjectSelf})
+	if err != nil || len(selfList.Entities) != 1 || selfList.Entities[0].Subject.Kind != domain.SubjectSelf {
+		t.Fatalf("ListEntities(SubjectSelf) unexpected: %+v %v", selfList, err)
+	}
+
+	// 4. UpdateEntity(SubjectUser) returns ErrUnsupportedCapability for unsupported fields.
+	bio := "hello"
+	flag := true
+	cases := []struct {
+		name string
+		req  provider.UpdateEntityRequest
+	}{
+		{"bio", provider.UpdateEntityRequest{Subject: domain.UserSubject("wxid_alice"), Bio: &bio}},
+		{"blocked", provider.UpdateEntityRequest{Subject: domain.UserSubject("wxid_alice"), Blocked: &flag}},
+		{"starred", provider.UpdateEntityRequest{Subject: domain.UserSubject("wxid_alice"), Starred: &flag}},
+		{"chats_only", provider.UpdateEntityRequest{Subject: domain.UserSubject("wxid_alice"), ChatsOnly: &flag}},
+		{"hide_my_feed", provider.UpdateEntityRequest{Subject: domain.UserSubject("wxid_alice"), HideMyFeed: &flag}},
+		{"hide_their_feed", provider.UpdateEntityRequest{Subject: domain.UserSubject("wxid_alice"), HideTheirFeed: &flag}},
+	}
+	for _, tc := range cases {
+		if _, err := drv.UpdateEntity(ctx, tc.req); !errors.Is(err, domain.ErrUnsupportedCapability) {
+			t.Fatalf("UpdateEntity(%s) err = %v, want ErrUnsupportedCapability", tc.name, err)
+		}
+	}
+
+	// 5. Stop driver -> StartAuth/GetAuth/WatchAuth/CancelAuth/Logout and StartLogin rejected.
+	if err := drv.Stop(ctx); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if _, err := drv.StartAuth(ctx, provider.StartAuthRequest{}); !errors.Is(err, domain.ErrAccountNotReady) {
+		t.Fatalf("StartAuth after Stop err = %v, want ErrAccountNotReady", err)
+	}
+	if _, err := drv.GetAuth(ctx, "op-1"); !errors.Is(err, domain.ErrAccountNotReady) {
+		t.Fatalf("GetAuth after Stop err = %v, want ErrAccountNotReady", err)
+	}
+	if _, err := drv.WatchAuth(ctx, "op-1"); !errors.Is(err, domain.ErrAccountNotReady) {
+		t.Fatalf("WatchAuth after Stop err = %v, want ErrAccountNotReady", err)
+	}
+	if err := drv.CancelAuth(ctx, "op-1"); !errors.Is(err, domain.ErrAccountNotReady) {
+		t.Fatalf("CancelAuth after Stop err = %v, want ErrAccountNotReady", err)
+	}
+	if err := drv.Logout(ctx); !errors.Is(err, domain.ErrAccountNotReady) {
+		t.Fatalf("Logout after Stop err = %v, want ErrAccountNotReady", err)
+	}
+	if _, err := tr.StartLogin(ctx, LoginRequest{}); !errors.Is(err, domain.ErrAccountNotReady) {
+		t.Fatalf("StartLogin after Close err = %v, want ErrAccountNotReady", err)
+	}
+
+	// 6. Removed unbacked extra schemas are absent from descriptor.
+	for _, sc := range NewFactory().Descriptor().ExtraSchemas {
+		if sc.Key == "wechat.pat_target" || sc.Key == "wechat.group_note" {
+			t.Fatalf("unexpected unbacked extra schema: %s", sc.Key)
+		}
+	}
+
+	// 7. mapNativeError preserves context.Canceled and context.DeadlineExceeded.
+	if err := mapNativeError(context.Canceled); !errors.Is(err, context.Canceled) {
+		t.Fatalf("mapNativeError(Canceled) = %v, want context.Canceled", err)
+	}
+	if err := mapNativeError(context.DeadlineExceeded); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("mapNativeError(DeadlineExceeded) = %v, want context.DeadlineExceeded", err)
+	}
+}

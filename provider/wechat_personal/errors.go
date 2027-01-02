@@ -48,7 +48,7 @@ func readBoundedBody(r io.Reader, limit int64) ([]byte, error) {
 	}
 	data, err := io.ReadAll(io.LimitReader(r, limit+1))
 	if err != nil {
-		return nil, err
+		return nil, mapNativeError(err)
 	}
 	if int64(len(data)) > limit {
 		return nil, domain.WrapError(domain.ErrPayloadTooLarge, fmt.Sprintf("response body exceeded %d bytes", limit))
@@ -84,10 +84,10 @@ func mapNativeError(err error) error {
 		return preserved
 	}
 	if errors.Is(err, context.Canceled) {
-		return domain.WrapError(domain.ErrUpstreamTemporary, "native request canceled", domain.WithRetryable(false, 0))
+		return context.Canceled
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
-		return domain.WrapError(domain.ErrUpstreamTemporary, "native request timed out", domain.WithRetryable(true, 0))
+		return context.DeadlineExceeded
 	}
 
 	var driverRej *driver.ServiceRejected

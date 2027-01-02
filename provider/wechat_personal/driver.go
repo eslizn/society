@@ -77,7 +77,6 @@ func (d *Driver) Start(ctx context.Context) error {
 	}
 	if err := d.transport.Start(ctx); err != nil {
 		d.MarkStopped(err.Error())
-		d.SetState(domain.AccountStatusError, domain.SessionTierAuthRequired, err.Error())
 		return err
 	}
 	acc, err := d.transport.GetAccount(ctx)
@@ -87,8 +86,8 @@ func (d *Driver) Start(ctx context.Context) error {
 			d.ensureEventPump()
 			return nil
 		}
+		_ = d.transport.Close()
 		d.MarkStopped(err.Error())
-		d.SetState(domain.AccountStatusError, domain.SessionTierAuthRequired, err.Error())
 		return err
 	}
 	if acc.LoggedIn || strings.EqualFold(acc.Status, "online") {

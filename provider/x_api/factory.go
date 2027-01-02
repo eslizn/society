@@ -106,6 +106,7 @@ func WithHTTPClient(client *http.Client) FactoryOption {
 	return func(f *Factory) {
 		if client != nil {
 			f.httpClient = client
+			f.customHTTP = true
 		}
 	}
 }
@@ -122,6 +123,7 @@ func WithUploadChunkSize(bytes int) FactoryOption {
 // Factory implements provider.ProviderFactory for x.api_v2.
 type Factory struct {
 	httpClient       *http.Client
+	customHTTP       bool
 	uploadChunkBytes int
 }
 
@@ -170,5 +172,5 @@ func (f *Factory) NewDriver(ctx context.Context, cfg provider.AccountConfig, hos
 	if client == nil {
 		client = providerkit.NewHTTPClient(30 * time.Second)
 	}
-	return newDriver(f.Descriptor(), cfg, host, client, f.uploadChunkBytes), nil
+	return newDriver(f.Descriptor(), cfg, host, client, f.customHTTP, f.uploadChunkBytes), nil
 }

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/eslizn/society/core/domain"
+	"github.com/eslizn/society/core/providerkit"
 )
 
 // HTTPTransport talks to Dianping C-side Web/H5 endpoints with optional
@@ -23,10 +24,12 @@ import (
 // sentinel errors without ever attempting anti-bot or WOFF font bypasses.
 type HTTPTransport struct {
 	client            *http.Client
+	customHTTP        bool
 	now               func() time.Time
 	webBaseURL        string
 	mobileBaseURL     string
 	userAgent         string
+	cityID            int
 	dataGatewayURL    string
 	dataGatewayAPIKey string
 
@@ -48,12 +51,17 @@ func NewHTTPTransport(cfg Config, client *http.Client, now func() time.Time) *HT
 	if now == nil {
 		now = time.Now
 	}
+	cityID := cfg.CityID
+	if cityID <= 0 {
+		cityID = 2
+	}
 	return &HTTPTransport{
 		client:            client,
 		now:               now,
 		webBaseURL:        strings.TrimRight(defaultStr(cfg.WebBaseURL, defaultWebBaseURL), "/"),
 		mobileBaseURL:     strings.TrimRight(defaultStr(cfg.MobileBaseURL, defaultMobileBaseURL), "/"),
 		userAgent:         defaultStr(cfg.UserAgent, defaultUserAgent),
+		cityID:            cityID,
 		dataGatewayURL:    strings.TrimRight(cfg.DataGatewayURL, "/"),
 		dataGatewayAPIKey: cfg.DataGatewayAPIKey,
 		cookie:            cfg.Cookie,
@@ -75,6 +83,12 @@ func (t *HTTPTransport) ClearCookie(_ context.Context) error {
 	return nil
 }
 
+func (t *HTTPTransport) SetSelfMemberID(memberID string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.selfID = strings.TrimSpace(memberID)
+}
+
 func (t *HTTPTransport) HasSession() bool {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
@@ -85,6 +99,13 @@ func (t *HTTPTransport) SelfMemberID() string {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	return t.selfID
+}
+
+func (t *HTTPTransport) safeMediaClient() *http.Client {
+	if t.customHTTP {
+		return t.client
+	}
+	return nil
 }
 
 func checkDianpingAPICode(body []byte) error {
@@ -298,6 +319,7 @@ func (t *HTTPTransport) GetMember(ctx context.Context, memberID string) (domain.
 			ReviewCount  int64  `json:"reviewCount"`
 			CheckinCount int64  `json:"checkinCount"`
 			Followers    int64  `json:"fansCount"`
+			FollowCount  *int64 `json:"followCount"`
 		} `json:"data"`
 	}
 	gatewayPath := "/dianping/member?" + q.Encode()
@@ -316,6 +338,15 @@ func (t *HTTPTransport) GetMember(ctx context.Context, memberID string) (domain.
 	}
 	d := resp.Data
 	mid := defaultStr(d.MemberID, id)
+	extras := domain.Extras{
+		"dianping.vip_level":     d.VIPLevel,
+		"dianping.review_count":  d.ReviewCount,
+		"dianping.checkin_count": d.CheckinCount,
+		"dianping.followers":     d.Followers,
+	}
+	if d.FollowCount != nil {
+		extras["dianping.following"] = *d.FollowCount
+	}
 	return domain.Entity{
 		Subject:   domain.UserSubject(mid),
 		Platform:  Platform,
@@ -323,12 +354,7 @@ func (t *HTTPTransport) GetMember(ctx context.Context, memberID string) (domain.
 		Handle:    mid,
 		AvatarURL: d.UserFace,
 		Bio:       stripHTML(d.UserDesc),
-		Extras: domain.Extras{
-			"dianping.vip_level":     d.VIPLevel,
-			"dianping.review_count":  d.ReviewCount,
-			"dianping.checkin_count": d.CheckinCount,
-			"dianping.followers":     d.Followers,
-		},
+		Extras:    extras,
 	}, nil
 }
 
@@ -380,6 +406,91 @@ func (t *HTTPTransport) SearchMembers(ctx context.Context, query string, pageSiz
 		})
 	}
 	return out, nil
+}
+
+func (t *HTTPTransport) SearchShops(ctx context.Context, query string, pageSize int32, pageToken string) ([]domain.Entity, string, error) {
+	kw := strings.TrimSpace(query)
+	if kw == "" {
+		return []domain.Entity{}, "", nil
+	}
+	page, _ := strconv.Atoi(pageToken)
+	if page <= 0 {
+		page = 1
+	}
+	cityID := t.cityID
+	if cityID <= 0 {
+		cityID = 2
+	}
+	q := url.Values{
+		"keyword": {kw},
+		"page":    {strconv.Itoa(page)},
+		"cityId":  {strconv.Itoa(cityID)},
+	}
+	if pageSize > 0 {
+		q.Set("pageSize", strconv.Itoa(int(pageSize)))
+	}
+	type shopItem struct {
+		ShopID      json.RawMessage `json:"shopId"`
+		ShopName    string          `json:"shopName"`
+		Star        int             `json:"shopPower"`
+		ReviewCount int64           `json:"reviewCount"`
+		AvgPrice    float64         `json:"avgPrice"`
+		Address     string          `json:"address"`
+	}
+	var resp struct {
+		Code int `json:"code"`
+		Data *struct {
+			List    []shopItem `json:"list"`
+			HasMore bool       `json:"hasMore"`
+		} `json:"data"`
+		List []shopItem `json:"list"`
+	}
+	webURL := fmt.Sprintf("%s/search/keyword/%d/0_%s?%s", t.webBaseURL, cityID, url.PathEscape(kw), q.Encode())
+	gatewayPath := "/dianping/search/shops?" + q.Encode()
+	if err := t.getJSON(ctx, webURL, gatewayPath, &resp); err != nil {
+		return nil, "", err
+	}
+	raw := resp.List
+	hasMore := false
+	if resp.Data != nil {
+		raw = resp.Data.List
+		hasMore = resp.Data.HasMore
+	}
+	out := make([]domain.Entity, 0, len(raw))
+	for _, s := range raw {
+		sid := strings.Trim(strings.TrimSpace(string(s.ShopID)), `"`)
+		if sid == "" {
+			continue
+		}
+		var priceText string
+		if s.AvgPrice > 0 {
+			priceText = fmt.Sprintf("%.0f", s.AvgPrice)
+		}
+		obf := containsPUA(s.ShopName) || containsPUA(s.Address)
+		out = append(out, domain.Entity{
+			Subject:  domain.ShopSubject(sid),
+			Platform: Platform,
+			Handle:   sid,
+			Name:     defaultStr(s.ShopName, sid),
+			Shop: &domain.ShopFacet{
+				Rating:      normalizeStar(s.Star),
+				ReviewCount: s.ReviewCount,
+				PriceText:   priceText,
+				Address:     s.Address,
+				Obfuscated:  obf,
+			},
+			Extras: domain.Extras{
+				"dianping.shop_id":         sid,
+				"dianping.shop_name":       s.ShopName,
+				"dianping.text_obfuscated": obf,
+			},
+		})
+	}
+	next := ""
+	if hasMore && len(out) > 0 {
+		next = strconv.Itoa(page + 1)
+	}
+	return out, next, nil
 }
 
 func (t *HTTPTransport) GetOwnProfile(ctx context.Context) (domain.Entity, error) {
@@ -808,6 +919,9 @@ func (t *HTTPTransport) ListCollections(ctx context.Context, pageSize int32, pag
 	q := url.Values{
 		"page": {strconv.Itoa(page)},
 	}
+	if mid := strings.TrimSpace(t.SelfMemberID()); mid != "" {
+		q.Set("memberId", mid)
+	}
 	if pageSize > 0 {
 		q.Set("pageSize", strconv.Itoa(int(pageSize)))
 	}
@@ -1079,37 +1193,21 @@ func (t *HTTPTransport) DownloadMedia(ctx context.Context, ref domain.MediaRef) 
 	if !isValidHTTPURL(ref.RemoteURL) {
 		return nil, domain.BlobMeta{}, domain.WrapError(domain.ErrInvalidArgument, "valid remote_url or inline_bytes is required")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ref.RemoteURL, nil)
+	headers := http.Header{}
+	if t.userAgent != "" {
+		headers.Set("User-Agent", t.userAgent)
+	}
+	if t.webBaseURL != "" {
+		headers.Set("Referer", t.webBaseURL+"/")
+	}
+	data, meta, finalURL, err := providerkit.FetchSafeURLWithHeaders(ctx, t.safeMediaClient(), ref.RemoteURL, maxMediaBytes, headers)
 	if err != nil {
-		return nil, domain.BlobMeta{}, wrapTransportError("build media download request", err)
-	}
-	req.Header.Set("User-Agent", t.userAgent)
-	req.Header.Set("Referer", t.webBaseURL+"/")
-	resp, err := t.client.Do(req)
-	if err != nil {
-		return nil, domain.BlobMeta{}, wrapTransportError("download dianping media", err)
-	}
-	finalURL := ref.RemoteURL
-	if resp.Request != nil && resp.Request.URL != nil {
-		finalURL = resp.Request.URL.String()
-	}
-	if resp.StatusCode >= 400 {
-		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
-		_ = resp.Body.Close()
-		return nil, domain.BlobMeta{}, classifyRedirectOrBody(finalURL, resp.StatusCode, resp.Header.Get("Content-Type"), snippet, resp.Header, t.now().UTC())
-	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxMediaBytes+1))
-	_ = resp.Body.Close()
-	if err != nil {
-		return nil, domain.BlobMeta{}, wrapTransportError("read dianping media", err)
-	}
-	if len(data) > maxMediaBytes {
-		return nil, domain.BlobMeta{}, domain.WrapError(domain.ErrPayloadTooLarge, "dianping media exceeds 32 MiB limit")
-	}
-	if err := classifyRedirectOrBody(finalURL, resp.StatusCode, resp.Header.Get("Content-Type"), data[:min(len(data), 1024)], resp.Header, t.now().UTC()); err != nil {
 		return nil, domain.BlobMeta{}, err
 	}
-	mime := defaultStr(resp.Header.Get("Content-Type"), defaultStr(ref.MimeType, "application/octet-stream"))
+	if err := classifyRedirectOrBody(finalURL, http.StatusOK, meta.MimeType, data[:min(len(data), 1024)], nil, t.now().UTC()); err != nil {
+		return nil, domain.BlobMeta{}, err
+	}
+	mime := defaultStr(meta.MimeType, defaultStr(ref.MimeType, "application/octet-stream"))
 	return io.NopCloser(bytes.NewReader(data)), domain.BlobMeta{
 		BlobSHA256: sha256Hex(data),
 		MimeType:   mime,

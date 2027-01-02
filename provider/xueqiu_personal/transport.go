@@ -44,6 +44,7 @@ type Transport interface {
 
 	// Relations
 	ListSubscriptions(ctx context.Context, query string) ([]domain.RelationEdge, error)
+	ListFollowers(ctx context.Context, query string) ([]domain.RelationEdge, error)
 	FollowUser(ctx context.Context, userID string) (domain.RelationEdge, error)
 	UnfollowUser(ctx context.Context, userID string) error
 

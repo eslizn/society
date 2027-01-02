@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -30,6 +31,9 @@ func (d *Driver) StartAuth(ctx context.Context, req provider.StartAuthRequest) (
 		return domain.AuthChallenge{}, err
 	}
 	if method == domain.AuthMethodTicket {
+		d.mu.Lock()
+		clear(d.authSessions)
+		d.mu.Unlock()
 		ch := domain.AuthChallenge{
 			SessionID: d.nextID("mt-ticket"),
 			AccountID: d.Config().AccountID,
@@ -65,6 +69,7 @@ func (d *Driver) StartAuth(ctx context.Context, req provider.StartAuthRequest) (
 		Extras:      domain.Extras{"telegram.phone_number": phone},
 	}
 	d.mu.Lock()
+	clear(d.authSessions)
 	d.authSessions[sessID] = authSessionMeta{phone: phone, phoneCodeHash: hash, step: domain.AuthStepKindSMSCode}
 	d.mu.Unlock()
 	return d.authMgr.StartInteractive(ch), nil
@@ -81,8 +86,33 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 	if err := d.RequireStarted(); err != nil {
 		return domain.AuthChallenge{}, err
 	}
-	hasTicket := sub.Kind == domain.AuthStepKindTicket || strings.TrimSpace(sub.Secret) != "" || (sub.Fields != nil && strings.TrimSpace(sub.Fields["session_data"]) != "")
-	if hasTicket && sub.Kind != domain.AuthStepKindPassword && sub.Kind != domain.AuthStepKindSMSCode {
+	d.mu.RLock()
+	meta, hasInteractiveSession := d.authSessions[sub.SessionID]
+	d.mu.RUnlock()
+
+	isTicket := false
+	if sub.Kind == domain.AuthStepKindTicket {
+		if sub.SessionID != "" {
+			cur, err := d.authMgr.Get(ctx, sub.SessionID)
+			if err != nil {
+				return domain.AuthChallenge{}, err
+			}
+			if cur.Kind.IsTerminal() {
+				return domain.AuthChallenge{}, domain.WrapError(domain.ErrInvalidArgument, fmt.Sprintf("auth session %q is already terminal (%s)", cur.SessionID, cur.Kind))
+			}
+		}
+		isTicket = true
+	} else if !hasInteractiveSession && sub.Kind != domain.AuthStepKindPassword && sub.Kind != domain.AuthStepKindSMSCode {
+		hasTicketData := strings.TrimSpace(sub.Secret) != "" || (sub.Fields != nil && strings.TrimSpace(sub.Fields["session_data"]) != "")
+		if sub.SessionID == "" && hasTicketData {
+			isTicket = true
+		} else if sub.SessionID != "" && hasTicketData {
+			if cur, err := d.authMgr.Get(ctx, sub.SessionID); err == nil && !cur.Kind.IsTerminal() && cur.Kind == domain.AuthStepKindTicket {
+				isTicket = true
+			}
+		}
+	}
+	if isTicket {
 		sessData := strings.TrimSpace(sub.Secret)
 		if sessData == "" && sub.Fields != nil {
 			sessData = strings.TrimSpace(sub.Fields["session_data"])
@@ -91,24 +121,32 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 			return domain.AuthChallenge{}, domain.WrapError(domain.ErrInvalidArgument, "session_data ticket must not be empty")
 		}
 		d.mu.RLock()
-		apiID, apiHash := d.apiID, d.apiHash
+		apiID, apiHash, prevSess := d.apiID, d.apiHash, d.sessionData
 		d.mu.RUnlock()
+		wasOnline := d.Status() == domain.AccountStatusOnline
+		restorePrev := func() {
+			if wasOnline && prevSess != "" {
+				rCtx, rCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				defer rCancel()
+				_ = d.transport.Connect(rCtx, apiID, apiHash, prevSess)
+			}
+		}
 		if err := d.transport.Connect(ctx, apiID, apiHash, sessData); err != nil {
+			restorePrev()
 			return domain.AuthChallenge{}, err
 		}
 		authed, me, err := d.transport.IsAuthorized(ctx)
 		if err != nil {
+			restorePrev()
 			return domain.AuthChallenge{}, err
 		}
 		if !authed {
+			restorePrev()
 			return domain.AuthChallenge{}, domain.WrapError(domain.ErrAuthRequired, "MTProto session_data is not authorized")
 		}
 		return d.completeAuth(ctx, sub.SessionID, domain.AuthMethodTicket, me, sessData, true), nil
 	}
-	d.mu.RLock()
-	meta, ok := d.authSessions[sub.SessionID]
-	d.mu.RUnlock()
-	if !ok {
+	if !hasInteractiveSession {
 		return domain.AuthChallenge{}, domain.WrapError(domain.ErrNotFound, fmt.Sprintf("auth session %q not found", sub.SessionID))
 	}
 	switch meta.step {
@@ -168,13 +206,21 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 }
 
 func (d *Driver) completeAuth(ctx context.Context, sessionID string, method domain.AuthMethod, user *MTProtoUser, sessionData string, preempt bool) domain.AuthChallenge {
+	if sessionData == "" {
+		if exported, err := d.transport.ExportSession(ctx); err == nil {
+			sessionData = exported
+		}
+	}
 	d.mu.Lock()
 	d.me = user
 	d.sessionData = sessionData
-	if sessionID != "" {
-		meta := d.authSessions[sessionID]
-		meta.step = domain.AuthStepKindCompleted
-		d.authSessions[sessionID] = meta
+	if preempt {
+		clear(d.authSessions)
+	} else if sessionID != "" {
+		if meta, exists := d.authSessions[sessionID]; exists {
+			meta.step = domain.AuthStepKindCompleted
+			d.authSessions[sessionID] = meta
+		}
 	}
 	d.mu.Unlock()
 
@@ -230,7 +276,17 @@ func (d *Driver) CancelAuth(_ context.Context, sessionID string) error {
 	if err := d.RequireStarted(); err != nil {
 		return err
 	}
-	return d.authMgr.Cancel(sessionID)
+	if err := d.authMgr.Cancel(sessionID); err != nil {
+		return err
+	}
+	d.mu.Lock()
+	if sessionID == "" {
+		clear(d.authSessions)
+	} else {
+		delete(d.authSessions, sessionID)
+	}
+	d.mu.Unlock()
+	return nil
 }
 
 func (d *Driver) Logout(ctx context.Context) error {
@@ -244,6 +300,7 @@ func (d *Driver) Logout(ctx context.Context) error {
 	d.mu.Lock()
 	d.me = nil
 	d.sessionData = ""
+	clear(d.authSessions)
 	d.mu.Unlock()
 	d.SetState(domain.AccountStatusLoggedOut, domain.SessionTierAuthRequired, "logged out")
 	if d.Host().PersistSessionConfig != nil {
@@ -275,6 +332,37 @@ func (d *Driver) GetEntity(ctx context.Context, req provider.GetEntityRequest) (
 		return domain.Entity{}, err
 	}
 	switch req.Subject.Kind {
+	case domain.SubjectSelf:
+		d.mu.RLock()
+		me := d.me
+		d.mu.RUnlock()
+		if me == nil {
+			authed, u, err := d.transport.IsAuthorized(ctx)
+			if err != nil {
+				return domain.Entity{}, err
+			}
+			if !authed || u == nil {
+				return domain.Entity{}, domain.WrapError(domain.ErrAuthRequired, "telegram.mtproto self profile requires authentication")
+			}
+			d.mu.Lock()
+			d.me = u
+			d.mu.Unlock()
+			me = u
+		}
+		handle := ""
+		if me.Username != "" {
+			handle = "@" + me.Username
+		}
+		return domain.Entity{
+			Subject:   domain.SelfSubject(),
+			AccountID: d.Config().AccountID,
+			Platform:  Platform,
+			Handle:    handle,
+			Name:      me.displayName(),
+			Bio:       me.Bio,
+			UpdatedAt: d.Now(),
+			Extras:    domain.Extras{"telegram.user_id": me.ID},
+		}, nil
 	case domain.SubjectUser:
 		contacts, err := d.transport.GetContacts(ctx)
 		if err != nil {
@@ -331,6 +419,12 @@ func (d *Driver) ListEntities(ctx context.Context, req provider.ListEntitiesRequ
 	}
 	q := strings.ToLower(strings.TrimSpace(req.Query))
 	switch req.Kind {
+	case domain.SubjectSelf:
+		ent, err := d.GetEntity(ctx, provider.GetEntityRequest{Subject: domain.SelfSubject()})
+		if err != nil {
+			return provider.ListEntitiesResult{}, err
+		}
+		return provider.ListEntitiesResult{Entities: []domain.Entity{ent}}, nil
 	case domain.SubjectUser:
 		contacts, err := d.transport.GetContacts(ctx)
 		if err != nil {
@@ -481,6 +575,30 @@ func (d *Driver) MutateRoomMembers(ctx context.Context, req provider.MutateRoomM
 			return provider.MutateRoomMembersResult{}, err
 		}
 		return provider.MutateRoomMembersResult{SucceededIDs: slices.Clone(req.MemberIDs)}, nil
+	case domain.MemberMutationSetAdmin, domain.MemberMutationUnsetAdmin:
+		isAdmin := req.Action == domain.MemberMutationSetAdmin
+		var res provider.MutateRoomMembersResult
+		var firstErr error
+		for _, mid := range req.MemberIDs {
+			if ctx != nil && ctx.Err() != nil {
+				return res, providerkit.MapTransportError(ctx.Err())
+			}
+			if err := d.transport.PromoteChatMember(ctx, req.Room.ID, mid, isAdmin); err != nil {
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					return res, err
+				}
+				if firstErr == nil {
+					firstErr = err
+				}
+				res.FailedIDs = append(res.FailedIDs, mid)
+				continue
+			}
+			res.SucceededIDs = append(res.SucceededIDs, mid)
+		}
+		if len(res.SucceededIDs) == 0 && firstErr != nil {
+			return res, firstErr
+		}
+		return res, nil
 	default:
 		return provider.MutateRoomMembersResult{}, domain.WrapError(domain.ErrUnsupportedCapability, "unsupported room member mutation: "+string(req.Action))
 	}
@@ -831,6 +949,9 @@ func (d *Driver) UploadMedia(ctx context.Context, req provider.UploadMediaReques
 			filename = req.Ref.Filename
 			mimeType = req.Ref.MimeType
 		case domain.MediaRefStateBlob:
+			if d.Host().OpenMedia == nil {
+				return domain.MediaRef{}, domain.WrapError(domain.ErrInvalidArgument, "host OpenMedia is unavailable to resolve blob_sha256")
+			}
 			rc, meta, oErr := d.Host().OpenMedia(ctx, req.Ref)
 			if oErr != nil {
 				return domain.MediaRef{}, oErr

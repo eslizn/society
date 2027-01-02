@@ -77,15 +77,19 @@ var authMethods = []provider.AuthMethodSpec{
 
 var extraSchemas = []provider.ExtraSchema{
 	{Key: "xiaohongshu.xsec_token", Scope: "publication", Type: "string", Title: i18n.Text{Key: "xhs.extra.xsec_token.title", Literal: "xsec_token"}},
+	{Key: "xiaohongshu.xsec_token", Scope: "comment", Type: "string", Title: i18n.Text{Key: "xhs.extra.xsec_token.title", Literal: "xsec_token"}},
+	{Key: "xiaohongshu.xsec_token", Scope: "entity", Type: "string", Title: i18n.Text{Key: "xhs.extra.xsec_token.title", Literal: "xsec_token"}},
 	{Key: "xiaohongshu.xsec_source", Scope: "publication", Type: "string", Default: "pc_feed", Title: i18n.Text{Key: "xhs.extra.xsec_source.title", Literal: "xsec_source"}},
 	{Key: "xiaohongshu.note_type", Scope: "publication", Type: "string", Default: "normal", Enum: []any{"normal", "video"}, Title: i18n.Text{Key: "xhs.extra.note_type.title", Literal: "Note Type"}},
 	{Key: "xiaohongshu.is_private", Scope: "publication", Type: "boolean", Default: false, Title: i18n.Text{Key: "xhs.extra.is_private.title", Literal: "Private / Draft Note"}},
 	{Key: "xiaohongshu.draft_mode", Scope: "draft", Type: "string", Default: "private_note", Title: i18n.Text{Key: "xhs.extra.draft_mode.title", Literal: "Draft Storage Mode"}},
 	{Key: "xiaohongshu.note_id", Scope: "interaction", Type: "string", Title: i18n.Text{Key: "xhs.extra.note_id.title", Literal: "Parent Note ID"}},
-	{Key: "xiaohongshu.search_sort", Scope: "event", Type: "string", Default: "general", Enum: []any{"general", "time_descending", "popularity_descending"}, Title: i18n.Text{Key: "xhs.extra.search_sort.title", Literal: "Search Sort"}},
-	{Key: "xiaohongshu.search_note_type", Scope: "event", Type: "string", Default: "all", Enum: []any{"all", "video", "normal"}, Title: i18n.Text{Key: "xhs.extra.search_note_type.title", Literal: "Search Note Type"}},
-	{Key: "xiaohongshu.feed_category", Scope: "event", Type: "string", Default: "homefeed_recommend", Title: i18n.Text{Key: "xhs.extra.feed_category.title", Literal: "Home Feed Category"}},
-	{Key: "xiaohongshu.use_data_gateway", Scope: "event", Type: "boolean", Default: false, Title: i18n.Text{Key: "xhs.extra.use_data_gateway.title", Literal: "Use Data Gateway"}},
+	{Key: "xiaohongshu.note_id", Scope: "collection", Type: "string", Title: i18n.Text{Key: "xhs.extra.note_id.title", Literal: "Parent Note ID"}},
+	{Key: "xiaohongshu.search_sort", Scope: "publication", Type: "string", Default: "general", Enum: []any{"general", "time_descending", "popularity_descending"}, Title: i18n.Text{Key: "xhs.extra.search_sort.title", Literal: "Search Sort"}},
+	{Key: "xiaohongshu.search_note_type", Scope: "publication", Type: "string", Default: "all", Enum: []any{"all", "video", "normal"}, Title: i18n.Text{Key: "xhs.extra.search_note_type.title", Literal: "Search Note Type"}},
+	{Key: "xiaohongshu.feed_category", Scope: "publication", Type: "string", Default: "homefeed_recommend", Title: i18n.Text{Key: "xhs.extra.feed_category.title", Literal: "Home Feed Category"}},
+	{Key: "xiaohongshu.use_data_gateway", Scope: "publication", Type: "boolean", Default: false, Title: i18n.Text{Key: "xhs.extra.use_data_gateway.title", Literal: "Use Data Gateway"}},
+	{Key: "xiaohongshu.media_url", Scope: "media", Type: "string", Title: i18n.Text{Key: "xhs.extra.media_url.title", Literal: "Xiaohongshu Media URL"}},
 }
 
 // StaticCaps returns the 32 canonical capabilities declared by xiaohongshu.personal_web
@@ -159,6 +163,7 @@ func WithHTTPClient(client *http.Client) FactoryOption {
 	return func(f *Factory) {
 		if client != nil {
 			f.httpClient = client
+			f.customHTTP = true
 		}
 	}
 }
@@ -181,6 +186,7 @@ func WithWebSecTigaFunc(fn WebSecTigaFunc) FactoryOption {
 // Factory implements provider.ProviderFactory for xiaohongshu.personal_web.
 type Factory struct {
 	httpClient   *http.Client
+	customHTTP   bool
 	signer       RequestSigner
 	webSecTigaFn WebSecTigaFunc
 }
@@ -231,6 +237,7 @@ func (f *Factory) NewDriver(ctx context.Context, cfg provider.AccountConfig, hos
 		client = providerkit.NewHTTPClient(30 * time.Second)
 	}
 	tr := NewHTTPTransport(parsed, client, f.signer, host.Now)
+	tr.customHTTP = f.customHTTP
 	if f.webSecTigaFn != nil {
 		tr.SetWebSecTigaFunc(f.webSecTigaFn)
 	}

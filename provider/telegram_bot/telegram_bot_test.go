@@ -48,6 +48,8 @@ func newMockBotServer(t *testing.T) *httptest.Server {
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": map[string]any{"message_id": 102, "chat": map[string]any{"id": -1001, "type": "channel"}, "document": map[string]any{"file_id": "fid-1", "file_name": "tck.txt"}}})
 		case strings.HasSuffix(r.URL.Path, "/getFile"):
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": map[string]any{"file_id": "fid-1", "file_path": "docs/tck.txt", "file_size": 16}})
+		case strings.HasSuffix(r.URL.Path, "/promoteChatMember"), strings.HasSuffix(r.URL.Path, "/unbanChatMember"), strings.HasSuffix(r.URL.Path, "/banChatMember"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": true})
 		default:
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": true})
 		}
@@ -258,5 +260,142 @@ func TestTelegramBotAvatarSelfChatAndDownload(t *testing.T) {
 	}
 	if _, _, err := drv2.(provider.MediaPort).DownloadMedia(context.Background(), domain.MediaRef{ProviderMediaID: "tg_avatar_42"}); !errors.Is(err, domain.ErrNotFound) {
 		t.Fatalf("DownloadMedia empty avatar err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestTelegramBotWave2Fixes(t *testing.T) {
+	ctx := context.Background()
+	var (
+		calls       []string
+		lastPromote map[string]any
+		lastUnban   map[string]any
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/getMe"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": map[string]any{"id": 42, "is_bot": true, "username": "wave2_bot"}})
+		case strings.HasSuffix(r.URL.Path, "/getUserProfilePhotos"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": map[string]any{"total_count": 0, "photos": [][]map[string]any{}}})
+		case strings.HasSuffix(r.URL.Path, "/banChatMember"):
+			calls = append(calls, "banChatMember")
+			var req map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if req["chat_id"] == "-fail" {
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error_code": 403, "description": "Forbidden: not enough rights"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": true})
+		case strings.HasSuffix(r.URL.Path, "/unbanChatMember"):
+			calls = append(calls, "unbanChatMember")
+			_ = json.NewDecoder(r.Body).Decode(&lastUnban)
+			if lastUnban["chat_id"] == "-basic" {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error_code": 400, "description": "Bad Request: method is available only for supergroups and channel chats"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": true})
+		case strings.HasSuffix(r.URL.Path, "/promoteChatMember"):
+			calls = append(calls, "promoteChatMember")
+			_ = json.NewDecoder(r.Body).Decode(&lastPromote)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": true})
+		case strings.HasSuffix(r.URL.Path, "/remote-asset"):
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = w.Write([]byte("secret-local"))
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": true})
+		}
+	}))
+	defer srv.Close()
+
+	// Start failure without bot_token stays Stopped with 0 active caps.
+	badDrv, _ := telegrambot.NewFactory(telegrambot.WithHTTPClient(srv.Client())).NewDriver(ctx, provider.AccountConfig{
+		AccountID: "tg-bad",
+		Config:    map[string]any{"api_base_url": srv.URL},
+	}, provider.HostServices{})
+	if err := badDrv.Start(ctx); !errors.Is(err, domain.ErrAuthRequired) {
+		t.Fatalf("expected ErrAuthRequired for missing bot_token, got %v", err)
+	}
+	if badDrv.Health(ctx).Status != domain.AccountStatusStopped || badDrv.ResolveCapabilities(ctx).ActiveCaps.Len() != 0 {
+		t.Fatalf("failed Start must stay Stopped with 0 active caps: health=%+v", badDrv.Health(ctx))
+	}
+
+	// Default factory (no WithHTTPClient) blocks loopback RemoteURL download.
+	defaultDrv, err := telegrambot.NewFactory().NewDriver(ctx, provider.AccountConfig{
+		AccountID: "tg-ssrf",
+		Config:    map[string]any{"bot_token": "tok", "api_base_url": srv.URL},
+	}, provider.HostServices{})
+	if err != nil {
+		t.Fatalf("NewDriver(default): %v", err)
+	}
+	if err := defaultDrv.Start(ctx); err != nil {
+		t.Fatalf("Start(default): %v", err)
+	}
+	defer func() { _ = defaultDrv.Stop(ctx) }()
+	if _, _, err := defaultDrv.(provider.MediaPort).DownloadMedia(ctx, domain.MediaRef{RemoteURL: srv.URL + "/remote-asset"}); err == nil {
+		t.Fatalf("expected default factory DownloadMedia(loopback RemoteURL) to be blocked")
+	}
+
+	// Custom HTTP client checks ListEntities(SubjectSelf) and MutateRoomMembers.
+	drv, err := telegrambot.NewFactory(telegrambot.WithHTTPClient(srv.Client())).NewDriver(ctx, provider.AccountConfig{
+		AccountID: "tg-ok",
+		Config:    map[string]any{"bot_token": "tok", "api_base_url": srv.URL},
+	}, provider.HostServices{})
+	if err != nil {
+		t.Fatalf("NewDriver: %v", err)
+	}
+	if err := drv.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = drv.Stop(ctx) }()
+
+	listRes, err := drv.(provider.EntityPort).ListEntities(ctx, provider.ListEntitiesRequest{Kind: domain.SubjectSelf})
+	if err != nil || len(listRes.Entities) != 1 || listRes.Entities[0].Subject.Kind != domain.SubjectSelf || listRes.Entities[0].Handle != "@wave2_bot" {
+		t.Fatalf("ListEntities(SubjectSelf) unexpected: %+v %v", listRes, err)
+	}
+
+	room := drv.(provider.RoomPort)
+	if res, err := room.MutateRoomMembers(ctx, provider.MutateRoomMembersRequest{
+		Room: domain.RoomSubject("-1001"), Action: domain.MemberMutationRemove, MemberIDs: []string{"123"},
+	}); err != nil || len(res.SucceededIDs) != 1 {
+		t.Fatalf("Remove failed: %+v %v", res, err)
+	}
+	if len(calls) != 2 || calls[0] != "banChatMember" || calls[1] != "unbanChatMember" || lastUnban["only_if_banned"] != true {
+		t.Fatalf("expected ban+unban(only_if_banned=true), got calls=%v unban=%v", calls, lastUnban)
+	}
+
+	calls = nil
+	if res, err := room.MutateRoomMembers(ctx, provider.MutateRoomMembersRequest{
+		Room: domain.RoomSubject("-1001"), Action: domain.MemberMutationSetAdmin, MemberIDs: []string{"123"},
+	}); err != nil || len(res.SucceededIDs) != 1 {
+		t.Fatalf("SetAdmin failed: %+v %v", res, err)
+	}
+	if len(calls) != 1 || calls[0] != "promoteChatMember" || lastPromote["can_manage_chat"] != true || lastPromote["can_restrict_members"] != true {
+		t.Fatalf("SetAdmin payload unexpected: calls=%v promote=%v", calls, lastPromote)
+	}
+
+	calls = nil
+	if res, err := room.MutateRoomMembers(ctx, provider.MutateRoomMembersRequest{
+		Room: domain.RoomSubject("-1001"), Action: domain.MemberMutationUnsetAdmin, MemberIDs: []string{"123"},
+	}); err != nil || len(res.SucceededIDs) != 1 {
+		t.Fatalf("UnsetAdmin failed: %+v %v", res, err)
+	}
+	if len(calls) != 1 || calls[0] != "promoteChatMember" || lastPromote["can_manage_chat"] != false || lastPromote["can_restrict_members"] != false || lastPromote["is_anonymous"] != false || lastPromote["can_manage_topics"] != false || lastPromote["can_post_messages"] != false || lastPromote["can_delete_stories"] != false {
+		t.Fatalf("UnsetAdmin payload unexpected: calls=%v promote=%v", calls, lastPromote)
+	}
+
+	// Basic group remove tolerates supergroup-only unbanChatMember HTTP 400 error.
+	if res, err := room.MutateRoomMembers(ctx, provider.MutateRoomMembersRequest{
+		Room: domain.RoomSubject("-basic"), Action: domain.MemberMutationRemove, MemberIDs: []string{"123"},
+	}); err != nil || len(res.SucceededIDs) != 1 {
+		t.Fatalf("basic group Remove failed: %+v %v", res, err)
+	}
+
+	// Total failure returns domain error instead of nil.
+	if _, err := room.MutateRoomMembers(ctx, provider.MutateRoomMembersRequest{
+		Room: domain.RoomSubject("-fail"), Action: domain.MemberMutationRemove, MemberIDs: []string{"123"},
+	}); !errors.Is(err, domain.ErrPermissionDenied) {
+		t.Fatalf("expected ErrPermissionDenied on total remove failure, got %v", err)
 	}
 }

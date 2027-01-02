@@ -34,6 +34,7 @@ const (
 	defaultQuerySearchTimeline           = "sWZ1gDRWJeyq091NSuyu8A"
 	defaultQueryLikes                    = "T3d9dQSqYsXq277yhUgNJQ"
 	defaultQueryFollowing                = "28TzLNUpOoduwH1w8n3vlw"
+	defaultQueryFollowers                = "Xe3y9_ndZ9-RtWz8zd_wpg"
 	defaultQueryBookmarks                = "-o3LMml9J5Q8INq3-2dxlw"
 	defaultQueryBookmarkFoldersSlice     = "i78YDd0Tza-dV4SYs58kRg"
 	defaultQueryBookmarkFolderTimeline   = "IBPR7BliC4dF-i_sAv8c8A"
@@ -64,6 +65,7 @@ func defaultQueryIDs() map[string]string {
 		"SearchTimeline":           defaultQuerySearchTimeline,
 		"Likes":                    defaultQueryLikes,
 		"Following":                defaultQueryFollowing,
+		"Followers":                defaultQueryFollowers,
 		"Bookmarks":                defaultQueryBookmarks,
 		"BookmarkFoldersSlice":     defaultQueryBookmarkFoldersSlice,
 		"BookmarkFolderTimeline":   defaultQueryBookmarkFolderTimeline,

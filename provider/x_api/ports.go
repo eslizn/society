@@ -25,6 +25,32 @@ import (
 // 1. AuthPort (OAuth 2.0 PKCE S256)
 // -----------------------------------------------------------------------------
 
+func (d *Driver) storeRedirectURI(state, uri string, expiresAt time.Time) {
+	now := d.Now()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for k, e := range d.redirectMap {
+		if !now.Before(e.expiresAt) {
+			delete(d.redirectMap, k)
+		}
+	}
+	for len(d.redirectMap) >= maxPendingRedirects {
+		var oldestKey string
+		var oldestExp time.Time
+		for k, e := range d.redirectMap {
+			if oldestKey == "" || e.expiresAt.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = e.expiresAt
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(d.redirectMap, oldestKey)
+	}
+	d.redirectMap[state] = redirectEntry{uri: uri, expiresAt: expiresAt}
+}
+
 func (d *Driver) StartAuth(ctx context.Context, req provider.StartAuthRequest) (domain.AuthChallenge, error) {
 	if ctx != nil && ctx.Err() != nil {
 		return domain.AuthChallenge{}, wrapTransportError(ctx.Err())
@@ -50,6 +76,10 @@ func (d *Driver) StartAuth(ctx context.Context, req provider.StartAuthRequest) (
 	if d.clientID == "" {
 		return domain.AuthChallenge{}, domain.WrapError(domain.ErrInvalidArgument, "x.api_v2 client_id is required for OAuth 2.0 PKCE")
 	}
+	u, err := url.Parse(d.authorizeURL)
+	if err != nil {
+		return domain.AuthChallenge{}, domain.WrapError(domain.ErrInvalidArgument, fmt.Sprintf("invalid authorize_url %q: %v", d.authorizeURL, err))
+	}
 	state, challenge, _, err := d.oauth.BeginPKCE(10 * time.Minute)
 	if err != nil {
 		return domain.AuthChallenge{}, err
@@ -65,10 +95,6 @@ func (d *Driver) StartAuth(ctx context.Context, req provider.StartAuthRequest) (
 	if s := configString(req.Params, "scopes"); s != "" {
 		scopes = s
 	}
-	u, err := url.Parse(d.authorizeURL)
-	if err != nil {
-		return domain.AuthChallenge{}, domain.WrapError(domain.ErrInvalidArgument, fmt.Sprintf("invalid authorize_url %q: %v", d.authorizeURL, err))
-	}
 	q := u.Query()
 	q.Set("response_type", "code")
 	q.Set("client_id", d.clientID)
@@ -79,9 +105,8 @@ func (d *Driver) StartAuth(ctx context.Context, req provider.StartAuthRequest) (
 	q.Set("code_challenge_method", "S256")
 	u.RawQuery = q.Encode()
 
-	d.mu.Lock()
-	d.redirectMap[state] = redirectURI
-	d.mu.Unlock()
+	expiresAt := d.Now().Add(10 * time.Minute)
+	d.storeRedirectURI(state, redirectURI, expiresAt)
 
 	ch := domain.AuthChallenge{
 		SessionID:   state,
@@ -91,7 +116,7 @@ func (d *Driver) StartAuth(ctx context.Context, req provider.StartAuthRequest) (
 		Prompt:      "Authorize X account via OAuth 2.0 PKCE and submit the returned authorization code or callback URL",
 		OAuthURL:    u.String(),
 		ChallengeID: state,
-		ExpiresAt:   d.Now().Add(10 * time.Minute),
+		ExpiresAt:   expiresAt,
 		Extras: domain.Extras{
 			"x.code_challenge":        challenge,
 			"x.code_challenge_method": "S256",
@@ -128,23 +153,25 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 			return domain.AuthChallenge{}, domain.WrapError(domain.ErrInvalidArgument, "access_token is required for X API ticket auth")
 		}
 		gen := d.Generation()
-		prev := d.oauth.Tokens()
-		cand := providerkit.OAuthTokens{AccessToken: accessToken, RefreshToken: refreshToken}
-		_ = d.oauth.SetTokens(ctx, cand, nil)
-		me, err := d.fetchMe(ctx)
+		me, err := d.fetchMeWithToken(ctx, accessToken)
 		if err != nil {
-			_ = d.oauth.SetTokens(ctx, prev, nil)
 			return domain.AuthChallenge{}, err
 		}
 		if !d.IsActiveGen(gen) {
 			return domain.AuthChallenge{}, domain.WrapError(domain.ErrAccountNotReady, "x.api_v2 driver stopped during SubmitAuth")
 		}
+		d.oauth.CancelPKCE("")
+		cand := providerkit.OAuthTokens{AccessToken: accessToken, RefreshToken: refreshToken}
 		patch := map[string]any{"access_token": accessToken}
+		var clearKeys []string
 		if refreshToken != "" {
 			patch["refresh_token"] = refreshToken
+		} else {
+			clearKeys = append(clearKeys, "refresh_token")
 		}
-		_ = d.oauth.SetTokens(ctx, cand, patch)
+		_ = d.oauth.SetTokensAndClear(ctx, cand, patch, clearKeys)
 		d.mu.Lock()
+		clear(d.redirectMap)
 		d.me = &me
 		d.mu.Unlock()
 		d.SetState(domain.AccountStatusOnline, domain.SessionTierAuthenticated, fmt.Sprintf("online as @%s", me.Username))
@@ -184,9 +211,10 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 		return domain.AuthChallenge{}, err
 	}
 	d.mu.Lock()
-	redirectURI := d.redirectMap[state]
+	entry := d.redirectMap[state]
 	delete(d.redirectMap, state)
 	d.mu.Unlock()
+	redirectURI := entry.uri
 	if redirectURI == "" {
 		redirectURI = d.redirectURI
 	}
@@ -204,28 +232,30 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 	if !d.IsActiveGen(gen) {
 		return domain.AuthChallenge{}, domain.WrapError(domain.ErrAccountNotReady, "x.api_v2 driver stopped during SubmitAuth")
 	}
-	var exp time.Time
-	if tokResp.ExpiresIn > 0 {
-		exp = d.Now().Add(time.Duration(tokResp.ExpiresIn) * time.Second)
-	}
-	patch := map[string]any{"access_token": tokResp.AccessToken}
-	if tokResp.RefreshToken != "" {
-		patch["refresh_token"] = tokResp.RefreshToken
-	}
-	_ = d.oauth.SetTokens(ctx, providerkit.OAuthTokens{
-		AccessToken:  tokResp.AccessToken,
-		RefreshToken: tokResp.RefreshToken,
-		ExpiresAt:    exp,
-		Scope:        tokResp.Scope,
-	}, patch)
-
-	me, err := d.fetchMe(ctx)
+	me, err := d.fetchMeWithToken(ctx, tokResp.AccessToken)
 	if err != nil {
 		return domain.AuthChallenge{}, err
 	}
 	if !d.IsActiveGen(gen) {
 		return domain.AuthChallenge{}, domain.WrapError(domain.ErrAccountNotReady, "x.api_v2 driver stopped during SubmitAuth")
 	}
+	var exp time.Time
+	if tokResp.ExpiresIn > 0 {
+		exp = d.Now().Add(time.Duration(tokResp.ExpiresIn) * time.Second)
+	}
+	patch := map[string]any{"access_token": tokResp.AccessToken}
+	var clearKeys []string
+	if tokResp.RefreshToken != "" {
+		patch["refresh_token"] = tokResp.RefreshToken
+	} else {
+		clearKeys = append(clearKeys, "refresh_token")
+	}
+	_ = d.oauth.SetTokensAndClear(ctx, providerkit.OAuthTokens{
+		AccessToken:  tokResp.AccessToken,
+		RefreshToken: tokResp.RefreshToken,
+		ExpiresAt:    exp,
+		Scope:        tokResp.Scope,
+	}, patch, clearKeys)
 	d.mu.Lock()
 	d.me = &me
 	d.mu.Unlock()
@@ -267,6 +297,10 @@ func (d *Driver) CancelAuth(_ context.Context, sessionID string) error {
 	if err := d.RequireStarted(); err != nil {
 		return err
 	}
+	d.oauth.CancelPKCE(sessionID)
+	d.mu.Lock()
+	delete(d.redirectMap, sessionID)
+	d.mu.Unlock()
 	return d.authMgr.Cancel(sessionID)
 }
 
@@ -278,6 +312,7 @@ func (d *Driver) Logout(ctx context.Context) error {
 		return err
 	}
 	d.authMgr.Reset()
+	d.oauth.CancelPKCE("")
 	if tok := d.oauth.Tokens().AccessToken; tok != "" {
 		form := url.Values{"token": {tok}, "token_type_hint": {"access_token"}, "client_id": {d.clientID}}
 		if req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.apiBaseURL+"/2/oauth2/revoke", strings.NewReader(form.Encode())); err == nil {
@@ -293,6 +328,7 @@ func (d *Driver) Logout(ctx context.Context) error {
 	_ = d.oauth.Clear(ctx, []string{"access_token", "refresh_token"})
 	d.mu.Lock()
 	d.me = nil
+	clear(d.redirectMap)
 	d.mu.Unlock()
 	d.SetState(domain.AccountStatusAuthRequired, domain.SessionTierAuthRequired, "logged out")
 	return nil
@@ -405,6 +441,13 @@ func (d *Driver) ListEntities(ctx context.Context, req provider.ListEntitiesRequ
 	if err := d.RequireAuthenticated(); err != nil {
 		return provider.ListEntitiesResult{}, err
 	}
+	if req.Kind == domain.SubjectSelf {
+		ent, err := d.GetEntity(ctx, provider.GetEntityRequest{Subject: domain.SelfSubject()})
+		if err != nil {
+			return provider.ListEntitiesResult{}, err
+		}
+		return provider.ListEntitiesResult{Entities: []domain.Entity{ent}}, nil
+	}
 	if req.Kind == domain.SubjectConversation {
 		d.mu.RLock()
 		out := make([]domain.Entity, 0, len(d.convos))
@@ -450,10 +493,12 @@ func (d *Driver) ListRelations(ctx context.Context, req provider.ListRelationsRe
 		return provider.ListRelationsResult{}, err
 	}
 	var path string
-	switch req.Kind {
+	kind := req.Kind
+	switch kind {
 	case domain.RelationKindFollower:
 		path = fmt.Sprintf("/2/users/%s/followers", url.PathEscape(meID))
 	case domain.RelationKindFollowing, "":
+		kind = domain.RelationKindFollowing
 		path = fmt.Sprintf("/2/users/%s/following", url.PathEscape(meID))
 	default:
 		return provider.ListRelationsResult{}, domain.WrapError(domain.ErrUnsupportedCapability, "unsupported relation kind: "+string(req.Kind))
@@ -481,7 +526,7 @@ func (d *Driver) ListRelations(ctx context.Context, req provider.ListRelationsRe
 			EdgeID:    u.ID,
 			AccountID: d.Config().AccountID,
 			Platform:  Platform,
-			Kind:      req.Kind,
+			Kind:      kind,
 			Target:    domain.UserSubject(u.ID),
 			State:     "active",
 			Entity:    &ent,
@@ -545,13 +590,38 @@ func (d *Driver) resolveXMediaID(ctx context.Context, m domain.MediaRef, purpose
 	return mid, uploaded, nil
 }
 
+func (d *Driver) isDMConversationID(target domain.SubjectRef) bool {
+	if target.Kind == domain.SubjectUser {
+		return false
+	}
+	if target.Kind == domain.SubjectRoom || target.Kind == domain.SubjectChannel {
+		return true
+	}
+	targetID := target.ID
+	if strings.HasPrefix(targetID, "conv-") {
+		return true
+	}
+	if left, right, ok := strings.Cut(targetID, "-"); ok && isAllDigits(left) && isAllDigits(right) {
+		return true
+	}
+	d.mu.RLock()
+	ent, ok := d.convos[targetID]
+	d.mu.RUnlock()
+	if ok {
+		if cid, has := ent.Extras.GetString("x.dm_conversation_id"); has && cid == targetID {
+			return true
+		}
+	}
+	return false
+}
+
 func (d *Driver) SendMessage(ctx context.Context, req provider.SendMessageRequest) (domain.Message, error) {
 	if err := d.RequireAuthenticated(); err != nil {
 		return domain.Message{}, err
 	}
-	participantID := req.Target.ID
-	if participantID == "" {
-		return domain.Message{}, domain.WrapError(domain.ErrInvalidArgument, "target id (participant_id) must not be empty")
+	targetID := req.Target.ID
+	if targetID == "" {
+		return domain.Message{}, domain.WrapError(domain.ErrInvalidArgument, "target id must not be empty")
 	}
 	payload := map[string]any{}
 	if req.Text != "" {
@@ -573,44 +643,55 @@ func (d *Driver) SendMessage(ctx context.Context, req provider.SendMessageReques
 	if len(payload) == 0 {
 		return domain.Message{}, domain.WrapError(domain.ErrInvalidArgument, "DM requires non-empty text or media attachment")
 	}
+	isConv := d.isDMConversationID(req.Target)
+	apiPath := fmt.Sprintf("/2/dm_conversations/with/%s/messages", url.PathEscape(targetID))
+	if isConv {
+		apiPath = fmt.Sprintf("/2/dm_conversations/%s/messages", url.PathEscape(targetID))
+	}
 	var resp struct {
 		Data struct {
 			DMConversationID string `json:"dm_conversation_id"`
 			DMEventID        string `json:"dm_event_id"`
 		} `json:"data"`
 	}
-	if err := d.callAPI(ctx, http.MethodPost, fmt.Sprintf("/2/dm_conversations/with/%s/messages", url.PathEscape(participantID)), nil, payload, &resp); err != nil {
+	if err := d.callAPI(ctx, http.MethodPost, apiPath, nil, payload, &resp); err != nil {
 		return domain.Message{}, err
 	}
 	meID, _ := d.ensureMeID(ctx)
 	now := d.Now()
-	d.mu.Lock()
-	d.convos[participantID] = domain.Entity{
-		Subject:   domain.ConversationSubject(participantID),
-		AccountID: d.Config().AccountID,
-		Platform:  Platform,
-		Name:      participantID,
-		UpdatedAt: now,
-		Extras:    domain.Extras{"x.dm_conversation_id": resp.Data.DMConversationID},
+	convID := resp.Data.DMConversationID
+	if convID == "" {
+		convID = targetID
 	}
-	d.mu.Unlock()
+	if resp.Data.DMConversationID != "" || isConv {
+		d.mu.Lock()
+		d.convos[convID] = domain.Entity{
+			Subject:   domain.ConversationSubject(convID),
+			AccountID: d.Config().AccountID,
+			Platform:  Platform,
+			Name:      convID,
+			UpdatedAt: now,
+			Extras:    domain.Extras{"x.dm_conversation_id": convID},
+		}
+		d.mu.Unlock()
+	}
 	msgKind := req.Kind
 	if msgKind == "" {
 		msgKind = domain.MessageKindText
 	}
 	return domain.Message{
-		Subject:    domain.MessageSubject(participantID, resp.Data.DMEventID),
+		Subject:    domain.MessageSubject(convID, resp.Data.DMEventID),
 		MessageID:  resp.Data.DMEventID,
 		AccountID:  d.Config().AccountID,
 		Platform:   Platform,
-		Target:     req.Target,
+		Target:     domain.ConversationSubject(convID),
 		SenderID:   meID,
 		Kind:       msgKind,
 		Text:       req.Text,
 		Media:      outMedia,
 		IsOutgoing: true,
 		Timestamp:  now,
-		Extras:     domain.Extras{"x.dm_conversation_id": resp.Data.DMConversationID},
+		Extras:     domain.Extras{"x.dm_conversation_id": convID},
 	}, nil
 }
 
@@ -641,9 +722,39 @@ func (d *Driver) ListMessages(ctx context.Context, req provider.ListMessagesRequ
 		return provider.ListMessagesResult{}, err
 	}
 	meID, _ := d.ensureMeID(ctx)
+	now := d.Now()
+	matchedConvIDs := make(map[string]bool)
+	d.mu.Lock()
+	for _, ev := range resp.Data {
+		ts, _ := time.Parse(time.RFC3339, ev.CreatedAt)
+		if ev.DMConversationID != "" {
+			updatedAt := ts
+			if updatedAt.IsZero() {
+				updatedAt = now
+			}
+			if existing, ok := d.convos[ev.DMConversationID]; !ok || !updatedAt.Before(existing.UpdatedAt) {
+				d.convos[ev.DMConversationID] = domain.Entity{
+					Subject:   domain.ConversationSubject(ev.DMConversationID),
+					AccountID: d.Config().AccountID,
+					Platform:  Platform,
+					Name:      ev.DMConversationID,
+					UpdatedAt: updatedAt,
+					Extras:    domain.Extras{"x.dm_conversation_id": ev.DMConversationID},
+				}
+			}
+		}
+		if req.Target.ID != "" && ev.SenderID == req.Target.ID && ev.DMConversationID != "" {
+			matchedConvIDs[ev.DMConversationID] = true
+		}
+	}
+	d.mu.Unlock()
 	out := make([]domain.Message, 0, len(resp.Data))
 	for _, ev := range resp.Data {
-		if req.Target.ID != "" && ev.DMConversationID != req.Target.ID && ev.SenderID != req.Target.ID {
+		if req.Target.ID != "" &&
+			ev.DMConversationID != req.Target.ID &&
+			ev.SenderID != req.Target.ID &&
+			!(meID != "" && (ev.DMConversationID == meID+"-"+req.Target.ID || ev.DMConversationID == req.Target.ID+"-"+meID)) &&
+			!(meID != "" && ev.SenderID == meID && matchedConvIDs[ev.DMConversationID]) {
 			continue
 		}
 		ts, _ := time.Parse(time.RFC3339, ev.CreatedAt)
@@ -750,9 +861,6 @@ func (d *Driver) ListContent(ctx context.Context, req provider.ListContentReques
 	if req.PageSize > 0 {
 		q.Set("max_results", strconv.Itoa(int(req.PageSize)))
 	}
-	if req.PageToken != "" {
-		q.Set("pagination_token", req.PageToken)
-	}
 	var path string
 	if strings.TrimSpace(req.Query) != "" {
 		q.Set("query", req.Query)
@@ -767,6 +875,13 @@ func (d *Driver) ListContent(ctx context.Context, req provider.ListContentReques
 			userID = id
 		}
 		path = fmt.Sprintf("/2/users/%s/tweets", url.PathEscape(userID))
+	}
+	if req.PageToken != "" {
+		if path == "/2/tweets/search/recent" {
+			q.Set("next_token", req.PageToken)
+		} else {
+			q.Set("pagination_token", req.PageToken)
+		}
 	}
 	var resp struct {
 		Data []struct {
@@ -953,10 +1068,20 @@ func (d *Driver) PostComment(ctx context.Context, req provider.PostCommentReques
 	if targetTweet == "" {
 		targetTweet = req.Target.ID
 	}
-	if targetTweet == "" || req.Text == "" {
-		return domain.Comment{}, domain.WrapError(domain.ErrInvalidArgument, "target id and text must not be empty")
+	if targetTweet == "" || (strings.TrimSpace(req.Text) == "" && len(req.Media) == 0) {
+		return domain.Comment{}, domain.WrapError(domain.ErrInvalidArgument, "target id and text or media must not be empty")
 	}
-	replyID, err := d.postSingleTweet(ctx, req.Text, targetTweet, nil, req.Extras)
+	var mediaIDs []string
+	var resolvedMedia []domain.MediaRef
+	for _, m := range req.Media {
+		mid, resolvedRef, err := d.resolveXMediaID(ctx, m, "tweet")
+		if err != nil {
+			return domain.Comment{}, err
+		}
+		mediaIDs = append(mediaIDs, mid)
+		resolvedMedia = append(resolvedMedia, resolvedRef)
+	}
+	replyID, err := d.postSingleTweet(ctx, req.Text, targetTweet, mediaIDs, req.Extras)
 	if err != nil {
 		return domain.Comment{}, err
 	}
@@ -970,6 +1095,7 @@ func (d *Driver) PostComment(ctx context.Context, req provider.PostCommentReques
 		ParentCommentID: targetTweet,
 		AuthorID:        meID,
 		Text:            req.Text,
+		Media:           resolvedMedia,
 		CreatedAt:       d.Now(),
 	}, nil
 }
@@ -1082,6 +1208,41 @@ func (d *Driver) ListCollections(ctx context.Context, req provider.ListCollectio
 	return provider.ListCollectionsResult{Items: items, NextPageToken: resp.Meta.NextToken}, nil
 }
 
+func (d *Driver) GetCollection(ctx context.Context, subject domain.SubjectRef) (domain.CollectionItem, error) {
+	if err := d.RequireAuthenticated(); err != nil {
+		return domain.CollectionItem{}, err
+	}
+	if subject.ID == "" {
+		return domain.CollectionItem{}, domain.WrapError(domain.ErrInvalidArgument, "bookmark tweet id must not be empty")
+	}
+	var resp struct {
+		Data struct {
+			ID        string `json:"id"`
+			Text      string `json:"text"`
+			CreatedAt string `json:"created_at"`
+		} `json:"data"`
+	}
+	if err := d.callAPI(ctx, http.MethodGet, "/2/tweets/"+url.PathEscape(subject.ID), url.Values{"tweet.fields": {"id,text,created_at,author_id"}}, nil, &resp); err != nil {
+		return domain.CollectionItem{}, err
+	}
+	if resp.Data.ID == "" {
+		return domain.CollectionItem{}, domain.WrapError(domain.ErrNotFound, fmt.Sprintf("bookmark tweet %q not found", subject.ID))
+	}
+	ts, _ := time.Parse(time.RFC3339, resp.Data.CreatedAt)
+	src := domain.PublicationSubject(resp.Data.ID, "")
+	return domain.CollectionItem{
+		Subject:   domain.CollectionSubject(resp.Data.ID),
+		ItemID:    resp.Data.ID,
+		AccountID: d.Config().AccountID,
+		Platform:  Platform,
+		Kind:      "bookmark",
+		Text:      resp.Data.Text,
+		Source:    &src,
+		URL:       "https://x.com/i/status/" + resp.Data.ID,
+		CreatedAt: ts,
+	}, nil
+}
+
 func (d *Driver) SaveCollection(ctx context.Context, req provider.SaveCollectionRequest) (domain.CollectionItem, error) {
 	if err := d.RequireAuthenticated(); err != nil {
 		return domain.CollectionItem{}, err
@@ -1149,7 +1310,7 @@ func (d *Driver) UploadMedia(ctx context.Context, req provider.UploadMediaReques
 			}
 		case domain.MediaRefStateRemoteURL:
 			var meta domain.BlobMeta
-			data, meta, err = providerkit.FetchSafeURL(ctx, d.httpClient, req.Ref.RemoteURL, maxXUploadMediaBytes)
+			data, meta, err = providerkit.FetchSafeURL(ctx, d.safeMediaClient(), req.Ref.RemoteURL, maxXUploadMediaBytes)
 			if mimeType == "" {
 				mimeType = meta.MimeType
 			}
@@ -1252,12 +1413,8 @@ func (d *Driver) postUploadForm(ctx context.Context, uploadURL string, form url.
 		if readErr != nil {
 			return readErr
 		}
-		cur := d.oauth.Tokens()
-		if resp.StatusCode == http.StatusUnauthorized && attempt == 0 && cur.RefreshToken != "" {
-			if newTok, rerr := d.refreshOAuthTokens(ctx, cur.RefreshToken); rerr == nil {
-				_ = d.oauth.SetTokens(ctx, newTok, map[string]any{"access_token": newTok.AccessToken, "refresh_token": newTok.RefreshToken})
-				continue
-			}
+		if resp.StatusCode == http.StatusUnauthorized && attempt == 0 && d.tryRefreshAfter401(ctx, tok) {
+			continue
 		}
 		if resp.StatusCode >= 400 {
 			return mapXError(resp.StatusCode, resp.Header, raw, d.Now())
@@ -1308,12 +1465,8 @@ func (d *Driver) postUploadAppend(ctx context.Context, uploadURL, mediaID string
 		}
 		raw, _ := providerkit.ReadBounded(resp.Body, 4<<20)
 		_ = resp.Body.Close()
-		cur := d.oauth.Tokens()
-		if resp.StatusCode == http.StatusUnauthorized && attempt == 0 && cur.RefreshToken != "" {
-			if newTok, rerr := d.refreshOAuthTokens(ctx, cur.RefreshToken); rerr == nil {
-				_ = d.oauth.SetTokens(ctx, newTok, map[string]any{"access_token": newTok.AccessToken, "refresh_token": newTok.RefreshToken})
-				continue
-			}
+		if resp.StatusCode == http.StatusUnauthorized && attempt == 0 && d.tryRefreshAfter401(ctx, tok) {
+			continue
 		}
 		if resp.StatusCode >= 400 {
 			return mapXError(resp.StatusCode, resp.Header, raw, d.Now())
@@ -1343,7 +1496,7 @@ func (d *Driver) DownloadMedia(ctx context.Context, ref domain.MediaRef) (io.Rea
 	if ref.RemoteURL == "" {
 		return nil, domain.BlobMeta{}, domain.WrapError(domain.ErrInvalidArgument, "DownloadMedia requires remote_url, inline_bytes, or stored blob_sha256")
 	}
-	data, meta, err := providerkit.FetchSafeURL(ctx, d.httpClient, ref.RemoteURL, maxXUploadMediaBytes)
+	data, meta, err := providerkit.FetchSafeURL(ctx, d.safeMediaClient(), ref.RemoteURL, maxXUploadMediaBytes)
 	if err != nil {
 		return nil, domain.BlobMeta{}, err
 	}

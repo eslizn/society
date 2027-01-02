@@ -107,20 +107,6 @@ var configSchema = json.RawMessage(`{
 
 var extraSchemas = []provider.ExtraSchema{
 	{
-		Key:         "wechat.pat_target",
-		Scope:       "message",
-		Type:        "string",
-		Title:       i18n.Text{Key: "wechat.extra.pat_target", Literal: "Pat Target User ID"},
-		Description: i18n.Text{Key: "wechat.extra.pat_target_desc", Literal: "Target user ID for a WeChat pat (tickle) message"},
-	},
-	{
-		Key:         "wechat.group_note",
-		Scope:       "message",
-		Type:        "boolean",
-		Title:       i18n.Text{Key: "wechat.extra.group_note", Literal: "Group Note (Solitaire)"},
-		Description: i18n.Text{Key: "wechat.extra.group_note_desc", Literal: "Format outgoing message as a WeChat group note"},
-	},
-	{
 		Key:         "wechat.url",
 		Scope:       "message",
 		Type:        "string",

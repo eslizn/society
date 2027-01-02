@@ -2,6 +2,7 @@ package xueqiupersonal
 
 import (
 	"context"
+	"net/http"
 	"strings"
 	"sync"
 
@@ -17,10 +18,12 @@ type Driver struct {
 	*providerkit.DriverBase
 	providerkit.UnimplementedCollectionPort
 
-	mu        sync.RWMutex
-	cfg       Config
-	transport Transport
-	authMgr   *providerkit.AuthSessionManager
+	mu         sync.RWMutex
+	cfg        Config
+	transport  Transport
+	authMgr    *providerkit.AuthSessionManager
+	httpClient *http.Client
+	customHTTP bool
 }
 
 var (
@@ -48,6 +51,13 @@ func newDriver(desc provider.ProviderDescriptor, acctCfg provider.AccountConfig,
 		transport:  tr,
 		authMgr:    providerkit.NewAuthSessionManager(acctCfg.AccountID, host.Now),
 	}
+}
+
+func (d *Driver) safeMediaClient() *http.Client {
+	if d.customHTTP {
+		return d.httpClient
+	}
+	return nil
 }
 
 func (d *Driver) desiredState() (domain.AccountStatus, domain.SessionTier, string) {

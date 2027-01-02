@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -46,11 +47,16 @@ func (d *Driver) postOAuthForm(ctx context.Context, path string, form url.Values
 	if err != nil {
 		return oauthTokenResp{}, err
 	}
+	var out oauthTokenResp
+	if len(bytes.TrimSpace(raw)) > 0 {
+		if json.Unmarshal(raw, &out) == nil && out.Error != "" {
+			return oauthTokenResp{}, mapAPIError(apiErrorBody{Code: out.Error, Message: out.ErrorDesc})
+		}
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return oauthTokenResp{}, mapHTTPError(resp.StatusCode, resp.Header, raw, d.Now())
 	}
-	var out oauthTokenResp
-	if len(raw) > 0 {
+	if len(bytes.TrimSpace(raw)) > 0 {
 		if err := json.Unmarshal(raw, &out); err != nil {
 			return oauthTokenResp{}, domain.WrapError(domain.ErrUpstreamTemporary, err.Error(), domain.WithRetryable(true, 0))
 		}
@@ -59,6 +65,32 @@ func (d *Driver) postOAuthForm(ctx context.Context, path string, form url.Values
 		}
 	}
 	return out, nil
+}
+
+func (d *Driver) storeRedirectURI(state, uri string, expiresAt time.Time) {
+	now := d.Now()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for k, e := range d.redirectMap {
+		if !now.Before(e.expiresAt) {
+			delete(d.redirectMap, k)
+		}
+	}
+	for len(d.redirectMap) >= maxPendingRedirects {
+		var oldestKey string
+		var oldestExp time.Time
+		for k, e := range d.redirectMap {
+			if oldestKey == "" || e.expiresAt.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = e.expiresAt
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(d.redirectMap, oldestKey)
+	}
+	d.redirectMap[state] = redirectEntry{uri: uri, expiresAt: expiresAt}
 }
 
 func (d *Driver) StartAuth(ctx context.Context, req provider.StartAuthRequest) (domain.AuthChallenge, error) {
@@ -86,6 +118,10 @@ func (d *Driver) StartAuth(ctx context.Context, req provider.StartAuthRequest) (
 	if d.clientKey == "" {
 		return domain.AuthChallenge{}, domain.WrapError(domain.ErrInvalidArgument, "tiktok.api client_key is required for OAuth 2.0 PKCE")
 	}
+	u, err := url.Parse(d.authorizeURL)
+	if err != nil {
+		return domain.AuthChallenge{}, domain.WrapError(domain.ErrInvalidArgument, fmt.Sprintf("invalid authorize_url: %v", err))
+	}
 	state, challenge, _, err := d.oauth.BeginPKCE(10 * time.Minute)
 	if err != nil {
 		return domain.AuthChallenge{}, err
@@ -93,10 +129,6 @@ func (d *Driver) StartAuth(ctx context.Context, req provider.StartAuthRequest) (
 	redirectURI := d.redirectURI
 	if r, ok := req.Params["redirect_uri"].(string); ok && strings.TrimSpace(r) != "" {
 		redirectURI = strings.TrimSpace(r)
-	}
-	u, err := url.Parse(d.authorizeURL)
-	if err != nil {
-		return domain.AuthChallenge{}, domain.WrapError(domain.ErrInvalidArgument, fmt.Sprintf("invalid authorize_url: %v", err))
 	}
 	q := u.Query()
 	q.Set("client_key", d.clientKey)
@@ -108,9 +140,8 @@ func (d *Driver) StartAuth(ctx context.Context, req provider.StartAuthRequest) (
 	q.Set("code_challenge_method", "S256")
 	u.RawQuery = q.Encode()
 
-	d.mu.Lock()
-	d.redirectMap[state] = redirectURI
-	d.mu.Unlock()
+	expiresAt := d.Now().Add(10 * time.Minute)
+	d.storeRedirectURI(state, redirectURI, expiresAt)
 
 	ch := domain.AuthChallenge{
 		SessionID:   state,
@@ -120,7 +151,7 @@ func (d *Driver) StartAuth(ctx context.Context, req provider.StartAuthRequest) (
 		Kind:        domain.AuthStepKindOAuthURL,
 		OAuthURL:    u.String(),
 		Prompt:      "Authorize this account in TikTok OAuth 2.0 and submit the returned code or callback URL",
-		ExpiresAt:   d.Now().Add(10 * time.Minute),
+		ExpiresAt:   expiresAt,
 	}
 	return d.authMgr.StartInteractive(ch), nil
 }
@@ -130,6 +161,45 @@ func (d *Driver) GetAuth(ctx context.Context, sessionID string) (domain.AuthChal
 		return domain.AuthChallenge{}, err
 	}
 	return d.authMgr.Get(ctx, sessionID)
+}
+
+func (d *Driver) fetchUserInfoWithToken(ctx context.Context, accessToken string) (ttUserInfo, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	path := "/v2/user/info/?fields=open_id,display_name,avatar_url,follower_count,following_count,likes_count,video_count"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, d.apiBaseURL+path, nil)
+	if err != nil {
+		return ttUserInfo{}, domain.WrapError(domain.ErrInvalidArgument, err.Error())
+	}
+	req.Header.Set("Authorization", "Bearer "+accessToken)
+	resp, err := d.httpClient.Do(req)
+	if err != nil {
+		return ttUserInfo{}, wrapTransportError(err)
+	}
+	respBytes, readErr := providerkit.ReadBounded(resp.Body, 4<<20)
+	_ = resp.Body.Close()
+	if readErr != nil {
+		return ttUserInfo{}, readErr
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return ttUserInfo{}, mapHTTPError(resp.StatusCode, resp.Header, respBytes, d.Now())
+	}
+	var out struct {
+		Error apiErrorBody `json:"error"`
+		Data  struct {
+			User ttUserInfo `json:"user"`
+		} `json:"data"`
+	}
+	if len(respBytes) > 0 {
+		if err := json.Unmarshal(respBytes, &out); err != nil {
+			return ttUserInfo{}, domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("invalid tiktok JSON response: %v", err), domain.WithRetryable(true, 0))
+		}
+		if apiErr := mapAPIError(out.Error); apiErr != nil {
+			return ttUserInfo{}, apiErr
+		}
+	}
+	return out.Data.User, nil
 }
 
 func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (domain.AuthChallenge, error) {
@@ -154,33 +224,35 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 			return domain.AuthChallenge{}, domain.WrapError(domain.ErrInvalidArgument, "access_token is required for TikTok ticket auth")
 		}
 		gen := d.Generation()
-		prev := d.oauth.Tokens()
-		cand := providerkit.OAuthTokens{AccessToken: accessToken, RefreshToken: refreshToken}
-		_ = d.oauth.SetTokens(ctx, cand, nil)
-		me, err := d.fetchUserInfo(ctx)
+		me, err := d.fetchUserInfoWithToken(ctx, accessToken)
 		if err != nil {
-			_ = d.oauth.SetTokens(ctx, prev, nil)
 			return domain.AuthChallenge{}, err
 		}
 		if !d.IsActiveGen(gen) {
 			return domain.AuthChallenge{}, domain.WrapError(domain.ErrAccountNotReady, "tiktok.api driver stopped during SubmitAuth")
 		}
+		d.oauth.CancelPKCE("")
+		cand := providerkit.OAuthTokens{AccessToken: accessToken, RefreshToken: refreshToken}
 		patch := map[string]any{"access_token": accessToken}
+		var clearKeys []string
 		if refreshToken != "" {
 			patch["refresh_token"] = refreshToken
+		} else {
+			clearKeys = append(clearKeys, "refresh_token")
 		}
 		if me.OpenID != "" {
 			openID = me.OpenID
 		}
 		if openID != "" {
 			patch["open_id"] = openID
+		} else {
+			clearKeys = append(clearKeys, "open_id")
 		}
-		_ = d.oauth.SetTokens(ctx, cand, patch)
+		_ = d.oauth.SetTokensAndClear(ctx, cand, patch, clearKeys)
 		d.mu.Lock()
+		clear(d.redirectMap)
 		d.me = &me
-		if openID != "" {
-			d.openID = openID
-		}
+		d.openID = openID
 		d.mu.Unlock()
 		d.SetState(domain.AccountStatusOnline, domain.SessionTierAuthenticated, fmt.Sprintf("online as %s", me.DisplayName))
 		return d.authMgr.CompletePreempting(domain.AuthChallenge{
@@ -210,9 +282,10 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 		return domain.AuthChallenge{}, err
 	}
 	d.mu.Lock()
-	redirectURI := d.redirectMap[state]
+	entry := d.redirectMap[state]
 	delete(d.redirectMap, state)
 	d.mu.Unlock()
+	redirectURI := entry.uri
 	if redirectURI == "" {
 		redirectURI = d.redirectURI
 	}
@@ -232,6 +305,10 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 	if tok.AccessToken == "" {
 		return domain.AuthChallenge{}, domain.WrapError(domain.ErrAuthRequired, "OAuth token endpoint returned empty access_token")
 	}
+	me, err := d.fetchUserInfoWithToken(ctx, tok.AccessToken)
+	if err != nil {
+		return domain.AuthChallenge{}, err
+	}
 	if !d.IsActiveGen(gen) {
 		return domain.AuthChallenge{}, domain.WrapError(domain.ErrAccountNotReady, "tiktok.api driver stopped during SubmitAuth")
 	}
@@ -240,30 +317,29 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 		exp = d.Now().Add(time.Duration(tok.ExpiresIn) * time.Second)
 	}
 	patch := map[string]any{"access_token": tok.AccessToken}
+	var clearKeys []string
 	if tok.RefreshToken != "" {
 		patch["refresh_token"] = tok.RefreshToken
+	} else {
+		clearKeys = append(clearKeys, "refresh_token")
 	}
-	if tok.OpenID != "" {
-		patch["open_id"] = tok.OpenID
+	openID := me.OpenID
+	if openID == "" {
+		openID = tok.OpenID
 	}
-	_ = d.oauth.SetTokens(ctx, providerkit.OAuthTokens{
+	if openID != "" {
+		patch["open_id"] = openID
+	} else {
+		clearKeys = append(clearKeys, "open_id")
+	}
+	_ = d.oauth.SetTokensAndClear(ctx, providerkit.OAuthTokens{
 		AccessToken:  tok.AccessToken,
 		RefreshToken: tok.RefreshToken,
 		ExpiresAt:    exp,
-	}, patch)
-
-	me, err := d.fetchUserInfo(ctx)
-	if err != nil {
-		return domain.AuthChallenge{}, err
-	}
-	if !d.IsActiveGen(gen) {
-		return domain.AuthChallenge{}, domain.WrapError(domain.ErrAccountNotReady, "tiktok.api driver stopped during SubmitAuth")
-	}
+	}, patch, clearKeys)
 	d.mu.Lock()
 	d.me = &me
-	if me.OpenID != "" {
-		d.openID = me.OpenID
-	}
+	d.openID = openID
 	d.mu.Unlock()
 	d.SetState(domain.AccountStatusOnline, domain.SessionTierAuthenticated, fmt.Sprintf("online as %s", me.DisplayName))
 
@@ -292,6 +368,10 @@ func (d *Driver) CancelAuth(_ context.Context, sessionID string) error {
 	if err := d.RequireStarted(); err != nil {
 		return err
 	}
+	d.oauth.CancelPKCE(sessionID)
+	d.mu.Lock()
+	delete(d.redirectMap, sessionID)
+	d.mu.Unlock()
 	return d.authMgr.Cancel(sessionID)
 }
 
@@ -303,6 +383,7 @@ func (d *Driver) Logout(ctx context.Context) error {
 		return err
 	}
 	d.authMgr.Reset()
+	d.oauth.CancelPKCE("")
 	tok := d.oauth.Tokens().AccessToken
 	if tok != "" {
 		form := url.Values{
@@ -312,9 +393,11 @@ func (d *Driver) Logout(ctx context.Context) error {
 		}
 		_, _ = d.postOAuthForm(ctx, "/v2/oauth/revoke/", form)
 	}
-	_ = d.oauth.Clear(ctx, []string{"access_token", "refresh_token"})
+	_ = d.oauth.Clear(ctx, []string{"access_token", "refresh_token", "open_id"})
 	d.mu.Lock()
 	d.me = nil
+	d.openID = ""
+	clear(d.redirectMap)
 	d.mu.Unlock()
 	d.SetState(domain.AccountStatusAuthRequired, domain.SessionTierAuthRequired, "logged out")
 	return nil
@@ -336,7 +419,7 @@ func (d *Driver) SessionState(_ context.Context) (provider.SessionState, error) 
 	d.mu.RUnlock()
 	return provider.SessionState{
 		Patch:     patch,
-		ClearKeys: []string{"access_token", "refresh_token"},
+		ClearKeys: []string{"access_token", "refresh_token", "open_id"},
 	}, nil
 }
 
@@ -376,6 +459,20 @@ func (d *Driver) GetEntity(ctx context.Context, req provider.GetEntityRequest) (
 			"tiktok.video_count":     info.VideoCount,
 		},
 	}, nil
+}
+
+func (d *Driver) ListEntities(ctx context.Context, req provider.ListEntitiesRequest) (provider.ListEntitiesResult, error) {
+	if err := d.RequireAuthenticated(); err != nil {
+		return provider.ListEntitiesResult{}, err
+	}
+	if req.Kind != domain.SubjectSelf && req.Kind != domain.SubjectUnspecified {
+		return provider.ListEntitiesResult{}, domain.WrapError(domain.ErrUnsupportedCapability, "tiktok.api only supports listing self profile")
+	}
+	ent, err := d.GetEntity(ctx, provider.GetEntityRequest{Subject: domain.SelfSubject()})
+	if err != nil {
+		return provider.ListEntitiesResult{}, err
+	}
+	return provider.ListEntitiesResult{Entities: []domain.Entity{ent}}, nil
 }
 
 // -----------------------------------------------------------------------------
@@ -508,8 +605,13 @@ func (d *Driver) ListContent(ctx context.Context, req provider.ListContentReques
 		maxCount = 20
 	}
 	body := map[string]any{"max_count": maxCount}
-	if req.PageToken != "" {
-		body["cursor"] = req.PageToken
+	pageToken := strings.TrimSpace(req.PageToken)
+	if pageToken != "" {
+		cursorInt, err := strconv.ParseInt(pageToken, 10, 64)
+		if err != nil || cursorInt < 0 {
+			return provider.ListContentResult{}, domain.WrapError(domain.ErrInvalidArgument, "invalid cursor page_token")
+		}
+		body["cursor"] = cursorInt
 	}
 	var resp struct {
 		Data struct {
@@ -549,8 +651,11 @@ func (d *Driver) ListContent(ctx context.Context, req provider.ListContentReques
 		})
 	}
 	next := ""
-	if resp.Data.HasMore {
-		next = fmt.Sprintf("%d", resp.Data.Cursor)
+	if resp.Data.HasMore && len(items) > 0 && resp.Data.Cursor > 0 {
+		cand := strconv.FormatInt(resp.Data.Cursor, 10)
+		if cand != pageToken {
+			next = cand
+		}
 	}
 	return provider.ListContentResult{Items: items, NextPageToken: next}, nil
 }
@@ -752,6 +857,9 @@ func (d *Driver) WebhookSpec() provider.WebhookSpec {
 }
 
 func (d *Driver) HandleWebhook(_ context.Context, req provider.WebhookRequest) (provider.WebhookResponse, error) {
+	if err := d.RequireStarted(); err != nil {
+		return provider.WebhookResponse{StatusCode: http.StatusServiceUnavailable}, err
+	}
 	if !strings.EqualFold(req.Method, http.MethodPost) {
 		return provider.WebhookResponse{StatusCode: http.StatusMethodNotAllowed},
 			domain.WrapError(domain.ErrInvalidArgument, "unsupported TikTok webhook method "+req.Method)
@@ -773,7 +881,13 @@ func (d *Driver) HandleWebhook(_ context.Context, req provider.WebhookRequest) (
 		Event   string `json:"event"`
 		Content string `json:"content"`
 	}
-	_ = json.Unmarshal(req.Body, &evt)
+	if err := json.Unmarshal(req.Body, &evt); err != nil {
+		return provider.WebhookResponse{
+			StatusCode:  http.StatusBadRequest,
+			ContentType: "application/json",
+			Body:        []byte(`{"error":"invalid JSON payload"}`),
+		}, domain.WrapError(domain.ErrInvalidArgument, "invalid TikTok webhook JSON")
+	}
 	topic := domain.EventTopicSystem
 	if strings.Contains(strings.ToLower(evt.Event), "post.publish") {
 		topic = domain.EventTopicPublication

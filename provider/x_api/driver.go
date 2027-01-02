@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -42,6 +43,13 @@ type xTokenResponse struct {
 	RefreshToken string `json:"refresh_token"`
 }
 
+const maxPendingRedirects = 64
+
+type redirectEntry struct {
+	uri       string
+	expiresAt time.Time
+}
+
 // Driver implements AccountDriver and 9 domain ports for x.api_v2.
 type Driver struct {
 	*providerkit.DriverBase
@@ -52,7 +60,9 @@ type Driver struct {
 	providerkit.UnimplementedInsightPort
 
 	mu               sync.RWMutex
+	refreshMu        sync.Mutex
 	httpClient       *http.Client
+	customHTTP       bool
 	uploadChunkBytes int
 
 	clientID      string
@@ -66,7 +76,7 @@ type Driver struct {
 
 	oauth       *providerkit.OAuth2Manager
 	authMgr     *providerkit.AuthSessionManager
-	redirectMap map[string]string
+	redirectMap map[string]redirectEntry
 	me          *xUser
 	convos      map[string]domain.Entity
 	users       map[string]domain.Entity
@@ -85,7 +95,7 @@ var (
 	_ provider.InsightPort     = (*Driver)(nil)
 )
 
-func newDriver(desc provider.ProviderDescriptor, cfg provider.AccountConfig, host provider.HostServices, client *http.Client, chunkBytes int) *Driver {
+func newDriver(desc provider.ProviderDescriptor, cfg provider.AccountConfig, host provider.HostServices, client *http.Client, customHTTP bool, chunkBytes int) *Driver {
 	if client == nil {
 		client = providerkit.NewHTTPClient(30 * time.Second)
 	}
@@ -124,6 +134,7 @@ func newDriver(desc provider.ProviderDescriptor, cfg provider.AccountConfig, hos
 	d := &Driver{
 		DriverBase:       base,
 		httpClient:       client,
+		customHTTP:       customHTTP,
 		uploadChunkBytes: chunkBytes,
 		clientID:         configString(cfg.Config, "client_id"),
 		clientSecret:     configString(cfg.Config, "client_secret"),
@@ -134,7 +145,7 @@ func newDriver(desc provider.ProviderDescriptor, cfg provider.AccountConfig, hos
 		scopes:           scopes,
 		planTier:         planTier,
 		authMgr:          providerkit.NewAuthSessionManager(cfg.AccountID, base.Now),
-		redirectMap:      make(map[string]string),
+		redirectMap:      make(map[string]redirectEntry),
 		convos:           make(map[string]domain.Entity),
 		users:            make(map[string]domain.Entity),
 	}
@@ -156,6 +167,13 @@ func newDriver(desc provider.ProviderDescriptor, cfg provider.AccountConfig, hos
 	return d
 }
 
+func (d *Driver) safeMediaClient() *http.Client {
+	if d.customHTTP {
+		return d.httpClient
+	}
+	return nil
+}
+
 func (d *Driver) Start(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -170,8 +188,14 @@ func (d *Driver) Start(ctx context.Context) error {
 	if d.oauth.Tokens().AccessToken != "" {
 		me, err := d.fetchMe(ctx)
 		if err != nil {
+			if !d.IsActiveGen(gen) {
+				return domain.WrapError(domain.ErrAccountNotReady, "x.api_v2 driver stopped during start")
+			}
+			if errors.Is(err, domain.ErrAuthRequired) {
+				d.SetState(domain.AccountStatusAuthRequired, domain.SessionTierAuthRequired, err.Error())
+				return nil
+			}
 			d.MarkStopped(err.Error())
-			d.SetState(domain.AccountStatusError, domain.SessionTierAuthRequired, err.Error())
 			return err
 		}
 		if !d.IsActiveGen(gen) {
@@ -192,6 +216,10 @@ func (d *Driver) Stop(ctx context.Context) error {
 		return wrapTransportError(ctx.Err())
 	}
 	d.authMgr.Reset()
+	d.oauth.CancelPKCE("")
+	d.mu.Lock()
+	clear(d.redirectMap)
+	d.mu.Unlock()
 	d.MarkStopped("stopped")
 	return nil
 }
@@ -291,12 +319,40 @@ func (d *Driver) refreshOAuthTokens(ctx context.Context, refreshToken string) (p
 	if tokResp.ExpiresIn > 0 {
 		exp = d.Now().Add(time.Duration(tokResp.ExpiresIn) * time.Second)
 	}
+	rt := tokResp.RefreshToken
+	if rt == "" {
+		rt = refreshToken
+	}
 	return providerkit.OAuthTokens{
 		AccessToken:  tokResp.AccessToken,
-		RefreshToken: tokResp.RefreshToken,
+		RefreshToken: rt,
 		ExpiresAt:    exp,
 		Scope:        tokResp.Scope,
 	}, nil
+}
+
+func (d *Driver) tryRefreshAfter401(ctx context.Context, failedAccessToken string) bool {
+	d.refreshMu.Lock()
+	defer d.refreshMu.Unlock()
+	cur := d.oauth.Tokens()
+	if cur.AccessToken != "" && cur.AccessToken != failedAccessToken {
+		return true
+	}
+	if cur.RefreshToken == "" {
+		return false
+	}
+	newTok, err := d.refreshOAuthTokens(ctx, cur.RefreshToken)
+	if err != nil {
+		return false
+	}
+	if newTok.RefreshToken == "" {
+		newTok.RefreshToken = cur.RefreshToken
+	}
+	_ = d.oauth.SetTokens(ctx, newTok, map[string]any{
+		"access_token":  newTok.AccessToken,
+		"refresh_token": newTok.RefreshToken,
+	})
+	return true
 }
 
 func (d *Driver) callAPI(ctx context.Context, method, apiPath string, query url.Values, payload any, out any) error {
@@ -341,15 +397,8 @@ func (d *Driver) callAPI(ctx context.Context, method, apiPath string, query url.
 		if readErr != nil {
 			return readErr
 		}
-		cur := d.oauth.Tokens()
-		if resp.StatusCode == http.StatusUnauthorized && attempt == 0 && cur.RefreshToken != "" {
-			if newTok, rerr := d.refreshOAuthTokens(ctx, cur.RefreshToken); rerr == nil {
-				_ = d.oauth.SetTokens(ctx, newTok, map[string]any{
-					"access_token":  newTok.AccessToken,
-					"refresh_token": newTok.RefreshToken,
-				})
-				continue
-			}
+		if resp.StatusCode == http.StatusUnauthorized && attempt == 0 && d.tryRefreshAfter401(ctx, tok) {
+			continue
 		}
 		if resp.StatusCode >= 400 {
 			return mapXError(resp.StatusCode, resp.Header, raw, d.Now())
@@ -362,6 +411,40 @@ func (d *Driver) callAPI(ctx context.Context, method, apiPath string, query url.
 		return nil
 	}
 	return domain.WrapError(domain.ErrAuthRequired, "x.api_v2 OAuth token refresh retry exhausted")
+}
+
+func (d *Driver) fetchMeWithToken(ctx context.Context, accessToken string) (xUser, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if strings.TrimSpace(accessToken) == "" {
+		return xUser{}, domain.WrapError(domain.ErrAuthRequired, "x.api_v2 access_token is required")
+	}
+	q := url.Values{"user.fields": {"id,name,username,description,profile_image_url,public_metrics"}}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, d.apiBaseURL+"/2/users/me?"+q.Encode(), nil)
+	if err != nil {
+		return xUser{}, domain.WrapError(domain.ErrInvalidArgument, fmt.Sprintf("build x /2/users/me request: %v", err))
+	}
+	req.Header.Set("Authorization", "Bearer "+accessToken)
+	resp, err := d.httpClient.Do(req)
+	if err != nil {
+		return xUser{}, wrapTransportError(err)
+	}
+	raw, readErr := providerkit.ReadBounded(resp.Body, 4<<20)
+	_ = resp.Body.Close()
+	if readErr != nil {
+		return xUser{}, readErr
+	}
+	if resp.StatusCode >= 400 {
+		return xUser{}, mapXError(resp.StatusCode, resp.Header, raw, d.Now())
+	}
+	var out struct {
+		Data xUser `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return xUser{}, domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("decode x /2/users/me response: %v", err), domain.WithRetryable(true, 0))
+	}
+	return out.Data, nil
 }
 
 func (d *Driver) fetchMe(ctx context.Context) (xUser, error) {

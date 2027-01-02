@@ -53,19 +53,23 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 	if cookie == "" {
 		return domain.AuthChallenge{}, domain.WrapError(domain.ErrInvalidArgument, "cookie secret is required")
 	}
+	if !hasSessionCookie(cookie) {
+		return domain.AuthChallenge{}, domain.WrapError(domain.ErrAuthRequired, "cookie is missing Dianping session marker (dper/ll/uamo/ctu/lxsdk_s)")
+	}
 	if err := d.transport.SetCookie(ctx, cookie); err != nil {
 		return domain.AuthChallenge{}, err
 	}
+	memberID := ""
+	if sub.Fields != nil {
+		memberID = strings.TrimSpace(sub.Fields["member_id"])
+	}
 	d.mu.Lock()
 	d.cfg.Cookie = cookie
-	if sub.Fields != nil && strings.TrimSpace(sub.Fields["member_id"]) != "" {
-		d.cfg.MemberID = strings.TrimSpace(sub.Fields["member_id"])
+	if memberID != "" {
+		d.cfg.MemberID = memberID
+		d.transport.SetSelfMemberID(memberID)
 	}
 	d.mu.Unlock()
-	if !d.transport.HasSession() {
-		d.refreshTier("cookie accepted without session marker; remaining in fallback mode")
-		return domain.AuthChallenge{}, domain.WrapError(domain.ErrAuthRequired, "cookie is missing Dianping session marker (dper/ll/uamo/ctu)")
-	}
 	d.refreshTier("authenticated")
 	if ss, err := d.SessionState(ctx); err == nil && len(ss.Patch) > 0 {
 		d.persistSession(ctx, ss.Patch, nil)
@@ -102,10 +106,12 @@ func (d *Driver) Logout(ctx context.Context) error {
 	if err := d.transport.ClearCookie(ctx); err != nil {
 		return err
 	}
+	d.transport.SetSelfMemberID("")
 	d.mu.Lock()
 	d.cfg.Cookie = ""
+	d.cfg.MemberID = ""
 	d.mu.Unlock()
-	d.persistSession(ctx, nil, []string{"cookie"})
+	d.persistSession(ctx, nil, []string{"cookie", "member_id"})
 	d.refreshTier("")
 	return nil
 }
@@ -116,10 +122,13 @@ func (d *Driver) SessionState(_ context.Context) (provider.SessionState, error) 
 	patch := make(map[string]any)
 	if d.transport.HasSession() && d.cfg.Cookie != "" {
 		patch["cookie"] = d.cfg.Cookie
+		if d.cfg.MemberID != "" {
+			patch["member_id"] = d.cfg.MemberID
+		}
 	}
 	return provider.SessionState{
 		Patch:     patch,
-		ClearKeys: []string{"cookie"},
+		ClearKeys: []string{"cookie", "member_id"},
 	}, nil
 }
 
@@ -193,17 +202,34 @@ func (d *Driver) ListEntities(ctx context.Context, req provider.ListEntitiesRequ
 	if err := d.requireReadable(); err != nil {
 		return provider.ListEntitiesResult{}, err
 	}
-	if req.Kind != domain.SubjectUser && req.Kind != domain.SubjectUnspecified {
-		return provider.ListEntitiesResult{}, domain.WrapError(domain.ErrUnsupportedCapability, "dianping.personal_web only lists user entities")
+	switch req.Kind {
+	case domain.SubjectSelf:
+		ent, err := d.GetEntity(ctx, provider.GetEntityRequest{Subject: domain.SelfSubject()})
+		if err != nil {
+			return provider.ListEntitiesResult{}, err
+		}
+		return provider.ListEntitiesResult{Entities: []domain.Entity{ent}}, nil
+	case domain.SubjectShop:
+		ents, next, err := d.transport.SearchShops(ctx, req.Query, req.PageSize, req.PageToken)
+		if err != nil {
+			return provider.ListEntitiesResult{}, err
+		}
+		for i := range ents {
+			ents[i] = d.stampEntity(ents[i])
+		}
+		return provider.ListEntitiesResult{Entities: ents, NextPageToken: next}, nil
+	case domain.SubjectUser, domain.SubjectUnspecified:
+		ents, err := d.transport.SearchMembers(ctx, req.Query, req.PageSize)
+		if err != nil {
+			return provider.ListEntitiesResult{}, err
+		}
+		for i := range ents {
+			ents[i] = d.stampEntity(ents[i])
+		}
+		return provider.ListEntitiesResult{Entities: ents}, nil
+	default:
+		return provider.ListEntitiesResult{}, domain.WrapError(domain.ErrUnsupportedCapability, "dianping.personal_web only lists self, user, and shop entities")
 	}
-	ents, err := d.transport.SearchMembers(ctx, req.Query, req.PageSize)
-	if err != nil {
-		return provider.ListEntitiesResult{}, err
-	}
-	for i := range ents {
-		ents[i] = d.stampEntity(ents[i])
-	}
-	return provider.ListEntitiesResult{Entities: ents}, nil
 }
 
 func (d *Driver) UpdateEntity(ctx context.Context, req provider.UpdateEntityRequest) (domain.Entity, error) {
@@ -351,6 +377,11 @@ func (d *Driver) ListContent(ctx context.Context, req provider.ListContentReques
 	if memberID == "" {
 		memberID = d.transport.SelfMemberID()
 	}
+	if memberID == "" && d.SessionTier() == domain.SessionTierGuestReadOnly {
+		if req.Target.IsZero() || (req.Target.Kind == domain.SubjectFeed && (strings.EqualFold(req.Target.ID, "home") || strings.EqualFold(req.Target.ID, "following"))) {
+			return provider.ListContentResult{}, nil
+		}
+	}
 	pubs, next, err := d.transport.ListUserFeeds(ctx, memberID, req.FeedKind, req.PageSize, req.PageToken)
 	if err != nil {
 		return provider.ListContentResult{}, err
@@ -454,7 +485,11 @@ func (d *Driver) SaveCollection(ctx context.Context, req provider.SaveCollection
 	}
 	var shopID string
 	if req.Source != nil {
-		shopID = req.Source.ID
+		shopID = strings.TrimSpace(req.Source.ID)
+	}
+	if shopID == "" {
+		shopID, _ = req.Extras.GetString("dianping.shop_id")
+		shopID = strings.TrimSpace(shopID)
 	}
 	src := domain.ShopSubject(shopID)
 	it, err := d.transport.SaveCollection(ctx, domain.CollectionItem{
@@ -531,6 +566,31 @@ func (d *Driver) GetMetrics(ctx context.Context, req provider.GetMetricsRequest)
 		}
 		m.AccountID = d.Config().AccountID
 		return m, nil
+	case domain.SubjectUser:
+		if err := d.requireReadable(); err != nil {
+			return domain.MetricSnapshot{}, err
+		}
+		ent, err := d.GetEntity(ctx, provider.GetEntityRequest{Subject: req.Subject})
+		if err != nil {
+			return domain.MetricSnapshot{}, err
+		}
+		counters := map[string]float64{}
+		if v, ok := ent.Extras["dianping.followers"].(int64); ok {
+			counters["followers"] = float64(v)
+		}
+		if v, ok := ent.Extras["dianping.following"].(int64); ok {
+			counters["following"] = float64(v)
+		}
+		if v, ok := ent.Extras["dianping.review_count"].(int64); ok {
+			counters["reviews"] = float64(v)
+		}
+		return domain.MetricSnapshot{
+			Subject:    req.Subject,
+			AccountID:  d.Config().AccountID,
+			Platform:   Platform,
+			CapturedAt: d.Now(),
+			Counters:   counters,
+		}, nil
 	case domain.SubjectShop:
 		if err := d.requireReadable(); err != nil {
 			return domain.MetricSnapshot{}, err

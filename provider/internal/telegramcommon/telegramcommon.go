@@ -67,6 +67,13 @@ func ExtraSchemas() []provider.ExtraSchema {
 			Title:       i18n.Text{Key: "telegram.extra.chat_id.title", Literal: "Target Channel / Chat ID"},
 			Description: i18n.Text{Key: "telegram.extra.chat_id.desc", Literal: "Target Telegram channel (@channel or numeric ID) for publishing or media upload"},
 		},
+		{
+			Key:         "telegram.chat_id",
+			Scope:       "media",
+			Type:        "string",
+			Title:       i18n.Text{Key: "telegram.extra.media_chat_id.title", Literal: "Upload Target Chat ID"},
+			Description: i18n.Text{Key: "telegram.extra.media_chat_id.desc", Literal: "Target Telegram chat or channel (@channel or numeric ID) for media upload"},
+		},
 	}
 }
 

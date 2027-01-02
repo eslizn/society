@@ -45,6 +45,7 @@ var configSchema = json.RawMessage(`{
 var extraSchemas = []provider.ExtraSchema{
 	{Key: "dianping.feed_type", Scope: "publication", Type: "integer", Title: i18n.Text{Key: "dianping.extra.feed_type.title", Literal: "Feed Type"}},
 	{Key: "dianping.shop_id", Scope: "publication", Type: "string", Title: i18n.Text{Key: "dianping.extra.shop_id.title", Literal: "Shop ID"}},
+	{Key: "dianping.shop_id", Scope: "collection", Type: "string", Title: i18n.Text{Key: "dianping.extra.collection_shop_id.title", Literal: "Shop ID"}},
 	{Key: "dianping.shop_name", Scope: "publication", Type: "string", Title: i18n.Text{Key: "dianping.extra.shop_name.title", Literal: "Shop Name"}},
 	{Key: "dianping.star", Scope: "publication", Type: "number", Title: i18n.Text{Key: "dianping.extra.star.title", Literal: "Star Rating (0-5)"}},
 	{Key: "dianping.avg_price", Scope: "publication", Type: "number", Title: i18n.Text{Key: "dianping.extra.avg_price.title", Literal: "Average Price"}},
@@ -125,6 +126,7 @@ func WithHTTPClient(client *http.Client) FactoryOption {
 	return func(f *Factory) {
 		if client != nil {
 			f.httpClient = client
+			f.customHTTP = true
 		}
 	}
 }
@@ -132,6 +134,7 @@ func WithHTTPClient(client *http.Client) FactoryOption {
 // Factory implements provider.ProviderFactory for dianping.personal_web.
 type Factory struct {
 	httpClient *http.Client
+	customHTTP bool
 }
 
 var _ provider.ProviderFactory = (*Factory)(nil)
@@ -179,5 +182,6 @@ func (f *Factory) NewDriver(ctx context.Context, cfg provider.AccountConfig, hos
 		client = providerkit.NewHTTPClient(30 * time.Second)
 	}
 	tr := NewHTTPTransport(parsed, client, host.Now)
+	tr.customHTTP = f.customHTTP
 	return newDriver(f.Descriptor(), cfg, parsed, host, tr), nil
 }

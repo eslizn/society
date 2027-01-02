@@ -80,7 +80,7 @@ Read-only toggles, bucketed cooldowns, 24-hour duplicate protection, encrypted c
 |---|---|---|---|---|---|
 | **WeChat** | `wechat.personal` | `private` | `personal` | QR code (native protocol, no daemon) | Direct & group chat, room QR, friend requests, contact labels, media |
 | **WeChat** | `wechat.oa` | `official` | `official_account` | App credentials + webhook | Customer service messaging, HTML articles, remote drafts, subscriber tags, metrics |
-| **Telegram** | `telegram.mtproto` | `official` | `personal` | Auth code or Ticket (`session_data`) + `bridge_url` | Full message history, directory sync, room moderation, channel publishing, metrics |
+| **Telegram** | `telegram.mtproto` | `private` | `personal` | Auth code or Ticket (`session_data`) + `bridge_url` | Full message history, directory sync, room moderation, channel publishing, metrics |
 | **Telegram** | `telegram.bot` | `official` | `bot` | Bot token + webhook | Group automation, messaging & editing, channel publishing, reactions |
 | **Douyin** | `douyin.personal_web` | `private` | `personal` | QR code or Ticket | DMs, image/video publishing, drafts & schedules, comments, collections, metrics |
 | **Douyin** | `douyin.open_api` | `official` | `open_authorized` | OAuth2 or Ticket + webhook | Image/gallery/video publishing, comment replies & pinning, metrics |
@@ -92,7 +92,7 @@ Read-only toggles, bucketed cooldowns, 24-hour duplicate protection, encrypted c
 | **X (Twitter)** | `x.api_v2` | `official` | `open_authorized` | OAuth2 or Ticket (plan-tier aware) | Tweets & threads, media, DMs, search, bookmarks, official metrics |
 | **X (Twitter)** | `x.web` | `private` | `personal` | Ticket · _guest fallback or `guest_only`_ | Zero-account user monitoring, DMs, threads, schedules, bookmark folders, articles |
 | **TikTok** | `tiktok.api` | `official` | `creator` | OAuth2 or Ticket + webhook | Video publishing, remote drafts, account & video metrics |
-| **Local Mock** | `mock.memory` | `mock` | `mock` | None | Local development, demos, and testing across all 84 capabilities |
+| **Local Mock** | `mock.memory` | `mock` | `mock` | None | Local development, demos, and testing across all 76 domain port capabilities |
 
 ---
 
@@ -100,7 +100,7 @@ Read-only toggles, bucketed cooldowns, 24-hour duplicate protection, encrypted c
 
 ### Domain Overview (15 Channels × 13 Domains)
 
-Legend: `●` Full support &nbsp;·&nbsp; `◐` Partial or fallback-gated &nbsp;·&nbsp; `○` Not supported
+Legend: `●` Broad domain support &nbsp;·&nbsp; `◐` Subset or fallback-gated &nbsp;·&nbsp; `○` Not supported
 
 | Provider ID | Auth | Entity | Relation | Room | Messaging | Content | Drafts | Interact | Collect | Tags | Media | Insight | Webhook |
 |---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
@@ -131,16 +131,16 @@ Legend: `✓` Supported &nbsp;·&nbsp; `✓*` Available in read-only fallback mo
 
 | Capability | wechat.<br>personal | wechat.<br>oa | telegram.<br>mtproto | telegram.<br>bot | douyin.<br>personal | douyin.<br>open | xhs.<br>personal | xueqiu.<br>personal | dianping.<br>personal | weibo.<br>personal | douban.<br>personal | x.<br>api_v2 | x.<br>web | tiktok.<br>api | mock.<br>memory |
 |---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
-| `runtime.official_api` | — | ✓ | — | — | — | ✓ | — | — | — | — | — | ✓ | — | ✓ | ✓ |
-| `runtime.bot_api` | — | — | — | ✓ | — | — | — | — | — | — | — | — | — | — | ✓ |
-| `runtime.mtproto` | — | — | ✓ | — | — | — | — | — | — | — | — | — | — | — | ✓ |
-| `runtime.native_protocol` | ✓ | — | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
-| `runtime.private_web` | — | — | — | — | ✓ | — | ✓* | ✓* | ✓* | ✓ | ✓* | — | ✓* | — | ✓ |
+| `runtime.official_api` | — | ✓ | — | — | — | ✓ | — | — | — | — | — | ✓ | — | ✓ | — |
+| `runtime.bot_api` | — | — | — | ✓ | — | — | — | — | — | — | — | — | — | — | — |
+| `runtime.mtproto` | — | — | ✓ | — | — | — | — | — | — | — | — | — | — | — | — |
+| `runtime.native_protocol` | ✓ | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
+| `runtime.private_web` | — | — | — | — | ✓ | — | ✓* | ✓* | ✓* | ✓ | ✓* | — | ✓* | — | — |
 | `auth.qr` | ✓ | — | — | — | ✓ | — | ✓* | — | — | ✓ | ✓* | — | — | — | ✓ |
 | `auth.code` | — | — | ✓ | — | — | — | ✓* | — | — | — | — | — | — | — | ✓ |
 | `auth.oauth` | — | — | — | — | — | ✓ | — | — | — | — | — | ✓ | — | ✓ | ✓ |
 | `auth.ticket` | — | — | ✓ | — | ✓ | ✓ | ✓* | ✓* | ✓* | ✓ | ✓* | ✓ | ✓* | ✓ | ✓ |
-| `entity.read.self` | ✓ | — | — | — | ✓ | — | ✓ | ✓ | ✓* | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `entity.read.self` | ✓ | — | ✓ | ✓ | ✓ | — | ✓ | ✓ | ✓* | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `entity.read.user` | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓* | ✓* | ✓* | ✓ | ✓* | ✓ | ✓* | — | ✓ |
 | `entity.read.conversation` | ✓ | — | ✓ | ✓ | ✓ | — | — | — | — | ✓ | ✓ | ✓ | ✓ | — | ✓ |
 | `entity.read.room` | ✓ | — | ✓ | ✓ | — | — | — | — | — | ✓ | ✓* | — | — | — | ✓ |
@@ -188,9 +188,9 @@ Legend: `✓` Supported &nbsp;·&nbsp; `✓*` Available in read-only fallback mo
 | `publish.review_shop` | — | — | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
 | `publish.remote_schedule` | — | — | — | — | ✓ | — | ✓ | — | — | — | — | — | ✓ | — | ✓ |
 | `comment.write` | — | ✓ | ✓ | — | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ |
-| `draft.local` | — | — | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
-| `schedule.local` | — | — | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
-| `watch.local` | — | — | — | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| `draft.local` | — | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
+| `schedule.local` | — | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
+| `watch.local` | — | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
 | `react.message` | — | — | ✓ | ✓ | — | — | — | — | — | — | — | — | — | — | ✓ |
 | `react.publication` | — | — | — | — | ✓ | — | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ |
 | `react.comment` | — | — | — | — | ✓ | — | ✓ | — | ✓ | — | ✓ | — | — | — | ✓ |
@@ -212,7 +212,7 @@ Legend: `✓` Supported &nbsp;·&nbsp; `✓*` Available in read-only fallback mo
 | `media.download` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓* | ✓* | ✓* | ✓ | ✓* | ✓ | ✓* | — | ✓ |
 | `insight.metrics.account` | — | ✓ | ✓ | — | ✓ | ✓ | ✓ | ✓ | ✓* | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `insight.metrics.content` | — | ✓ | ✓ | — | ✓ | ✓ | ✓* | ✓* | — | ✓ | ✓* | ✓ | ✓* | ✓ | ✓ |
-| `insight.metrics.entity` | — | — | — | — | — | — | — | — | ✓* | — | ✓* | — | — | — | ✓ |
+| `insight.metrics.entity` | — | — | — | — | — | — | — | — | ✓* | ✓ | ✓* | — | — | — | ✓ |
 | `insight.article_extract` | — | — | — | — | — | — | — | ✓* | ✓* | — | ✓* | — | ✓* | — | ✓ |
 | `webhook.inbound` | — | ✓ | — | ✓ | — | ✓ | — | — | — | — | — | — | — | ✓ | ✓ |
 

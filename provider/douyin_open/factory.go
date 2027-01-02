@@ -85,6 +85,7 @@ func WithHTTPClient(client *http.Client) FactoryOption {
 	return func(f *Factory) {
 		if client != nil {
 			f.httpClient = client
+			f.customHTTP = true
 		}
 	}
 }
@@ -92,6 +93,7 @@ func WithHTTPClient(client *http.Client) FactoryOption {
 // Factory implements provider.ProviderFactory for douyin.open_api.
 type Factory struct {
 	httpClient *http.Client
+	customHTTP bool
 }
 
 var _ provider.ProviderFactory = (*Factory)(nil)
@@ -138,5 +140,7 @@ func (f *Factory) NewDriver(ctx context.Context, cfg provider.AccountConfig, hos
 	if client == nil {
 		client = providerkit.NewHTTPClient(30 * time.Second)
 	}
-	return newDriver(f.Descriptor(), cfg, host, client), nil
+	d := newDriver(f.Descriptor(), cfg, host, client)
+	d.customHTTP = f.customHTTP
+	return d, nil
 }

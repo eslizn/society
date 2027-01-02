@@ -92,14 +92,12 @@ func (d *Driver) Start(ctx context.Context) error {
 
 	if err := d.transport.Connect(ctx, apiID, apiHash, sessData); err != nil {
 		d.MarkStopped(err.Error())
-		d.SetState(domain.AccountStatusError, domain.SessionTierAuthRequired, err.Error())
 		return err
 	}
 	authed, me, err := d.transport.IsAuthorized(ctx)
 	if err != nil {
 		_ = d.transport.Disconnect(context.Background())
 		d.MarkStopped(err.Error())
-		d.SetState(domain.AccountStatusError, domain.SessionTierAuthRequired, err.Error())
 		return err
 	}
 	if !d.IsActiveGen(gen) {
@@ -107,8 +105,16 @@ func (d *Driver) Start(ctx context.Context) error {
 		return domain.WrapError(domain.ErrAccountNotReady, "telegram.mtproto driver stopped during start")
 	}
 	if authed {
+		if sessData == "" {
+			if exported, expErr := d.transport.ExportSession(ctx); expErr == nil && exported != "" {
+				sessData = exported
+			}
+		}
 		d.mu.Lock()
 		d.me = me
+		if sessData != "" {
+			d.sessionData = sessData
+		}
 		d.mu.Unlock()
 		msg := "online"
 		if me != nil {
@@ -126,6 +132,9 @@ func (d *Driver) Stop(ctx context.Context) error {
 		return providerkit.MapTransportError(ctx.Err())
 	}
 	d.authMgr.Reset()
+	d.mu.Lock()
+	clear(d.authSessions)
+	d.mu.Unlock()
 	if !d.MarkStopped("stopped") {
 		return nil
 	}

@@ -1,8 +1,6 @@
 package douyinopen
 
 import (
-	"context"
-	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -11,6 +9,7 @@ import (
 	"time"
 
 	"github.com/eslizn/society/core/domain"
+	"github.com/eslizn/society/core/providerkit"
 )
 
 const (
@@ -129,21 +128,8 @@ func mapOpenAPIError(httpStatus int, errCode int, desc string, hdr http.Header, 
 	}
 }
 
-func wrapTransportError(op string, err error) error {
-	if err == nil {
-		return nil
-	}
-	if errors.Is(err, context.Canceled) {
-		return domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("%s canceled: %v", op, err),
-			domain.WithRetryable(false, 0))
-	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		return domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("%s timed out: %v", op, err),
-			domain.WithRetryable(true, 0))
-	}
-	return domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("%s failed", op),
-		domain.WithRetryable(true, 0),
-		domain.WithRemediation("verify network connectivity and retry"))
+func wrapTransportError(_ string, err error) error {
+	return providerkit.MapTransportError(err)
 }
 
 func configString(cfg map[string]any, key string) string {

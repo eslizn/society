@@ -22,7 +22,7 @@ The repository uses a 7-module Go workspace (`go.work`). Module dependency bound
 |---|---|---|---|
 | `.` | `github.com/eslizn/society` | Only `society/core`, `society/sdk` | Root facade: `society.New`, `NewFromEngine`, `NewMemoryStore`, functional `Option`s |
 | `core/` | `github.com/eslizn/society/core` | **0 external deps** (Go stdlib only) | `scope`, `event`, `i18n`, `capability`, `domain`, `security`, `engine`, `providerkit`, `seam/{provider,storage,webhook}`, `storage/memory` |
-| `provider/` | `github.com/eslizn/society/provider` | `society/core`, pure-Go `github.com/dop251/goja` (and its pure-Go transitive deps), `societytest` for tests | 14 flat single-`NewFactory()` providers (`mock`, `telegram_bot`, `telegram_mtproto`, `wechat_oa`, `x_api`, `x_web`, `tiktok_api`, `douyin_open`, `douyin_personal`, `xiaohongshu_personal`, `xueqiu_personal`, `dianping_personal`, `weibo_personal`, `douban_personal`) + `internal/{telegramcommon,xcommon}` |
+| `provider/` | `github.com/eslizn/society/provider` | `society/core`, pure-Go `github.com/dop251/goja` (and its pure-Go transitive deps), `societytest` for tests | 14 flat single-`NewFactory()` providers (`mock`, `telegram_bot`, `telegram_mtproto`, `wechat_oa`, `x_api`, `x_web`, `tiktok_api`, `douyin_open`, `douyin_personal`, `xiaohongshu_personal`, `xueqiu_personal`, `dianping_personal`, `weibo_personal`, `douban_personal`) + `internal/telegramcommon` |
 | `provider/wechat_personal/` | `github.com/eslizn/society/provider/wechat_personal` | Isolated `go.mod` (forbids `society`, `society/sdk`, `society/provider`, `society/tools/dev`, `goja`) | `wechat.personal` (`private` / `personal`, `runtime.native_protocol`) pure-Go native Linux PC WeChat MMTLS protocol (27 caps, 8 ports) |
 | `sdk/` | `github.com/eslizn/society/sdk` | Only `society/core` | Unified `*sdk.Client`, `Backend`, `NewLocal`, 12 live single-value sub-clients |
 | `testing/societytest/` | `github.com/eslizn/society/testing/societytest` | Only `society/core` | `CoreSuite`, `CapabilityParitySuite`, and 13 auto-discovered `PortSuites` TCKs |
@@ -81,7 +81,7 @@ society/
 │   └── storage/memory/         # Built-in zero-dependency 7-interface storage.Store
 ├── provider/                   # Shared module hosting 14 flat providers + internal/ (pure-Go goja only)
 │   ├── wechat_personal/        # Isolated nested go.mod (pure-Go native Linux PC WeChat protocol)
-│   └── internal/               # Shared helpers (telegramcommon, xcommon)
+│   └── internal/               # Shared helpers (telegramcommon)
 ├── sdk/                        # Only society/core: *sdk.Client and 12 live single-value sub-clients
 ├── testing/societytest/        # Only society/core: CoreSuite + CapabilityParitySuite + PortSuites
 ├── tools/dev/                  # Zero-dependency stdlib cross-platform Makefile runner

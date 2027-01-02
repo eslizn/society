@@ -310,17 +310,6 @@ func flexID(v any) string {
 	}
 }
 
-func isWeiboHost(rawURL string) bool {
-	u, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil {
-		return false
-	}
-	h := strings.ToLower(u.Hostname())
-	return h == "weibo.com" || strings.HasSuffix(h, ".weibo.com") ||
-		h == "weibo.cn" || strings.HasSuffix(h, ".weibo.cn") ||
-		h == "sinaimg.cn" || strings.HasSuffix(h, ".sinaimg.cn")
-}
-
 // QRSession describes a newly created Weibo Passport V2 or Sina SSO QR login challenge.
 type QRSession struct {
 	QRID      string

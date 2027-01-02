@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"path"
 	"regexp"
 	"slices"
 	"strconv"
@@ -18,10 +19,11 @@ import (
 	"time"
 
 	"github.com/eslizn/society/core/domain"
+	"github.com/eslizn/society/core/providerkit"
 )
 
 const (
-	maxXHSMediaBytes  = 32 << 20
+	maxXHSMediaBytes  = maxXiaohongshuMediaBytes
 	maxCachedXSecToks = 1024
 )
 
@@ -30,11 +32,12 @@ var dsValuePattern = regexp.MustCompile(`function\s+getdss\s*\(\s*\)\s*\{\s*retu
 // HTTPTransport implements Transport against Xiaohongshu Web, Creator Center,
 // and an optional rnote.dev-compatible data gateway (inspired by mom-index).
 type HTTPTransport struct {
-	cfg     Config
-	client  *http.Client
-	signer  RequestSigner
-	session *SessionManager
-	now     func() time.Time
+	cfg        Config
+	client     *http.Client
+	customHTTP bool
+	signer     RequestSigner
+	session    *SessionManager
+	now        func() time.Time
 
 	mu             sync.RWMutex
 	cookies        map[string]string
@@ -48,6 +51,56 @@ type HTTPTransport struct {
 	selfID         string
 	xsecTokens     map[string]string
 	xsecOrder      []string
+}
+
+type transportStateSnapshot struct {
+	cookies        map[string]string
+	b1             string
+	webSSK         string
+	dslPair        string
+	deviceTag      string
+	visitorSession string
+	sskKeyPair     *SSKKeyPair
+	selfID         string
+}
+
+func (h *HTTPTransport) safeMediaClient() *http.Client {
+	if h.customHTTP {
+		return h.client
+	}
+	return nil
+}
+
+func (h *HTTPTransport) snapshotState() transportStateSnapshot {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	cp := make(map[string]string, len(h.cookies))
+	for k, v := range h.cookies {
+		cp[k] = v
+	}
+	return transportStateSnapshot{
+		cookies:        cp,
+		b1:             h.b1,
+		webSSK:         h.webSSK,
+		dslPair:        h.dslPair,
+		deviceTag:      h.deviceTag,
+		visitorSession: h.visitorSession,
+		sskKeyPair:     h.sskKeyPair,
+		selfID:         h.selfID,
+	}
+}
+
+func (h *HTTPTransport) restoreState(s transportStateSnapshot) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.cookies = s.cookies
+	h.b1 = s.b1
+	h.webSSK = s.webSSK
+	h.dslPair = s.dslPair
+	h.deviceTag = s.deviceTag
+	h.visitorSession = s.visitorSession
+	h.sskKeyPair = s.sskKeyPair
+	h.selfID = s.selfID
 }
 
 // NewHTTPTransport creates a live signed HTTP transport for xiaohongshu.personal_web.
@@ -660,13 +713,16 @@ func (h *HTTPTransport) bootstrapColdLogin(ctx context.Context) (*SSKKeyPair, er
 	}
 
 	// 8. Register DES-ECB webprofile fingerprint to obtain gid (MNS 0301, with b1, omit trace).
+	h.mu.RLock()
+	b1Val := h.b1
+	h.mu.RUnlock()
 	if wpBody, wpErr := BuildWebProfilePayload(WebProfileRequest{
 		Cookies:   h.snapshotCookies(),
 		UserAgent: h.cfg.UserAgent,
 		PageURL:   pageURL,
 		WebBuild:  webBuild,
 		Timestamp: h.now(),
-		B1:        h.b1,
+		B1:        b1Val,
 	}); wpErr == nil {
 		var wpResp struct {
 			Data struct {
@@ -1571,9 +1627,19 @@ func (h *HTTPTransport) SetFollow(ctx context.Context, userID string, follow boo
 	return UserProfile{UserID: userID, IsFollowing: follow}, nil
 }
 
+func isVideoFilename(filename string) bool {
+	switch path.Ext(strings.ToLower(strings.TrimSpace(filename))) {
+	case ".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v", ".flv":
+		return true
+	default:
+		return false
+	}
+}
+
 func (h *HTTPTransport) UploadMedia(ctx context.Context, filename, mimeType string, data []byte, purpose string) (MediaObject, error) {
 	fileType := "image"
-	if strings.HasPrefix(strings.ToLower(mimeType), "video/") || purpose == "video" || purpose == string(domain.ContentKindShortVideo) {
+	lowerMime := strings.ToLower(strings.TrimSpace(mimeType))
+	if strings.HasPrefix(lowerMime, "video/") || (!strings.HasPrefix(lowerMime, "image/") && (purpose == "video" || purpose == string(domain.ContentKindShortVideo) || (lowerMime == "" && isVideoFilename(filename)))) {
 		fileType = "video"
 	}
 	var permit struct {
@@ -1631,33 +1697,22 @@ func (h *HTTPTransport) UploadMedia(ctx context.Context, filename, mimeType stri
 }
 
 func (h *HTTPTransport) DownloadMedia(ctx context.Context, fileIDOrURL string) (MediaObject, error) {
-	if !strings.HasPrefix(fileIDOrURL, "http://") && !strings.HasPrefix(fileIDOrURL, "https://") {
+	target := strings.TrimSpace(fileIDOrURL)
+	if !strings.HasPrefix(target, "http://") && !strings.HasPrefix(target, "https://") {
 		return MediaObject{}, domain.WrapError(domain.ErrInvalidArgument, "download target must be an http/https URL")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fileIDOrURL, nil)
+	headers := http.Header{}
+	if h.cfg.UserAgent != "" {
+		headers.Set("User-Agent", h.cfg.UserAgent)
+	}
+	headers.Set("Referer", "https://www.xiaohongshu.com/")
+	data, meta, _, err := providerkit.FetchSafeURLWithHeaders(ctx, h.safeMediaClient(), target, maxXHSMediaBytes, headers)
 	if err != nil {
-		return MediaObject{}, domain.WrapError(domain.ErrInvalidArgument, "invalid download URL")
-	}
-	req.Header.Set("User-Agent", h.cfg.UserAgent)
-	req.Header.Set("Referer", "https://www.xiaohongshu.com/")
-	resp, err := h.client.Do(req)
-	if err != nil {
-		return MediaObject{}, wrapTransportError("download media", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode >= 400 {
-		return MediaObject{}, mapAPIError(resp.StatusCode, 0, "media download failed", resp.Header, h.now())
-	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxXHSMediaBytes+1))
-	if err != nil {
-		return MediaObject{}, wrapTransportError("read media", err)
-	}
-	if len(data) > maxXHSMediaBytes {
-		return MediaObject{}, domain.WrapError(domain.ErrPayloadTooLarge, "xiaohongshu media exceeds 32 MiB limit")
+		return MediaObject{}, err
 	}
 	return MediaObject{
-		URL:      fileIDOrURL,
-		MimeType: resp.Header.Get("Content-Type"),
+		URL:      target,
+		MimeType: meta.MimeType,
 		Data:     data,
 	}, nil
 }

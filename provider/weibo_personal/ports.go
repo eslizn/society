@@ -2,6 +2,7 @@ package weibopersonal
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"strconv"
@@ -215,6 +216,7 @@ func (d *Driver) StartAuth(ctx context.Context, req provider.StartAuthRequest) (
 					d.persistSession(pSaveCtx, patch, nil)
 					cancel()
 				}
+				d.stopIMLoop()
 				d.resetPollBaseline()
 				d.SetState(domain.AccountStatusOnline, domain.SessionTierAuthenticated, "authenticated")
 				d.ensureIMLoop()
@@ -288,8 +290,36 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 	if !hasLoginCookie(cookie) {
 		return domain.AuthChallenge{}, domain.WrapError(domain.ErrAuthRequired, "weibo cookie is missing required SUB field")
 	}
+
+	prevSnap := d.tr.SessionSnapshot()
+	d.mu.RLock()
+	prevCookie := d.cfg.Cookie
+	prevUID := d.cfg.UID
+	prevXSRF := d.cfg.XSRFToken
+	d.mu.RUnlock()
+	prevHealth := d.Health(ctx)
+	wasOnline := prevHealth.Status == domain.AccountStatusOnline && prevHealth.SessionTier == domain.SessionTierAuthenticated
+
 	d.tr.SetSession(cookie, uid, xsrf)
-	if u, ok, err := d.tr.CheckSession(ctx); err == nil && ok && u.UID != "" {
+	u, ok, err := d.tr.CheckSession(ctx)
+	if err != nil || !ok {
+		if wasOnline || prevSnap.Cookie != "" {
+			d.tr.SetSession(prevSnap.Cookie, prevSnap.UID, prevSnap.XSRFToken)
+		} else {
+			d.tr.ClearSession()
+		}
+		d.mu.Lock()
+		d.cfg.Cookie = prevCookie
+		d.cfg.UID = prevUID
+		d.cfg.XSRFToken = prevXSRF
+		d.mu.Unlock()
+		d.SetState(prevHealth.Status, prevHealth.SessionTier, prevHealth.Message)
+		if err != nil {
+			return domain.AuthChallenge{}, err
+		}
+		return domain.AuthChallenge{}, domain.WrapError(domain.ErrAuthRequired, "weibo session cookie rejected by CheckSession")
+	}
+	if u.UID != "" {
 		uid = u.UID
 	}
 	snap := d.tr.SessionSnapshot()
@@ -297,17 +327,16 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 	d.cfg.Cookie = snap.Cookie
 	if uid != "" {
 		d.cfg.UID = uid
-	} else if snap.UID != "" {
+	} else {
 		d.cfg.UID = snap.UID
 	}
-	if snap.XSRFToken != "" {
-		d.cfg.XSRFToken = snap.XSRFToken
-	}
+	d.cfg.XSRFToken = snap.XSRFToken
 	patch := d.sessionPatchLocked()
 	d.mu.Unlock()
 	if len(patch) > 0 {
 		d.persistSession(ctx, patch, nil)
 	}
+	d.stopIMLoop()
 	d.resetPollBaseline()
 	d.SetState(domain.AccountStatusOnline, domain.SessionTierAuthenticated, "authenticated")
 	d.ensureIMLoop()
@@ -388,6 +417,55 @@ func (d *Driver) GetEntity(ctx context.Context, req provider.GetEntityRequest) (
 			return domain.Entity{}, err
 		}
 		return d.toEntity(u, false), nil
+	case domain.SubjectConversation, domain.SubjectRoom:
+		convs, err := d.tr.ListConversations(ctx, 50)
+		if err != nil {
+			return domain.Entity{}, err
+		}
+		targetRaw := stripGroupPrefix(req.Subject.ID)
+		for _, c := range convs {
+			if req.Subject.Kind == domain.SubjectRoom && !c.IsGroup {
+				continue
+			}
+			if req.Subject.Kind == domain.SubjectConversation && c.IsGroup {
+				continue
+			}
+			if c.ID != targetRaw && formatGroupTargetID(c.ID) != req.Subject.ID {
+				continue
+			}
+			if c.IsGroup {
+				return domain.Entity{
+					Subject:   domain.RoomSubject(formatGroupTargetID(c.ID)),
+					AccountID: d.Config().AccountID,
+					Platform:  Platform,
+					Name:      c.Name,
+					AvatarURL: c.AvatarURL,
+					Room:      &domain.RoomFacet{},
+					UpdatedAt: d.Now(),
+					Extras: domain.Extras{
+						"weibo.is_group":     true,
+						"weibo.unread_count": c.UnreadCount,
+					},
+				}, nil
+			}
+			return domain.Entity{
+				Subject:   domain.ConversationSubject(c.ID),
+				AccountID: d.Config().AccountID,
+				Platform:  Platform,
+				Name:      c.Name,
+				AvatarURL: c.AvatarURL,
+				Conversation: &domain.ConversationFacet{
+					UnreadCount:    int32(c.UnreadCount),
+					LastActivityAt: c.LastTime,
+				},
+				UpdatedAt: d.Now(),
+				Extras: domain.Extras{
+					"weibo.is_group":     false,
+					"weibo.unread_count": c.UnreadCount,
+				},
+			}, nil
+		}
+		return domain.Entity{}, domain.WrapError(domain.ErrNotFound, "weibo conversation/room not found")
 	default:
 		return domain.Entity{}, domain.WrapError(domain.ErrUnsupportedCapability, "entity kind not supported by weibo.personal_web")
 	}
@@ -402,6 +480,12 @@ func (d *Driver) ListEntities(ctx context.Context, req provider.ListEntitiesRequ
 		pageSize = 30
 	}
 	switch req.Kind {
+	case domain.SubjectSelf:
+		ent, err := d.GetEntity(ctx, provider.GetEntityRequest{Subject: domain.SelfSubject()})
+		if err != nil {
+			return provider.ListEntitiesResult{}, err
+		}
+		return provider.ListEntitiesResult{Entities: []domain.Entity{ent}}, nil
 	case domain.SubjectConversation, domain.SubjectRoom:
 		convs, err := d.tr.ListConversations(ctx, pageSize)
 		if err != nil {
@@ -415,12 +499,7 @@ func (d *Driver) ListEntities(ctx context.Context, req provider.ListEntitiesRequ
 			if req.Kind == domain.SubjectConversation && c.IsGroup {
 				continue
 			}
-			subj := domain.ConversationSubject(c.ID)
-			if c.IsGroup {
-				subj = domain.RoomSubject(formatGroupTargetID(c.ID))
-			}
-			out = append(out, domain.Entity{
-				Subject:   subj,
+			ent := domain.Entity{
 				AccountID: d.Config().AccountID,
 				Platform:  Platform,
 				Name:      c.Name,
@@ -430,7 +509,18 @@ func (d *Driver) ListEntities(ctx context.Context, req provider.ListEntitiesRequ
 					"weibo.is_group":     c.IsGroup,
 					"weibo.unread_count": c.UnreadCount,
 				},
-			})
+			}
+			if c.IsGroup {
+				ent.Subject = domain.RoomSubject(formatGroupTargetID(c.ID))
+				ent.Room = &domain.RoomFacet{}
+			} else {
+				ent.Subject = domain.ConversationSubject(c.ID)
+				ent.Conversation = &domain.ConversationFacet{
+					UnreadCount:    int32(c.UnreadCount),
+					LastActivityAt: c.LastTime,
+				}
+			}
+			out = append(out, ent)
 		}
 		return provider.ListEntitiesResult{Entities: out}, nil
 	case domain.SubjectUser:
@@ -494,6 +584,9 @@ func (d *Driver) ListRelations(ctx context.Context, req provider.ListRelationsRe
 	if err := d.RequireAuthenticated(); err != nil {
 		return provider.ListRelationsResult{}, err
 	}
+	if req.Kind == domain.RelationKindFriendRequest {
+		return provider.ListRelationsResult{Edges: []domain.RelationEdge{}}, nil
+	}
 	page := 1
 	if p, err := strconv.Atoi(strings.TrimSpace(req.PageToken)); err == nil && p > 0 {
 		page = p
@@ -513,6 +606,8 @@ func (d *Driver) ListRelations(ctx context.Context, req provider.ListRelationsRe
 		}
 		ent := d.toEntity(u, false)
 		edges = append(edges, domain.RelationEdge{
+			AccountID: d.Config().AccountID,
+			Platform:  Platform,
 			Kind:      req.Kind,
 			Target:    ent.Subject,
 			State:     "active",
@@ -527,8 +622,11 @@ func (d *Driver) ActRelation(ctx context.Context, req provider.ActRelationReques
 	if err := d.RequireAuthenticated(); err != nil {
 		return provider.ActRelationResult{}, err
 	}
-	follow := req.Action == domain.RelationActionFollow || req.Action == domain.RelationActionAccept
-	if req.Action != domain.RelationActionFollow && req.Action != domain.RelationActionUnfollow && req.Action != domain.RelationActionAccept {
+	if req.Target.Kind != domain.SubjectUser {
+		return provider.ActRelationResult{}, domain.WrapError(domain.ErrUnsupportedCapability, "weibo.personal_web only supports relation actions on users")
+	}
+	follow := req.Action == domain.RelationActionFollow
+	if req.Action != domain.RelationActionFollow && req.Action != domain.RelationActionUnfollow {
 		return provider.ActRelationResult{}, domain.WrapError(domain.ErrUnsupportedCapability, "relation action not supported by weibo.personal_web")
 	}
 	if err := d.tr.FollowUser(ctx, req.Target.ID, follow); err != nil {
@@ -687,10 +785,17 @@ func (d *Driver) PublishContent(ctx context.Context, req provider.PublishContent
 	}
 	visible := 0
 	if req.Extras != nil {
-		if v, ok := req.Extras["weibo.visibility"].(int); ok {
+		switch v := req.Extras["weibo.visibility"].(type) {
+		case int:
 			visible = v
-		} else if v64, ok := req.Extras["weibo.visibility"].(int64); ok {
-			visible = int(v64)
+		case int64:
+			visible = int(v)
+		case float64:
+			visible = int(v)
+		case json.Number:
+			if n, err := v.Int64(); err == nil {
+				visible = int(n)
+			}
 		}
 	}
 	p, err := d.tr.PublishPost(ctx, text, picIDs, visible)
@@ -797,6 +902,32 @@ func (d *Driver) ListCollections(ctx context.Context, req provider.ListCollectio
 	return provider.ListCollectionsResult{Items: out, NextPageToken: next}, nil
 }
 
+func (d *Driver) GetCollection(ctx context.Context, subject domain.SubjectRef) (domain.CollectionItem, error) {
+	if err := d.RequireAuthenticated(); err != nil {
+		return domain.CollectionItem{}, err
+	}
+	id := strings.TrimSpace(subject.ID)
+	if id == "" {
+		return domain.CollectionItem{}, domain.WrapError(domain.ErrInvalidArgument, "collection id is required")
+	}
+	p, err := d.tr.GetPost(ctx, id)
+	if err != nil {
+		return domain.CollectionItem{}, err
+	}
+	src := domain.PublicationSubject(p.ID, "")
+	return domain.CollectionItem{
+		Subject:   domain.CollectionSubject(p.ID),
+		ItemID:    p.ID,
+		AccountID: d.Config().AccountID,
+		Platform:  Platform,
+		Source:    &src,
+		Kind:      "bookmark",
+		Text:      p.Text,
+		URL:       p.RemoteURL,
+		CreatedAt: p.CreatedAt,
+	}, nil
+}
+
 func (d *Driver) SaveCollection(ctx context.Context, req provider.SaveCollectionRequest) (domain.CollectionItem, error) {
 	if err := d.RequireAuthenticated(); err != nil {
 		return domain.CollectionItem{}, err
@@ -837,33 +968,65 @@ func (d *Driver) UploadMedia(ctx context.Context, req provider.UploadMediaReques
 			return domain.MediaRef{}, err
 		}
 	} else if len(req.Ref.InlineBytes) > 0 {
+		if int64(len(req.Ref.InlineBytes)) > maxMediaBytes {
+			return domain.MediaRef{}, domain.WrapError(domain.ErrPayloadTooLarge, "media payload exceeds 20 MiB limit")
+		}
 		data = req.Ref.InlineBytes
 	} else {
 		return domain.MediaRef{}, domain.WrapError(domain.ErrInvalidArgument, "media bytes are required")
 	}
-	up, err := d.tr.UploadImage(ctx, req.Meta.Filename, req.Meta.MimeType, data, req.Purpose)
+	filename := defaultStr(req.Meta.Filename, req.Ref.Filename)
+	mimeType := defaultStr(req.Meta.MimeType, req.Ref.MimeType)
+	up, err := d.tr.UploadImage(ctx, filename, mimeType, data, req.Purpose)
 	if err != nil {
 		return domain.MediaRef{}, err
 	}
-	return domain.MediaRef{
-		ProviderMediaID: up.ID,
-		RemoteURL:       up.RemoteURL,
-		MimeType:        up.MimeType,
-		Filename:        req.Meta.Filename,
-		SizeBytes:       up.SizeBytes,
-	}, nil
+	ref := domain.MediaRef{
+		MimeType:  up.MimeType,
+		Filename:  filename,
+		SizeBytes: up.SizeBytes,
+	}
+	if up.ID != "" {
+		ref.ProviderMediaID = up.ID
+		if up.RemoteURL != "" {
+			ref.Extras = domain.Extras{"weibo.media_url": up.RemoteURL}
+		}
+	} else {
+		ref.RemoteURL = up.RemoteURL
+	}
+	return ref, nil
 }
 
 func (d *Driver) DownloadMedia(ctx context.Context, ref domain.MediaRef) (io.ReadCloser, domain.BlobMeta, error) {
 	if err := d.RequireAuthenticated(); err != nil {
 		return nil, domain.BlobMeta{}, err
 	}
-	return d.tr.DownloadMedia(ctx, ref.RemoteURL)
+	targetURL := strings.TrimSpace(ref.RemoteURL)
+	if targetURL == "" {
+		resolved, err := d.ResolveMediaRef(ctx, ref)
+		if err != nil {
+			return nil, domain.BlobMeta{}, err
+		}
+		targetURL = strings.TrimSpace(resolved.RemoteURL)
+	}
+	return d.tr.DownloadMedia(ctx, targetURL)
 }
 
 func (d *Driver) ResolveMediaRef(_ context.Context, ref domain.MediaRef) (domain.MediaRef, error) {
-	if ref.RemoteURL == "" && ref.ProviderMediaID != "" && !strings.HasPrefix(ref.ProviderMediaID, "wb-") {
-		ref.RemoteURL = "https://wx1.sinaimg.cn/large/" + ref.ProviderMediaID + ".jpg"
+	if err := d.RequireAuthenticated(); err != nil {
+		return domain.MediaRef{}, err
+	}
+	if err := ref.Validate(); err != nil {
+		return domain.MediaRef{}, err
+	}
+	if ref.RemoteURL == "" && ref.ProviderMediaID != "" {
+		if u, ok := ref.Extras.GetString("weibo.media_url"); ok && isValidHTTPURL(u) {
+			ref.RemoteURL = u
+			ref.ProviderMediaID = ""
+		} else if !strings.HasPrefix(ref.ProviderMediaID, "wb-") {
+			ref.RemoteURL = "https://wx1.sinaimg.cn/large/" + ref.ProviderMediaID + ".jpg"
+			ref.ProviderMediaID = ""
+		}
 	}
 	return ref, nil
 }

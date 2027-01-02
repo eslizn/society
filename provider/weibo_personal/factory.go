@@ -70,7 +70,7 @@ var extraSchemas = []provider.ExtraSchema{
 	{Key: "weibo.group_name", Scope: "event", Type: "string", Title: i18n.Text{Key: "weibo.extra.group_name.title", Literal: "Group Chat Name"}},
 }
 
-// StaticCaps returns the 31 canonical capabilities declared by weibo.personal_web
+// StaticCaps returns the 32 canonical capabilities declared by weibo.personal_web
 // across runtime.private_web and 9 real-protocol-backed domain ports.
 func StaticCaps() capability.Set {
 	return capability.NewSet(
@@ -113,6 +113,7 @@ func StaticCaps() capability.Set {
 		capability.MediaDownload,
 		// InsightPort
 		capability.InsightMetricsAccount,
+		capability.InsightMetricsEntity,
 		capability.InsightMetricsContent,
 	)
 }
@@ -125,6 +126,7 @@ func WithHTTPClient(client *http.Client) FactoryOption {
 	return func(f *Factory) {
 		if client != nil {
 			f.httpClient = client
+			f.customHTTP = true
 		}
 	}
 }
@@ -132,6 +134,7 @@ func WithHTTPClient(client *http.Client) FactoryOption {
 // Factory implements provider.ProviderFactory for weibo.personal_web.
 type Factory struct {
 	httpClient *http.Client
+	customHTTP bool
 }
 
 var _ provider.ProviderFactory = (*Factory)(nil)
@@ -180,5 +183,6 @@ func (f *Factory) NewDriver(ctx context.Context, cfg provider.AccountConfig, hos
 		client = providerkit.NewHTTPClient(30 * time.Second)
 	}
 	tr := NewHTTPTransport(parsed, client, host.Now)
+	tr.customHTTP = f.customHTTP
 	return newDriver(f.Descriptor(), cfg, parsed, host, tr), nil
 }

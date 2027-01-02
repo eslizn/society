@@ -211,3 +211,96 @@ func TestDriverBaseLifecycleAndUnimplemented(t *testing.T) {
 		t.Fatal("expected ErrUnsupportedCapability from unimplemented port")
 	}
 }
+
+func TestFetchSafeURLWithHeadersAndRedirect(t *testing.T) {
+	var gotUA, gotReferer, gotCookie, gotAuth, gotProxyAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/start" {
+			http.Redirect(w, r, "/final", http.StatusFound)
+			return
+		}
+		gotUA = r.Header.Get("User-Agent")
+		gotReferer = r.Header.Get("Referer")
+		gotCookie = r.Header.Get("Cookie")
+		gotAuth = r.Header.Get("Authorization")
+		gotProxyAuth = r.Header.Get("Proxy-Authorization")
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write([]byte("png"))
+	}))
+	defer srv.Close()
+
+	hdr := http.Header{
+		"User-Agent":          {"society-test-ua"},
+		"Referer":             {"https://example.org/"},
+		"Cookie":              {"secret=1"},
+		"Authorization":       {"Bearer secret"},
+		"Proxy-Authorization": {"Basic secret"},
+	}
+	data, meta, finalURL, err := FetchSafeURLWithHeaders(context.Background(), srv.Client(), srv.URL+"/start", 1024, hdr)
+	if err != nil {
+		t.Fatalf("FetchSafeURLWithHeaders: %v", err)
+	}
+	if string(data) != "png" || meta.MimeType != "image/png" || finalURL != srv.URL+"/final" {
+		t.Fatalf("unexpected response: data=%q meta=%+v finalURL=%q", data, meta, finalURL)
+	}
+	if gotUA != "society-test-ua" || gotReferer != "https://example.org/" {
+		t.Fatalf("safe headers not forwarded: ua=%q referer=%q", gotUA, gotReferer)
+	}
+	if gotCookie != "" || gotAuth != "" || gotProxyAuth != "" {
+		t.Fatalf("credential headers leaked: cookie=%q auth=%q proxy=%q", gotCookie, gotAuth, gotProxyAuth)
+	}
+}
+
+func TestOAuth2ManagerPKCEAndClear(t *testing.T) {
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	var gotPatch map[string]any
+	var gotClear []string
+	mgr := NewOAuth2Manager(OAuthTokens{}, func() time.Time { return now }, nil, func(_ context.Context, patch map[string]any, clearKeys []string) error {
+		gotPatch = patch
+		gotClear = clearKeys
+		return nil
+	})
+	st1, _, _, err := mgr.BeginPKCE(time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st2, _, _, err := mgr.BeginPKCE(10 * time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr.CancelPKCE(st2)
+	if _, err := mgr.ConsumePKCE(st2); err == nil {
+		t.Fatal("expected canceled PKCE state to fail")
+	}
+	now = now.Add(2 * time.Minute)
+	var latest string
+	for range maxPendingPKCE + 5 {
+		latest, _, _, err = mgr.BeginPKCE(10 * time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		now = now.Add(time.Second)
+	}
+	mgr.mu.Lock()
+	pkceLen := len(mgr.pendingPKCE)
+	mgr.mu.Unlock()
+	if pkceLen > maxPendingPKCE {
+		t.Fatalf("pendingPKCE exceeded cap: %d > %d", pkceLen, maxPendingPKCE)
+	}
+	if _, err := mgr.ConsumePKCE(st1); err == nil {
+		t.Fatal("expected expired PKCE state to be pruned")
+	}
+	if _, err := mgr.ConsumePKCE(latest); err != nil {
+		t.Fatalf("expected latest PKCE state to remain valid: %v", err)
+	}
+	if err := mgr.SetTokensAndClear(context.Background(), OAuthTokens{AccessToken: "a2"}, map[string]any{"access_token": "a2"}, []string{"refresh_token"}); err != nil {
+		t.Fatal(err)
+	}
+	if gotPatch["access_token"] != "a2" || len(gotClear) != 1 || gotClear[0] != "refresh_token" {
+		t.Fatalf("unexpected persist callback: patch=%+v clear=%+v", gotPatch, gotClear)
+	}
+	mgr.CancelPKCE("")
+	if err := mgr.Clear(context.Background(), []string{"access_token"}); err != nil {
+		t.Fatal(err)
+	}
+}

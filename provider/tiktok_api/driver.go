@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -29,6 +30,13 @@ type ttUserInfo struct {
 	VideoCount    float64 `json:"video_count,omitempty"`
 }
 
+const maxPendingRedirects = 64
+
+type redirectEntry struct {
+	uri       string
+	expiresAt time.Time
+}
+
 // Driver implements AccountDriver and 6 domain ports for tiktok.api.
 type Driver struct {
 	*providerkit.DriverBase
@@ -49,7 +57,7 @@ type Driver struct {
 
 	oauth       *providerkit.OAuth2Manager
 	authMgr     *providerkit.AuthSessionManager
-	redirectMap map[string]string
+	redirectMap map[string]redirectEntry
 	me          *ttUserInfo
 	openID      string
 	seq         uint64
@@ -95,7 +103,7 @@ func newDriver(desc provider.ProviderDescriptor, cfg provider.AccountConfig, hos
 		webhookSecret: configString(cfg.Config, "webhook_secret"),
 		audited:       configBool(cfg.Config, "audited", true),
 		authMgr:       providerkit.NewAuthSessionManager(cfg.AccountID, base.Now),
-		redirectMap:   make(map[string]string),
+		redirectMap:   make(map[string]redirectEntry),
 		openID:        configString(cfg.Config, "open_id"),
 	}
 	initial := providerkit.OAuthTokens{
@@ -131,8 +139,14 @@ func (d *Driver) Start(ctx context.Context) error {
 	if tok.AccessToken != "" {
 		me, err := d.fetchUserInfo(ctx)
 		if err != nil {
+			if !d.IsActiveGen(gen) {
+				return domain.WrapError(domain.ErrAccountNotReady, "tiktok.api driver stopped during start")
+			}
+			if errors.Is(err, domain.ErrAuthRequired) {
+				d.SetState(domain.AccountStatusAuthRequired, domain.SessionTierAuthRequired, err.Error())
+				return nil
+			}
 			d.MarkStopped(err.Error())
-			d.SetState(domain.AccountStatusError, domain.SessionTierAuthRequired, err.Error())
 			return err
 		}
 		if !d.IsActiveGen(gen) {
@@ -156,6 +170,10 @@ func (d *Driver) Stop(ctx context.Context) error {
 		return wrapTransportError(ctx.Err())
 	}
 	d.authMgr.Reset()
+	d.oauth.CancelPKCE("")
+	d.mu.Lock()
+	clear(d.redirectMap)
+	d.mu.Unlock()
 	d.MarkStopped("stopped")
 	return nil
 }

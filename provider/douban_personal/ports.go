@@ -187,10 +187,20 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 	if snap.BID == "" {
 		snap.BID = d.transport.SessionSnapshot().BID
 	}
-	// Install validated credentials and fetch ck/self profile if missing.
+	prevSnap := d.transport.SessionSnapshot()
+	d.mu.RLock()
+	wasAuthed := d.authed
+	d.mu.RUnlock()
+
+	// Install candidate credentials and always validate via /mine/.
 	d.transport.SetSession(snap)
-	if snap.CK == "" || snap.UID == "" {
-		_ = d.transport.ensureCKAndSelf(ctx)
+	if err := d.transport.ensureCKAndSelf(ctx); err != nil {
+		if wasAuthed {
+			d.transport.SetSession(prevSnap)
+		} else {
+			d.transport.ClearSession()
+		}
+		return domain.AuthChallenge{}, err
 	}
 	d.applyAuthenticatedSnapshot(ctx, d.transport.SessionSnapshot())
 	return d.authMgr.CompletePreempting(domain.AuthChallenge{
@@ -229,7 +239,7 @@ func (d *Driver) Logout(ctx context.Context) error {
 	d.dbCfg.CK = ""
 	d.dbCfg.UID = ""
 	d.mu.Unlock()
-	d.persistSession(ctx, nil, []string{"cookie", "dbcl2", "ck"})
+	d.persistSession(ctx, nil, []string{"cookie", "dbcl2", "ck", "uid"})
 	d.refreshTier("")
 	return nil
 }
@@ -257,7 +267,7 @@ func (d *Driver) SessionState(_ context.Context) (provider.SessionState, error) 
 	}
 	return provider.SessionState{
 		Patch:     patch,
-		ClearKeys: []string{"cookie", "dbcl2", "ck"},
+		ClearKeys: []string{"cookie", "dbcl2", "ck", "uid"},
 	}, nil
 }
 
@@ -548,6 +558,15 @@ func (d *Driver) ListEntities(ctx context.Context, req provider.ListEntitiesRequ
 	start, _ := strconv.Atoi(strings.TrimSpace(req.PageToken))
 
 	switch req.Kind {
+	case domain.SubjectSelf:
+		if err := d.requireAuthed(); err != nil {
+			return provider.ListEntitiesResult{}, err
+		}
+		ent, err := d.GetEntity(ctx, provider.GetEntityRequest{Subject: domain.SelfSubject()})
+		if err != nil {
+			return provider.ListEntitiesResult{}, err
+		}
+		return provider.ListEntitiesResult{Entities: []domain.Entity{ent}}, nil
 	case domain.SubjectUser:
 		if err := d.requireReadable(); err != nil {
 			return provider.ListEntitiesResult{}, err
@@ -613,6 +632,9 @@ func (d *Driver) ListEntities(ctx context.Context, req provider.ListEntitiesRequ
 			q.Set("q", req.Query)
 			err = d.transport.doRexxarJSON(ctx, http.MethodGet, "/search/groups", "group/search/", q, nil, nil, false, &resp)
 		} else {
+			if d.SessionTier() != domain.SessionTierAuthenticated {
+				return provider.ListEntitiesResult{}, nil
+			}
 			uid := d.transport.currentUID()
 			if uid == "" {
 				return provider.ListEntitiesResult{}, nil
@@ -1423,6 +1445,9 @@ func (d *Driver) ListContent(ctx context.Context, req provider.ListContentReques
 		if feedID == "top250" {
 			feedID = "movie_top250"
 		}
+		if feedID == "posts" && (req.Target.IsZero() || (req.Target.Kind == domain.SubjectFeed && (req.Target.ID == "home" || req.Target.ID == "following"))) {
+			feedID = "home"
+		}
 		if feedID != "" && feedID != "home" && feedID != "following" {
 			var resp struct {
 				SubjectCollectionItems []doubanWorkJSON `json:"subject_collection_items"`
@@ -1602,7 +1627,9 @@ func (d *Driver) PublishContent(ctx context.Context, req provider.PublishContent
 	if len(req.Media) > 0 {
 		var imgs []string
 		for _, m := range req.Media {
-			if m.RemoteURL != "" {
+			if u, ok := m.Extras.GetString("douban.media_url"); ok && strings.TrimSpace(u) != "" {
+				imgs = append(imgs, strings.TrimSpace(u))
+			} else if m.RemoteURL != "" {
 				imgs = append(imgs, m.RemoteURL)
 			} else if m.ProviderMediaID != "" {
 				imgs = append(imgs, m.ProviderMediaID)
@@ -1620,7 +1647,8 @@ func (d *Driver) PublishContent(ctx context.Context, req provider.PublishContent
 	if err != nil && prefix == "status" && (errors.Is(err, domain.ErrNotFound) || errors.Is(err, domain.ErrUnsupportedCapability)) {
 		form := url.Values{"comment": {req.Body}}
 		if len(req.Media) > 0 {
-			form.Set("uploaded", defaultStr(req.Media[0].RemoteURL, req.Media[0].ProviderMediaID))
+			u, _ := req.Media[0].Extras.GetString("douban.media_url")
+			form.Set("uploaded", defaultStr(u, defaultStr(req.Media[0].RemoteURL, req.Media[0].ProviderMediaID)))
 		}
 		_, err = d.transport.doWebForm(ctx, d.transport.cfg.WebBaseURL, "/", d.transport.cfg.WebBaseURL+"/", form, &resp)
 	}
@@ -1774,6 +1802,8 @@ func (d *Driver) PostComment(ctx context.Context, req provider.PostCommentReques
 		path = "/group/topic/" + url.PathEscape(id) + "/create_comment"
 	case "note":
 		path = "/note/" + url.PathEscape(id) + "/create_comment"
+	case "review":
+		path = "/review/" + url.PathEscape(id) + "/create_comment"
 	default:
 		path = "/status/" + url.PathEscape(id) + "/create_comment"
 	}
@@ -1838,6 +1868,12 @@ func (d *Driver) SetReaction(ctx context.Context, req provider.SetReactionReques
 			op = "like"
 		}
 		_, err = d.transport.doWebForm(ctx, d.transport.cfg.WebBaseURL, "/j/note/"+op, d.transport.cfg.WebBaseURL+"/note/"+id+"/", url.Values{"note_id": {id}}, nil)
+	case "review":
+		vote := "cancel"
+		if req.Active {
+			vote = "useful"
+		}
+		_, err = d.transport.doWebForm(ctx, d.transport.cfg.WebBaseURL, "/j/review/"+url.PathEscape(id)+"/useful", d.transport.cfg.WebBaseURL+"/review/"+id+"/", url.Values{"vote": {vote}}, nil)
 	default:
 		op := "unlike"
 		if req.Active {
@@ -1868,6 +1904,9 @@ func (d *Driver) DeleteSubject(ctx context.Context, req provider.DeleteSubjectRe
 			return err
 		case "note":
 			_, err := d.transport.doWebForm(ctx, d.transport.cfg.WebBaseURL, "/j/note/delete", d.transport.cfg.WebBaseURL+"/note/"+id+"/", url.Values{"note_id": {id}}, nil)
+			return err
+		case "review":
+			_, err := d.transport.doWebForm(ctx, d.transport.cfg.WebBaseURL, "/j/review/"+url.PathEscape(id)+"/delete", d.transport.cfg.WebBaseURL+"/review/"+id+"/", url.Values{"rid": {id}}, nil)
 			return err
 		default:
 			_, err := d.transport.doWebForm(ctx, d.transport.cfg.WebBaseURL, "/j/status/delete", d.transport.cfg.WebBaseURL+"/", url.Values{"sid": {id}}, nil)
@@ -2057,11 +2096,17 @@ func (d *Driver) saveWorkOrDoulist(ctx context.Context, source *domain.SubjectRe
 	if source != nil && !source.IsZero() {
 		rawTarget = source.ID
 	}
+	if strings.TrimSpace(rawTarget) == "" {
+		rawTarget, _ = extras.GetString("douban.work_id")
+	}
 	defaultCat := "movie"
 	if c, _ := extras.GetString("douban.work_category"); c != "" {
 		defaultCat = normalizeWorkCategory(c)
 	}
 	cat, workID := parseWorkRef(rawTarget, defaultCat)
+	if strings.TrimSpace(workID) == "" {
+		return domain.CollectionItem{}, domain.WrapError(domain.ErrInvalidArgument, "work_id or source subject is required")
+	}
 
 	if dlID, _ := extras.GetString("douban.doulist_id"); strings.TrimSpace(dlID) != "" {
 		dlID = parseDoulistID(dlID)
@@ -2226,12 +2271,19 @@ func (d *Driver) UploadMedia(ctx context.Context, req provider.UploadMediaReques
 	if err != nil {
 		return domain.MediaRef{}, err
 	}
-	return domain.MediaRef{
-		ProviderMediaID: id,
-		RemoteURL:       remoteURL,
-		MimeType:        req.Meta.MimeType,
-		Filename:        req.Meta.Filename,
-	}, nil
+	ref := domain.MediaRef{
+		MimeType: req.Meta.MimeType,
+		Filename: req.Meta.Filename,
+	}
+	if id != "" && id != remoteURL {
+		ref.ProviderMediaID = id
+		if remoteURL != "" {
+			ref.Extras = domain.Extras{"douban.media_url": remoteURL}
+		}
+	} else {
+		ref.RemoteURL = remoteURL
+	}
+	return ref, nil
 }
 
 func (d *Driver) DownloadMedia(ctx context.Context, ref domain.MediaRef) (io.ReadCloser, domain.BlobMeta, error) {
@@ -2239,36 +2291,45 @@ func (d *Driver) DownloadMedia(ctx context.Context, ref domain.MediaRef) (io.Rea
 		return nil, domain.BlobMeta{}, err
 	}
 	targetURL := strings.TrimSpace(ref.RemoteURL)
+	if targetURL == "" {
+		if u, ok := ref.Extras.GetString("douban.media_url"); ok {
+			targetURL = strings.TrimSpace(u)
+		}
+	}
 	if !strings.HasPrefix(targetURL, "http://") && !strings.HasPrefix(targetURL, "https://") {
 		return nil, domain.BlobMeta{}, domain.WrapError(domain.ErrInvalidArgument, "Douban media download requires an http/https RemoteURL")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
-	if err != nil {
-		return nil, domain.BlobMeta{}, providerkit.MapTransportError(err)
+	headers := http.Header{}
+	if d.transport.cfg.UserAgent != "" {
+		headers.Set("User-Agent", d.transport.cfg.UserAgent)
 	}
-	req.Header.Set("User-Agent", d.transport.cfg.UserAgent)
-	req.Header.Set("Referer", d.transport.cfg.WebBaseURL+"/")
-	resp, err := d.transport.client.Do(req)
-	if err != nil {
-		return nil, domain.BlobMeta{}, providerkit.MapTransportError(err)
+	if d.transport.cfg.WebBaseURL != "" {
+		headers.Set("Referer", d.transport.cfg.WebBaseURL+"/")
 	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode >= 400 {
-		return nil, domain.BlobMeta{}, mapDoubanError(resp.StatusCode, 0, "Douban media download failed", resp.Header, d.Now())
-	}
-	data, err := providerkit.ReadBounded(resp.Body, maxDoubanMediaBytes)
+	data, meta, _, err := providerkit.FetchSafeURLWithHeaders(ctx, d.transport.safeMediaClient(), targetURL, maxDoubanMediaBytes, headers)
 	if err != nil {
 		return nil, domain.BlobMeta{}, err
 	}
-	mime := defaultStr(resp.Header.Get("Content-Type"), ref.MimeType)
-	return io.NopCloser(bytes.NewReader(data)), domain.BlobMeta{
-		MimeType:  mime,
-		Filename:  ref.Filename,
-		SizeBytes: int64(len(data)),
-	}, nil
+	meta.MimeType = defaultStr(meta.MimeType, ref.MimeType)
+	if meta.Filename == "" {
+		meta.Filename = ref.Filename
+	}
+	return io.NopCloser(bytes.NewReader(data)), meta, nil
 }
 
 func (d *Driver) ResolveMediaRef(_ context.Context, ref domain.MediaRef) (domain.MediaRef, error) {
+	if err := d.requireReadable(); err != nil {
+		return domain.MediaRef{}, err
+	}
+	if err := ref.Validate(); err != nil {
+		return domain.MediaRef{}, err
+	}
+	if ref.RemoteURL == "" && ref.ProviderMediaID != "" {
+		if u, ok := ref.Extras.GetString("douban.media_url"); ok && (strings.HasPrefix(u, "http://") || strings.HasPrefix(u, "https://")) {
+			ref.RemoteURL = u
+			ref.ProviderMediaID = ""
+		}
+	}
 	return ref, nil
 }
 
@@ -2284,6 +2345,23 @@ func (d *Driver) GetMetrics(ctx context.Context, req provider.GetMetricsRequest)
 			return domain.MetricSnapshot{}, err
 		}
 		ent, err := d.GetEntity(ctx, provider.GetEntityRequest{Subject: domain.SelfSubject()})
+		if err != nil {
+			return domain.MetricSnapshot{}, err
+		}
+		if v, ok := ent.Extras.GetInt64("douban.followers_count"); ok {
+			counters["followers"] = float64(v)
+		}
+		if v, ok := ent.Extras.GetInt64("douban.following_count"); ok {
+			counters["following"] = float64(v)
+		}
+		if v, ok := ent.Extras.GetInt64("douban.statuses_count"); ok {
+			counters["statuses"] = float64(v)
+		}
+	case domain.SubjectUser:
+		if err := d.requireReadable(); err != nil {
+			return domain.MetricSnapshot{}, err
+		}
+		ent, err := d.GetEntity(ctx, provider.GetEntityRequest{Subject: req.Subject})
 		if err != nil {
 			return domain.MetricSnapshot{}, err
 		}

@@ -26,6 +26,12 @@ func (d *minimalTCKDriver) ResolveCapabilities(context.Context) capability.Repor
 func (d *minimalTCKDriver) GetEntity(context.Context, provider.GetEntityRequest) (domain.Entity, error) {
 	return domain.Entity{Subject: domain.SelfSubject(), Name: "self"}, nil
 }
+func (d *minimalTCKDriver) ListEntities(_ context.Context, req provider.ListEntitiesRequest) (provider.ListEntitiesResult, error) {
+	if req.Kind == domain.SubjectSelf {
+		return provider.ListEntitiesResult{Entities: []domain.Entity{{Subject: domain.SelfSubject(), Name: "self"}}}, nil
+	}
+	return provider.ListEntitiesResult{}, domain.WrapError(domain.ErrUnsupportedCapability, "unsupported entity kind")
+}
 
 type minimalTCKFactory struct{}
 

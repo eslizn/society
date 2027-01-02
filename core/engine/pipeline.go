@@ -45,6 +45,7 @@ type writeSpec[P any, Req any, Res any] struct {
 	validate   func(Req) error
 	getExtras  func(*Req) *domain.Extras
 	getMedia   func(*Req) []*domain.MediaRef
+	getCover   func(*Req) *domain.MediaRef
 	call       func(context.Context, P, Req) (Res, error)
 	onSuccess  func(context.Context, domain.Account, Req, Res)
 }
@@ -88,10 +89,11 @@ func executeRead[P any, Req any, Res any](
 	if err != nil {
 		return zero, err
 	}
-	if cap != "" {
-		if err := e.requireCap(ctx, acc, rt, cap); err != nil {
-			return zero, err
-		}
+	if cap == "" {
+		return zero, domain.WrapError(domain.ErrUnsupportedCapability, portName+" operation is not supported for this subject")
+	}
+	if err := e.requireCap(ctx, acc, rt, cap); err != nil {
+		return zero, err
 	}
 	desc := rt.driver.Descriptor()
 	if getExtras != nil && extraScope != "" {
@@ -146,6 +148,13 @@ func executeWrite[P any, Req any, Res any](
 			}
 		}
 	}
+	if spec.getCover != nil {
+		if cov := spec.getCover(&req); cov != nil {
+			if err := cov.Validate(); err != nil {
+				return zero, err
+			}
+		}
+	}
 
 	release, rt, err := e.admitRuntime(ctx, accountID)
 	if err != nil {
@@ -161,10 +170,11 @@ func executeWrite[P any, Req any, Res any](
 	if err != nil {
 		return zero, err
 	}
-	if spec.cap != "" {
-		if err := e.requireCap(ctx, acc, rt, spec.cap); err != nil {
-			return zero, err
-		}
+	if spec.cap == "" {
+		return zero, domain.WrapError(domain.ErrUnsupportedCapability, spec.command+" is not supported for this subject")
+	}
+	if err := e.requireCap(ctx, acc, rt, spec.cap); err != nil {
+		return zero, err
 	}
 
 	bucket := capability.BucketOf(spec.cap)
@@ -210,11 +220,27 @@ func executeWrite[P any, Req any, Res any](
 				}
 			}
 		}
+		if spec.getCover != nil {
+			if cov := spec.getCover(&req); cov != nil {
+				if err := cov.Validate(); err != nil {
+					return zero, preDispatchError{err: err}
+				}
+			}
+		}
 
 		// Step 5: MediaPolicy streaming pre-upload (only when AutoPreUpload is true).
-		if spec.getMedia != nil && desc.MediaPolicy.AutoPreUpload {
-			if err := e.preUploadMediaRefs(ctx, accountID, rt, desc.MediaPolicy, spec.purpose, spec.getMedia(&req)); err != nil {
-				return zero, preDispatchError{err: err}
+		if desc.MediaPolicy.AutoPreUpload {
+			if spec.getMedia != nil {
+				if err := e.preUploadMediaRefs(ctx, accountID, rt, desc.MediaPolicy, spec.purpose, spec.getMedia(&req)); err != nil {
+					return zero, preDispatchError{err: err}
+				}
+			}
+			if spec.getCover != nil {
+				if cov := spec.getCover(&req); cov != nil {
+					if err := e.preUploadMediaRefs(ctx, accountID, rt, desc.MediaPolicy, "thumb", []*domain.MediaRef{cov}); err != nil {
+						return zero, preDispatchError{err: err}
+					}
+				}
 			}
 		}
 
@@ -329,8 +355,26 @@ func (e *Engine) preUploadMediaRefs(ctx context.Context, accountID string, rt *a
 		if upErr != nil {
 			return domain.NormalizeError(upErr)
 		}
-		if uploaded.State() == domain.MediaRefStateEmpty {
-			return domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("provider %q UploadMedia returned empty MediaRef", rt.providerType))
+		if vErr := uploaded.Validate(); vErr != nil {
+			return domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("provider %q UploadMedia returned invalid MediaRef: %v", rt.providerType, vErr))
+		}
+		if len(ref.Extras) > 0 {
+			uploaded.Extras = ref.Extras.Merge(uploaded.Extras)
+		}
+		if uploaded.MimeType == "" {
+			uploaded.MimeType = meta.MimeType
+		}
+		if uploaded.Filename == "" {
+			uploaded.Filename = meta.Filename
+		}
+		if uploaded.Width == 0 {
+			uploaded.Width = ref.Width
+		}
+		if uploaded.Height == 0 {
+			uploaded.Height = ref.Height
+		}
+		if uploaded.DurationMs == 0 {
+			uploaded.DurationMs = ref.DurationMs
 		}
 		if policy.ReusableMediaTTL > 0 && meta.BlobSHA256 != "" {
 			_ = e.store.PutCachedMedia(ctx, accountID, purpose, meta.BlobSHA256, uploaded, e.Now().Add(policy.ReusableMediaTTL))

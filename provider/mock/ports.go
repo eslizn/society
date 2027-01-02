@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"slices"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/eslizn/society/core/domain"
+	"github.com/eslizn/society/core/providerkit"
 	"github.com/eslizn/society/core/seam/provider"
 )
 
@@ -52,19 +54,55 @@ func (d *Driver) GetAuth(ctx context.Context, sessionID string) (domain.AuthChal
 	return d.authMgr.Get(ctx, sessionID)
 }
 
-func (d *Driver) SubmitAuth(_ context.Context, sub domain.AuthSubmission) (domain.AuthChallenge, error) {
+func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (domain.AuthChallenge, error) {
 	if err := d.RequireStarted(); err != nil {
 		return domain.AuthChallenge{}, err
 	}
-	method := domain.AuthMethodAuto
 	if sub.Kind == domain.AuthStepKindTicket {
-		method = domain.AuthMethodTicket
-	}
-	ch := domain.AuthChallenge{SessionID: sub.SessionID, AccountID: d.Config().AccountID, Method: method, Kind: domain.AuthStepKindCompleted}
-	d.SetState(domain.AccountStatusOnline, domain.SessionTierAuthenticated, "authenticated")
-	if sub.Kind == domain.AuthStepKindTicket {
+		if strings.TrimSpace(sub.Secret) == "" && len(sub.Fields) == 0 {
+			return domain.AuthChallenge{}, domain.WrapError(domain.ErrInvalidArgument, "ticket submission requires non-empty secret or fields")
+		}
+		if sub.SessionID != "" {
+			cur, err := d.authMgr.Get(ctx, sub.SessionID)
+			if err != nil {
+				return domain.AuthChallenge{}, err
+			}
+			if cur.Kind.IsTerminal() {
+				return domain.AuthChallenge{}, domain.WrapError(domain.ErrInvalidArgument, fmt.Sprintf("auth session %q is already terminal (%s)", cur.SessionID, cur.Kind))
+			}
+		}
+		ch := domain.AuthChallenge{SessionID: sub.SessionID, AccountID: d.Config().AccountID, Method: domain.AuthMethodTicket, Kind: domain.AuthStepKindCompleted}
+		d.SetState(domain.AccountStatusOnline, domain.SessionTierAuthenticated, "authenticated")
 		return d.authMgr.CompletePreempting(ch), nil
 	}
+	if sub.SessionID == "" {
+		if cur, err := d.authMgr.Get(ctx, ""); err == nil && !cur.Kind.IsTerminal() && cur.Kind != domain.AuthStepKindTicket {
+			if strings.TrimSpace(sub.Code) == "" && strings.TrimSpace(sub.Secret) == "" && len(sub.Fields) == 0 {
+				return domain.AuthChallenge{}, domain.WrapError(domain.ErrInvalidArgument, "auth submission requires non-empty code, secret, or fields")
+			}
+			ch := domain.AuthChallenge{SessionID: cur.SessionID, AccountID: d.Config().AccountID, Method: cur.Method, Kind: domain.AuthStepKindCompleted}
+			d.SetState(domain.AccountStatusOnline, domain.SessionTierAuthenticated, "authenticated")
+			return d.authMgr.Advance(ch), nil
+		}
+		if strings.TrimSpace(sub.Secret) == "" && len(sub.Fields) == 0 {
+			return domain.AuthChallenge{}, domain.WrapError(domain.ErrInvalidArgument, "ticket submission requires non-empty secret or fields")
+		}
+		ch := domain.AuthChallenge{AccountID: d.Config().AccountID, Method: domain.AuthMethodTicket, Kind: domain.AuthStepKindCompleted}
+		d.SetState(domain.AccountStatusOnline, domain.SessionTierAuthenticated, "authenticated")
+		return d.authMgr.CompletePreempting(ch), nil
+	}
+	cur, err := d.authMgr.Get(ctx, sub.SessionID)
+	if err != nil {
+		return domain.AuthChallenge{}, err
+	}
+	if cur.Kind.IsTerminal() {
+		return domain.AuthChallenge{}, domain.WrapError(domain.ErrInvalidArgument, fmt.Sprintf("auth session %q is already terminal (%s)", cur.SessionID, cur.Kind))
+	}
+	if cur.Kind == domain.AuthStepKindTicket && strings.TrimSpace(sub.Secret) == "" && len(sub.Fields) == 0 {
+		return domain.AuthChallenge{}, domain.WrapError(domain.ErrInvalidArgument, "ticket submission requires non-empty secret or fields")
+	}
+	ch := domain.AuthChallenge{SessionID: sub.SessionID, AccountID: d.Config().AccountID, Method: cur.Method, Kind: domain.AuthStepKindCompleted}
+	d.SetState(domain.AccountStatusOnline, domain.SessionTierAuthenticated, "authenticated")
 	return d.authMgr.Advance(ch), nil
 }
 
@@ -220,7 +258,9 @@ func (d *Driver) ActRelation(_ context.Context, req provider.ActRelationRequest)
 		kind = domain.RelationKindBlocked
 	case domain.RelationActionStar, domain.RelationActionUnstar:
 		kind = domain.RelationKindStarred
-	case domain.RelationActionRequest, domain.RelationActionAccept, domain.RelationActionReject, domain.RelationActionRemove:
+	case domain.RelationActionRequest:
+		kind = domain.RelationKindFriendRequest
+	case domain.RelationActionAccept, domain.RelationActionReject, domain.RelationActionRemove:
 		kind = domain.RelationKindFriend
 	}
 	edge := domain.RelationEdge{
@@ -228,10 +268,17 @@ func (d *Driver) ActRelation(_ context.Context, req provider.ActRelationRequest)
 		Target: req.Target, Kind: kind, State: string(req.Action), UpdatedAt: d.Now(),
 	}
 	key := req.Target.Key() + ":" + string(kind)
-	if req.Action == domain.RelationActionUnfollow || req.Action == domain.RelationActionUnblock ||
-		req.Action == domain.RelationActionUnstar || req.Action == domain.RelationActionRemove || req.Action == domain.RelationActionReject {
+	switch req.Action {
+	case domain.RelationActionAccept:
+		delete(d.relations, req.Target.Key()+":"+string(domain.RelationKindFriendRequest))
+		d.relations[key] = edge
+	case domain.RelationActionReject:
+		delete(d.relations, req.Target.Key()+":"+string(domain.RelationKindFriendRequest))
 		delete(d.relations, key)
-	} else {
+	case domain.RelationActionUnfollow, domain.RelationActionUnblock,
+		domain.RelationActionUnstar, domain.RelationActionRemove:
+		delete(d.relations, key)
+	default:
 		d.relations[key] = edge
 	}
 	return provider.ActRelationResult{Handled: true, Edge: &edge}, nil
@@ -700,15 +747,33 @@ func (d *Driver) UploadMedia(_ context.Context, req provider.UploadMediaRequest)
 	if err := d.RequireAuthenticated(); err != nil {
 		return domain.MediaRef{}, err
 	}
-	data, err := io.ReadAll(req.Reader)
-	if err != nil {
-		return domain.MediaRef{}, domain.NormalizeError(err)
+	var (
+		data     []byte
+		filename = req.Meta.Filename
+		mimeType = req.Meta.MimeType
+		err      error
+	)
+	if req.Reader != nil {
+		data, err = providerkit.ReadBounded(req.Reader, 32<<20)
+		if err != nil {
+			return domain.MediaRef{}, err
+		}
+	} else if req.Ref.State() == domain.MediaRefStateInline {
+		data = slices.Clone(req.Ref.InlineBytes)
+		if filename == "" {
+			filename = req.Ref.Filename
+		}
+		if mimeType == "" {
+			mimeType = req.Ref.MimeType
+		}
+	} else {
+		return domain.MediaRef{}, domain.WrapError(domain.ErrInvalidArgument, "UploadMedia requires reader or inline_bytes")
 	}
 	id := d.nextID("media")
 	d.mu.Lock()
 	d.blobs[id] = data
 	d.mu.Unlock()
-	return domain.MediaRef{ProviderMediaID: id, MimeType: req.Meta.MimeType, Filename: req.Meta.Filename, SizeBytes: int64(len(data))}, nil
+	return domain.MediaRef{ProviderMediaID: id, MimeType: mimeType, Filename: filename, SizeBytes: int64(len(data))}, nil
 }
 
 func (d *Driver) DownloadMedia(_ context.Context, ref domain.MediaRef) (io.ReadCloser, domain.BlobMeta, error) {

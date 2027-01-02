@@ -44,6 +44,7 @@ type Driver struct {
 
 	mu               sync.RWMutex
 	httpClient       *http.Client
+	customHTTP       bool
 	botToken         string
 	apiBaseURL       string
 	webhookSecret    string
@@ -72,9 +73,10 @@ var (
 	_ provider.WebhookInboundPort = (*Driver)(nil)
 )
 
-func newDriver(desc provider.ProviderDescriptor, cfg provider.AccountConfig, host provider.HostServices, client *http.Client) *Driver {
+func newDriver(desc provider.ProviderDescriptor, cfg provider.AccountConfig, host provider.HostServices, client *http.Client, customHTTP bool) *Driver {
 	if client == nil {
 		client = providerkit.NewHTTPClient(30 * time.Second)
+		customHTTP = false
 	}
 	if cfg.AccountID == "" {
 		cfg.AccountID = "telegram-bot"
@@ -93,6 +95,7 @@ func newDriver(desc provider.ProviderDescriptor, cfg provider.AccountConfig, hos
 	return &Driver{
 		DriverBase:       providerkit.NewDriverBase(cfg, host, desc, 128),
 		httpClient:       client,
+		customHTTP:       customHTTP,
 		botToken:         telegramcommon.ConfigString(cfg.Config, "bot_token"),
 		apiBaseURL:       baseURL,
 		webhookSecret:    telegramcommon.ConfigString(cfg.Config, "webhook_secret"),
@@ -102,6 +105,13 @@ func newDriver(desc provider.ProviderDescriptor, cfg provider.AccountConfig, hos
 		publications:     make(map[string]domain.Publication),
 		avatarCache:      make(map[string]cachedAvatarFile),
 	}
+}
+
+func (d *Driver) safeMediaClient() *http.Client {
+	if d.customHTTP {
+		return d.httpClient
+	}
+	return nil
 }
 
 func (d *Driver) Start(ctx context.Context) error {
@@ -116,8 +126,7 @@ func (d *Driver) Start(ctx context.Context) error {
 		return nil
 	}
 	if d.botToken == "" {
-		d.MarkStopped("missing bot_token")
-		d.SetState(domain.AccountStatusAuthRequired, domain.SessionTierAuthRequired, "telegram.bot requires bot_token")
+		d.MarkStopped("telegram.bot requires bot_token")
 		return domain.WrapError(
 			domain.ErrAuthRequired,
 			"telegram.bot requires a non-empty bot_token",
@@ -128,7 +137,6 @@ func (d *Driver) Start(ctx context.Context) error {
 	var me tgUser
 	if err := d.callJSON(ctx, "getMe", nil, &me); err != nil {
 		d.MarkStopped(err.Error())
-		d.SetState(domain.AccountStatusError, domain.SessionTierAuthRequired, err.Error())
 		return err
 	}
 	if !d.IsActiveGen(gen) {

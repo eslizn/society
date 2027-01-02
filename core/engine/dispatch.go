@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/eslizn/society/core/capability"
@@ -38,7 +39,7 @@ func entityReadCap(req provider.GetEntityRequest) capability.Cap {
 		switch req.Subject.Kind {
 		case domain.SubjectSelf:
 			return capability.EntityQRSelf
-		case domain.SubjectRoom:
+		case domain.SubjectRoom, domain.SubjectChannel:
 			return capability.EntityQRRoom
 		}
 	}
@@ -49,7 +50,7 @@ func entityReadCap(req provider.GetEntityRequest) capability.Cap {
 		return capability.EntityReadUser
 	case domain.SubjectConversation:
 		return capability.EntityReadConversation
-	case domain.SubjectRoom:
+	case domain.SubjectRoom, domain.SubjectChannel:
 		return capability.EntityReadRoom
 	case domain.SubjectOfficialAccount:
 		return capability.EntityReadOfficialAccount
@@ -72,7 +73,7 @@ func entityListCap(kind domain.SubjectKind) capability.Cap {
 		return capability.EntityReadUser
 	case domain.SubjectConversation:
 		return capability.EntityReadConversation
-	case domain.SubjectRoom:
+	case domain.SubjectRoom, domain.SubjectChannel:
 		return capability.EntityReadRoom
 	case domain.SubjectOfficialAccount:
 		return capability.EntityReadOfficialAccount
@@ -95,7 +96,7 @@ func entityWriteCap(kind domain.SubjectKind) capability.Cap {
 		return capability.EntityWriteUser
 	case domain.SubjectConversation:
 		return capability.EntityWriteConversation
-	case domain.SubjectRoom:
+	case domain.SubjectRoom, domain.SubjectChannel:
 		return capability.EntityWriteRoom
 	default:
 		return ""
@@ -130,11 +131,34 @@ func relationActCap(req provider.ActRelationRequest) capability.Cap {
 	}
 }
 
+func isVideoMediaRef(m domain.MediaRef) bool {
+	lowMime := strings.ToLower(strings.TrimSpace(m.MimeType))
+	if strings.HasPrefix(lowMime, "video/") {
+		return true
+	}
+	if lowMime != "" {
+		return false
+	}
+	hasVideoExt := func(name string) bool {
+		clean := strings.ToLower(strings.TrimSpace(name))
+		if i := strings.IndexAny(clean, "?#"); i >= 0 {
+			clean = clean[:i]
+		}
+		for _, ext := range []string{".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi", ".flv"} {
+			if strings.HasSuffix(clean, ext) {
+				return true
+			}
+		}
+		return false
+	}
+	return hasVideoExt(m.Filename) || hasVideoExt(m.RemoteURL)
+}
+
 func publishCap(req provider.PublishContentRequest) capability.Cap {
 	if !req.ScheduledAt.IsZero() {
 		return capability.PublishRemoteSchedule
 	}
-	if req.Destination.Kind == domain.SubjectWork && (req.Kind == domain.ContentKindReview || req.Kind == domain.ContentKindArticle) {
+	if req.Destination.Kind == domain.SubjectWork {
 		return capability.PublishArticleHTML
 	}
 	if req.Destination.Kind == domain.SubjectShop || req.Kind == domain.ContentKindReview {
@@ -152,6 +176,9 @@ func publishCap(req provider.PublishContentRequest) capability.Cap {
 			return capability.PublishGallery
 		}
 		if len(req.Media) == 1 {
+			if isVideoMediaRef(req.Media[0]) {
+				return capability.PublishVideo
+			}
 			return capability.PublishImage
 		}
 		return capability.PublishText
@@ -199,10 +226,13 @@ func metricsCap(kind domain.SubjectKind) capability.Cap {
 	switch kind {
 	case domain.SubjectSelf:
 		return capability.InsightMetricsAccount
-	case domain.SubjectPublication, domain.SubjectComment:
+	case domain.SubjectPublication:
 		return capability.InsightMetricsContent
-	default:
+	case domain.SubjectUser, domain.SubjectRoom, domain.SubjectChannel, domain.SubjectOfficialAccount,
+		domain.SubjectShop, domain.SubjectSymbol, domain.SubjectWork, domain.SubjectConversation:
 		return capability.InsightMetricsEntity
+	default:
+		return ""
 	}
 }
 
@@ -609,13 +639,18 @@ func (e *Engine) PublishContent(ctx context.Context, accountID string, req provi
 	if req.Kind == domain.ContentKindUnspecified {
 		req.Kind = domain.ContentKindPost
 	}
+	capKey := publishCap(req)
+	purpose := "post"
+	if capKey == capability.PublishVideo {
+		purpose = "video"
+	}
 	return executeWrite(ctx, e, accountID, req, writeSpec[provider.ContentPort, provider.PublishContentRequest, domain.Publication]{
 		command:    "PublishContent",
 		portName:   "ContentPort",
-		cap:        publishCap(req),
+		cap:        capKey,
 		extraScope: "publication",
 		idemKey:    req.IdempotencyKey,
-		purpose:    "post",
+		purpose:    purpose,
 		validate: func(r provider.PublishContentRequest) error {
 			if !r.Kind.Valid() {
 				return domain.WrapError(domain.ErrInvalidArgument, "invalid content kind")
@@ -628,7 +663,8 @@ func (e *Engine) PublishContent(ctx context.Context, accountID string, req provi
 			return nil
 		},
 		getExtras: func(r *provider.PublishContentRequest) *domain.Extras { return &r.Extras },
-		getMedia:  func(r *provider.PublishContentRequest) []*domain.MediaRef { return mediaPtrs(r.Media, r.Cover) },
+		getMedia:  func(r *provider.PublishContentRequest) []*domain.MediaRef { return mediaPtrs(r.Media, nil) },
+		getCover:  func(r *provider.PublishContentRequest) *domain.MediaRef { return r.Cover },
 		call: func(c context.Context, p provider.ContentPort, r provider.PublishContentRequest) (domain.Publication, error) {
 			return p.PublishContent(c, r)
 		},

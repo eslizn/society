@@ -57,12 +57,13 @@ func mapHTTPError(status int, msg string, hdr http.Header, now time.Time, authed
 			domain.WithRemediation(rem),
 			domain.WithDetail("http_status", status))
 	case http.StatusForbidden:
-		rem := "provide authenticated X session credentials (auth_token and ct0) or check target visibility"
 		if authed {
-			rem = "session cookie or ct0 CSRF token was rejected; provide fresh browser credentials or attach a TransactionIDGenerator"
+			return domain.WrapError(domain.ErrPermissionDenied, clean,
+				domain.WithRemediation("session cookie or ct0 CSRF token was rejected, or endpoint permission denied; provide fresh browser credentials or attach a TransactionIDGenerator"),
+				domain.WithDetail("http_status", status))
 		}
 		return domain.WrapError(domain.ErrAuthRequired, clean,
-			domain.WithRemediation(rem),
+			domain.WithRemediation("provide authenticated X session credentials (auth_token and ct0) or check target visibility"),
 			domain.WithDetail("http_status", status))
 	case http.StatusNotFound:
 		return domain.WrapError(domain.ErrNotFound, clean, domain.WithDetail("http_status", status))

@@ -814,3 +814,257 @@ func TestDoubanWorksMarksDoulistsGroupsNotesAndAntiBotBoundary(t *testing.T) {
 		t.Fatalf("driver must never follow sec.douban.com redirects, hits=%d", st.antiBotHitCount.Load())
 	}
 }
+
+func TestDoubanWave2Fixes(t *testing.T) {
+	ctx := context.Background()
+	var (
+		hitHomeTL  bool
+		lastPath   string
+		lastCookie string
+		lastImgs   []any
+		rejectMine bool
+		mineStatus int
+	)
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastPath = r.URL.Path
+		lastCookie = r.Header.Get("Cookie")
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/mine/":
+			if rejectMine || strings.Contains(r.Header.Get("Cookie"), "expired_tok") {
+				if mineStatus != 0 {
+					w.WriteHeader(mineStatus)
+					_, _ = w.Write([]byte(`{"msg":"bad session"}`))
+					return
+				}
+				w.Header().Set("Location", "https://accounts.douban.com/passport/login")
+				w.WriteHeader(http.StatusFound)
+				return
+			}
+			http.SetCookie(w, &http.Cookie{Name: "ck", Value: testCK, Path: "/"})
+			w.Header().Set("Location", srvURL+"/people/"+testUID+"/")
+			w.WriteHeader(http.StatusFound)
+		case "/rexxar/api/v2/user/" + testUID:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": testUID, "uid": "alice", "name": "Alice",
+				"followers_count": 42, "following_count": 15, "statuses_count": 88,
+			})
+		case "/rexxar/api/v2/status/home_timeline":
+			hitHomeTL = true
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{{"status": map[string]any{"id": "9001", "text": "home item"}}},
+			})
+		case "/rexxar/api/v2/subject_collection/movie_showing/items":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"subject_collection_items": []map[string]any{{"id": "1", "title": "Anon Chart"}},
+			})
+		case "/j/upload":
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "img-42", "url": srvURL + "/img/42.png"})
+		case "/rexxar/api/v2/topic/post":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if arr, ok := body["images"].([]any); ok {
+				lastImgs = arr
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "7001"})
+		case "/rexxar/api/v2/review/55/create_comment":
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "c-55"})
+		case "/j/review/55/useful", "/j/review/55/delete":
+			_ = json.NewEncoder(w).Encode(map[string]any{"r": 0})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"r": 0})
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	fac := NewFactory(WithHTTPClient(srv.Client()))
+
+	// 1. Expired initial dbcl2 cleared on Start() when degrading to guest_readonly.
+	drvExp, err := fac.NewDriver(ctx, testAccountConfig(srvURL, map[string]any{
+		"dbcl2": "1000001:expired_tok",
+		"ck":    "stale_ck",
+	}), provider.HostServices{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := drvExp.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = drvExp.Stop(ctx) }()
+	if drvExp.Health(ctx).SessionTier != domain.SessionTierGuestReadOnly {
+		t.Fatalf("expected guest_readonly on expired initial dbcl2, got %+v", drvExp.Health(ctx))
+	}
+	if snap := drvExp.(*Driver).transport.SessionSnapshot(); snap.DBCL2 != "" || snap.CK != "" {
+		t.Fatalf("expected expired dbcl2/ck cleared on Start(), got %+v", snap)
+	}
+	// Guest empty room listing returns empty without auth error.
+	if rooms, err := drvExp.(provider.EntityPort).ListEntities(ctx, provider.ListEntitiesRequest{Kind: domain.SubjectRoom}); err != nil || len(rooms.Entities) != 0 {
+		t.Fatalf("expected empty room list in guest mode, got %+v err=%v", rooms, err)
+	}
+
+	// 2. /mine/-rejected SubmitAuth (500 status & redirect) rolls back without touching authMgr.
+	ch, err := drvExp.(provider.AuthPort).StartAuth(ctx, provider.StartAuthRequest{Method: domain.AuthMethodTicket})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rejectMine = true
+	mineStatus = http.StatusInternalServerError
+	if _, err := drvExp.(provider.AuthPort).SubmitAuth(ctx, domain.AuthSubmission{
+		SessionID: ch.SessionID,
+		Secret:    testDBCL2,
+	}); !errors.Is(err, domain.ErrUpstreamTemporary) {
+		t.Fatalf("expected ErrUpstreamTemporary when /mine/ returns 500, got %v", err)
+	}
+	if snap := drvExp.(*Driver).transport.SessionSnapshot(); snap.DBCL2 != "" {
+		t.Fatalf("expected rollback to clear candidate dbcl2, got %+v", snap)
+	}
+	if gotCh, err := drvExp.(provider.AuthPort).GetAuth(ctx, ch.SessionID); err != nil || gotCh.Kind != domain.AuthStepKindTicket {
+		t.Fatalf("expected authMgr session untouched on failed SubmitAuth, got %+v err=%v", gotCh, err)
+	}
+
+	// 3. Authenticated flow through Engine: WatchScheduler FeedKind="posts", single-state UploadMedia -> Engine.PublishContent, GetMetrics(SubjectUser), review ops, and work_id extra.
+	rejectMine = false
+	mineStatus = 0
+	box, err := security.NewEphemeralSecretBox()
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng, err := engine.New(engine.Options{Store: memory.New(), SecretBox: box})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Shutdown(ctx) }()
+	if _, err := eng.RegisterProvider(eng.RootScope(), fac); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.CreateAccount(ctx, engine.CreateAccountRequest{
+		AccountID:    "db-w2-eng",
+		ProviderID:   ProviderType,
+		WriteEnabled: true,
+		Config:       testAccountConfig(srvURL, map[string]any{"dbcl2": testDBCL2, "ck": testCK, "uid": testUID}).Config,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.StartAccount(ctx, "db-w2-eng"); err != nil {
+		t.Fatal(err)
+	}
+
+	// WatchScheduler FeedKind="posts" routes to home timeline.
+	if _, err := eng.ListContent(ctx, "db-w2-eng", provider.ListContentRequest{FeedKind: "posts"}); err != nil || !hitHomeTL {
+		t.Fatalf("expected FeedKind=posts to hit home_timeline, hit=%v err=%v", hitHomeTL, err)
+	}
+	_ = lastCookie
+
+	// Single-state UploadMedia -> Engine.PublishContent uses douban.media_url.
+	upRef, err := eng.UploadMedia(ctx, "db-w2-eng", provider.UploadMediaRequest{
+		Ref:  domain.MediaRef{InlineBytes: minimalPNG, MimeType: "image/png", Filename: "x.png"},
+		Meta: domain.BlobMeta{MimeType: "image/png", Filename: "x.png"},
+	})
+	if err != nil {
+		t.Fatalf("UploadMedia failed: %v", err)
+	}
+	if err := upRef.Validate(); err != nil || upRef.ProviderMediaID != "img-42" || upRef.RemoteURL != "" {
+		t.Fatalf("expected single-state ProviderMediaID ref, got %+v err=%v", upRef, err)
+	}
+	if _, err := eng.PublishContent(ctx, "db-w2-eng", provider.PublishContentRequest{
+		Kind:  domain.ContentKindImageGallery,
+		Body:  "with img",
+		Media: []domain.MediaRef{upRef},
+	}); err != nil {
+		t.Fatalf("PublishContent failed: %v", err)
+	}
+	if len(lastImgs) != 1 || lastImgs[0] != srvURL+"/img/42.png" {
+		t.Fatalf("expected uploaded image URL in topic/post payload, got %#v", lastImgs)
+	}
+
+	// GetMetrics(SubjectUser).
+	um, err := eng.GetMetrics(ctx, "db-w2-eng", provider.GetMetricsRequest{Subject: domain.UserSubject(testUID)})
+	if err != nil || um.Counters["followers"] != 42 || um.Counters["following"] != 15 || um.Counters["statuses"] != 88 {
+		t.Fatalf("GetMetrics(SubjectUser) = %+v err=%v", um, err)
+	}
+
+	// Review comment/react/delete paths.
+	revSubj := domain.PublicationSubject("review:55", "")
+	if _, err := eng.PostComment(ctx, "db-w2-eng", provider.PostCommentRequest{Target: revSubj, Text: "nice"}); err != nil || lastPath != "/rexxar/api/v2/review/55/create_comment" {
+		t.Fatalf("review PostComment path=%q err=%v", lastPath, err)
+	}
+	if _, err := eng.SetReaction(ctx, "db-w2-eng", provider.SetReactionRequest{Subject: revSubj, Active: true}); err != nil || lastPath != "/j/review/55/useful" {
+		t.Fatalf("review SetReaction path=%q err=%v", lastPath, err)
+	}
+	if err := eng.DeleteSubject(ctx, "db-w2-eng", provider.DeleteSubjectRequest{Subject: revSubj}); err != nil || lastPath != "/j/review/55/delete" {
+		t.Fatalf("review DeleteSubject path=%q err=%v", lastPath, err)
+	}
+
+	// Empty SaveCollection returns ErrInvalidArgument; douban.work_id works when Source is nil.
+	if _, err := eng.SaveCollection(ctx, "db-w2-eng", provider.SaveCollectionRequest{}); !errors.Is(err, domain.ErrInvalidArgument) {
+		t.Fatalf("expected ErrInvalidArgument for empty SaveCollection, got %v", err)
+	}
+	if _, err := eng.SaveCollection(ctx, "db-w2-eng", provider.SaveCollectionRequest{
+		Extras: domain.Extras{"douban.work_id": "1292052", "douban.work_category": "movie", "douban.mark_status": "wish"},
+	}); err != nil {
+		t.Fatalf("SaveCollection via douban.work_id failed: %v", err)
+	}
+}
+
+func TestDoubanReviewRemediation(t *testing.T) {
+	ctx := context.Background()
+	var gotReferer string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/mine/":
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"msg":"transient 500"}`))
+		case "/img.png":
+			gotReferer = r.Header.Get("Referer")
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write([]byte("db-img"))
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"r":0}`))
+		}
+	}))
+	defer srv.Close()
+
+	fac := NewFactory(WithHTTPClient(srv.Client()))
+	// Start HTTP 500 returns ErrUpstreamTemporary WITHOUT clearing dbcl2 even when anonymous fallback is enabled.
+	drv500, err := fac.NewDriver(ctx, testAccountConfig(srv.URL, map[string]any{
+		"dbcl2":                    testDBCL2,
+		"ck":                       testCK,
+		"allow_anonymous_fallback": true,
+	}), provider.HostServices{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := drv500.Start(ctx); !errors.Is(err, domain.ErrUpstreamTemporary) {
+		t.Fatalf("expected ErrUpstreamTemporary on Start 500, got %v", err)
+	}
+	if h := drv500.Health(ctx); h.Status != domain.AccountStatusStopped {
+		t.Fatalf("expected stopped status after Start 500, got %+v", h)
+	}
+	if snap := drv500.(*Driver).transport.SessionSnapshot(); snap.DBCL2 != testDBCL2 {
+		t.Fatalf("expected dbcl2 preserved after transient Start 500, got %+v", snap)
+	}
+
+	// Anonymous DownloadMedia sends Referer header.
+	drvAnon, err := fac.NewDriver(ctx, testAccountConfig(srv.URL, map[string]any{
+		"allow_anonymous_fallback": true,
+	}), provider.HostServices{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := drvAnon.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = drvAnon.Stop(ctx) }()
+	rc, _, err := drvAnon.(provider.MediaPort).DownloadMedia(ctx, domain.MediaRef{RemoteURL: srv.URL + "/img.png"})
+	if err != nil {
+		t.Fatalf("DownloadMedia failed: %v", err)
+	}
+	_, _ = io.ReadAll(rc)
+	_ = rc.Close()
+	if gotReferer != srv.URL+"/" {
+		t.Fatalf("expected Referer %q on DownloadMedia, got %q", srv.URL+"/", gotReferer)
+	}
+}

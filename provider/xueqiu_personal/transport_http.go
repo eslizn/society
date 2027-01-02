@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/eslizn/society/core/domain"
+	"github.com/eslizn/society/core/providerkit"
 	"github.com/eslizn/society/core/seam/provider"
 )
 
@@ -28,6 +29,7 @@ const anonTokenCooldown = 5 * time.Second
 // non-retryable ErrAuthRequired and are never bypassed.
 type HTTPTransport struct {
 	client       *http.Client
+	customHTTP   bool
 	now          func() time.Time
 	apiBaseURL   string
 	webBaseURL   string
@@ -112,6 +114,13 @@ func (t *HTTPTransport) SelfUserID() string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.selfID
+}
+
+func (t *HTTPTransport) safeMediaClient() *http.Client {
+	if t.customHTTP {
+		return t.client
+	}
+	return nil
 }
 
 func (t *HTTPTransport) effectiveCookie(ctx context.Context, forceAnonRefresh bool) (string, bool, error) {
@@ -1301,8 +1310,8 @@ func (t *HTTPTransport) GetPost(ctx context.Context, postID string) (domain.Publ
 		return domain.Publication{}, domain.WrapError(domain.ErrNotFound, fmt.Sprintf("xueqiu post %q not found", id))
 	}
 	pub := st.toPublication(t.webBaseURL)
-	pub.Extras["xueqiu.fav_count"] = st.FavCount
-	pub.Extras["xueqiu.view_count"] = st.ViewCount
+	pub.Extras["xueqiu.fav_count"] = int64(st.FavCount)
+	pub.Extras["xueqiu.view_count"] = int64(st.ViewCount)
 	return pub, nil
 }
 
@@ -1391,7 +1400,10 @@ func (t *HTTPTransport) GetContentMetrics(ctx context.Context, postID string) (d
 		"xueqiu.fav_count":     "favorites",
 		"xueqiu.view_count":    "views",
 	} {
-		if v, ok := pub.Extras[src].(int64); ok {
+		switch v := pub.Extras[src].(type) {
+		case int64:
+			counters[dst] = float64(v)
+		case flexInt64:
 			counters[dst] = float64(v)
 		}
 	}
@@ -1442,6 +1454,56 @@ func (t *HTTPTransport) ListSubscriptions(ctx context.Context, query string) ([]
 			Target:    domain.UserSubject(id),
 			Kind:      domain.RelationKindFollowing,
 			Direction: "outgoing",
+			State:     "active",
+			Entity:    &ent,
+			UpdatedAt: t.now().UTC(),
+		})
+	}
+	return out, nil
+}
+
+func (t *HTTPTransport) ListFollowers(ctx context.Context, query string) ([]domain.RelationEdge, error) {
+	uid, err := t.resolveSelfUserID(ctx)
+	if err != nil {
+		return nil, err
+	}
+	q := url.Values{
+		"uid":   {uid},
+		"page":  {"1"},
+		"count": {"50"},
+	}
+	var resp struct {
+		Followers []xqUser `json:"followers"`
+		Users     []xqUser `json:"users"`
+		List      []xqUser `json:"list"`
+	}
+	if err := t.doJSON(ctx, http.MethodGet, t.apiBaseURL+"/friendships/followers.json?"+q.Encode(), nil, true, &resp); err != nil {
+		return nil, err
+	}
+	items := resp.Followers
+	if len(items) == 0 {
+		items = resp.Users
+	}
+	if len(items) == 0 {
+		items = resp.List
+	}
+	needle := strings.ToLower(strings.TrimSpace(query))
+	out := make([]domain.RelationEdge, 0, len(items))
+	for _, u := range items {
+		id := u.idString()
+		if id == "" {
+			continue
+		}
+		if needle != "" && !strings.Contains(strings.ToLower(u.ScreenName+" "+id), needle) {
+			continue
+		}
+		ent := u.toEntity(false)
+		out = append(out, domain.RelationEdge{
+			EdgeID:    id,
+			Platform:  Platform,
+			Target:    domain.UserSubject(id),
+			Kind:      domain.RelationKindFollower,
+			Direction: "incoming",
 			State:     "active",
 			Entity:    &ent,
 			UpdatedAt: t.now().UTC(),
@@ -1830,29 +1892,18 @@ func (t *HTTPTransport) DownloadMedia(ctx context.Context, ref domain.MediaRef) 
 	if !isValidHTTPURL(ref.RemoteURL) {
 		return nil, domain.BlobMeta{}, domain.WrapError(domain.ErrInvalidArgument, "valid remote_url or inline_bytes is required")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ref.RemoteURL, nil)
+	headers := http.Header{}
+	if t.userAgent != "" {
+		headers.Set("User-Agent", t.userAgent)
+	}
+	if t.webBaseURL != "" {
+		headers.Set("Referer", t.webBaseURL+"/")
+	}
+	data, meta, _, err := providerkit.FetchSafeURLWithHeaders(ctx, t.safeMediaClient(), ref.RemoteURL, maxMediaBytes, headers)
 	if err != nil {
-		return nil, domain.BlobMeta{}, wrapTransportError("build media download request", err)
+		return nil, domain.BlobMeta{}, err
 	}
-	req.Header.Set("User-Agent", t.userAgent)
-	req.Header.Set("Referer", t.webBaseURL+"/")
-	resp, err := t.client.Do(req)
-	if err != nil {
-		return nil, domain.BlobMeta{}, wrapTransportError("download xueqiu media", err)
-	}
-	if resp.StatusCode >= 400 {
-		_ = resp.Body.Close()
-		return nil, domain.BlobMeta{}, mapHTTPError(resp.StatusCode, "", "", resp.Header, t.now().UTC())
-	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxMediaBytes+1))
-	_ = resp.Body.Close()
-	if err != nil {
-		return nil, domain.BlobMeta{}, wrapTransportError("read xueqiu media", err)
-	}
-	if len(data) > maxMediaBytes {
-		return nil, domain.BlobMeta{}, domain.WrapError(domain.ErrPayloadTooLarge, "xueqiu media exceeds 32 MiB limit")
-	}
-	mime := defaultStr(resp.Header.Get("Content-Type"), defaultStr(ref.MimeType, "application/octet-stream"))
+	mime := defaultStr(meta.MimeType, defaultStr(ref.MimeType, "application/octet-stream"))
 	return io.NopCloser(bytes.NewReader(data)), domain.BlobMeta{
 		BlobSHA256: sha256Hex(data),
 		MimeType:   mime,

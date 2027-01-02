@@ -21,7 +21,13 @@ import (
 const (
 	defaultOpenAPIBaseURL   = "https://open.douyin.com"
 	defaultOpenAPIAuthorize = "https://open.douyin.com/platform/oauth/connect/"
+	maxPendingRedirects     = 64
 )
+
+type redirectEntry struct {
+	uri       string
+	expiresAt time.Time
+}
 
 // Driver implements AccountDriver and 6 domain ports for douyin.open_api.
 type Driver struct {
@@ -30,6 +36,7 @@ type Driver struct {
 	providerkit.UnimplementedInsightPort
 
 	client       *http.Client
+	customHTTP   bool
 	clientKey    string
 	clientSecret string
 	redirectURI  string
@@ -37,11 +44,12 @@ type Driver struct {
 	apiBaseURL   string
 	authorizeURL string
 
-	mu       sync.RWMutex
-	oauth    *providerkit.OAuth2Manager
-	authMgr  *providerkit.AuthSessionManager
-	openID   string
-	eventSeq uint64
+	mu          sync.RWMutex
+	oauth       *providerkit.OAuth2Manager
+	authMgr     *providerkit.AuthSessionManager
+	redirectMap map[string]redirectEntry
+	openID      string
+	eventSeq    uint64
 }
 
 var (
@@ -76,6 +84,7 @@ func newDriver(desc provider.ProviderDescriptor, cfg provider.AccountConfig, hos
 		apiBaseURL:   strings.TrimRight(defaultStr(configString(cfg.Config, "api_base_url"), defaultOpenAPIBaseURL), "/"),
 		authorizeURL: defaultStr(configString(cfg.Config, "authorize_url"), defaultOpenAPIAuthorize),
 		authMgr:      providerkit.NewAuthSessionManager(cfg.AccountID, base.Now),
+		redirectMap:  make(map[string]redirectEntry),
 	}
 	initial := providerkit.OAuthTokens{
 		AccessToken:  configString(cfg.Config, "access_token"),
@@ -93,6 +102,13 @@ func newDriver(desc provider.ProviderDescriptor, cfg provider.AccountConfig, hos
 		},
 	)
 	return d
+}
+
+func (d *Driver) safeMediaClient() *http.Client {
+	if d.customHTTP {
+		return d.client
+	}
+	return nil
 }
 
 func (d *Driver) Start(ctx context.Context) error {
@@ -118,6 +134,10 @@ func (d *Driver) Stop(ctx context.Context) error {
 		return wrapTransportError("stop", ctx.Err())
 	}
 	d.authMgr.Reset()
+	d.oauth.CancelPKCE("")
+	d.mu.Lock()
+	clear(d.redirectMap)
+	d.mu.Unlock()
 	d.MarkStopped("stopped")
 	return nil
 }

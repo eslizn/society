@@ -132,12 +132,10 @@ func wrapTransportError(op string, err error) error {
 		return nil
 	}
 	if errors.Is(err, context.Canceled) {
-		return domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("%s canceled: %v", op, err),
-			domain.WithRetryable(false, 0))
+		return context.Canceled
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
-		return domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("%s timed out: %v", op, err),
-			domain.WithRetryable(true, 0))
+		return context.DeadlineExceeded
 	}
 	return domain.WrapError(domain.ErrUpstreamTemporary, fmt.Sprintf("%s failed", op),
 		domain.WithRetryable(true, 0),

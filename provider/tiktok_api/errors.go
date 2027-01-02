@@ -78,7 +78,22 @@ func mapHTTPError(status int, hdr http.Header, body []byte, now time.Time) error
 		Error apiErrorBody `json:"error"`
 	}
 	if json.Unmarshal(body, &envelope) == nil && (envelope.Error.Code != "" || envelope.Error.Message != "") {
+		if known := mapKnownAPIError(envelope.Error); known != nil {
+			return known
+		}
 		msg = fmt.Sprintf("tiktok API error (%s): %s", envelope.Error.Code, envelope.Error.Message)
+	} else {
+		var oauthErr struct {
+			Error     string `json:"error"`
+			ErrorDesc string `json:"error_description"`
+		}
+		if json.Unmarshal(body, &oauthErr) == nil && (oauthErr.Error != "" || oauthErr.ErrorDesc != "") {
+			apiErr := apiErrorBody{Code: oauthErr.Error, Message: oauthErr.ErrorDesc}
+			if known := mapKnownAPIError(apiErr); known != nil {
+				return known
+			}
+			msg = fmt.Sprintf("tiktok API error (%s): %s", apiErr.Code, apiErr.Message)
+		}
 	}
 	switch status {
 	case http.StatusUnauthorized:
@@ -111,13 +126,13 @@ func mapHTTPError(status int, hdr http.Header, body []byte, now time.Time) error
 	}
 }
 
-func mapAPIError(apiErr apiErrorBody) error {
+func mapKnownAPIError(apiErr apiErrorBody) error {
 	if apiErr.Code == "" || strings.EqualFold(apiErr.Code, "ok") {
 		return nil
 	}
 	msg := fmt.Sprintf("tiktok error %s: %s", apiErr.Code, apiErr.Message)
 	switch strings.ToLower(apiErr.Code) {
-	case "access_token_invalid", "invalid_grant", "unauthorized":
+	case "access_token_invalid", "invalid_grant", "invalid_token", "unauthorized", "unauthorized_client":
 		return domain.WrapError(domain.ErrAuthRequired, msg)
 	case "scope_not_authorized", "unaudited_client_can_only_post_to_private_accounts", "spam_risk_too_many_posts":
 		return domain.WrapError(domain.ErrPermissionDenied, msg)
@@ -126,8 +141,19 @@ func mapAPIError(apiErr apiErrorBody) error {
 	case "invalid_param", "invalid_params":
 		return domain.WrapError(domain.ErrInvalidArgument, msg)
 	default:
-		return domain.WrapError(domain.ErrUpstreamTemporary, msg, domain.WithRetryable(true, 0))
+		return nil
 	}
+}
+
+func mapAPIError(apiErr apiErrorBody) error {
+	if apiErr.Code == "" || strings.EqualFold(apiErr.Code, "ok") {
+		return nil
+	}
+	if known := mapKnownAPIError(apiErr); known != nil {
+		return known
+	}
+	msg := fmt.Sprintf("tiktok error %s: %s", apiErr.Code, apiErr.Message)
+	return domain.WrapError(domain.ErrUpstreamTemporary, msg, domain.WithRetryable(true, 0))
 }
 
 func wrapTransportError(err error) error {

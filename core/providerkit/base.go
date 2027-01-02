@@ -208,12 +208,17 @@ func (b *DriverBase) Health(context.Context) provider.HealthReport {
 func (b *DriverBase) BaseCapabilities(allowedWhileAuthReq ...capability.Cap) capability.Report {
 	rep := capability.NewReport(b.desc.StaticCaps.Slice()...)
 	b.mu.RLock()
+	started := b.started
+	stopped := b.stopped
 	status := b.status
 	tier := b.sessionTier
 	b.mu.RUnlock()
 
-	if status == domain.AccountStatusStopped {
+	if !started || stopped || status == domain.AccountStatusStopped || status == domain.AccountStatusError {
 		reason := i18n.Text{Key: "provider.cap.stopped", Literal: b.desc.Type + " driver is stopped"}
+		if status == domain.AccountStatusError {
+			reason = i18n.Text{Key: "provider.cap.error", Literal: b.desc.Type + " driver is in error state"}
+		}
 		for _, c := range rep.ActiveCaps.Slice() {
 			rep.Disable(c, reason)
 		}

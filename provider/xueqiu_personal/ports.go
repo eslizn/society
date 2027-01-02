@@ -55,6 +55,32 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 	if cookie == "" {
 		return domain.AuthChallenge{}, domain.WrapError(domain.ErrInvalidArgument, "cookie secret is required")
 	}
+	if !hasLoginCookie(cookie) {
+		return domain.AuthChallenge{}, domain.WrapError(domain.ErrAuthRequired, "cookie is missing login markers (xq_a_token + xq_is_login=1 or xq_id_token)")
+	}
+
+	d.mu.RLock()
+	prevCookie := d.cfg.Cookie
+	prevUserID := d.cfg.UserID
+	d.mu.RUnlock()
+	prevHealth := d.Health(ctx)
+	var (
+		hasTrSnap         bool
+		prevTrCookie      string
+		prevAnonToken     string
+		prevLastAnonFetch time.Time
+		prevTrSelfID      string
+	)
+	if ht, ok := d.transport.(*HTTPTransport); ok {
+		ht.mu.Lock()
+		prevTrCookie = ht.cookie
+		prevAnonToken = ht.anonToken
+		prevLastAnonFetch = ht.lastAnonFetch
+		prevTrSelfID = ht.selfID
+		ht.mu.Unlock()
+		hasTrSnap = true
+	}
+
 	if err := d.transport.SetCookie(ctx, cookie); err != nil {
 		return domain.AuthChallenge{}, err
 	}
@@ -62,12 +88,42 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 	d.cfg.Cookie = cookie
 	if uid := extractCookieValue(cookie, "u"); uid != "" {
 		d.cfg.UserID = uid
+	} else {
+		d.cfg.UserID = ""
 	}
 	d.mu.Unlock()
-	if !d.transport.HasLoginSession() {
-		d.refreshTier("cookie accepted without login flags; remaining in read-only mode")
-		return domain.AuthChallenge{}, domain.WrapError(domain.ErrAuthRequired, "cookie is missing login markers (xq_a_token + xq_is_login=1 or xq_id_token)")
+
+	if ent, err := d.transport.GetOwnProfile(ctx); err != nil {
+		if prevCookie != "" {
+			_ = d.transport.SetCookie(ctx, prevCookie)
+		} else {
+			_ = d.transport.ClearCookie(ctx)
+		}
+		if hasTrSnap {
+			ht := d.transport.(*HTTPTransport)
+			ht.mu.Lock()
+			ht.cookie = prevTrCookie
+			ht.anonToken = prevAnonToken
+			ht.lastAnonFetch = prevLastAnonFetch
+			ht.selfID = prevTrSelfID
+			ht.mu.Unlock()
+		}
+		d.mu.Lock()
+		d.cfg.Cookie = prevCookie
+		d.cfg.UserID = prevUserID
+		d.mu.Unlock()
+		d.SetState(prevHealth.Status, prevHealth.SessionTier, prevHealth.Message)
+		return domain.AuthChallenge{}, err
+	} else {
+		if uid, ok := ent.Extras.GetString("xueqiu.user_id"); ok && strings.TrimSpace(uid) != "" {
+			d.mu.Lock()
+			if d.cfg.UserID == "" {
+				d.cfg.UserID = strings.TrimSpace(uid)
+			}
+			d.mu.Unlock()
+		}
 	}
+
 	d.refreshTier("authenticated")
 	if ss, err := d.SessionState(ctx); err == nil && len(ss.Patch) > 0 {
 		d.persistSession(ctx, ss.Patch, nil)
@@ -313,9 +369,19 @@ func (d *Driver) ListEntities(ctx context.Context, req provider.ListEntitiesRequ
 	if err := d.requireReadable(); err != nil {
 		return provider.ListEntitiesResult{}, err
 	}
+	if req.Kind == domain.SubjectSelf {
+		ent, err := d.GetEntity(ctx, provider.GetEntityRequest{Subject: domain.SelfSubject()})
+		if err != nil {
+			return provider.ListEntitiesResult{}, err
+		}
+		return provider.ListEntitiesResult{Entities: []domain.Entity{ent}}, nil
+	}
 	if req.Kind == domain.SubjectSymbol {
 		q := strings.TrimSpace(req.Query)
 		if q == "" {
+			if d.SessionTier() == domain.SessionTierGuestReadOnly {
+				return provider.ListEntitiesResult{}, nil
+			}
 			if err := d.RequireAuthenticated(); err != nil {
 				return provider.ListEntitiesResult{}, err
 			}
@@ -438,6 +504,9 @@ func (d *Driver) ListEntities(ctx context.Context, req provider.ListEntitiesRequ
 		return provider.ListEntitiesResult{}, domain.WrapError(domain.ErrUnsupportedCapability, "xueqiu.personal_web only lists user and symbol entities")
 	}
 	if strings.TrimSpace(req.Query) == "" {
+		if d.SessionTier() == domain.SessionTierGuestReadOnly {
+			return provider.ListEntitiesResult{}, nil
+		}
 		if err := d.RequireAuthenticated(); err != nil {
 			return provider.ListEntitiesResult{}, err
 		}
@@ -501,10 +570,18 @@ func (d *Driver) ListRelations(ctx context.Context, req provider.ListRelationsRe
 	if err := d.RequireAuthenticated(); err != nil {
 		return provider.ListRelationsResult{}, err
 	}
-	if req.Kind != domain.RelationKindFollowing && req.Kind != domain.RelationKindUnspecified {
-		return provider.ListRelationsResult{}, domain.WrapError(domain.ErrUnsupportedCapability, "xueqiu.personal_web only supports following relations")
+	var (
+		edges []domain.RelationEdge
+		err   error
+	)
+	switch req.Kind {
+	case domain.RelationKindFollowing, domain.RelationKindUnspecified:
+		edges, err = d.transport.ListSubscriptions(ctx, req.Query)
+	case domain.RelationKindFollower:
+		edges, err = d.transport.ListFollowers(ctx, req.Query)
+	default:
+		return provider.ListRelationsResult{}, domain.WrapError(domain.ErrUnsupportedCapability, "xueqiu.personal_web only supports following and follower relations")
 	}
-	edges, err := d.transport.ListSubscriptions(ctx, req.Query)
 	if err != nil {
 		return provider.ListRelationsResult{}, err
 	}
@@ -619,18 +696,30 @@ func (d *Driver) ListContent(ctx context.Context, req provider.ListContentReques
 		upperTID := strings.ToUpper(tid)
 		switch {
 		case strings.EqualFold(tid, "home") || strings.EqualFold(tid, "following"):
-			pubs, next, err = d.transport.ListHomeTimeline(ctx, req.PageSize, req.PageToken)
+			if d.SessionTier() == domain.SessionTierGuestReadOnly {
+				pubs, next, err = d.transport.ListHotFeed(ctx, req.PageSize, req.PageToken)
+			} else {
+				pubs, next, err = d.transport.ListHomeTimeline(ctx, req.PageSize, req.PageToken)
+			}
 		case isCubeSymbol(upperTID) || stockPrefixedRe.MatchString(upperTID):
 			pubs, next, err = fetchSymbol(upperTID)
 		case strings.EqualFold(req.FeedKind, "home") || strings.EqualFold(req.FeedKind, "following"):
-			pubs, next, err = d.transport.ListHomeTimeline(ctx, req.PageSize, req.PageToken)
+			if d.SessionTier() == domain.SessionTierGuestReadOnly {
+				pubs, next, err = d.transport.ListHotFeed(ctx, req.PageSize, req.PageToken)
+			} else {
+				pubs, next, err = d.transport.ListHomeTimeline(ctx, req.PageSize, req.PageToken)
+			}
 		default:
 			pubs, next, err = d.transport.ListHotFeed(ctx, req.PageSize, req.PageToken)
 		}
 	case sym != "":
 		pubs, next, err = fetchSymbol(sym)
 	case strings.EqualFold(req.FeedKind, "home") || strings.EqualFold(req.FeedKind, "following"):
-		pubs, next, err = d.transport.ListHomeTimeline(ctx, req.PageSize, req.PageToken)
+		if d.SessionTier() == domain.SessionTierGuestReadOnly {
+			pubs, next, err = d.transport.ListHotFeed(ctx, req.PageSize, req.PageToken)
+		} else {
+			pubs, next, err = d.transport.ListHomeTimeline(ctx, req.PageSize, req.PageToken)
+		}
 	default:
 		pubs, next, err = d.transport.ListHotFeed(ctx, req.PageSize, req.PageToken)
 	}
@@ -667,7 +756,7 @@ func (d *Driver) resolveMediaBytes(ctx context.Context, ref domain.MediaRef) ([]
 		}
 		return data, filename, mimeType, nil
 	case domain.MediaRefStateRemoteURL:
-		data, meta, err := providerkit.FetchSafeURL(ctx, nil, ref.RemoteURL, maxMediaBytes)
+		data, meta, err := providerkit.FetchSafeURL(ctx, d.safeMediaClient(), ref.RemoteURL, maxMediaBytes)
 		if err != nil {
 			return nil, "", "", err
 		}

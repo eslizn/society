@@ -2,6 +2,7 @@ package weibopersonal
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -35,6 +36,7 @@ type Driver struct {
 
 	loopMu     sync.Mutex
 	loopCancel context.CancelFunc
+	loopSeq    uint64
 	loopWG     sync.WaitGroup
 
 	pollMu         sync.Mutex
@@ -105,16 +107,32 @@ func (d *Driver) Start(ctx context.Context) error {
 				d.cfg.XSRFToken = snap.XSRFToken
 			}
 			d.mu.Unlock()
+			if !d.IsActiveGen(gen) {
+				return domain.WrapError(domain.ErrAccountNotReady, "weibo.personal_web stopped during start")
+			}
 			d.SetState(domain.AccountStatusOnline, domain.SessionTierAuthenticated, "authenticated")
 			d.ensureIMLoop()
 			return nil
+		}
+		if err != nil && !errors.Is(err, domain.ErrAuthRequired) {
+			if !d.IsActiveGen(gen) {
+				return domain.WrapError(domain.ErrAccountNotReady, "weibo.personal_web stopped during start")
+			}
+			d.MarkStopped(err.Error())
+			return err
 		}
 		msg := "weibo session is not authenticated"
 		if err != nil {
 			msg = err.Error()
 		}
+		if !d.IsActiveGen(gen) {
+			return domain.WrapError(domain.ErrAccountNotReady, "weibo.personal_web stopped during start")
+		}
 		d.SetState(domain.AccountStatusAuthRequired, domain.SessionTierAuthRequired, msg)
 		return nil
+	}
+	if !d.IsActiveGen(gen) {
+		return domain.WrapError(domain.ErrAccountNotReady, "weibo.personal_web stopped during start")
 	}
 	d.SetState(domain.AccountStatusAuthRequired, domain.SessionTierAuthRequired, "Weibo QR login or browser Cookie is required")
 	return nil
@@ -124,9 +142,9 @@ func (d *Driver) Stop(ctx context.Context) error {
 	if ctx != nil && ctx.Err() != nil {
 		return providerkit.MapTransportError(ctx.Err())
 	}
+	d.MarkStopped("stopped")
 	d.stopIMLoop()
 	d.authMgr.Reset()
-	d.MarkStopped("stopped")
 	return nil
 }
 
@@ -164,19 +182,23 @@ func (d *Driver) ensureIMLoop() {
 	}
 	d.loopMu.Lock()
 	defer d.loopMu.Unlock()
-	if d.loopCancel != nil {
+	gen := d.Generation()
+	if !d.IsActiveGen(gen) || d.loopCancel != nil {
 		return
 	}
+	d.loopSeq++
+	mySeq := d.loopSeq
 	loopCtx, cancel := context.WithCancel(context.Background())
 	d.loopCancel = cancel
 	d.loopWG.Add(1)
-	go d.imLoop(loopCtx, time.Duration(dmSec)*time.Second, time.Duration(kaSec)*time.Second)
+	go d.imLoop(loopCtx, gen, mySeq, time.Duration(dmSec)*time.Second, time.Duration(kaSec)*time.Second)
 }
 
 func (d *Driver) stopIMLoop() {
 	d.loopMu.Lock()
 	cancel := d.loopCancel
 	d.loopCancel = nil
+	d.loopSeq++
 	d.loopMu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -184,11 +206,13 @@ func (d *Driver) stopIMLoop() {
 	}
 }
 
-func (d *Driver) imLoop(ctx context.Context, dmInterval, kaInterval time.Duration) {
+func (d *Driver) imLoop(ctx context.Context, gen uint64, seq uint64, dmInterval, kaInterval time.Duration) {
 	defer d.loopWG.Done()
 	defer func() {
 		d.loopMu.Lock()
-		d.loopCancel = nil
+		if d.loopSeq == seq {
+			d.loopCancel = nil
+		}
 		d.loopMu.Unlock()
 	}()
 
@@ -198,7 +222,7 @@ func (d *Driver) imLoop(ctx context.Context, dmInterval, kaInterval time.Duratio
 		t := time.NewTicker(dmInterval)
 		defer t.Stop()
 		dmCh = t.C
-		if !d.pollIMOnce(ctx) {
+		if !d.pollIMOnce(ctx, gen, seq) {
 			return
 		}
 	}
@@ -213,22 +237,35 @@ func (d *Driver) imLoop(ctx context.Context, dmInterval, kaInterval time.Duratio
 		case <-ctx.Done():
 			return
 		case <-dmCh:
-			if !d.pollIMOnce(ctx) {
+			if !d.pollIMOnce(ctx, gen, seq) {
 				return
 			}
 		case <-kaCh:
-			if !d.keepaliveOnce(ctx) {
+			if !d.keepaliveOnce(ctx, gen, seq) {
 				return
 			}
 		}
 	}
 }
 
-func (d *Driver) keepaliveOnce(ctx context.Context) bool {
-	if !d.tr.HasLoginSession() {
+func (d *Driver) isActiveLoop(gen, seq uint64) bool {
+	if !d.IsActiveGen(gen) {
+		return false
+	}
+	d.loopMu.Lock()
+	active := d.loopSeq == seq
+	d.loopMu.Unlock()
+	return active
+}
+
+func (d *Driver) keepaliveOnce(ctx context.Context, gen, seq uint64) bool {
+	if !d.isActiveLoop(gen, seq) || !d.tr.HasLoginSession() {
 		return false
 	}
 	snap, changed, err := d.tr.Keepalive(ctx)
+	if !d.isActiveLoop(gen, seq) {
+		return false
+	}
 	if err != nil {
 		if isAuthRequiredErr(err) {
 			d.SetState(domain.AccountStatusAuthRequired, domain.SessionTierAuthRequired, err.Error())
@@ -290,11 +327,14 @@ func convMapKey(c WebConversation) string {
 // pollIMOnce pulls WebIM conversations and emits unseen incoming messages without
 // calling clear_unread (preserving unread state on the native Weibo app).
 // Returns false if polling must stop because authentication expired.
-func (d *Driver) pollIMOnce(ctx context.Context) bool {
-	if ctx.Err() != nil || !d.tr.HasLoginSession() {
+func (d *Driver) pollIMOnce(ctx context.Context, gen, seq uint64) bool {
+	if ctx.Err() != nil || !d.isActiveLoop(gen, seq) || !d.tr.HasLoginSession() {
 		return false
 	}
 	convs, err := d.tr.ListConversations(ctx, 30)
+	if !d.isActiveLoop(gen, seq) {
+		return false
+	}
 	if err != nil {
 		if isAuthRequiredErr(err) {
 			d.SetState(domain.AccountStatusAuthRequired, domain.SessionTierAuthRequired, err.Error())
@@ -342,10 +382,13 @@ func (d *Driver) pollIMOnce(ctx context.Context) bool {
 
 	selfUID := d.tr.SelfUID()
 	for _, c := range toFetch {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || !d.isActiveLoop(gen, seq) {
 			return false
 		}
 		msgs, _, merr := d.tr.ListDirectMessages(ctx, c.ID, c.IsGroup, "", 20)
+		if !d.isActiveLoop(gen, seq) {
+			return false
+		}
 		if merr != nil {
 			if isAuthRequiredErr(merr) {
 				d.SetState(domain.AccountStatusAuthRequired, domain.SessionTierAuthRequired, merr.Error())
@@ -407,7 +450,6 @@ func (d *Driver) pollIMOnce(ctx context.Context) bool {
 				target = domain.RoomSubject(gid)
 				if c.Name != "" {
 					extras = domain.Extras{
-						"room_name":        c.Name,
 						"weibo.group_name": c.Name,
 					}
 				}

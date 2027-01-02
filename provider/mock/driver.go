@@ -124,5 +124,11 @@ func (d *Driver) Stop(context.Context) error {
 }
 
 func (d *Driver) ResolveCapabilities(context.Context) capability.Report {
-	return d.BaseCapabilities()
+	return d.BaseCapabilities(
+		capability.AuthQR,
+		capability.AuthCode,
+		capability.AuthOAuth,
+		capability.AuthTicket,
+		capability.WebhookInbound,
+	)
 }

@@ -95,6 +95,14 @@ var extraSchemas = []provider.ExtraSchema{
 		Title:       i18n.Text{Key: "wechat.extra.article_index.title", Literal: "Article Index"},
 		Description: i18n.Text{Key: "wechat.extra.article_index.desc", Literal: "Zero-based index of the article in a multi-article broadcast"},
 	},
+	{
+		Key:         "wechat.article_index",
+		Scope:       "interaction",
+		Type:        "integer",
+		Default:     0,
+		Title:       i18n.Text{Key: "wechat.extra.article_index.title", Literal: "Article Index"},
+		Description: i18n.Text{Key: "wechat.extra.article_index.desc", Literal: "Zero-based index of the article in a multi-article broadcast"},
+	},
 }
 
 // StaticCaps returns the canonical capability set for wechat.oa.
@@ -132,6 +140,7 @@ func WithHTTPClient(client *http.Client) FactoryOption {
 	return func(f *Factory) {
 		if client != nil {
 			f.httpClient = client
+			f.customHTTP = true
 		}
 	}
 }
@@ -139,6 +148,7 @@ func WithHTTPClient(client *http.Client) FactoryOption {
 // Factory implements provider.ProviderFactory for wechat.oa.
 type Factory struct {
 	httpClient *http.Client
+	customHTTP bool
 }
 
 var _ provider.ProviderFactory = (*Factory)(nil)
@@ -185,5 +195,5 @@ func (f *Factory) NewDriver(ctx context.Context, cfg provider.AccountConfig, hos
 	if client == nil {
 		client = providerkit.NewHTTPClient(30 * time.Second)
 	}
-	return newDriver(f.Descriptor(), cfg, host, client), nil
+	return newDriver(f.Descriptor(), cfg, host, client, f.customHTTP), nil
 }

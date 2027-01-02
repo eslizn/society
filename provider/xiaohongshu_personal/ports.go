@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"net/http"
 	"strconv"
 	"strings"
 	"time"
@@ -15,6 +16,13 @@ import (
 	"github.com/eslizn/society/core/providerkit"
 	"github.com/eslizn/society/core/seam/provider"
 )
+
+func (d *Driver) safeMediaClient() *http.Client {
+	if ht, ok := d.transport.(*HTTPTransport); ok {
+		return ht.safeMediaClient()
+	}
+	return nil
+}
 
 // -----------------------------------------------------------------------------
 // 1. AuthPort
@@ -102,14 +110,15 @@ func (d *Driver) StartAuth(ctx context.Context, req provider.StartAuthRequest) (
 				phone = strings.TrimSpace(p)
 			}
 		}
-		if phone != "" {
-			if err := d.transport.SendSMSCode(ctx, phone); err != nil {
-				if isRiskControlError(err) {
-					return domain.AuthChallenge{}, domain.WrapError(domain.ErrAuthRequired, err.Error(),
-						domain.WithRemediation("SMS login hit risk control; fall back to ticket authentication with browser cookies and b1"))
-				}
-				return domain.AuthChallenge{}, err
+		if phone == "" {
+			return domain.AuthChallenge{}, domain.WrapError(domain.ErrInvalidArgument, "phone number is required for SMS authentication")
+		}
+		if err := d.transport.SendSMSCode(ctx, phone); err != nil {
+			if isRiskControlError(err) {
+				return domain.AuthChallenge{}, domain.WrapError(domain.ErrAuthRequired, err.Error(),
+					domain.WithRemediation("SMS login hit risk control; fall back to ticket authentication with browser cookies and b1"))
 			}
+			return domain.AuthChallenge{}, err
 		}
 		ch := domain.AuthChallenge{
 			SessionID:   "xhs-sms-" + strconv.FormatInt(d.Now().UnixNano(), 10),
@@ -283,13 +292,50 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 		if ws == "" {
 			return domain.AuthChallenge{}, domain.WrapError(domain.ErrInvalidArgument, "Xiaohongshu ticket requires a non-empty web_session (in cookie header or fields[web_session])")
 		}
+		var (
+			prevState  *transportStateSnapshot
+			prevExport Credentials
+		)
+		if ht, ok := d.transport.(*HTTPTransport); ok {
+			s := ht.snapshotState()
+			prevState = &s
+		} else {
+			prevExport = d.transport.ExportCredentials()
+		}
+		rollback := func() {
+			if prevState != nil {
+				d.transport.(*HTTPTransport).restoreState(*prevState)
+			} else {
+				_ = d.transport.SetCredentials(ctx, prevExport)
+			}
+		}
+
+		gen := d.Generation()
 		if err := d.transport.SetCredentials(ctx, creds); err != nil {
+			rollback()
 			return domain.AuthChallenge{}, err
 		}
+		ok, err := d.transport.CheckSession(ctx)
+		if err != nil {
+			rollback()
+			return domain.AuthChallenge{}, err
+		}
+		if !ok {
+			rollback()
+			return domain.AuthChallenge{}, domain.WrapError(domain.ErrAuthRequired, "Xiaohongshu ticket validation failed")
+		}
+		if !d.IsActiveGen(gen) {
+			rollback()
+			return domain.AuthChallenge{}, domain.WrapError(domain.ErrAccountNotReady, "xiaohongshu.personal_web stopped during SubmitAuth")
+		}
+		var resolvedSelfID string
+		if ht, okHT := d.transport.(*HTTPTransport); okHT {
+			resolvedSelfID = ht.selfUserID()
+		}
 		d.mu.Lock()
-		d.selfID = ""
+		d.selfID = resolvedSelfID
 		d.mu.Unlock()
-		d.applyAuthenticatedSnapshot(ctx, "", creds)
+		d.applyAuthenticatedSnapshot(ctx, resolvedSelfID, creds)
 		return d.authMgr.CompletePreempting(domain.AuthChallenge{
 			SessionID: sub.SessionID,
 			AccountID: d.Config().AccountID,
@@ -423,34 +469,94 @@ func (d *Driver) GetEntity(ctx context.Context, req provider.GetEntityRequest) (
 }
 
 func (d *Driver) ListEntities(ctx context.Context, req provider.ListEntitiesRequest) (provider.ListEntitiesResult, error) {
-	if err := d.RequireAuthenticated(); err != nil {
-		return provider.ListEntitiesResult{}, err
+	switch req.Kind {
+	case domain.SubjectSelf:
+		ent, err := d.GetEntity(ctx, provider.GetEntityRequest{Subject: domain.SelfSubject()})
+		if err != nil {
+			return provider.ListEntitiesResult{}, err
+		}
+		return provider.ListEntitiesResult{Entities: []domain.Entity{ent}}, nil
+	case domain.SubjectUser, domain.SubjectUnspecified:
+		if err := d.requireReadable(); err != nil {
+			return provider.ListEntitiesResult{}, err
+		}
+		if d.SessionTier() == domain.SessionTierGuestReadOnly {
+			if strings.TrimSpace(req.Query) == "" {
+				return provider.ListEntitiesResult{Entities: []domain.Entity{}}, nil
+			}
+			res, err := d.ListContent(ctx, provider.ListContentRequest{
+				Query:     req.Query,
+				PageSize:  req.PageSize,
+				PageToken: req.PageToken,
+			})
+			if err != nil {
+				return provider.ListEntitiesResult{}, err
+			}
+			seen := make(map[string]struct{}, len(res.Items))
+			out := make([]domain.Entity, 0, len(res.Items))
+			for _, n := range res.Items {
+				if n.AuthorID == "" {
+					continue
+				}
+				if _, dup := seen[n.AuthorID]; dup {
+					continue
+				}
+				seen[n.AuthorID] = struct{}{}
+				out = append(out, d.toEntity(UserProfile{
+					UserID:   n.AuthorID,
+					Nickname: n.AuthorName,
+				}, false))
+			}
+			return provider.ListEntitiesResult{Entities: out, NextPageToken: res.NextPageToken}, nil
+		}
+		var (
+			users []UserProfile
+			next  string
+			err   error
+		)
+		if strings.TrimSpace(req.Query) != "" {
+			users, next, err = d.transport.SearchUsers(ctx, req.Query, req.PageSize, req.PageToken)
+		} else {
+			users, next, err = d.transport.ListConnections(ctx, req.PageSize, req.PageToken)
+		}
+		if err != nil {
+			return provider.ListEntitiesResult{}, err
+		}
+		out := make([]domain.Entity, 0, len(users))
+		for _, u := range users {
+			out = append(out, d.toEntity(u, false))
+		}
+		return provider.ListEntitiesResult{Entities: out, NextPageToken: next}, nil
+	default:
+		return provider.ListEntitiesResult{}, domain.WrapError(domain.ErrUnsupportedCapability, "xiaohongshu.personal_web only lists self and user entities")
 	}
-	if req.Kind != domain.SubjectUser && req.Kind != domain.SubjectUnspecified {
-		return provider.ListEntitiesResult{}, domain.WrapError(domain.ErrUnsupportedCapability, "xiaohongshu.personal_web only lists user entities")
-	}
-	var (
-		users []UserProfile
-		next  string
-		err   error
-	)
-	if strings.TrimSpace(req.Query) != "" {
-		users, next, err = d.transport.SearchUsers(ctx, req.Query, req.PageSize, req.PageToken)
-	} else {
-		users, next, err = d.transport.ListConnections(ctx, req.PageSize, req.PageToken)
-	}
-	if err != nil {
-		return provider.ListEntitiesResult{}, err
-	}
-	out := make([]domain.Entity, 0, len(users))
-	for _, u := range users {
-		out = append(out, d.toEntity(u, false))
-	}
-	return provider.ListEntitiesResult{Entities: out, NextPageToken: next}, nil
 }
 
 type selfProfileFieldUpdater interface {
 	updateSelfProfileFields(ctx context.Context, displayName, bio *string, avatarURL string) (UserProfile, error)
+}
+
+func (d *Driver) resolveMediaURL(ref domain.MediaRef) string {
+	if u := strings.TrimSpace(ref.RemoteURL); u != "" {
+		return u
+	}
+	if u := strings.TrimSpace(extraString(ref.Extras, "xiaohongshu.media_url")); u != "" {
+		return u
+	}
+	id := strings.TrimSpace(ref.ProviderMediaID)
+	if id == "" {
+		return ""
+	}
+	if strings.HasPrefix(id, "http://") || strings.HasPrefix(id, "https://") {
+		return id
+	}
+	d.mu.RLock()
+	uploadBase := d.xhsCfg.UploadBaseURL
+	d.mu.RUnlock()
+	if strings.TrimSpace(uploadBase) == "" {
+		return id
+	}
+	return strings.TrimRight(uploadBase, "/") + "/" + strings.TrimLeft(id, "/")
 }
 
 func (d *Driver) UpdateEntity(ctx context.Context, req provider.UpdateEntityRequest) (domain.Entity, error) {
@@ -468,9 +574,9 @@ func (d *Driver) UpdateEntity(ctx context.Context, req provider.UpdateEntityRequ
 			if err != nil {
 				return domain.Entity{}, err
 			}
-			avatarURL = uploaded.RemoteURL
-		case domain.MediaRefStateRemoteURL:
-			avatarURL = req.Avatar.RemoteURL
+			avatarURL = d.resolveMediaURL(uploaded)
+		case domain.MediaRefStateProviderID, domain.MediaRefStateRemoteURL:
+			avatarURL = d.resolveMediaURL(*req.Avatar)
 		}
 	}
 	var (
@@ -517,8 +623,15 @@ func (d *Driver) ListRelations(ctx context.Context, req provider.ListRelationsRe
 	if err := d.RequireAuthenticated(); err != nil {
 		return provider.ListRelationsResult{}, err
 	}
-	if req.Kind != domain.RelationKindFollowing && req.Kind != domain.RelationKindUnspecified {
-		return provider.ListRelationsResult{}, domain.WrapError(domain.ErrUnsupportedCapability, "xiaohongshu.personal_web only supports following relations")
+	kind := req.Kind
+	direction := "outgoing"
+	switch kind {
+	case domain.RelationKindUnspecified, domain.RelationKindFollowing:
+		kind = domain.RelationKindFollowing
+	case domain.RelationKindFollower:
+		direction = "incoming"
+	default:
+		return provider.ListRelationsResult{}, domain.WrapError(domain.ErrUnsupportedCapability, "xiaohongshu.personal_web only supports following and follower relations")
 	}
 	users, next, err := d.transport.ListConnections(ctx, req.PageSize, req.PageToken)
 	if err != nil {
@@ -536,8 +649,8 @@ func (d *Driver) ListRelations(ctx context.Context, req provider.ListRelationsRe
 			AccountID: d.Config().AccountID,
 			Platform:  Platform,
 			Target:    domain.UserSubject(u.UserID),
-			Kind:      domain.RelationKindFollowing,
-			Direction: "outgoing",
+			Kind:      kind,
+			Direction: direction,
 			State:     "active",
 			Entity:    &ent,
 			UpdatedAt: d.Now(),
@@ -729,6 +842,9 @@ func (d *Driver) resolveUploadBytes(ctx context.Context, ref domain.MediaRef) ([
 	case domain.MediaRefStateInline:
 		return ref.InlineBytes, filename, mimeType, nil
 	case domain.MediaRefStateBlob:
+		if d.Host().OpenMedia == nil {
+			return nil, "", "", domain.WrapError(domain.ErrInvalidArgument, "host OpenMedia unavailable")
+		}
 		rc, meta, err := d.Host().OpenMedia(ctx, ref)
 		if err != nil {
 			return nil, "", "", domain.NormalizeError(err)
@@ -746,7 +862,7 @@ func (d *Driver) resolveUploadBytes(ctx context.Context, ref domain.MediaRef) ([
 		}
 		return data, filename, mimeType, nil
 	case domain.MediaRefStateRemoteURL:
-		data, meta, err := providerkit.FetchSafeURL(ctx, nil, ref.RemoteURL, maxXiaohongshuMediaBytes)
+		data, meta, err := providerkit.FetchSafeURL(ctx, d.safeMediaClient(), ref.RemoteURL, maxXiaohongshuMediaBytes)
 		if err != nil {
 			return nil, "", "", err
 		}
@@ -759,9 +875,19 @@ func (d *Driver) resolveUploadBytes(ctx context.Context, ref domain.MediaRef) ([
 	}
 }
 
-func (d *Driver) createNoteInternal(ctx context.Context, kind domain.ContentKind, title, body string, media []domain.MediaRef, tags []string, isPrivate bool, scheduledAt time.Time, draftID string, isDraft bool) (domain.Publication, error) {
+func isVideoMediaRef(ref domain.MediaRef) bool {
+	lower := strings.ToLower(strings.TrimSpace(ref.MimeType))
+	if strings.HasPrefix(lower, "video/") {
+		return true
+	}
+	return lower == "" && isVideoFilename(ref.Filename)
+}
+
+func (d *Driver) createNoteInternal(ctx context.Context, kind domain.ContentKind, noteType, title, body string, media []domain.MediaRef, tags []string, isPrivate bool, scheduledAt time.Time, draftID string, isDraft bool) (domain.Publication, error) {
 	noteKind := "normal"
-	if kind == domain.ContentKindVideo || kind == domain.ContentKindShortVideo {
+	if strings.EqualFold(strings.TrimSpace(noteType), "video") || kind == domain.ContentKindVideo || kind == domain.ContentKindShortVideo {
+		noteKind = "video"
+	} else if (kind == domain.ContentKindPost || kind == domain.ContentKindUnspecified) && len(media) == 1 && isVideoMediaRef(media[0]) {
 		noteKind = "video"
 	}
 	mediaIDs := make([]string, 0, len(media))
@@ -802,14 +928,16 @@ func (d *Driver) PublishContent(ctx context.Context, req provider.PublishContent
 		return domain.Publication{}, err
 	}
 	isPrivate := extraBool(req.Extras, "xiaohongshu.is_private") || strings.EqualFold(req.Visibility, "private")
-	return d.createNoteInternal(ctx, req.Kind, req.Title, req.Body, req.Media, req.Tags, isPrivate, req.ScheduledAt, req.DraftID, false)
+	noteType := extraString(req.Extras, "xiaohongshu.note_type")
+	return d.createNoteInternal(ctx, req.Kind, noteType, req.Title, req.Body, req.Media, req.Tags, isPrivate, req.ScheduledAt, req.DraftID, false)
 }
 
 func (d *Driver) SaveRemoteDraft(ctx context.Context, req provider.SaveRemoteDraftRequest) (domain.ContentDraft, error) {
 	if err := d.RequireAuthenticated(); err != nil {
 		return domain.ContentDraft{}, err
 	}
-	n, err := d.createNoteInternal(ctx, req.Kind, req.Title, req.Body, req.Media, req.Tags, true, time.Time{}, req.DraftID, true)
+	noteType := extraString(req.Extras, "xiaohongshu.note_type")
+	n, err := d.createNoteInternal(ctx, req.Kind, noteType, req.Title, req.Body, req.Media, req.Tags, true, time.Time{}, req.DraftID, true)
 	if err != nil {
 		return domain.ContentDraft{}, err
 	}
@@ -1040,13 +1168,20 @@ func (d *Driver) UploadMedia(ctx context.Context, req provider.UploadMediaReques
 	if err != nil {
 		return domain.MediaRef{}, err
 	}
-	return domain.MediaRef{
-		ProviderMediaID: obj.FileID,
-		RemoteURL:       obj.URL,
-		MimeType:        defaultStr(obj.MimeType, mimeType),
-		Filename:        defaultStr(obj.Filename, filename),
-		SizeBytes:       int64(len(data)),
-	}, nil
+	ref := domain.MediaRef{
+		MimeType:  defaultStr(obj.MimeType, mimeType),
+		Filename:  defaultStr(obj.Filename, filename),
+		SizeBytes: int64(len(data)),
+	}
+	if obj.FileID != "" {
+		ref.ProviderMediaID = obj.FileID
+		if obj.URL != "" {
+			ref.Extras = domain.Extras{"xiaohongshu.media_url": obj.URL}
+		}
+	} else {
+		ref.RemoteURL = obj.URL
+	}
+	return ref, nil
 }
 
 func (d *Driver) DownloadMedia(ctx context.Context, ref domain.MediaRef) (io.ReadCloser, domain.BlobMeta, error) {
@@ -1065,9 +1200,12 @@ func (d *Driver) DownloadMedia(ctx context.Context, ref domain.MediaRef) (io.Rea
 		}, nil
 	}
 	if ref.State() == domain.MediaRefStateBlob {
+		if d.Host().OpenMedia == nil {
+			return nil, domain.BlobMeta{}, domain.WrapError(domain.ErrInvalidArgument, "host OpenMedia unavailable")
+		}
 		return d.Host().OpenMedia(ctx, ref)
 	}
-	target := defaultStr(ref.RemoteURL, ref.ProviderMediaID)
+	target := d.resolveMediaURL(ref)
 	obj, err := d.transport.DownloadMedia(ctx, target)
 	if err != nil {
 		return nil, domain.BlobMeta{}, err
@@ -1087,7 +1225,18 @@ func (d *Driver) ResolveMediaRef(_ context.Context, ref domain.MediaRef) (domain
 	if err := d.requireReadable(); err != nil {
 		return domain.MediaRef{}, err
 	}
-	return ref.Clone(), nil
+	if err := ref.Validate(); err != nil {
+		return domain.MediaRef{}, err
+	}
+	resolved := ref.Clone()
+	if resolved.State() == domain.MediaRefStateProviderID {
+		u := d.resolveMediaURL(resolved)
+		if strings.HasPrefix(u, "http://") || strings.HasPrefix(u, "https://") {
+			resolved.ProviderMediaID = ""
+			resolved.RemoteURL = u
+		}
+	}
+	return resolved, nil
 }
 
 // -----------------------------------------------------------------------------

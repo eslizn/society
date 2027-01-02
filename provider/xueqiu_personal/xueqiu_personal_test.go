@@ -686,3 +686,166 @@ func TestXueqiuFeedRealWorldSchemaAndFallbacks(t *testing.T) {
 		t.Fatalf("expected unauthenticated symbol/search/status fallback under /hq WAF, hit=%v res=%+v err=%v", hitPubSearch, pubRes, err)
 	}
 }
+
+func TestXueqiuWave2Fixes(t *testing.T) {
+	ctx := context.Background()
+	var (
+		hitHot       bool
+		hitFollowers bool
+		rejectAuth   bool
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/hq" || r.URL.Path == "/" {
+			http.SetCookie(w, &http.Cookie{Name: "xq_a_token", Value: "anon-tok"})
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/statuses/hot/listV2.json":
+			hitHot = true
+			_, _ = w.Write([]byte(`{"items":[{"original_status":{"id":1001,"user_id":12345,"text":"Hot feed fallback"}}]}`))
+		case "/statuses/show.json":
+			_, _ = w.Write([]byte(`{"id":1001,"user_id":12345,"title":"Moutai Note","text":"<p>Body</p>","like_count":12,"reply_count":3,"retweet_count":1,"fav_count":5,"view_count":99}`))
+		case "/statuses/original/show.json", "/user/show.json":
+			if rejectAuth || strings.Contains(r.Header.Get("Cookie"), "bad_tok") {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error_code":"400016","error_description":"invalid token"}`))
+				return
+			}
+			if r.URL.Path == "/user/show.json" {
+				_, _ = w.Write([]byte(`{"id":12345,"screen_name":"ValueInvestor"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"user":{"id":12345,"screen_name":"ValueInvestor","followers_count":100,"friends_count":20}}`))
+		case "/friendships/followers.json":
+			hitFollowers = true
+			_, _ = w.Write([]byte(`{"followers":[{"id":777,"screen_name":"FanUser"}]}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+
+	// 1. Guest read-only ListEntities(SubjectUser|SubjectSymbol) empty query and ListContent(home).
+	guestDrv, err := NewFactory(WithHTTPClient(srv.Client())).NewDriver(ctx, provider.AccountConfig{
+		AccountID: "xq-guest-w2",
+		Config: map[string]any{
+			"api_base_url":             srv.URL,
+			"web_base_url":             srv.URL,
+			"allow_anonymous_fallback": true,
+		},
+	}, provider.HostServices{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := guestDrv.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = guestDrv.Stop(ctx) }()
+
+	if res, err := guestDrv.(provider.EntityPort).ListEntities(ctx, provider.ListEntitiesRequest{Kind: domain.SubjectUser}); err != nil || len(res.Entities) != 0 {
+		t.Fatalf("guest ListEntities(user, '') = %+v err=%v, want empty nil err", res, err)
+	}
+	if res, err := guestDrv.(provider.EntityPort).ListEntities(ctx, provider.ListEntitiesRequest{Kind: domain.SubjectSymbol}); err != nil || len(res.Entities) != 0 {
+		t.Fatalf("guest ListEntities(symbol, '') = %+v err=%v, want empty nil err", res, err)
+	}
+	homeRes, err := guestDrv.(provider.ContentPort).ListContent(ctx, provider.ListContentRequest{Target: domain.FeedSubject("home")})
+	if err != nil || !hitHot || len(homeRes.Items) != 1 || homeRes.Items[0].PublicationID != "1001" {
+		t.Fatalf("guest ListContent(home) = %+v hitHot=%v err=%v", homeRes, hitHot, err)
+	}
+
+	// 2. GetMetrics(Publication) populates favorites and views.
+	metrics, err := guestDrv.(provider.InsightPort).GetMetrics(ctx, provider.GetMetricsRequest{
+		Subject: domain.PublicationSubject("1001", ""),
+	})
+	if err != nil {
+		t.Fatalf("GetMetrics(Publication) failed: %v", err)
+	}
+	if metrics.Counters["favorites"] != 5 || metrics.Counters["views"] != 99 {
+		t.Fatalf("expected favorites=5 views=99, got %+v", metrics.Counters)
+	}
+
+	// 3. Invalid SubmitAuth before mutation (missing login flags) and after failed GetOwnProfile rollback.
+	ch, err := guestDrv.(provider.AuthPort).StartAuth(ctx, provider.StartAuthRequest{Method: domain.AuthMethodTicket})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := guestDrv.(provider.AuthPort).SubmitAuth(ctx, domain.AuthSubmission{
+		SessionID: ch.SessionID,
+		Kind:      domain.AuthStepKindTicket,
+		Secret:    "xq_a_token=only_anon",
+	}); !errors.Is(err, domain.ErrAuthRequired) {
+		t.Fatalf("expected ErrAuthRequired for cookie without login flags, got %v", err)
+	}
+	rejectAuth = true
+	if _, err := guestDrv.(provider.AuthPort).SubmitAuth(ctx, domain.AuthSubmission{
+		SessionID: ch.SessionID,
+		Kind:      domain.AuthStepKindTicket,
+		Secret:    "xq_a_token=bad_tok; xq_is_login=1; u=99999",
+	}); !errors.Is(err, domain.ErrAuthRequired) {
+		t.Fatalf("expected ErrAuthRequired for rejected cookie, got %v", err)
+	}
+	if h := guestDrv.Health(ctx); h.SessionTier != domain.SessionTierGuestReadOnly {
+		t.Fatalf("expected rollback to guest_readonly, got %+v", h)
+	}
+	if gotCh, err := guestDrv.(provider.AuthPort).GetAuth(ctx, ch.SessionID); err != nil || gotCh.Kind != domain.AuthStepKindTicket {
+		t.Fatalf("expected authMgr session not preempted on failure, got %+v err=%v", gotCh, err)
+	}
+
+	// 4. Authenticated ListEntities(SubjectSelf), ListRelations(RelationKindFollower), and rollback preserving previous authed state.
+	rejectAuth = false
+	if _, err := guestDrv.(provider.AuthPort).SubmitAuth(ctx, domain.AuthSubmission{
+		SessionID: ch.SessionID,
+		Kind:      domain.AuthStepKindTicket,
+		Secret:    "xq_a_token=good_tok; xq_is_login=1; u=12345",
+	}); err != nil {
+		t.Fatalf("valid SubmitAuth failed: %v", err)
+	}
+	selfList, err := guestDrv.(provider.EntityPort).ListEntities(ctx, provider.ListEntitiesRequest{Kind: domain.SubjectSelf})
+	if err != nil || len(selfList.Entities) != 1 || selfList.Entities[0].Subject.Kind != domain.SubjectSelf {
+		t.Fatalf("ListEntities(SubjectSelf) = %+v err=%v", selfList, err)
+	}
+	followers, err := guestDrv.(provider.RelationPort).ListRelations(ctx, provider.ListRelationsRequest{Kind: domain.RelationKindFollower})
+	if err != nil || !hitFollowers || len(followers.Edges) != 1 || followers.Edges[0].Kind != domain.RelationKindFollower {
+		t.Fatalf("ListRelations(Follower) = %+v hit=%v err=%v", followers, hitFollowers, err)
+	}
+	// Rollback from authenticated to previous authenticated cookie on bad upgrade.
+	if _, err := guestDrv.(provider.AuthPort).SubmitAuth(ctx, domain.AuthSubmission{
+		Kind:   domain.AuthStepKindTicket,
+		Secret: "xq_a_token=bad_tok; xq_is_login=1; u=99999",
+	}); !errors.Is(err, domain.ErrAuthRequired) {
+		t.Fatalf("expected ErrAuthRequired on bad re-auth, got %v", err)
+	}
+	if guestDrv.Health(ctx).SessionTier != domain.SessionTierAuthenticated || guestDrv.(*Driver).transport.SelfUserID() != "12345" {
+		t.Fatalf("expected previous authenticated state preserved, health=%+v selfID=%q", guestDrv.Health(ctx), guestDrv.(*Driver).transport.SelfUserID())
+	}
+
+	// 5. stock_base_url present in configSchema & context cancellation preserved.
+	if !strings.Contains(string(NewFactory().Descriptor().ConfigSchema), `"stock_base_url"`) {
+		t.Fatalf("expected stock_base_url in configSchema")
+	}
+	if !errors.Is(wrapTransportError("op", context.Canceled), context.Canceled) {
+		t.Fatalf("expected context.Canceled preserved")
+	}
+	if !errors.Is(wrapTransportError("op", context.DeadlineExceeded), context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded preserved")
+	}
+
+	// 6. DownloadMedia sends Referer header.
+	var gotReferer string
+	mediaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotReferer = r.Header.Get("Referer")
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write([]byte("img-bytes"))
+	}))
+	defer mediaSrv.Close()
+	rc, _, err := guestDrv.(provider.MediaPort).DownloadMedia(ctx, domain.MediaRef{RemoteURL: mediaSrv.URL + "/a.png"})
+	if err != nil {
+		t.Fatalf("DownloadMedia failed: %v", err)
+	}
+	_ = rc.Close()
+	if gotReferer != srv.URL+"/" {
+		t.Fatalf("expected Referer %q on DownloadMedia, got %q", srv.URL+"/", gotReferer)
+	}
+}

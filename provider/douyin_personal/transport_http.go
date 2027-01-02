@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -17,9 +18,10 @@ import (
 	"time"
 
 	"github.com/eslizn/society/core/domain"
+	"github.com/eslizn/society/core/providerkit"
 )
 
-const maxDYMediaBytes = 32 * 1024 * 1024
+const maxDYMediaBytes = maxDouyinMediaBytes
 
 type dyCredSnapshot struct {
 	cookie                    string
@@ -48,10 +50,11 @@ func (s dyCredSnapshot) cookieHeader() string {
 // HTTPWebTransport implements WebTransport against Douyin Web, Creator Center,
 // Passport, IM, and Volcengine ImageX/VOD HTTP endpoints.
 type HTTPWebTransport struct {
-	cfg    WebConfig
-	client *http.Client
-	signer RequestSigner
-	now    func() time.Time
+	cfg        WebConfig
+	client     *http.Client
+	customHTTP bool
+	signer     RequestSigner
+	now        func() time.Time
 
 	mu                        sync.RWMutex
 	cookie                    string
@@ -102,6 +105,41 @@ func NewHTTPWebTransport(cfg WebConfig, client *http.Client, signer RequestSigne
 		bdTicketGuardREEPublicKey: cfg.BDTicketGuardREEPublicKey,
 		sessionDTrait:             cfg.SessionDTrait,
 	}
+}
+
+func (h *HTTPWebTransport) safeMediaClient() *http.Client {
+	if h.customHTTP {
+		return h.client
+	}
+	return nil
+}
+
+func (h *HTTPWebTransport) getCredentials() WebCredentials {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return WebCredentials{
+		Cookie:                    h.cookie,
+		MSToken:                   h.msToken,
+		TTWID:                     h.ttwid,
+		WebID:                     h.webID,
+		SecUID:                    h.secUID,
+		BDTicketGuardClientData:   h.bdTicketGuardClientData,
+		BDTicketGuardREEPublicKey: h.bdTicketGuardREEPublicKey,
+		SessionDTrait:             h.sessionDTrait,
+	}
+}
+
+func (h *HTTPWebTransport) replaceCredentials(creds WebCredentials) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.cookie = creds.Cookie
+	h.msToken = creds.MSToken
+	h.ttwid = creds.TTWID
+	h.webID = creds.WebID
+	h.secUID = creds.SecUID
+	h.bdTicketGuardClientData = creds.BDTicketGuardClientData
+	h.bdTicketGuardREEPublicKey = creds.BDTicketGuardREEPublicKey
+	h.sessionDTrait = creds.SessionDTrait
 }
 
 func (h *HTTPWebTransport) SetCredentials(_ context.Context, creds WebCredentials) error {
@@ -1152,12 +1190,22 @@ func (h *HTTPWebTransport) fetchUploadSTS(ctx context.Context) (WebUploadSTS, er
 	return sts, nil
 }
 
+func isVideoFilename(filename string) bool {
+	switch path.Ext(strings.ToLower(strings.TrimSpace(filename))) {
+	case ".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v", ".flv":
+		return true
+	default:
+		return false
+	}
+}
+
 func (h *HTTPWebTransport) UploadMedia(ctx context.Context, filename, mimeType string, data []byte, purpose string) (WebMediaObject, error) {
 	sts, err := h.fetchUploadSTS(ctx)
 	if err != nil {
 		return WebMediaObject{}, err
 	}
-	isVideo := strings.HasPrefix(strings.ToLower(mimeType), "video/") || purpose == "video" || purpose == string(domain.ContentKindShortVideo)
+	lowerMime := strings.ToLower(strings.TrimSpace(mimeType))
+	isVideo := strings.HasPrefix(lowerMime, "video/") || (!strings.HasPrefix(lowerMime, "image/") && (purpose == "video" || purpose == string(domain.ContentKindShortVideo) || (lowerMime == "" && isVideoFilename(filename))))
 	service := VolcImageXService
 	gatewayBase := h.cfg.ImageXBaseURL
 	applyAction := "ApplyImageUpload"
@@ -1277,9 +1325,13 @@ func (h *HTTPWebTransport) UploadMedia(ctx context.Context, filename, mimeType s
 	if err := h.doVolc(ctx, http.MethodPost, gatewayBase, commitQ, commitHdr, commitBody, nil); err != nil {
 		return WebMediaObject{}, err
 	}
+	mediaBase := uploadHost
+	if !strings.HasPrefix(mediaBase, "http://") && !strings.HasPrefix(mediaBase, "https://") {
+		mediaBase = "https://" + mediaBase
+	}
 	return WebMediaObject{
 		URI:      storeURI,
-		URL:      "https://" + strings.TrimPrefix(strings.TrimPrefix(uploadHost, "https://"), "http://") + "/" + storeURI,
+		URL:      strings.TrimRight(mediaBase, "/") + "/" + strings.TrimLeft(storeURI, "/"),
 		Filename: filename,
 		MimeType: mimeType,
 	}, nil
@@ -1335,33 +1387,25 @@ func (h *HTTPWebTransport) doVolc(ctx context.Context, method, baseURL string, q
 }
 
 func (h *HTTPWebTransport) DownloadMedia(ctx context.Context, uriOrURL string) (WebMediaObject, error) {
-	if !strings.HasPrefix(uriOrURL, "http://") && !strings.HasPrefix(uriOrURL, "https://") {
+	rawURL := strings.TrimSpace(uriOrURL)
+	if !strings.HasPrefix(rawURL, "http://") && !strings.HasPrefix(rawURL, "https://") {
 		return WebMediaObject{}, domain.WrapError(domain.ErrInvalidArgument, "download target must be an http/https URL")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, uriOrURL, nil)
+	headers := http.Header{}
+	if h.cfg.UserAgent != "" {
+		headers.Set("User-Agent", h.cfg.UserAgent)
+	}
+	if h.cfg.APIBaseURL != "" {
+		headers.Set("Referer", h.cfg.APIBaseURL+"/")
+	}
+	data, meta, _, err := providerkit.FetchSafeURLWithHeaders(ctx, h.safeMediaClient(), rawURL, maxDYMediaBytes, headers)
 	if err != nil {
-		return WebMediaObject{}, domain.WrapError(domain.ErrInvalidArgument, "invalid download URL")
-	}
-	h.applyBrowserHeadersFromSnap(req, h.cfg.APIBaseURL+"/", false, h.snapshotCreds())
-	resp, err := h.client.Do(req)
-	if err != nil {
-		return WebMediaObject{}, wrapTransportError("download media", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode >= 400 {
-		return WebMediaObject{}, mapWebError(resp.StatusCode, 0, "failed to download Douyin media", resp.Header, h.now())
-	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxDYMediaBytes+1))
-	if err != nil {
-		return WebMediaObject{}, wrapTransportError("read media", err)
-	}
-	if len(data) > maxDYMediaBytes {
-		return WebMediaObject{}, domain.WrapError(domain.ErrPayloadTooLarge, "douyin media exceeds 32 MiB limit")
+		return WebMediaObject{}, err
 	}
 	return WebMediaObject{
-		URI:      uriOrURL,
-		URL:      uriOrURL,
-		MimeType: resp.Header.Get("Content-Type"),
+		URI:      rawURL,
+		URL:      rawURL,
+		MimeType: meta.MimeType,
 		Data:     data,
 	}, nil
 }
@@ -1434,12 +1478,39 @@ func (h *HTTPWebTransport) DeleteAweme(ctx context.Context, awemeID string) erro
 	return h.doSigned(ctx, http.MethodPost, h.cfg.CreatorBaseURL, "/web/api/media/aweme/delete/", url.Values{}, body, "application/json", h.cfg.CreatorBaseURL+"/", true, true, nil)
 }
 
+func parseRawFolderID(raw json.RawMessage) string {
+	s := strings.TrimSpace(string(raw))
+	if s == "" || s == "null" || s == "0" || s == `""` {
+		return ""
+	}
+	if strings.HasPrefix(s, `"`) && strings.HasSuffix(s, `"`) {
+		var str string
+		if json.Unmarshal(raw, &str) == nil {
+			return strings.TrimSpace(str)
+		}
+	}
+	if n, err := strconv.ParseUint(s, 10, 64); err == nil {
+		if n == 0 {
+			return ""
+		}
+		return strconv.FormatUint(n, 10)
+	}
+	if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+		if n == 0 {
+			return ""
+		}
+		return strconv.FormatInt(n, 10)
+	}
+	return s
+}
+
 func (h *HTTPWebTransport) ListCollectionFolders(ctx context.Context) ([]WebCollectionFolder, error) {
 	var resp struct {
 		CollectsList []struct {
-			CollectsIDStr string `json:"collects_id_str"`
-			CollectsName  string `json:"collects_name"`
-			TotalNumber   int64  `json:"total_number"`
+			CollectsIDStr string          `json:"collects_id_str"`
+			CollectsID    json.RawMessage `json:"collects_id"`
+			CollectsName  string          `json:"collects_name"`
+			TotalNumber   int64           `json:"total_number"`
 		} `json:"collects_list"`
 	}
 	if err := h.doSigned(ctx, http.MethodGet, h.cfg.APIBaseURL, "/aweme/v1/web/collects/list/", url.Values{}, nil, "", h.cfg.APIBaseURL+"/", false, false, &resp); err != nil {
@@ -1448,7 +1519,7 @@ func (h *HTTPWebTransport) ListCollectionFolders(ctx context.Context) ([]WebColl
 	out := make([]WebCollectionFolder, 0, len(resp.CollectsList))
 	for _, f := range resp.CollectsList {
 		out = append(out, WebCollectionFolder{
-			FolderID:  f.CollectsIDStr,
+			FolderID:  defaultStr(f.CollectsIDStr, parseRawFolderID(f.CollectsID)),
 			Name:      f.CollectsName,
 			ItemCount: f.TotalNumber,
 		})
@@ -1456,22 +1527,34 @@ func (h *HTTPWebTransport) ListCollectionFolders(ctx context.Context) ([]WebColl
 	return out, nil
 }
 
-func (h *HTTPWebTransport) ListFavorites(ctx context.Context, _ string, pageSize int32, pageToken string) ([]WebAweme, string, error) {
-	secUID, err := h.ensureSelfSecUID(ctx, "")
-	if err != nil {
-		return nil, "", err
-	}
-	q := url.Values{
-		"sec_user_id": {secUID},
-		"max_cursor":  {defaultStr(pageToken, "0")},
-		"count":       {strconv.Itoa(int(maxInt32(pageSize, 18)))},
+func (h *HTTPWebTransport) ListFavorites(ctx context.Context, folderID string, pageSize int32, pageToken string) ([]WebAweme, string, error) {
+	path := "/aweme/v1/web/aweme/favorite/"
+	var q url.Values
+	if fid := strings.TrimSpace(folderID); fid != "" {
+		path = "/aweme/v1/web/collects/video/list/"
+		q = url.Values{
+			"collects_id": {fid},
+			"cursor":      {defaultStr(pageToken, "0")},
+			"count":       {strconv.Itoa(int(maxInt32(pageSize, 18)))},
+		}
+	} else {
+		secUID, err := h.ensureSelfSecUID(ctx, "")
+		if err != nil {
+			return nil, "", err
+		}
+		q = url.Values{
+			"sec_user_id": {secUID},
+			"max_cursor":  {defaultStr(pageToken, "0")},
+			"count":       {strconv.Itoa(int(maxInt32(pageSize, 18)))},
+		}
 	}
 	var resp struct {
 		AwemeList []rawDYAweme `json:"aweme_list"`
 		HasMore   any          `json:"has_more"`
 		MaxCursor int64        `json:"max_cursor"`
+		Cursor    int64        `json:"cursor"`
 	}
-	if err := h.doSigned(ctx, http.MethodGet, h.cfg.APIBaseURL, "/aweme/v1/web/aweme/favorite/", q, nil, "", h.cfg.APIBaseURL+"/", false, false, &resp); err != nil {
+	if err := h.doSigned(ctx, http.MethodGet, h.cfg.APIBaseURL, path, q, nil, "", h.cfg.APIBaseURL+"/", false, false, &resp); err != nil {
 		return nil, "", err
 	}
 	out := make([]WebAweme, 0, len(resp.AwemeList))
@@ -1481,10 +1564,16 @@ func (h *HTTPWebTransport) ListFavorites(ctx context.Context, _ string, pageSize
 		out = append(out, aw)
 	}
 	next := ""
-	if parseHasMore(resp.HasMore) && resp.MaxCursor > 0 {
-		cand := strconv.FormatInt(resp.MaxCursor, 10)
-		if cand != pageToken {
-			next = cand
+	if parseHasMore(resp.HasMore) {
+		c := resp.MaxCursor
+		if c == 0 {
+			c = resp.Cursor
+		}
+		if c > 0 {
+			cand := strconv.FormatInt(c, 10)
+			if cand != pageToken {
+				next = cand
+			}
 		}
 	}
 	return out, next, nil

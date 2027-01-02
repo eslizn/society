@@ -1,8 +1,12 @@
 package xweb
 
 import (
+	"bytes"
 	"context"
+	"net/http"
+	"slices"
 	"strings"
+	"sync"
 
 	"github.com/eslizn/society/core/capability"
 	"github.com/eslizn/society/core/domain"
@@ -10,6 +14,8 @@ import (
 	"github.com/eslizn/society/core/providerkit"
 	"github.com/eslizn/society/core/seam/provider"
 )
+
+const maxCachedMediaEntries = 16
 
 // Driver implements AccountDriver and 10 domain ports for unified x.web.
 type Driver struct {
@@ -20,9 +26,14 @@ type Driver struct {
 	providerkit.UnimplementedCollectionPort
 	providerkit.UnimplementedTaxonomyPort
 
-	cfg     Config
-	tr      *httpTransport
-	authMgr *providerkit.AuthSessionManager
+	cfg        Config
+	tr         *httpTransport
+	authMgr    *providerkit.AuthSessionManager
+	customHTTP bool
+
+	mediaMu    sync.Mutex
+	mediaCache map[string][]byte
+	mediaOrder []string
 }
 
 var (
@@ -39,7 +50,7 @@ var (
 	_ provider.InsightPort     = (*Driver)(nil)
 )
 
-func newDriver(desc provider.ProviderDescriptor, acctCfg provider.AccountConfig, parsed Config, host provider.HostServices, tr *httpTransport) *Driver {
+func newDriver(desc provider.ProviderDescriptor, acctCfg provider.AccountConfig, parsed Config, host provider.HostServices, tr *httpTransport, customHTTP bool) *Driver {
 	if acctCfg.AccountID == "" {
 		acctCfg.AccountID = "x-web"
 	}
@@ -54,7 +65,62 @@ func newDriver(desc provider.ProviderDescriptor, acctCfg provider.AccountConfig,
 		cfg:        parsed,
 		tr:         tr,
 		authMgr:    providerkit.NewAuthSessionManager(acctCfg.AccountID, host.Now),
+		customHTTP: customHTTP,
 	}
+}
+
+func (d *Driver) safeMediaClient() *http.Client {
+	if d.customHTTP {
+		return d.tr.client
+	}
+	return nil
+}
+
+func (d *Driver) cacheMediaBytes(mediaID string, data []byte) {
+	if mediaID == "" || len(data) == 0 {
+		return
+	}
+	cp := bytes.Clone(data)
+	d.mediaMu.Lock()
+	defer d.mediaMu.Unlock()
+	if d.mediaCache == nil {
+		d.mediaCache = make(map[string][]byte, maxCachedMediaEntries)
+	}
+	if _, exists := d.mediaCache[mediaID]; exists {
+		d.mediaCache[mediaID] = cp
+		if idx := slices.Index(d.mediaOrder, mediaID); idx >= 0 {
+			d.mediaOrder = append(d.mediaOrder[:idx], d.mediaOrder[idx+1:]...)
+		}
+		d.mediaOrder = append(d.mediaOrder, mediaID)
+		return
+	}
+	for len(d.mediaOrder) >= maxCachedMediaEntries {
+		evict := d.mediaOrder[0]
+		d.mediaOrder = d.mediaOrder[1:]
+		delete(d.mediaCache, evict)
+	}
+	d.mediaCache[mediaID] = cp
+	d.mediaOrder = append(d.mediaOrder, mediaID)
+}
+
+func (d *Driver) cachedMediaBytes(mediaID string) ([]byte, bool) {
+	if mediaID == "" {
+		return nil, false
+	}
+	d.mediaMu.Lock()
+	defer d.mediaMu.Unlock()
+	b, ok := d.mediaCache[mediaID]
+	if !ok || len(b) == 0 {
+		return nil, false
+	}
+	return bytes.Clone(b), true
+}
+
+func (d *Driver) clearMediaCache() {
+	d.mediaMu.Lock()
+	clear(d.mediaCache)
+	d.mediaOrder = nil
+	d.mediaMu.Unlock()
 }
 
 func (d *Driver) Start(ctx context.Context) error {
@@ -71,6 +137,7 @@ func (d *Driver) Stop(ctx context.Context) error {
 		return wrapTransportError(ctx.Err())
 	}
 	d.authMgr.Reset()
+	d.clearMediaCache()
 	d.MarkStopped("stopped")
 	return nil
 }

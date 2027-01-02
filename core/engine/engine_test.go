@@ -31,12 +31,14 @@ type fakeDriver struct {
 	providerkit.UnimplementedMediaPort
 	providerkit.UnimplementedInsightPort
 
-	uploadCalls atomic.Int32
-	sendCalls   atomic.Int32
-	pubCalls    atomic.Int32
-	pubErr      error
-	feedItems   []domain.Publication
-	mediaSeen   domain.MediaRef
+	uploadCalls    atomic.Int32
+	uploadPurposes []string
+	sendCalls      atomic.Int32
+	pubCalls       atomic.Int32
+	pubErr         error
+	feedItems      []domain.Publication
+	mediaSeen      domain.MediaRef
+	coverSeen      *domain.MediaRef
 }
 
 type fakeFactory struct {
@@ -72,6 +74,7 @@ func (d *fakeDriver) ResolveCapabilities(context.Context) capability.Report {
 
 func (d *fakeDriver) UploadMedia(_ context.Context, req provider.UploadMediaRequest) (domain.MediaRef, error) {
 	n := d.uploadCalls.Add(1)
+	d.uploadPurposes = append(d.uploadPurposes, req.Purpose)
 	data, _ := io.ReadAll(req.Reader)
 	return domain.MediaRef{ProviderMediaID: "pm-" + string(rune('0'+n)), SizeBytes: int64(len(data))}, nil
 }
@@ -99,6 +102,7 @@ func (d *fakeDriver) PublishContent(_ context.Context, req provider.PublishConte
 	if len(req.Media) > 0 {
 		d.mediaSeen = req.Media[0]
 	}
+	d.coverSeen = req.Cover
 	return domain.Publication{
 		Subject:       domain.PublicationSubject("p1", ""),
 		PublicationID: "p1",
@@ -142,7 +146,7 @@ func newTestEngine(t *testing.T, now func() time.Time, policy provider.MediaPoli
 			DisplayName:   "Fake Test",
 			StaticCaps: capability.NewSet(
 				capability.MessagingSend, capability.MessagingMarkRead,
-				capability.PublishText, capability.PublishImage, capability.PublishRemoteDraft,
+				capability.PublishText, capability.PublishImage, capability.PublishVideo, capability.PublishRemoteDraft,
 				capability.ContentRead, capability.MediaUpload,
 			),
 			MediaPolicy: policy,
@@ -358,5 +362,43 @@ func TestEngineDraftModeAndBoundedScheduleFailure(t *testing.T) {
 	doneDraft, err := eng.GetDraft(context.Background(), "a1", "d-retry")
 	if err != nil || doneDraft.State != domain.DraftStatePublished || doneDraft.AttemptCount != 2 {
 		t.Fatalf("expected published on attempt 2, got %+v err=%v", doneDraft, err)
+	}
+}
+
+func TestPublishPreUploadPreservesMetadataAndSplitsCover(t *testing.T) {
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	var fac *fakeFactory
+	eng, drv := newTestEngine(t, func() time.Time { return now }, provider.MediaPolicy{AutoPreUpload: true}, &fac)
+	defer func() { _ = eng.Shutdown(context.Background()) }()
+	_ = fac
+	if _, err := eng.PublishContent(context.Background(), "a1", provider.PublishContentRequest{
+		Body: "video post",
+		Media: []domain.MediaRef{{
+			InlineBytes: []byte("fake-mp4"),
+			Filename:    "clip.mp4",
+			Width:       1920,
+			Height:      1080,
+			DurationMs:  5000,
+			Extras:      domain.Extras{"fake.alt": "sample alt"},
+		}},
+		Cover: &domain.MediaRef{
+			InlineBytes: []byte("fake-jpg"),
+			Filename:    "cover.jpg",
+			MimeType:    "image/jpeg",
+		},
+	}); err != nil {
+		t.Fatalf("PublishContent: %v", err)
+	}
+	if len(drv.uploadPurposes) != 2 || drv.uploadPurposes[0] != "video" || drv.uploadPurposes[1] != "thumb" {
+		t.Fatalf("unexpected upload purposes: %v", drv.uploadPurposes)
+	}
+	if alt, ok := drv.mediaSeen.Extras.GetString("fake.alt"); !ok || alt != "sample alt" {
+		t.Fatalf("caller MediaRef.Extras lost: %+v", drv.mediaSeen.Extras)
+	}
+	if drv.mediaSeen.Width != 1920 || drv.mediaSeen.Height != 1080 || drv.mediaSeen.DurationMs != 5000 {
+		t.Fatalf("caller MediaRef dimensions lost: %+v", drv.mediaSeen)
+	}
+	if drv.coverSeen == nil || drv.coverSeen.ProviderMediaID == "" {
+		t.Fatalf("expected pre-uploaded cover, got %+v", drv.coverSeen)
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -202,6 +203,8 @@ func NewOAuth2Manager(
 	}
 }
 
+const maxPendingPKCE = 64
+
 // BeginPKCE creates a state + PKCE S256 challenge/verifier pair stored for ttl.
 func (m *OAuth2Manager) BeginPKCE(ttl time.Duration) (state, challenge, verifier string, err error) {
 	if ttl <= 0 {
@@ -220,10 +223,43 @@ func (m *OAuth2Manager) BeginPKCE(ttl time.Duration) (state, challenge, verifier
 	sum := sha256.Sum256([]byte(verifier))
 	challenge = base64.RawURLEncoding.EncodeToString(sum[:])
 
+	now := m.now()
 	m.mu.Lock()
-	m.pendingPKCE[state] = pkceEntry{verifier: verifier, expiresAt: m.now().Add(ttl)}
+	for k, e := range m.pendingPKCE {
+		if !e.expiresAt.IsZero() && !now.Before(e.expiresAt) {
+			delete(m.pendingPKCE, k)
+		}
+	}
+	for len(m.pendingPKCE) >= maxPendingPKCE {
+		var oldestKey string
+		var oldestTime time.Time
+		first := true
+		for k, e := range m.pendingPKCE {
+			if first || e.expiresAt.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = e.expiresAt
+				first = false
+			}
+		}
+		if first {
+			break
+		}
+		delete(m.pendingPKCE, oldestKey)
+	}
+	m.pendingPKCE[state] = pkceEntry{verifier: verifier, expiresAt: now.Add(ttl)}
 	m.mu.Unlock()
 	return state, challenge, verifier, nil
+}
+
+// CancelPKCE removes a pending PKCE entry (or all entries when state is empty).
+func (m *OAuth2Manager) CancelPKCE(state string) {
+	m.mu.Lock()
+	if state == "" {
+		clear(m.pendingPKCE)
+	} else {
+		delete(m.pendingPKCE, state)
+	}
+	m.mu.Unlock()
 }
 
 // ConsumePKCE validates and consumes a previously issued OAuth state token.
@@ -241,12 +277,18 @@ func (m *OAuth2Manager) ConsumePKCE(state string) (string, error) {
 
 // SetTokens stores tokens and optionally invokes persistFn.
 func (m *OAuth2Manager) SetTokens(ctx context.Context, tok OAuthTokens, patch map[string]any) error {
+	return m.SetTokensAndClear(ctx, tok, patch, nil)
+}
+
+// SetTokensAndClear stores tokens and optionally invokes persistFn with both
+// patch updates and clearKeys for omitted credentials.
+func (m *OAuth2Manager) SetTokensAndClear(ctx context.Context, tok OAuthTokens, patch map[string]any, clearKeys []string) error {
 	m.mu.Lock()
 	m.tokens = tok
 	persist := m.persistFn
 	m.mu.Unlock()
-	if persist != nil && len(patch) > 0 {
-		return persist(ctx, maps.Clone(patch), nil)
+	if persist != nil && (len(patch) > 0 || len(clearKeys) > 0) {
+		return persist(ctx, maps.Clone(patch), slices.Clone(clearKeys))
 	}
 	return nil
 }
@@ -258,10 +300,11 @@ func (m *OAuth2Manager) Tokens() OAuthTokens {
 	return m.tokens
 }
 
-// Clear clears current tokens and notifies persistFn with clearKeys.
+// Clear clears current tokens and pending PKCE entries, and notifies persistFn with clearKeys.
 func (m *OAuth2Manager) Clear(ctx context.Context, clearKeys []string) error {
 	m.mu.Lock()
 	m.tokens = OAuthTokens{}
+	clear(m.pendingPKCE)
 	persist := m.persistFn
 	m.mu.Unlock()
 	if persist != nil && len(clearKeys) > 0 {

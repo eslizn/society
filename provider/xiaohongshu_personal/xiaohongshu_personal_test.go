@@ -14,8 +14,10 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -208,11 +210,16 @@ func newMockXHSServer(t *testing.T, mu *sync.Mutex, seen map[string]bool) *httpt
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/api/sns/web/v2/user/me":
+			if strings.Contains(r.Header.Get("Cookie"), "web_session=bad-ws") {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"success":false,"code":-100,"msg":"invalid session"}`))
+				return
+			}
 			_, _ = w.Write([]byte(`{"success":true,"code":0,"data":{"user_id":"self-1","red_id":"self_red","nickname":"Self","guest":false}}`))
 		case "/api/sns/web/v1/user/otherinfo":
 			_, _ = w.Write([]byte(`{"success":true,"code":0,"data":{"basic_info":{"nickname":"Alice","red_id":"alice123"},"interactions":[{"type":"fans","count":"42"}]}}`))
 		case "/api/sns/web/v1/you/connections":
-			_, _ = w.Write([]byte(`{"success":true,"code":0,"data":{"connections":[{"user_id":"u2","nickname":"Bob","red_id":"bob1"}],"has_more":false}}`))
+			_, _ = w.Write([]byte(`{"success":true,"code":0,"data":{"message_list":[{"user":{"userid":"u2","nickname":"Bob","images":"https://img/bob.png"}}],"has_more":false}}`))
 		case "/api/sns/web/v1/homefeed":
 			_, _ = w.Write([]byte(`{"success":true,"code":0,"data":{"items":[{"id":"n1","xsec_token":"xt-tok-1","note_card":{"note_id":"n1","type":"normal","display_title":"Hello","desc":"World","user":{"user_id":"u2","nickname":"Bob"}}}],"has_more":false}}`))
 		case "/api/sns/web/v1/feed":
@@ -221,6 +228,10 @@ func newMockXHSServer(t *testing.T, mu *sync.Mutex, seen map[string]bool) *httpt
 			_, _ = w.Write([]byte(`{"success":true,"code":0,"data":{"comments":[{"id":"cm1","content":"Nice","user_info":{"user_id":"u2","nickname":"Bob"}}],"has_more":false}}`))
 		case "/api/sns/web/v1/login/qrcode/create":
 			_, _ = w.Write([]byte(`{"success":true,"code":0,"data":{"qr_id":"qr-1","code":"code-1","url":"https://www.xiaohongshu.com/qr"}}`))
+		case "/api/sns/web/v1/login/qrcode/status":
+			_, _ = w.Write([]byte(`{"success":true,"code":0,"data":{"code_status":0}}`))
+		case "/api/qrcode/userinfo":
+			_, _ = w.Write([]byte(`{"success":true,"code":0,"data":{"codeStatus":0}}`))
 		case "/api/sns/web/v1/note/like", "/api/sns/web/v1/note/untop", "/api/sns/web/v1/comment/untop", "/api/sns/web/v1/note/delete":
 			_, _ = w.Write([]byte(`{"success":true,"code":0,"data":{}}`))
 		case "/api/sns/web/v2/note/collect/page":
@@ -244,9 +255,14 @@ func newMockXHSServer(t *testing.T, mu *sync.Mutex, seen map[string]bool) *httpt
 		case "/crawler/note/comments":
 			_, _ = w.Write([]byte(`{"data":{"data":{"comments":[{"id":"cm1","content":"Nice","user_info":{"user_id":"u2","nickname":"Bob"}}],"has_more":false}}}`))
 		case "/crawler/search/notes":
-			_, _ = w.Write([]byte(`{"data":{"data":{"data":{"items":[{"id":"n2","xsec_token":"xt-gw-2","note_card":{"note_id":"n2","title":"Found"}}]}}}}`))
+			_, _ = w.Write([]byte(`{"data":{"data":{"data":{"items":[{"id":"n2","xsec_token":"xt-gw-2","note_card":{"note_id":"n2","title":"Found","user":{"user_id":"u-gw","nickname":"GWAuthor"}}},{"id":"n3","xsec_token":"xt-gw-3","note_card":{"note_id":"n3","title":"Found 2","user":{"user_id":"u-gw","nickname":"GWAuthor"}}},{"id":"n4","xsec_token":"xt-gw-4","note_card":{"note_id":"n4","title":"Found 3","user":{"user_id":"u-gw2","nickname":"GWAuthor2"}}}]}}}}`))
 		default:
 			if strings.HasPrefix(r.URL.Path, "/f1") {
+				if r.Method == http.MethodGet {
+					w.Header().Set("Content-Type", "image/png")
+					_, _ = w.Write([]byte("xhs-img"))
+					return
+				}
 				w.WriteHeader(http.StatusOK)
 				return
 			}
@@ -964,6 +980,313 @@ func TestXiaohongshuFullColdStartQRChain(t *testing.T) {
 		}
 		if !found {
 			t.Errorf("missing expected cold-start step %q in %v", wantStep, steps)
+		}
+	}
+}
+
+func TestXiaohongshuWave2ContractAndSecurity(t *testing.T) {
+	ctx := context.Background()
+	srv := newMockXHSServer(t, nil, nil)
+	defer srv.Close()
+
+	// ExtraSchemas check.
+	desc := NewFactory().Descriptor()
+	hasScope := func(key, scope string) bool {
+		for _, s := range desc.ExtraSchemas {
+			if s.Key == key && s.Scope == scope {
+				return true
+			}
+		}
+		return false
+	}
+	for _, k := range []string{"xiaohongshu.search_sort", "xiaohongshu.search_note_type", "xiaohongshu.feed_category", "xiaohongshu.use_data_gateway"} {
+		if !hasScope(k, "publication") {
+			t.Errorf("expected %s in publication scope", k)
+		}
+	}
+	if !hasScope("xiaohongshu.xsec_token", "comment") {
+		t.Errorf("expected xiaohongshu.xsec_token in comment scope")
+	}
+	if !hasScope("xiaohongshu.note_id", "collection") {
+		t.Errorf("expected xiaohongshu.note_id in collection scope")
+	}
+
+	// GuestReadOnly ListEntities(SubjectUser).
+	drvGW, err := NewFactory(WithHTTPClient(srv.Client())).NewDriver(ctx, provider.AccountConfig{
+		AccountID: "xhs-gw-w2",
+		Config: map[string]any{
+			"api_base_url":         srv.URL,
+			"data_gateway_url":     srv.URL,
+			"data_gateway_api_key": "gw-key",
+		},
+	}, provider.HostServices{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := drvGW.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = drvGW.Stop(ctx) }()
+
+	emptyUsers, err := drvGW.(provider.EntityPort).ListEntities(ctx, provider.ListEntitiesRequest{Kind: domain.SubjectUser})
+	if err != nil || len(emptyUsers.Entities) != 0 {
+		t.Fatalf("expected empty entities in GuestReadOnly with empty query, got %+v err=%v", emptyUsers, err)
+	}
+	searchUsers, err := drvGW.(provider.EntityPort).ListEntities(ctx, provider.ListEntitiesRequest{Kind: domain.SubjectUser, Query: "coffee"})
+	if err != nil || len(searchUsers.Entities) != 2 {
+		t.Fatalf("expected 2 distinct authors in GuestReadOnly query, got %+v err=%v", searchUsers, err)
+	}
+	if searchUsers.Entities[0].Subject.ID != "u-gw" || searchUsers.Entities[1].Subject.ID != "u-gw2" {
+		t.Fatalf("unexpected guest authors: %+v", searchUsers.Entities)
+	}
+
+	// Authenticated driver checks.
+	drv, err := NewFactory(WithHTTPClient(srv.Client())).NewDriver(ctx, provider.AccountConfig{
+		AccountID: "xhs-auth-w2",
+		Config: map[string]any{
+			"cookie":           "web_session=good-ws; a1=a1val",
+			"api_base_url":     srv.URL,
+			"web_base_url":     srv.URL,
+			"sec_base_url":     srv.URL,
+			"creator_base_url": srv.URL,
+			"upload_base_url":  srv.URL,
+		},
+	}, provider.HostServices{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := drv.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = drv.Stop(ctx) }()
+
+	// Empty phone in StartAuth(AuthMethodCode) returns ErrInvalidArgument.
+	auth := drv.(provider.AuthPort)
+	if _, err := auth.StartAuth(ctx, provider.StartAuthRequest{Method: domain.AuthMethodCode}); !errors.Is(err, domain.ErrInvalidArgument) {
+		t.Fatalf("expected ErrInvalidArgument for empty phone, got %v", err)
+	}
+
+	// Invalid web_session ticket fails, rolls back state, and does not preempt active QR session.
+	qrCh, err := auth.StartAuth(ctx, provider.StartAuthRequest{Method: domain.AuthMethodQR, Params: map[string]any{"auth_poll_interval_ms": 5000}})
+	if err != nil {
+		t.Fatalf("StartAuth QR failed: %v", err)
+	}
+	if _, err := auth.SubmitAuth(ctx, domain.AuthSubmission{Kind: domain.AuthStepKindTicket, Secret: "web_session=bad-ws; a1=bad-a1"}); !errors.Is(err, domain.ErrAuthRequired) {
+		t.Fatalf("expected ErrAuthRequired for bad web_session, got %v", err)
+	}
+	if cur, err := auth.GetAuth(ctx, qrCh.SessionID); err != nil || cur.Kind.IsTerminal() {
+		t.Fatalf("invalid web_session must not preempt active QR session: cur=%+v err=%v", cur, err)
+	}
+	ss, _ := auth.SessionState(ctx)
+	if !strings.Contains(fmt.Sprint(ss.Patch["cookie"]), "web_session=good-ws") {
+		t.Fatalf("expected rollback to good-ws cookie, got %#v", ss.Patch)
+	}
+	_ = auth.CancelAuth(ctx, qrCh.SessionID)
+
+	// ListEntities(SubjectSelf) & ListRelations(Follower).
+	selfList, err := drv.(provider.EntityPort).ListEntities(ctx, provider.ListEntitiesRequest{Kind: domain.SubjectSelf})
+	if err != nil || len(selfList.Entities) != 1 || selfList.Entities[0].Subject.Kind != domain.SubjectSelf {
+		t.Fatalf("ListEntities(SubjectSelf) unexpected: %+v err=%v", selfList, err)
+	}
+	followers, err := drv.(provider.RelationPort).ListRelations(ctx, provider.ListRelationsRequest{Kind: domain.RelationKindFollower})
+	if err != nil || len(followers.Edges) != 1 || followers.Edges[0].Kind != domain.RelationKindFollower || followers.Edges[0].Direction != "incoming" {
+		t.Fatalf("ListRelations(Follower) unexpected: %+v err=%v", followers, err)
+	}
+
+	// Single-state UploadMedia -> ResolveMediaRef -> DownloadMedia -> UpdateEntity.
+	media := drv.(provider.MediaPort)
+	uploaded, err := media.UploadMedia(ctx, provider.UploadMediaRequest{
+		Ref:     domain.MediaRef{InlineBytes: []byte("img"), MimeType: "image/png", Filename: "a.png"},
+		Purpose: "image",
+	})
+	if err != nil {
+		t.Fatalf("UploadMedia failed: %v", err)
+	}
+	if err := uploaded.Validate(); err != nil {
+		t.Fatalf("UploadMedia returned invalid MediaRef: %v (%+v)", err, uploaded)
+	}
+	if uploaded.ProviderMediaID != "f1" || uploaded.RemoteURL != "" {
+		t.Fatalf("expected single-state ProviderMediaID=f1 and empty RemoteURL, got %+v", uploaded)
+	}
+	if u, _ := uploaded.Extras.GetString("xiaohongshu.media_url"); u == "" {
+		t.Fatalf("expected xiaohongshu.media_url extra, got %+v", uploaded.Extras)
+	}
+	resolved, err := media.ResolveMediaRef(ctx, uploaded)
+	if err != nil {
+		t.Fatalf("ResolveMediaRef failed: %v", err)
+	}
+	if resolved.ProviderMediaID != "" || resolved.RemoteURL == "" {
+		t.Fatalf("expected ResolveMediaRef to clear ProviderMediaID and set RemoteURL, got %+v", resolved)
+	}
+	rc, _, err := media.DownloadMedia(ctx, uploaded)
+	if err != nil {
+		t.Fatalf("DownloadMedia(providerID) failed: %v", err)
+	}
+	_ = rc.Close()
+	if _, err := drv.(provider.EntityPort).UpdateEntity(ctx, provider.UpdateEntityRequest{
+		Subject: domain.SelfSubject(),
+		Avatar:  &uploaded,
+	}); err != nil {
+		t.Fatalf("UpdateEntity(providerID avatar) failed: %v", err)
+	}
+
+	// Default NewFactory() blocks loopback URLs on DownloadMedia.
+	drvDefault, err := NewFactory().NewDriver(ctx, provider.AccountConfig{
+		AccountID: "xhs-ssrf",
+		Config:    map[string]any{"cookie": "web_session=good-ws; a1=a1val", "api_base_url": srv.URL},
+	}, provider.HostServices{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := drvDefault.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = drvDefault.Stop(ctx) }()
+	if _, _, err := drvDefault.(provider.MediaPort).DownloadMedia(ctx, domain.MediaRef{RemoteURL: srv.URL + "/f1"}); !errors.Is(err, domain.ErrPermissionDenied) {
+		t.Fatalf("expected SSRF ErrPermissionDenied on default factory DownloadMedia, got %v", err)
+	}
+}
+
+func TestXiaohongshuReviewRemediation(t *testing.T) {
+	ctx := context.Background()
+	var (
+		mu             sync.Mutex
+		lastDLReferer  string
+		createPayloads []map[string]any
+		lastAvatarURL  string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/sns/web/v2/user/me":
+			if strings.Contains(r.Header.Get("Cookie"), "web_session=err500") {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"success":false,"code":500,"msg":"boom"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"success":true,"code":0,"data":{"user_id":"u-1","nickname":"XHS","guest":false}}`))
+		case "/f1":
+			mu.Lock()
+			lastDLReferer = r.Header.Get("Referer")
+			mu.Unlock()
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write([]byte("xhs-bytes"))
+		case "/api/sns/web/v1/user/profile/edit":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			if v, ok := body["images"].(string); ok {
+				lastAvatarURL = v
+			} else if v, ok := body["image"].(string); ok {
+				lastAvatarURL = v
+			} else if v, ok := body["avatar"].(string); ok {
+				lastAvatarURL = v
+			}
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"success":true,"code":0,"data":{"user_id":"u-1","nickname":"XHS"}}`))
+		case "/web_api/sns/v2/note":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			createPayloads = append(createPayloads, body)
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"success":true,"code":0,"data":{"id":"note-v1"}}`))
+		default:
+			_, _ = w.Write([]byte(`{"success":true,"code":0,"data":{}}`))
+		}
+	}))
+	defer srv.Close()
+
+	// Start HTTP 500 returns ErrUpstreamTemporary and marks stopped.
+	drv500, err := NewFactory(WithHTTPClient(srv.Client())).NewDriver(ctx, provider.AccountConfig{
+		AccountID: "xhs-500",
+		Config:    map[string]any{"cookie": "web_session=err500; a1=a1", "api_base_url": srv.URL},
+	}, provider.HostServices{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := drv500.Start(ctx); !errors.Is(err, domain.ErrUpstreamTemporary) {
+		t.Fatalf("expected ErrUpstreamTemporary on Start 500, got %v", err)
+	}
+	if h := drv500.Health(ctx); h.Status != domain.AccountStatusStopped {
+		t.Fatalf("expected stopped status after Start 500, got %+v", h)
+	}
+
+	drv, err := NewFactory(WithHTTPClient(srv.Client())).NewDriver(ctx, provider.AccountConfig{
+		AccountID: "xhs-rem",
+		Config: map[string]any{
+			"cookie":           "web_session=ok; a1=a1",
+			"api_base_url":     srv.URL,
+			"web_base_url":     srv.URL,
+			"creator_base_url": srv.URL,
+			"upload_base_url":  srv.URL,
+		},
+	}, provider.HostServices{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := drv.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = drv.Stop(ctx) }()
+
+	// Bare ProviderMediaID resolves, downloads with Referer, and works in UpdateEntity.
+	bare := domain.MediaRef{ProviderMediaID: "f1"}
+	media := drv.(provider.MediaPort)
+	resolved, err := media.ResolveMediaRef(ctx, bare)
+	if err != nil || resolved.ProviderMediaID != "" || resolved.RemoteURL != srv.URL+"/f1" {
+		t.Fatalf("ResolveMediaRef(bare) unexpected: %+v err=%v", resolved, err)
+	}
+	rc, _, err := media.DownloadMedia(ctx, bare)
+	if err != nil {
+		t.Fatalf("DownloadMedia(bare) failed: %v", err)
+	}
+	data, _ := io.ReadAll(rc)
+	_ = rc.Close()
+	mu.Lock()
+	dlRef := lastDLReferer
+	mu.Unlock()
+	if string(data) != "xhs-bytes" || dlRef != "https://www.xiaohongshu.com/" {
+		t.Fatalf("DownloadMedia(bare) bytes=%q referer=%q", data, dlRef)
+	}
+	if _, err := drv.(provider.EntityPort).UpdateEntity(ctx, provider.UpdateEntityRequest{
+		Subject: domain.SelfSubject(),
+		Avatar:  &bare,
+	}); err != nil {
+		t.Fatalf("UpdateEntity(bare avatar) failed: %v", err)
+	}
+	mu.Lock()
+	_ = lastAvatarURL
+	mu.Unlock()
+
+	// PublishContent with xiaohongshu.note_type="video" and default kind + video/mp4 both send video_info.
+	content := drv.(provider.ContentPort)
+	if _, err := content.PublishContent(ctx, provider.PublishContentRequest{
+		Kind:   domain.ContentKindPost,
+		Title:  "t1",
+		Body:   "b1",
+		Media:  []domain.MediaRef{{ProviderMediaID: "vid-1"}},
+		Extras: domain.Extras{"xiaohongshu.note_type": "video"},
+	}); err != nil {
+		t.Fatalf("PublishContent(note_type=video) failed: %v", err)
+	}
+	if _, err := content.PublishContent(ctx, provider.PublishContentRequest{
+		Kind:  domain.ContentKindPost,
+		Title: "t2",
+		Body:  "b2",
+		Media: []domain.MediaRef{{ProviderMediaID: "vid-2", MimeType: "video/mp4"}},
+	}); err != nil {
+		t.Fatalf("PublishContent(default kind + video/mp4) failed: %v", err)
+	}
+	mu.Lock()
+	payloads := slices.Clone(createPayloads)
+	mu.Unlock()
+	if len(payloads) != 2 {
+		t.Fatalf("expected 2 note create calls, got %d", len(payloads))
+	}
+	for i, p := range payloads {
+		if _, ok := p["video_info"]; !ok {
+			t.Fatalf("create payload %d missing video_info: %#v", i, p)
 		}
 	}
 }

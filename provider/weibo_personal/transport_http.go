@@ -35,6 +35,7 @@ type qrMeta struct {
 // HTTPTransport executes Sina SSO / Passport V2 QR login, Weibo PC Web AJAX, and WebIM HTTP calls.
 type HTTPTransport struct {
 	client        *http.Client
+	customHTTP    bool
 	now           func() time.Time
 	apiBaseURL    string
 	ssoBaseURL    string
@@ -91,6 +92,13 @@ func NewHTTPTransport(cfg Config, client *http.Client, now func() time.Time) *HT
 	}
 }
 
+func (t *HTTPTransport) safeMediaClient() *http.Client {
+	if t.customHTTP {
+		return t.client
+	}
+	return nil
+}
+
 func (t *HTTPTransport) HasLoginSession() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -117,9 +125,7 @@ func (t *HTTPTransport) SetSession(cookie, uid, xsrf string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.cookie = strings.TrimSpace(cookie)
-	if trimmedUID := strings.TrimSpace(uid); trimmedUID != "" {
-		t.uid = trimmedUID
-	}
+	t.uid = strings.TrimSpace(uid)
 	if trimmedXSRF := strings.TrimSpace(xsrf); trimmedXSRF != "" {
 		t.xsrfToken = trimmedXSRF
 	} else {
@@ -1808,25 +1814,18 @@ func (t *HTTPTransport) DownloadMedia(ctx context.Context, remoteURL string) (io
 	if !isValidHTTPURL(remoteURL) {
 		return nil, domain.BlobMeta{}, domain.WrapError(domain.ErrInvalidArgument, "valid remote_url is required")
 	}
-	attachAuth := isWeiboHost(remoteURL)
-	referer := ""
-	if attachAuth {
-		referer = t.apiBaseURL + "/"
+	headers := http.Header{}
+	if t.userAgent != "" {
+		headers.Set("User-Agent", t.userAgent)
 	}
-	resp, data, err := t.doRaw(ctx, http.MethodGet, remoteURL, referer, "", "", nil, attachAuth, false)
+	if t.apiBaseURL != "" {
+		headers.Set("Referer", t.apiBaseURL+"/")
+	}
+	data, meta, _, err := providerkit.FetchSafeURLWithHeaders(ctx, t.safeMediaClient(), remoteURL, maxMediaBytes, headers)
 	if err != nil {
 		return nil, domain.BlobMeta{}, err
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, domain.BlobMeta{}, mapWeiboHTTPError(resp.StatusCode, "", "failed to download Weibo media", resp.Header, t.now().UTC())
-	}
-	if int64(len(data)) > maxMediaBytes {
-		return nil, domain.BlobMeta{}, domain.WrapError(domain.ErrPayloadTooLarge, "weibo media exceeds 20 MiB limit")
-	}
-	return io.NopCloser(bytes.NewReader(data)), domain.BlobMeta{
-		MimeType:  resp.Header.Get("Content-Type"),
-		SizeBytes: int64(len(data)),
-	}, nil
+	return io.NopCloser(bytes.NewReader(data)), meta, nil
 }
 
 // -----------------------------------------------------------------------------

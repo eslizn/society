@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -52,7 +53,7 @@ func (d *Driver) GetEntity(ctx context.Context, req provider.GetEntityRequest) (
 	if err := d.requireOnline(); err != nil {
 		return domain.Entity{}, err
 	}
-	if req.Subject.Kind != domain.SubjectUser && req.Subject.Kind != domain.SubjectConversation {
+	if req.Subject.Kind != domain.SubjectUser {
 		return domain.Entity{}, domain.WrapError(domain.ErrUnsupportedCapability, "unsupported entity kind: "+string(req.Subject.Kind))
 	}
 	if req.Subject.ID == "" {
@@ -560,8 +561,9 @@ func (d *Driver) ListComments(ctx context.Context, req provider.ListCommentsRequ
 			CommentType   int    `json:"comment_type"`
 		} `json:"comment"`
 	}
+	idx, _ := req.Extras.GetInt64("wechat.article_index")
 	if err := d.callJSON(ctx, http.MethodPost, "/cgi-bin/comment/list", nil, map[string]any{
-		"msg_data_id": req.Target.ID, "index": 0, "begin": begin, "count": count, "type": 0,
+		"msg_data_id": req.Target.ID, "index": idx, "begin": begin, "count": count, "type": 0,
 	}, &resp); err != nil {
 		return provider.ListCommentsResult{}, err
 	}
@@ -780,6 +782,9 @@ func (d *Driver) UploadMedia(ctx context.Context, req provider.UploadMediaReques
 		case domain.MediaRefStateInline:
 			data = req.Ref.InlineBytes
 		case domain.MediaRefStateBlob:
+			if d.Host().OpenMedia == nil {
+				return domain.MediaRef{}, domain.WrapError(domain.ErrAccountNotReady, "media blob opener is not configured")
+			}
 			rc, meta, oErr := d.Host().OpenMedia(ctx, req.Ref)
 			if oErr != nil {
 				return domain.MediaRef{}, oErr
@@ -794,7 +799,7 @@ func (d *Driver) UploadMedia(ctx context.Context, req provider.UploadMediaReques
 			}
 		case domain.MediaRefStateRemoteURL:
 			var meta domain.BlobMeta
-			data, meta, err = providerkit.FetchSafeURL(ctx, d.httpClient, req.Ref.RemoteURL, maxBytes)
+			data, meta, err = providerkit.FetchSafeURL(ctx, d.safeMediaClient(), req.Ref.RemoteURL, maxBytes)
 			if mimeType == "" {
 				mimeType = meta.MimeType
 			}
@@ -836,10 +841,68 @@ func (d *Driver) UploadMedia(ctx context.Context, req provider.UploadMediaReques
 	}, nil
 }
 
+func (d *Driver) downloadTempMedia(ctx context.Context, tok, mediaID, filename, mimeType string, maxBytes int64) (io.ReadCloser, domain.BlobMeta, error) {
+	u := fmt.Sprintf("%s/cgi-bin/media/get?access_token=%s&media_id=%s",
+		d.apiBaseURL, url.QueryEscape(tok), url.QueryEscape(mediaID))
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, domain.BlobMeta{}, domain.WrapError(domain.ErrInvalidArgument, err.Error())
+	}
+	resp, err := d.httpClient.Do(httpReq)
+	if err != nil {
+		return nil, domain.BlobMeta{}, providerkit.MapTransportError(err)
+	}
+	if resp.StatusCode >= 400 {
+		_ = resp.Body.Close()
+		return nil, domain.BlobMeta{}, mapWeChatError(resp.StatusCode, resp.Header, 0, "")
+	}
+	ct := resp.Header.Get("Content-Type")
+	if strings.Contains(strings.ToLower(ct), "application/json") || strings.Contains(strings.ToLower(ct), "text/plain") {
+		raw, err := providerkit.ReadBounded(resp.Body, 4<<20)
+		_ = resp.Body.Close()
+		if err != nil {
+			return nil, domain.BlobMeta{}, err
+		}
+		var errBody wcErrorBody
+		if json.Unmarshal(raw, &errBody) == nil && errBody.ErrCode != 0 {
+			return nil, domain.BlobMeta{}, mapWeChatError(resp.StatusCode, resp.Header, errBody.ErrCode, errBody.ErrMsg)
+		}
+		var urlBody struct {
+			VideoURL string `json:"video_url"`
+			DownURL  string `json:"down_url"`
+		}
+		if json.Unmarshal(raw, &urlBody) == nil {
+			target := strings.TrimSpace(urlBody.VideoURL)
+			if target == "" {
+				target = strings.TrimSpace(urlBody.DownURL)
+			}
+			if target != "" {
+				data, meta, fErr := providerkit.FetchSafeURL(ctx, d.safeMediaClient(), target, maxBytes)
+				if fErr != nil {
+					return nil, domain.BlobMeta{}, fErr
+				}
+				if meta.AccountID == "" {
+					meta.AccountID = d.Config().AccountID
+				}
+				if meta.Filename == "" {
+					meta.Filename = filename
+				}
+				if meta.MimeType == "" {
+					meta.MimeType = mimeType
+				}
+				return io.NopCloser(bytes.NewReader(data)), meta, nil
+			}
+		}
+		return io.NopCloser(bytes.NewReader(raw)), domain.BlobMeta{AccountID: d.Config().AccountID, MimeType: ct, Filename: filename, SizeBytes: int64(len(raw))}, nil
+	}
+	return resp.Body, domain.BlobMeta{AccountID: d.Config().AccountID, MimeType: ct, Filename: filename, SizeBytes: resp.ContentLength}, nil
+}
+
 func (d *Driver) DownloadMedia(ctx context.Context, ref domain.MediaRef) (io.ReadCloser, domain.BlobMeta, error) {
 	if err := d.requireOnline(); err != nil {
 		return nil, domain.BlobMeta{}, err
 	}
+	const maxBytes = 20 << 20
 	mediaID := ref.ProviderMediaID
 	if mediaID == "" {
 		mediaID, _ = ref.Extras.GetString("wechat.media_id")
@@ -880,7 +943,36 @@ func (d *Driver) DownloadMedia(ctx context.Context, ref domain.MediaRef) (io.Rea
 					d.invalidateToken()
 					continue
 				}
+				switch errBody.ErrCode {
+				case 40007, 40004, 44001, 46001:
+					rc, meta, fbErr := d.downloadTempMedia(ctx, tok, mediaID, ref.Filename, ref.MimeType, maxBytes)
+					if fbErr == nil {
+						return rc, meta, nil
+					}
+					if errors.Is(fbErr, context.Canceled) || errors.Is(fbErr, context.DeadlineExceeded) {
+						return nil, domain.BlobMeta{}, fbErr
+					}
+				}
 				return nil, domain.BlobMeta{}, mapWeChatError(resp.StatusCode, resp.Header, errBody.ErrCode, errBody.ErrMsg)
+			}
+			var matURL struct {
+				DownURL string `json:"down_url"`
+			}
+			if json.Unmarshal(raw, &matURL) == nil && strings.TrimSpace(matURL.DownURL) != "" {
+				data, meta, fErr := providerkit.FetchSafeURL(ctx, d.safeMediaClient(), matURL.DownURL, maxBytes)
+				if fErr != nil {
+					return nil, domain.BlobMeta{}, fErr
+				}
+				if meta.AccountID == "" {
+					meta.AccountID = d.Config().AccountID
+				}
+				if meta.Filename == "" {
+					meta.Filename = ref.Filename
+				}
+				if meta.MimeType == "" {
+					meta.MimeType = ref.MimeType
+				}
+				return io.NopCloser(bytes.NewReader(data)), meta, nil
 			}
 			return io.NopCloser(bytes.NewReader(raw)), domain.BlobMeta{AccountID: d.Config().AccountID, MimeType: ct, Filename: ref.Filename, SizeBytes: int64(len(raw))}, nil
 		}
@@ -910,7 +1002,11 @@ func (d *Driver) ResolveMediaRef(ctx context.Context, ref domain.MediaRef) (doma
 func (d *Driver) dateRange(start, end time.Time) (string, string) {
 	now := d.Now()
 	if end.IsZero() {
-		end = now.AddDate(0, 0, -1)
+		if !start.IsZero() {
+			end = start
+		} else {
+			end = now.AddDate(0, 0, -1)
+		}
 	}
 	if start.IsZero() {
 		start = end
@@ -964,7 +1060,7 @@ func (d *Driver) GetMetrics(ctx context.Context, req provider.GetMetricsRequest)
 				AddToFavUser    float64 `json:"add_to_fav_user"`
 			} `json:"list"`
 		}
-		if err := d.callJSON(ctx, http.MethodPost, "/datacube/getarticlesummary", nil, map[string]string{"begin_date": beginDate, "end_date": endDate}, &resp); err != nil {
+		if err := d.callJSON(ctx, http.MethodPost, "/datacube/getarticlesummary", nil, map[string]string{"begin_date": endDate, "end_date": endDate}, &resp); err != nil {
 			return domain.MetricSnapshot{}, err
 		}
 		counters := map[string]float64{"int_page_read_user": 0, "int_page_read_count": 0, "ori_page_read_user": 0, "share_user": 0, "share_count": 0, "add_to_fav_user": 0}

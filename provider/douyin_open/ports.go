@@ -12,6 +12,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -24,6 +25,32 @@ import (
 // -----------------------------------------------------------------------------
 // 1. AuthPort (OAuth 2.0)
 // -----------------------------------------------------------------------------
+
+func (d *Driver) storeRedirectURI(state, uri string, expiresAt time.Time) {
+	now := d.Now()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for k, e := range d.redirectMap {
+		if !now.Before(e.expiresAt) {
+			delete(d.redirectMap, k)
+		}
+	}
+	for len(d.redirectMap) >= maxPendingRedirects {
+		var oldestKey string
+		var oldestExp time.Time
+		for k, e := range d.redirectMap {
+			if oldestKey == "" || e.expiresAt.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = e.expiresAt
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(d.redirectMap, oldestKey)
+	}
+	d.redirectMap[state] = redirectEntry{uri: uri, expiresAt: expiresAt}
+}
 
 func (d *Driver) StartAuth(_ context.Context, req provider.StartAuthRequest) (domain.AuthChallenge, error) {
 	if err := d.RequireStarted(); err != nil {
@@ -47,6 +74,10 @@ func (d *Driver) StartAuth(_ context.Context, req provider.StartAuthRequest) (do
 	if d.clientKey == "" {
 		return domain.AuthChallenge{}, domain.WrapError(domain.ErrInvalidArgument, "douyin.open_api client_key is required for OAuth 2.0")
 	}
+	u, err := url.Parse(d.authorizeURL)
+	if err != nil {
+		return domain.AuthChallenge{}, domain.WrapError(domain.ErrInvalidArgument, fmt.Sprintf("invalid authorize_url: %v", err))
+	}
 	state, challenge, _, err := d.oauth.BeginPKCE(10 * time.Minute)
 	if err != nil {
 		return domain.AuthChallenge{}, err
@@ -55,26 +86,77 @@ func (d *Driver) StartAuth(_ context.Context, req provider.StartAuthRequest) (do
 	if r, ok := req.Params["redirect_uri"].(string); ok && strings.TrimSpace(r) != "" {
 		redirectURI = strings.TrimSpace(r)
 	}
-	q := url.Values{
-		"client_key":            {d.clientKey},
-		"response_type":         {"code"},
-		"scope":                 {"user_info,video.create,video.data,video.list,video.delete,item.comment,fans.data"},
-		"redirect_uri":          {redirectURI},
-		"state":                 {state},
-		"code_challenge":        {challenge},
-		"code_challenge_method": {"S256"},
-	}
+	q := u.Query()
+	q.Set("client_key", d.clientKey)
+	q.Set("response_type", "code")
+	q.Set("scope", "user_info,video.create,video.data,video.list,video.delete,item.comment,fans.data")
+	q.Set("redirect_uri", redirectURI)
+	q.Set("state", state)
+	q.Set("code_challenge", challenge)
+	q.Set("code_challenge_method", "S256")
+	u.RawQuery = q.Encode()
+
+	expiresAt := d.Now().Add(10 * time.Minute)
+	d.storeRedirectURI(state, redirectURI, expiresAt)
+
 	ch := domain.AuthChallenge{
 		SessionID:   state,
 		AccountID:   d.Config().AccountID,
 		Method:      domain.AuthMethodOAuth,
 		Kind:        domain.AuthStepKindOAuthURL,
 		Prompt:      "Authorize this app on Douyin Open Platform and submit the code or callback URL",
-		OAuthURL:    d.authorizeURL + "?" + q.Encode(),
+		OAuthURL:    u.String(),
 		ChallengeID: state,
-		ExpiresAt:   d.Now().Add(10 * time.Minute),
+		ExpiresAt:   expiresAt,
 	}
 	return d.authMgr.StartInteractive(ch), nil
+}
+
+func (d *Driver) validateTicket(ctx context.Context, accessToken, openID string) error {
+	q := url.Values{
+		"count":  {"1"},
+		"cursor": {"0"},
+	}
+	if openID != "" {
+		q.Set("open_id", openID)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, d.apiBaseURL+"/api/douyin/v1/video/video_list/?"+q.Encode(), nil)
+	if err != nil {
+		return domain.WrapError(domain.ErrInvalidArgument, "invalid Douyin Open API validation request")
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("access-token", accessToken)
+	resp, err := d.client.Do(req)
+	if err != nil {
+		return wrapTransportError("validate ticket", err)
+	}
+	raw, rerr := providerkit.ReadBounded(resp.Body, 1<<20)
+	_ = resp.Body.Close()
+	if rerr != nil {
+		return rerr
+	}
+	var env struct {
+		Data struct {
+			ErrorCode   int    `json:"error_code"`
+			Description string `json:"description"`
+		} `json:"data"`
+		Extra struct {
+			ErrorCode   int    `json:"error_code"`
+			Description string `json:"description"`
+		} `json:"extra"`
+	}
+	unmarshalErr := json.Unmarshal(raw, &env)
+	errCode, desc := env.Extra.ErrorCode, env.Extra.Description
+	if errCode == 0 && env.Data.ErrorCode != 0 {
+		errCode, desc = env.Data.ErrorCode, env.Data.Description
+	}
+	if resp.StatusCode >= 400 || errCode != 0 {
+		return mapOpenAPIError(resp.StatusCode, errCode, desc, resp.Header, d.Now())
+	}
+	if len(bytes.TrimSpace(raw)) == 0 || unmarshalErr != nil {
+		return domain.WrapError(domain.ErrUpstreamTemporary, "invalid JSON from Douyin Open API validation endpoint")
+	}
+	return nil
 }
 
 func (d *Driver) GetAuth(ctx context.Context, sessionID string) (domain.AuthChallenge, error) {
@@ -85,6 +167,9 @@ func (d *Driver) GetAuth(ctx context.Context, sessionID string) (domain.AuthChal
 }
 
 func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (domain.AuthChallenge, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := d.RequireStarted(); err != nil {
 		return domain.AuthChallenge{}, err
 	}
@@ -102,20 +187,34 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 		if accessToken == "" {
 			return domain.AuthChallenge{}, domain.WrapError(domain.ErrInvalidArgument, "access_token is required for Douyin Open API ticket auth")
 		}
+		gen := d.Generation()
+		if err := d.validateTicket(ctx, accessToken, openID); err != nil {
+			return domain.AuthChallenge{}, err
+		}
+		if !d.IsActiveGen(gen) {
+			return domain.AuthChallenge{}, domain.WrapError(domain.ErrAccountNotReady, "douyin.open_api driver stopped during SubmitAuth")
+		}
+		d.oauth.CancelPKCE("")
 		patch := map[string]any{"access_token": accessToken}
+		var clearKeys []string
 		if refreshToken != "" {
 			patch["refresh_token"] = refreshToken
+		} else {
+			clearKeys = append(clearKeys, "refresh_token")
 		}
 		if openID != "" {
 			patch["open_id"] = openID
-			d.mu.Lock()
-			d.openID = openID
-			d.mu.Unlock()
+		} else {
+			clearKeys = append(clearKeys, "open_id")
 		}
-		_ = d.oauth.SetTokens(ctx, providerkit.OAuthTokens{
+		d.mu.Lock()
+		clear(d.redirectMap)
+		d.openID = openID
+		d.mu.Unlock()
+		_ = d.oauth.SetTokensAndClear(ctx, providerkit.OAuthTokens{
 			AccessToken:  accessToken,
 			RefreshToken: refreshToken,
-		}, patch)
+		}, patch, clearKeys)
 		d.SetState(domain.AccountStatusOnline, domain.SessionTierAuthenticated, "online")
 		return d.authMgr.CompletePreempting(domain.AuthChallenge{
 			SessionID: sub.SessionID,
@@ -136,14 +235,25 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 	if err != nil {
 		return domain.AuthChallenge{}, err
 	}
-	if _, err := d.oauth.ConsumePKCE(state); err != nil {
+	verifier, err := d.oauth.ConsumePKCE(state)
+	if err != nil {
 		return domain.AuthChallenge{}, err
+	}
+	d.mu.Lock()
+	entry := d.redirectMap[state]
+	delete(d.redirectMap, state)
+	d.mu.Unlock()
+	redirectURI := entry.uri
+	if redirectURI == "" {
+		redirectURI = d.redirectURI
 	}
 	form := url.Values{
 		"client_key":    {d.clientKey},
 		"client_secret": {d.clientSecret},
 		"code":          {code},
 		"grant_type":    {"authorization_code"},
+		"code_verifier": {verifier},
+		"redirect_uri":  {redirectURI},
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.apiBaseURL+"/oauth/access_token/", strings.NewReader(form.Encode()))
 	if err != nil {
@@ -191,20 +301,25 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 		exp = d.Now().Add(time.Duration(parsed.Data.ExpiresIn) * time.Second)
 	}
 	patch := map[string]any{"access_token": parsed.Data.AccessToken}
+	var clearKeys []string
 	if parsed.Data.RefreshToken != "" {
 		patch["refresh_token"] = parsed.Data.RefreshToken
+	} else {
+		clearKeys = append(clearKeys, "refresh_token")
 	}
 	if parsed.Data.OpenID != "" {
 		patch["open_id"] = parsed.Data.OpenID
-		d.mu.Lock()
-		d.openID = parsed.Data.OpenID
-		d.mu.Unlock()
+	} else {
+		clearKeys = append(clearKeys, "open_id")
 	}
-	_ = d.oauth.SetTokens(ctx, providerkit.OAuthTokens{
+	d.mu.Lock()
+	d.openID = parsed.Data.OpenID
+	d.mu.Unlock()
+	_ = d.oauth.SetTokensAndClear(ctx, providerkit.OAuthTokens{
 		AccessToken:  parsed.Data.AccessToken,
 		RefreshToken: parsed.Data.RefreshToken,
 		ExpiresAt:    exp,
-	}, patch)
+	}, patch, clearKeys)
 	d.SetState(domain.AccountStatusOnline, domain.SessionTierAuthenticated, "online")
 
 	ch := domain.AuthChallenge{
@@ -231,6 +346,10 @@ func (d *Driver) CancelAuth(_ context.Context, sessionID string) error {
 	if err := d.RequireStarted(); err != nil {
 		return err
 	}
+	d.oauth.CancelPKCE(sessionID)
+	d.mu.Lock()
+	delete(d.redirectMap, sessionID)
+	d.mu.Unlock()
 	return d.authMgr.Cancel(sessionID)
 }
 
@@ -242,7 +361,11 @@ func (d *Driver) Logout(ctx context.Context) error {
 		return err
 	}
 	d.authMgr.Reset()
-	_ = d.oauth.Clear(ctx, []string{"access_token", "refresh_token"})
+	_ = d.oauth.Clear(ctx, []string{"access_token", "refresh_token", "open_id"})
+	d.mu.Lock()
+	d.openID = ""
+	clear(d.redirectMap)
+	d.mu.Unlock()
 	d.SetState(domain.AccountStatusAuthRequired, domain.SessionTierAuthRequired, "logged out")
 	return nil
 }
@@ -263,7 +386,7 @@ func (d *Driver) SessionState(_ context.Context) (provider.SessionState, error) 
 	d.mu.RUnlock()
 	return provider.SessionState{
 		Patch:     patch,
-		ClearKeys: []string{"access_token", "refresh_token"},
+		ClearKeys: []string{"access_token", "refresh_token", "open_id"},
 	}, nil
 }
 
@@ -375,13 +498,32 @@ func (d *Driver) ListContent(ctx context.Context, req provider.ListContentReques
 	return provider.ListContentResult{Items: items, NextPageToken: next}, nil
 }
 
+func isVideoFilename(filename string) bool {
+	switch path.Ext(strings.ToLower(strings.TrimSpace(filename))) {
+	case ".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v", ".flv":
+		return true
+	default:
+		return false
+	}
+}
+
+func isVideoMediaRef(ref domain.MediaRef) bool {
+	lower := strings.ToLower(strings.TrimSpace(ref.MimeType))
+	if strings.HasPrefix(lower, "video/") {
+		return true
+	}
+	return lower == "" && isVideoFilename(ref.Filename)
+}
+
 func (d *Driver) PublishContent(ctx context.Context, req provider.PublishContentRequest) (domain.Publication, error) {
 	if err := d.RequireAuthenticated(); err != nil {
 		return domain.Publication{}, err
 	}
 	path := "/api/douyin/v1/video/create_video/"
 	payload := map[string]any{"text": req.Body}
-	if req.Kind == domain.ContentKindVideo || req.Kind == domain.ContentKindShortVideo {
+	isVideo := req.Kind == domain.ContentKindVideo || req.Kind == domain.ContentKindShortVideo ||
+		((req.Kind == domain.ContentKindPost || req.Kind == domain.ContentKindUnspecified) && len(req.Media) == 1 && isVideoMediaRef(req.Media[0]))
+	if isVideo {
 		if len(req.Media) > 0 {
 			id, err := d.resolvePublishedMediaID(ctx, req.Media[0], "video")
 			if err != nil {
@@ -545,6 +687,9 @@ func (d *Driver) DeleteSubject(ctx context.Context, req provider.DeleteSubjectRe
 // -----------------------------------------------------------------------------
 
 func (d *Driver) UploadMedia(ctx context.Context, req provider.UploadMediaRequest) (domain.MediaRef, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := d.RequireAuthenticated(); err != nil {
 		return domain.MediaRef{}, err
 	}
@@ -582,7 +727,7 @@ func (d *Driver) UploadMedia(ctx context.Context, req provider.UploadMediaReques
 			}
 		case domain.MediaRefStateRemoteURL:
 			var meta domain.BlobMeta
-			data, meta, err = providerkit.FetchSafeURL(ctx, d.client, req.Ref.RemoteURL, maxOpenAPIMediaBytes)
+			data, meta, err = providerkit.FetchSafeURL(ctx, d.safeMediaClient(), req.Ref.RemoteURL, maxOpenAPIMediaBytes)
 			if mimeType == "" {
 				mimeType = meta.MimeType
 			}
@@ -597,7 +742,8 @@ func (d *Driver) UploadMedia(ctx context.Context, req provider.UploadMediaReques
 	if int64(len(data)) > maxOpenAPIMediaBytes {
 		return domain.MediaRef{}, domain.WrapError(domain.ErrPayloadTooLarge, "media payload exceeds 32 MiB limit")
 	}
-	isVideo := strings.HasPrefix(strings.ToLower(mimeType), "video/") || strings.EqualFold(req.Purpose, "video")
+	lowerMime := strings.ToLower(strings.TrimSpace(mimeType))
+	isVideo := strings.HasPrefix(lowerMime, "video/") || (!strings.HasPrefix(lowerMime, "image/") && (strings.EqualFold(req.Purpose, "video") || (lowerMime == "" && isVideoFilename(filename))))
 	path, fieldName := "/api/douyin/v1/video/upload_image/", "image"
 	if isVideo {
 		path, fieldName = "/api/douyin/v1/video/upload_video/", "video"
@@ -662,7 +808,7 @@ func (d *Driver) UploadMedia(ctx context.Context, req provider.UploadMediaReques
 				Description string `json:"description"`
 			} `json:"extra"`
 		}
-		_ = json.Unmarshal(raw, &parsed)
+		unmarshalErr := json.Unmarshal(raw, &parsed)
 		errCode, desc := parsed.Extra.ErrorCode, parsed.Extra.Description
 		if errCode == 0 && parsed.Data.ErrorCode != 0 {
 			errCode, desc = parsed.Data.ErrorCode, parsed.Data.Description
@@ -680,7 +826,13 @@ func (d *Driver) UploadMedia(ctx context.Context, req provider.UploadMediaReques
 			}
 			return domain.MediaRef{}, mapOpenAPIError(resp.StatusCode, errCode, desc, resp.Header, d.Now())
 		}
+		if len(bytes.TrimSpace(raw)) == 0 || unmarshalErr != nil {
+			return domain.MediaRef{}, domain.WrapError(domain.ErrUpstreamTemporary, "invalid JSON from Douyin Open API upload endpoint")
+		}
 		mediaID := defaultStr(parsed.Data.Video.VideoID, parsed.Data.Image.ImageID)
+		if mediaID == "" {
+			return domain.MediaRef{}, domain.WrapError(domain.ErrUpstreamTemporary, "Douyin Open API upload returned empty media ID")
+		}
 		return domain.MediaRef{
 			ProviderMediaID: mediaID,
 			MimeType:        mimeType,
@@ -706,7 +858,7 @@ func (d *Driver) DownloadMedia(ctx context.Context, ref domain.MediaRef) (io.Rea
 	if ref.RemoteURL == "" {
 		return nil, domain.BlobMeta{}, domain.WrapError(domain.ErrInvalidArgument, "remote_url, inline_bytes, or resolvable blob_sha256 is required")
 	}
-	data, meta, err := providerkit.FetchSafeURL(ctx, d.client, ref.RemoteURL, maxOpenAPIMediaBytes)
+	data, meta, err := providerkit.FetchSafeURL(ctx, d.safeMediaClient(), ref.RemoteURL, maxOpenAPIMediaBytes)
 	if err != nil {
 		return nil, domain.BlobMeta{}, err
 	}
@@ -810,6 +962,9 @@ func (d *Driver) WebhookSpec() provider.WebhookSpec {
 }
 
 func (d *Driver) HandleWebhook(_ context.Context, req provider.WebhookRequest) (provider.WebhookResponse, error) {
+	if err := d.RequireStarted(); err != nil {
+		return provider.WebhookResponse{StatusCode: http.StatusServiceUnavailable}, err
+	}
 	if !strings.EqualFold(req.Method, http.MethodPost) {
 		return provider.WebhookResponse{StatusCode: http.StatusMethodNotAllowed},
 			domain.WrapError(domain.ErrInvalidArgument, "unsupported Douyin webhook method "+req.Method)

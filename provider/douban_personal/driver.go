@@ -2,6 +2,7 @@ package doubanpersonal
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 
@@ -118,6 +119,13 @@ func (d *Driver) Start(ctx context.Context) error {
 			d.SetState(domain.AccountStatusOnline, domain.SessionTierAuthenticated, "authenticated")
 			return nil
 		}
+		if err != nil && !errors.Is(err, domain.ErrAuthRequired) {
+			d.mu.Lock()
+			d.authed = false
+			d.mu.Unlock()
+			d.MarkStopped(err.Error())
+			return err
+		}
 		msg := "douban session is not authenticated"
 		if err != nil {
 			msg = err.Error()
@@ -126,6 +134,7 @@ func (d *Driver) Start(ctx context.Context) error {
 		d.authed = false
 		d.mu.Unlock()
 		if d.anonEnabled() {
+			d.transport.ClearSession()
 			d.SetState(domain.AccountStatusOnline, domain.SessionTierGuestReadOnly, msg)
 			return nil
 		}

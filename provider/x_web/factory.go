@@ -66,13 +66,14 @@ var extraSchemas = []provider.ExtraSchema{
 	{Key: "x.thread_posts", Scope: "publication", Type: "array", Title: i18n.Text{Key: "x.extra.thread_posts.title", Literal: "Thread Posts"}},
 	{Key: "x.media_alt_texts", Scope: "publication", Type: "array", Title: i18n.Text{Key: "x.extra.media_alt_texts.title", Literal: "Media Alt Texts"}},
 	{Key: "x.scheduled", Scope: "publication", Type: "boolean", Title: i18n.Text{Key: "x.extra.scheduled.title", Literal: "Scheduled Tweet Flag"}},
-	{Key: "x.search_product", Scope: "event", Type: "string", Default: "Latest", Enum: []any{"Top", "Latest", "Photos", "Videos", "People"}, Title: i18n.Text{Key: "x.extra.search_product.title", Literal: "Search Product Tab"}},
-	{Key: "x.list_id", Scope: "event", Type: "string", Title: i18n.Text{Key: "x.extra.list_id.title", Literal: "X List ID"}},
+	{Key: "x.search_product", Scope: "publication", Type: "string", Default: "Latest", Enum: []any{"Top", "Latest", "Photos", "Videos", "People"}, Title: i18n.Text{Key: "x.extra.search_product.title", Literal: "Search Product Tab"}},
+	{Key: "x.list_id", Scope: "publication", Type: "string", Title: i18n.Text{Key: "x.extra.list_id.title", Literal: "X List ID"}},
 	{Key: "x.followers_count", Scope: "entity", Type: "integer", Title: i18n.Text{Key: "x.extra.followers_count.title", Literal: "Followers Count"}},
 	{Key: "x.verified", Scope: "entity", Type: "boolean", Title: i18n.Text{Key: "x.extra.verified.title", Literal: "Verified"}},
 	{Key: "x.bookmark_folder_id", Scope: "collection", Type: "string", Title: i18n.Text{Key: "x.extra.bookmark_folder_id.title", Literal: "Bookmark Folder ID"}},
 	{Key: "x.tweet_id", Scope: "collection", Type: "string", Title: i18n.Text{Key: "x.extra.tweet_id.title", Literal: "X Tweet ID"}},
 	{Key: "x.media_id", Scope: "media", Type: "string", Title: i18n.Text{Key: "x.extra.media_id.title", Literal: "X Media ID"}},
+	{Key: "x.alt_text", Scope: "media", Type: "string", Title: i18n.Text{Key: "x.extra.alt_text.title", Literal: "Media Alt Text"}},
 }
 
 // StaticCaps returns the canonical capability set for x.web across 10 ports.
@@ -139,6 +140,7 @@ func WithHTTPClient(client *http.Client) FactoryOption {
 	return func(f *Factory) {
 		if client != nil {
 			f.httpClient = client
+			f.customHTTP = true
 		}
 	}
 }
@@ -162,6 +164,7 @@ func WithUploadChunkSize(bytes int) FactoryOption {
 // Factory implements provider.ProviderFactory for x.web.
 type Factory struct {
 	httpClient       *http.Client
+	customHTTP       bool
 	txGen            TransactionIDGenerator
 	uploadChunkBytes int
 }
@@ -213,5 +216,5 @@ func (f *Factory) NewDriver(ctx context.Context, cfg provider.AccountConfig, hos
 		client = providerkit.NewHTTPClient(30 * time.Second)
 	}
 	tr := newHTTPTransport(parsed, client, host.Now, f.txGen, f.uploadChunkBytes)
-	return newDriver(f.Descriptor(), cfg, parsed, host, tr), nil
+	return newDriver(f.Descriptor(), cfg, parsed, host, tr, f.customHTTP), nil
 }

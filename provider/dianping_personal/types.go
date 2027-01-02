@@ -43,8 +43,20 @@ func parseConfig(raw map[string]any) Config {
 }
 
 func hasSessionCookie(cookie string) bool {
-	c := strings.TrimSpace(cookie)
-	return c != "" && (strings.Contains(c, "dper=") || strings.Contains(c, "ll=") || strings.Contains(c, "uamo=") || strings.Contains(c, "ctu="))
+	if strings.TrimSpace(cookie) == "" {
+		return false
+	}
+	for _, part := range strings.Split(cookie, ";") {
+		k, v, ok := strings.Cut(strings.TrimSpace(part), "=")
+		if !ok || strings.TrimSpace(v) == "" {
+			continue
+		}
+		switch strings.TrimSpace(k) {
+		case "dper", "ll", "uamo", "ctu", "lxsdk_s":
+			return true
+		}
+	}
+	return false
 }
 
 // containsPUA reports whether s contains any Unicode Private Use Area rune

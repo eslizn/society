@@ -7,6 +7,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -15,6 +17,86 @@ import (
 	"github.com/eslizn/society/core/providerkit"
 	"github.com/eslizn/society/core/seam/provider"
 )
+
+var douyinSessionKeys = []string{
+	"cookie",
+	"sec_uid",
+	"ms_token",
+	"ttwid",
+	"web_id",
+	"bd_ticket_guard_client_data",
+	"bd_ticket_guard_ree_public_key",
+	"session_dtrait",
+}
+
+type credentialSnapshotter interface {
+	getCredentials() WebCredentials
+	replaceCredentials(creds WebCredentials)
+}
+
+type selfProfileFieldUpdater interface {
+	updateSelfProfileFields(ctx context.Context, displayName, bio *string, avatarURL string) (WebUserProfile, error)
+}
+
+func credsFromWebConfig(cfg WebConfig) WebCredentials {
+	return WebCredentials{
+		Cookie:                    cfg.Cookie,
+		MSToken:                   cfg.MSToken,
+		TTWID:                     cfg.TTWID,
+		WebID:                     cfg.WebID,
+		SecUID:                    cfg.SecUID,
+		BDTicketGuardClientData:   cfg.BDTicketGuardClientData,
+		BDTicketGuardREEPublicKey: cfg.BDTicketGuardREEPublicKey,
+		SessionDTrait:             cfg.SessionDTrait,
+	}
+}
+
+func applyCredsToWebConfig(cfg *WebConfig, c WebCredentials) {
+	cfg.Cookie = c.Cookie
+	cfg.MSToken = c.MSToken
+	cfg.TTWID = c.TTWID
+	cfg.WebID = c.WebID
+	cfg.SecUID = c.SecUID
+	cfg.BDTicketGuardClientData = c.BDTicketGuardClientData
+	cfg.BDTicketGuardREEPublicKey = c.BDTicketGuardREEPublicKey
+	cfg.SessionDTrait = c.SessionDTrait
+}
+
+func credsToPatch(c WebCredentials) map[string]any {
+	patch := make(map[string]any)
+	if c.Cookie != "" {
+		patch["cookie"] = c.Cookie
+	}
+	if c.SecUID != "" {
+		patch["sec_uid"] = c.SecUID
+	}
+	if c.MSToken != "" {
+		patch["ms_token"] = c.MSToken
+	}
+	if c.TTWID != "" {
+		patch["ttwid"] = c.TTWID
+	}
+	if c.WebID != "" {
+		patch["web_id"] = c.WebID
+	}
+	if c.BDTicketGuardClientData != "" {
+		patch["bd_ticket_guard_client_data"] = c.BDTicketGuardClientData
+	}
+	if c.BDTicketGuardREEPublicKey != "" {
+		patch["bd_ticket_guard_ree_public_key"] = c.BDTicketGuardREEPublicKey
+	}
+	if c.SessionDTrait != "" {
+		patch["session_dtrait"] = c.SessionDTrait
+	}
+	return patch
+}
+
+func (d *Driver) safeMediaClient() *http.Client {
+	if ht, ok := d.transport.(*HTTPWebTransport); ok {
+		return ht.safeMediaClient()
+	}
+	return nil
+}
 
 func (d *Driver) toEntity(u WebUserProfile, self bool) domain.Entity {
 	subj := domain.UserSubject(defaultStr(u.SecUID, u.UID))
@@ -280,28 +362,59 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 		}
 		creds := WebCredentials{Cookie: cookie}
 		if sub.Fields != nil {
-			creds.MSToken = sub.Fields["ms_token"]
-			creds.TTWID = sub.Fields["ttwid"]
-			creds.WebID = sub.Fields["web_id"]
-			creds.SecUID = sub.Fields["sec_uid"]
-			creds.BDTicketGuardClientData = sub.Fields["bd_ticket_guard_client_data"]
-			creds.BDTicketGuardREEPublicKey = sub.Fields["bd_ticket_guard_ree_public_key"]
-			creds.SessionDTrait = sub.Fields["session_dtrait"]
+			creds.MSToken = strings.TrimSpace(sub.Fields["ms_token"])
+			creds.TTWID = strings.TrimSpace(sub.Fields["ttwid"])
+			creds.WebID = strings.TrimSpace(sub.Fields["web_id"])
+			creds.SecUID = strings.TrimSpace(sub.Fields["sec_uid"])
+			creds.BDTicketGuardClientData = strings.TrimSpace(sub.Fields["bd_ticket_guard_client_data"])
+			creds.BDTicketGuardREEPublicKey = strings.TrimSpace(sub.Fields["bd_ticket_guard_ree_public_key"])
+			creds.SessionDTrait = strings.TrimSpace(sub.Fields["session_dtrait"])
 		}
+
+		snap, hasSnap := d.transport.(credentialSnapshotter)
+		var prevCreds WebCredentials
+		if hasSnap {
+			prevCreds = snap.getCredentials()
+		} else {
+			d.mu.RLock()
+			prevCreds = credsFromWebConfig(d.webCfg)
+			d.mu.RUnlock()
+		}
+		rollback := func() {
+			if hasSnap {
+				snap.replaceCredentials(prevCreds)
+			} else {
+				_ = d.transport.SetCredentials(ctx, prevCreds)
+			}
+		}
+
+		gen := d.Generation()
 		if err := d.transport.SetCredentials(ctx, creds); err != nil {
+			rollback()
 			return domain.AuthChallenge{}, err
 		}
+		ok, err := d.transport.CheckSession(ctx)
+		if err != nil {
+			rollback()
+			return domain.AuthChallenge{}, err
+		}
+		if !ok {
+			rollback()
+			return domain.AuthChallenge{}, domain.WrapError(domain.ErrAuthRequired, "Douyin session ticket validation failed")
+		}
+		if !d.IsActiveGen(gen) {
+			rollback()
+			return domain.AuthChallenge{}, domain.WrapError(domain.ErrAccountNotReady, "douyin.personal_web stopped during SubmitAuth")
+		}
+
+		effective := creds
+		if hasSnap {
+			effective = snap.getCredentials()
+		}
 		d.mu.Lock()
-		d.webCfg.Cookie = creds.Cookie
-		if creds.SecUID != "" {
-			d.webCfg.SecUID = creds.SecUID
-		}
+		applyCredsToWebConfig(&d.webCfg, effective)
 		d.mu.Unlock()
-		patch := map[string]any{"cookie": creds.Cookie}
-		if creds.SecUID != "" {
-			patch["sec_uid"] = creds.SecUID
-		}
-		d.persistSession(ctx, patch, nil)
+		d.persistSession(ctx, credsToPatch(effective), nil)
 		d.SetState(domain.AccountStatusOnline, domain.SessionTierAuthenticated, "authenticated")
 		return d.authMgr.CompletePreempting(domain.AuthChallenge{
 			SessionID: sub.SessionID,
@@ -337,26 +450,22 @@ func (d *Driver) Logout(ctx context.Context) error {
 	d.authMgr.Reset()
 	_ = d.transport.Logout(ctx)
 	d.mu.Lock()
-	d.webCfg.Cookie = ""
-	d.webCfg.SecUID = ""
+	applyCredsToWebConfig(&d.webCfg, WebCredentials{})
 	d.activeQR = ""
 	d.mu.Unlock()
-	d.persistSession(ctx, nil, []string{"cookie", "sec_uid"})
+	d.persistSession(ctx, nil, slices.Clone(douyinSessionKeys))
 	d.SetState(domain.AccountStatusAuthRequired, domain.SessionTierAuthRequired, "logged out")
 	return nil
 }
 
 func (d *Driver) SessionState(_ context.Context) (provider.SessionState, error) {
 	d.mu.RLock()
-	defer d.mu.RUnlock()
-	patch := map[string]any{}
-	if d.webCfg.Cookie != "" {
-		patch["cookie"] = d.webCfg.Cookie
-	}
-	if d.webCfg.SecUID != "" {
-		patch["sec_uid"] = d.webCfg.SecUID
-	}
-	return provider.SessionState{Patch: patch, ClearKeys: []string{"cookie", "sec_uid"}}, nil
+	creds := credsFromWebConfig(d.webCfg)
+	d.mu.RUnlock()
+	return provider.SessionState{
+		Patch:     credsToPatch(creds),
+		ClearKeys: slices.Clone(douyinSessionKeys),
+	}, nil
 }
 
 // -----------------------------------------------------------------------------
@@ -380,6 +489,34 @@ func (d *Driver) GetEntity(ctx context.Context, req provider.GetEntityRequest) (
 			return domain.Entity{}, err
 		}
 		return d.toEntity(u, false), nil
+	case domain.SubjectConversation:
+		if strings.TrimSpace(req.Subject.ID) == "" {
+			return domain.Entity{}, domain.WrapError(domain.ErrInvalidArgument, "conversation id is required")
+		}
+		convs, _, err := d.transport.ListConversations(ctx, 50, "")
+		if err != nil {
+			return domain.Entity{}, err
+		}
+		for _, c := range convs {
+			if c.ConversationID == req.Subject.ID || c.ConversationShortID == req.Subject.ID {
+				return domain.Entity{
+					Subject:      domain.ConversationSubject(c.ConversationID),
+					AccountID:    d.Config().AccountID,
+					Platform:     Platform,
+					Name:         c.Name,
+					AvatarURL:    c.AvatarURL,
+					Conversation: &domain.ConversationFacet{UnreadCount: c.UnreadCount, LastActivityAt: c.UpdatedAt},
+					UpdatedAt:    d.Now(),
+				}, nil
+			}
+		}
+		return domain.Entity{
+			Subject:      domain.ConversationSubject(req.Subject.ID),
+			AccountID:    d.Config().AccountID,
+			Platform:     Platform,
+			Conversation: &domain.ConversationFacet{},
+			UpdatedAt:    d.Now(),
+		}, nil
 	default:
 		return domain.Entity{}, domain.WrapError(domain.ErrUnsupportedCapability, "unsupported entity kind: "+string(req.Subject.Kind))
 	}
@@ -390,6 +527,12 @@ func (d *Driver) ListEntities(ctx context.Context, req provider.ListEntitiesRequ
 		return provider.ListEntitiesResult{}, err
 	}
 	switch req.Kind {
+	case domain.SubjectSelf:
+		ent, err := d.GetEntity(ctx, provider.GetEntityRequest{Subject: domain.SelfSubject()})
+		if err != nil {
+			return provider.ListEntitiesResult{}, err
+		}
+		return provider.ListEntitiesResult{Entities: []domain.Entity{ent}}, nil
 	case domain.SubjectConversation:
 		convs, next, err := d.transport.ListConversations(ctx, req.PageSize, req.PageToken)
 		if err != nil {
@@ -443,17 +586,32 @@ func (d *Driver) UpdateEntity(ctx context.Context, req provider.UpdateEntityRequ
 	if req.Subject.Kind != domain.SubjectSelf {
 		return domain.Entity{}, domain.WrapError(domain.ErrUnsupportedCapability, "douyin.personal_web only supports updating self profile")
 	}
-	name, bio, avatarURL := "", "", ""
-	if req.DisplayName != nil {
-		name = *req.DisplayName
-	}
-	if req.Bio != nil {
-		bio = *req.Bio
-	}
+	avatarURL := ""
 	if req.Avatar != nil {
-		avatarURL = req.Avatar.RemoteURL
+		if req.Avatar.ProviderMediaID != "" {
+			avatarURL = req.Avatar.ProviderMediaID
+		} else if uri, ok := req.Avatar.Extras.GetString("douyin.media_uri"); ok && uri != "" {
+			avatarURL = uri
+		} else {
+			avatarURL = req.Avatar.RemoteURL
+		}
 	}
-	u, err := d.transport.UpdateSelfProfile(ctx, name, bio, avatarURL)
+	var (
+		u   WebUserProfile
+		err error
+	)
+	if upd, ok := d.transport.(selfProfileFieldUpdater); ok {
+		u, err = upd.updateSelfProfileFields(ctx, req.DisplayName, req.Bio, avatarURL)
+	} else {
+		name, bio := "", ""
+		if req.DisplayName != nil {
+			name = *req.DisplayName
+		}
+		if req.Bio != nil {
+			bio = *req.Bio
+		}
+		u, err = d.transport.UpdateSelfProfile(ctx, name, bio, avatarURL)
+	}
 	if err != nil {
 		return domain.Entity{}, err
 	}
@@ -464,11 +622,17 @@ func (d *Driver) SyncEntities(ctx context.Context, _ provider.SyncEntitiesReques
 	if err := d.RequireAuthenticated(); err != nil {
 		return provider.SyncEntitiesResult{}, err
 	}
-	convs, _, _ := d.transport.ListConversations(ctx, 20, "")
+	convs, _, err := d.transport.ListConversations(ctx, 20, "")
+	if err != nil {
+		return provider.SyncEntitiesResult{}, err
+	}
 	d.mu.RLock()
 	secUID := d.webCfg.SecUID
 	d.mu.RUnlock()
-	users, _, _ := d.transport.ListFollowing(ctx, secUID, 20, "")
+	users, _, err := d.transport.ListFollowing(ctx, secUID, 20, "")
+	if err != nil {
+		return provider.SyncEntitiesResult{}, err
+	}
 	return provider.SyncEntitiesResult{
 		Counts: map[domain.SubjectKind]int32{
 			domain.SubjectConversation: int32(len(convs)),
@@ -618,13 +782,51 @@ func (d *Driver) ListContent(ctx context.Context, req provider.ListContentReques
 	if err := d.RequireAuthenticated(); err != nil {
 		return provider.ListContentResult{}, err
 	}
+	feedSource, _ := req.Extras.GetString("douyin.feed_source")
+	feedSource = strings.ToLower(strings.TrimSpace(feedSource))
 	authorID := ""
-	if req.Target.Kind == domain.SubjectUser {
-		authorID = req.Target.ID
+	query := req.Query
+	switch feedSource {
+	case "recommend":
+		authorID = ""
+		query = ""
+	case "search":
+		authorID = ""
+	case "user_post":
+		query = ""
+		if req.Target.Kind == domain.SubjectUser && req.Target.ID != "" {
+			authorID = req.Target.ID
+		} else {
+			d.mu.RLock()
+			authorID = d.webCfg.SecUID
+			d.mu.RUnlock()
+			if authorID == "" {
+				me, err := d.transport.GetSelfProfile(ctx)
+				if err != nil {
+					return provider.ListContentResult{}, err
+				}
+				authorID = defaultStr(me.SecUID, me.UID)
+			}
+		}
+	default:
+		if req.Target.Kind == domain.SubjectUser {
+			authorID = req.Target.ID
+		} else if req.Target.Kind == domain.SubjectSelf {
+			d.mu.RLock()
+			authorID = d.webCfg.SecUID
+			d.mu.RUnlock()
+			if authorID == "" {
+				me, err := d.transport.GetSelfProfile(ctx)
+				if err != nil {
+					return provider.ListContentResult{}, err
+				}
+				authorID = defaultStr(me.SecUID, me.UID)
+			}
+		}
 	}
 	sortType, _ := req.Extras.GetString("douyin.search_sort")
 	pubTime, _ := req.Extras.GetString("douyin.publish_time")
-	items, next, err := d.transport.ListFeed(ctx, authorID, req.Query, sortType, pubTime, req.PageSize, req.PageToken)
+	items, next, err := d.transport.ListFeed(ctx, authorID, query, sortType, pubTime, req.PageSize, req.PageToken)
 	if err != nil {
 		return provider.ListContentResult{}, err
 	}
@@ -672,6 +874,17 @@ func visibilityCode(vis string) int {
 	}
 }
 
+func isVideoMediaRef(ref domain.MediaRef) bool {
+	lower := strings.ToLower(strings.TrimSpace(ref.MimeType))
+	if strings.HasPrefix(lower, "video/") {
+		return true
+	}
+	if lower == "" && isVideoFilename(ref.Filename) {
+		return true
+	}
+	return false
+}
+
 func (d *Driver) PublishContent(ctx context.Context, req provider.PublishContentRequest) (domain.Publication, error) {
 	if err := d.RequireAuthenticated(); err != nil {
 		return domain.Publication{}, err
@@ -682,6 +895,8 @@ func (d *Driver) PublishContent(ctx context.Context, req provider.PublishContent
 	}
 	kind := "image"
 	if req.Kind == domain.ContentKindVideo || req.Kind == domain.ContentKindShortVideo {
+		kind = "video"
+	} else if (req.Kind == domain.ContentKindPost || req.Kind == domain.ContentKindUnspecified) && len(req.Media) == 1 && isVideoMediaRef(req.Media[0]) {
 		kind = "video"
 	} else if req.Kind == domain.ContentKindImageGallery {
 		kind = "gallery"
@@ -707,6 +922,8 @@ func (d *Driver) SaveRemoteDraft(ctx context.Context, req provider.SaveRemoteDra
 	}
 	kind := "image"
 	if req.Kind == domain.ContentKindVideo || req.Kind == domain.ContentKindShortVideo {
+		kind = "video"
+	} else if (req.Kind == domain.ContentKindPost || req.Kind == domain.ContentKindUnspecified) && len(req.Media) == 1 && isVideoMediaRef(req.Media[0]) {
 		kind = "video"
 	}
 	visStr := req.Visibility
@@ -851,6 +1068,32 @@ func (d *Driver) ListCollections(ctx context.Context, req provider.ListCollectio
 	return provider.ListCollectionsResult{Items: out, NextPageToken: next}, nil
 }
 
+func (d *Driver) GetCollection(ctx context.Context, subject domain.SubjectRef) (domain.CollectionItem, error) {
+	if err := d.RequireAuthenticated(); err != nil {
+		return domain.CollectionItem{}, err
+	}
+	if strings.TrimSpace(subject.ID) == "" {
+		return domain.CollectionItem{}, domain.WrapError(domain.ErrInvalidArgument, "collection item id is required")
+	}
+	aw, err := d.transport.GetAwemeDetail(ctx, subject.ID)
+	if err != nil {
+		return domain.CollectionItem{}, err
+	}
+	src := domain.PublicationSubject(aw.AwemeID, "")
+	return domain.CollectionItem{
+		Subject:   domain.CollectionSubject(aw.AwemeID),
+		ItemID:    aw.AwemeID,
+		AccountID: d.Config().AccountID,
+		Platform:  Platform,
+		Kind:      aw.Kind,
+		Title:     aw.Title,
+		Text:      aw.Desc,
+		Source:    &src,
+		URL:       aw.ShareURL,
+		CreatedAt: aw.CreatedAt,
+	}, nil
+}
+
 func (d *Driver) SaveCollection(ctx context.Context, req provider.SaveCollectionRequest) (domain.CollectionItem, error) {
 	if err := d.RequireAuthenticated(); err != nil {
 		return domain.CollectionItem{}, err
@@ -863,7 +1106,9 @@ func (d *Driver) SaveCollection(ctx context.Context, req provider.SaveCollection
 		return domain.CollectionItem{}, err
 	}
 	if folderID, ok := req.Extras.GetString("douyin.collect_folder_id"); ok && folderID != "" {
-		_, _ = d.transport.MoveCollectAweme(ctx, req.Source.ID, folderID, "", false)
+		if _, err := d.transport.MoveCollectAweme(ctx, req.Source.ID, folderID, "", false); err != nil {
+			return domain.CollectionItem{}, err
+		}
 	}
 	src := domain.PublicationSubject(aw.AwemeID, "")
 	return domain.CollectionItem{
@@ -923,6 +1168,9 @@ func (d *Driver) UploadMedia(ctx context.Context, req provider.UploadMediaReques
 		case domain.MediaRefStateInline:
 			data = req.Ref.InlineBytes
 		case domain.MediaRefStateBlob:
+			if d.Host().OpenMedia == nil {
+				return domain.MediaRef{}, domain.WrapError(domain.ErrInvalidArgument, "host OpenMedia unavailable")
+			}
 			rc, meta, oErr := d.Host().OpenMedia(ctx, req.Ref)
 			if oErr != nil {
 				return domain.MediaRef{}, domain.NormalizeError(oErr)
@@ -937,7 +1185,7 @@ func (d *Driver) UploadMedia(ctx context.Context, req provider.UploadMediaReques
 			}
 		case domain.MediaRefStateRemoteURL:
 			var meta domain.BlobMeta
-			data, meta, err = providerkit.FetchSafeURL(ctx, nil, req.Ref.RemoteURL, maxDouyinMediaBytes)
+			data, meta, err = providerkit.FetchSafeURL(ctx, d.safeMediaClient(), req.Ref.RemoteURL, maxDouyinMediaBytes)
 			if mimeType == "" {
 				mimeType = meta.MimeType
 			}
@@ -946,16 +1194,23 @@ func (d *Driver) UploadMedia(ctx context.Context, req provider.UploadMediaReques
 	if err != nil {
 		return domain.MediaRef{}, err
 	}
+	if len(data) == 0 {
+		return domain.MediaRef{}, domain.WrapError(domain.ErrInvalidArgument, "non-empty media content is required for UploadMedia")
+	}
 	obj, err := d.transport.UploadMedia(ctx, filename, mimeType, data, req.Purpose)
 	if err != nil {
 		return domain.MediaRef{}, err
+	}
+	extras := domain.Extras{"douyin.media_uri": obj.URI}
+	if obj.URL != "" {
+		extras["douyin.media_url"] = obj.URL
 	}
 	return domain.MediaRef{
 		ProviderMediaID: obj.URI,
 		MimeType:        defaultStr(obj.MimeType, mimeType),
 		Filename:        defaultStr(obj.Filename, filename),
 		SizeBytes:       int64(len(data)),
-		Extras:          domain.Extras{"douyin.media_uri": obj.URI},
+		Extras:          extras,
 	}, nil
 }
 
@@ -973,10 +1228,21 @@ func (d *Driver) DownloadMedia(ctx context.Context, ref domain.MediaRef) (io.Rea
 		}, nil
 	}
 	if ref.State() == domain.MediaRefStateBlob {
+		if d.Host().OpenMedia == nil {
+			return nil, domain.BlobMeta{}, domain.WrapError(domain.ErrInvalidArgument, "host OpenMedia unavailable")
+		}
 		return d.Host().OpenMedia(ctx, ref)
 	}
-	uri := defaultStr(ref.ProviderMediaID, ref.RemoteURL)
-	obj, err := d.transport.DownloadMedia(ctx, uri)
+	target := strings.TrimSpace(ref.RemoteURL)
+	if target == "" {
+		if u, ok := ref.Extras.GetString("douyin.media_url"); ok && strings.TrimSpace(u) != "" {
+			target = strings.TrimSpace(u)
+		}
+	}
+	if target == "" {
+		target = ref.ProviderMediaID
+	}
+	obj, err := d.transport.DownloadMedia(ctx, target)
 	if err != nil {
 		return nil, domain.BlobMeta{}, err
 	}
@@ -993,7 +1259,20 @@ func (d *Driver) ResolveMediaRef(_ context.Context, ref domain.MediaRef) (domain
 	if err := d.RequireAuthenticated(); err != nil {
 		return domain.MediaRef{}, err
 	}
-	return ref.Clone(), nil
+	if err := ref.Validate(); err != nil {
+		return domain.MediaRef{}, err
+	}
+	resolved := ref.Clone()
+	if resolved.State() == domain.MediaRefStateProviderID {
+		if u, ok := resolved.Extras.GetString("douyin.media_url"); ok {
+			u = strings.TrimSpace(u)
+			if strings.HasPrefix(u, "http://") || strings.HasPrefix(u, "https://") {
+				resolved.RemoteURL = u
+				resolved.ProviderMediaID = ""
+			}
+		}
+	}
+	return resolved, nil
 }
 
 // -----------------------------------------------------------------------------

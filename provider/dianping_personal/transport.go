@@ -11,11 +11,13 @@ import (
 type Transport interface {
 	SetCookie(ctx context.Context, cookie string) error
 	ClearCookie(ctx context.Context) error
+	SetSelfMemberID(memberID string)
 	HasSession() bool
 	SelfMemberID() string
 
 	GetMember(ctx context.Context, memberID string) (domain.Entity, error)
 	SearchMembers(ctx context.Context, query string, pageSize int32) ([]domain.Entity, error)
+	SearchShops(ctx context.Context, query string, pageSize int32, pageToken string) ([]domain.Entity, string, error)
 	GetOwnProfile(ctx context.Context) (domain.Entity, error)
 	UpdateOwnProfile(ctx context.Context, displayName, bio, avatarURL string) (domain.Entity, error)
 

@@ -2,6 +2,7 @@ package douyinpersonal
 
 import (
 	"context"
+	"errors"
 	"sync"
 
 	"github.com/eslizn/society/core/capability"
@@ -65,7 +66,10 @@ func (d *Driver) Start(ctx context.Context) error {
 	if !started {
 		return nil
 	}
-	if d.webCfg.Cookie != "" {
+	d.mu.RLock()
+	hasCookie := d.webCfg.Cookie != ""
+	d.mu.RUnlock()
+	if hasCookie {
 		ok, err := d.transport.CheckSession(ctx)
 		if !d.IsActiveGen(gen) {
 			return domain.WrapError(domain.ErrAccountNotReady, "douyin.personal_web stopped during start")
@@ -73,6 +77,10 @@ func (d *Driver) Start(ctx context.Context) error {
 		if err == nil && ok {
 			d.SetState(domain.AccountStatusOnline, domain.SessionTierAuthenticated, "authenticated")
 			return nil
+		}
+		if err != nil && !errors.Is(err, domain.ErrAuthRequired) {
+			d.MarkStopped(err.Error())
+			return err
 		}
 		msg := "douyin session is not authenticated"
 		if err != nil {

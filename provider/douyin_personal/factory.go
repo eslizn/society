@@ -67,12 +67,14 @@ var webAuthMethods = []provider.AuthMethodSpec{
 
 var webExtraSchemas = []provider.ExtraSchema{
 	{Key: "douyin.visibility", Scope: "publication", Type: "string", Default: "public", Enum: []any{"public", "friends", "private"}, Title: i18n.Text{Key: "douyin.extra.visibility.title", Literal: "Visibility"}},
-	{Key: "douyin.feed_source", Scope: "event", Type: "string", Default: "recommend", Enum: []any{"recommend", "user_post", "search"}, Title: i18n.Text{Key: "douyin.extra.feed_source.title", Literal: "Feed Source"}},
-	{Key: "douyin.search_sort", Scope: "event", Type: "string", Default: "0", Enum: []any{"0", "1", "2"}, Title: i18n.Text{Key: "douyin.extra.search_sort.title", Literal: "Search Sort Type"}},
-	{Key: "douyin.publish_time", Scope: "event", Type: "string", Default: "0", Enum: []any{"0", "1", "7", "182"}, Title: i18n.Text{Key: "douyin.extra.publish_time.title", Literal: "Search Publish Time Window (days)"}},
+	{Key: "douyin.visibility", Scope: "draft", Type: "string", Default: "public", Enum: []any{"public", "friends", "private"}, Title: i18n.Text{Key: "douyin.extra.visibility.title", Literal: "Visibility"}},
+	{Key: "douyin.feed_source", Scope: "publication", Type: "string", Default: "recommend", Enum: []any{"recommend", "user_post", "search"}, Title: i18n.Text{Key: "douyin.extra.feed_source.title", Literal: "Feed Source"}},
+	{Key: "douyin.search_sort", Scope: "publication", Type: "string", Default: "0", Enum: []any{"0", "1", "2"}, Title: i18n.Text{Key: "douyin.extra.search_sort.title", Literal: "Search Sort Type"}},
+	{Key: "douyin.publish_time", Scope: "publication", Type: "string", Default: "0", Enum: []any{"0", "1", "7", "182"}, Title: i18n.Text{Key: "douyin.extra.publish_time.title", Literal: "Search Publish Time Window (days)"}},
 	{Key: "douyin.collect_folder_id", Scope: "collection", Type: "string", Title: i18n.Text{Key: "douyin.extra.collect_folder_id.title", Literal: "Collection Folder ID"}},
 	{Key: "douyin.share_aweme_id", Scope: "message", Type: "string", Title: i18n.Text{Key: "douyin.extra.share_aweme_id.title", Literal: "Shared Aweme ID"}},
 	{Key: "douyin.media_uri", Scope: "media", Type: "string", Title: i18n.Text{Key: "douyin.extra.media_uri.title", Literal: "Douyin Media URI"}},
+	{Key: "douyin.media_url", Scope: "media", Type: "string", Title: i18n.Text{Key: "douyin.extra.media_url.title", Literal: "Douyin Media URL"}},
 }
 
 // StaticCaps returns the canonical capability set for douyin.personal_web across 11 ports.
@@ -125,6 +127,7 @@ func WithHTTPClient(client *http.Client) FactoryOption {
 	return func(f *Factory) {
 		if client != nil {
 			f.httpClient = client
+			f.customHTTP = true
 		}
 	}
 }
@@ -139,6 +142,7 @@ func WithSigner(signer RequestSigner) FactoryOption {
 // Factory implements provider.ProviderFactory for douyin.personal_web.
 type Factory struct {
 	httpClient *http.Client
+	customHTTP bool
 	signer     RequestSigner
 }
 
@@ -189,5 +193,6 @@ func (f *Factory) NewDriver(ctx context.Context, cfg provider.AccountConfig, hos
 		client = providerkit.NewHTTPClient(30 * time.Second)
 	}
 	tr := NewHTTPWebTransport(parsed, client, f.signer, host.Now)
+	tr.customHTTP = f.customHTTP
 	return newDriver(f.Descriptor(), cfg, parsed, host, tr), nil
 }

@@ -28,9 +28,10 @@ const (
 // HTTPTransport handles live HTTP communication against Douban's Rexxar mobile JSON API,
 // HMAC-SHA1 signed Frodo API, Accounts QR SSO, and PC Web /j/* AJAX endpoints.
 type HTTPTransport struct {
-	cfg    Config
-	client *http.Client
-	now    func() time.Time
+	cfg        Config
+	client     *http.Client
+	customHTTP bool
+	now        func() time.Time
 
 	mu      sync.RWMutex
 	cookies map[string]string
@@ -103,6 +104,13 @@ func NewHTTPTransport(cfg Config, client *http.Client, now func() time.Time) *HT
 	}
 }
 
+func (t *HTTPTransport) safeMediaClient() *http.Client {
+	if t.customHTTP {
+		return t.client
+	}
+	return nil
+}
+
 func (t *HTTPTransport) noRedirectClient() *http.Client {
 	cloned := *t.client
 	cloned.CheckRedirect = func(*http.Request, []*http.Request) error {
@@ -144,17 +152,23 @@ func (t *HTTPTransport) SetSession(snap SessionSnapshot) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if snap.Cookie != "" {
-		for k, v := range parseCookieHeader(snap.Cookie) {
-			t.cookies[k] = v
-		}
+		t.cookies = parseCookieHeader(snap.Cookie)
+	} else {
+		t.cookies = make(map[string]string)
 	}
 	if db := normalizeDBCL2(snap.DBCL2); db != "" {
 		t.dbcl2 = db
 		t.cookies["dbcl2"] = db
+	} else {
+		t.dbcl2 = ""
+		delete(t.cookies, "dbcl2")
 	}
 	if ck := strings.Trim(strings.TrimSpace(snap.CK), `"`); ck != "" {
 		t.ck = ck
 		t.cookies["ck"] = ck
+	} else {
+		t.ck = ""
+		delete(t.cookies, "ck")
 	}
 	if bid := strings.Trim(strings.TrimSpace(snap.BID), `"`); bid != "" {
 		t.bid = bid
@@ -162,19 +176,17 @@ func (t *HTTPTransport) SetSession(snap SessionSnapshot) {
 	}
 	if t.bid == "" {
 		t.bid = generateBID()
-		t.cookies["bid"] = t.bid
 	}
+	t.cookies["bid"] = t.bid
 	if snap.UID != "" {
 		t.uid = strings.TrimSpace(snap.UID)
 	} else if t.dbcl2 != "" {
 		t.uid = extractUIDFromDBCL2(t.dbcl2)
+	} else {
+		t.uid = ""
 	}
-	if snap.Handle != "" {
-		t.handle = strings.TrimSpace(snap.Handle)
-	}
-	if snap.Name != "" {
-		t.name = strings.TrimSpace(snap.Name)
-	}
+	t.handle = strings.TrimSpace(snap.Handle)
+	t.name = strings.TrimSpace(snap.Name)
 }
 
 // ClearSession removes authenticated cookies while keeping a fresh anonymous bid.
@@ -543,6 +555,9 @@ func (t *HTTPTransport) ensureCKAndSelf(ctx context.Context) error {
 	}
 	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == 418 || resp.StatusCode == http.StatusTooManyRequests {
 		return mapDoubanError(resp.StatusCode, 0, "Douban /mine/ blocked or rate limited", resp.Header, t.now().UTC())
+	}
+	if resp.StatusCode >= 400 {
+		return mapDoubanError(resp.StatusCode, 0, "Douban /mine/ session check failed", resp.Header, t.now().UTC())
 	}
 	if m := reMinePeople.FindStringSubmatch(loc); len(m) == 2 {
 		slug := strings.TrimSpace(m[1])

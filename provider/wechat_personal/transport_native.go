@@ -446,6 +446,10 @@ func (t *NativeTransport) GetAccount(_ context.Context) (AccountSummary, error) 
 
 func (t *NativeTransport) StartLogin(ctx context.Context, _ LoginRequest) (NativeOperation, error) {
 	t.mu.Lock()
+	if t.closed {
+		t.mu.Unlock()
+		return NativeOperation{}, domain.WrapError(domain.ErrAccountNotReady, "native transport is closed")
+	}
 	ls := t.loginService
 	prev := t.loginOp
 	t.mu.Unlock()
@@ -484,8 +488,22 @@ func (t *NativeTransport) StartLogin(ctx context.Context, _ LoginRequest) (Nativ
 		updatedAt: now,
 	}
 	t.mu.Lock()
+	if t.closed {
+		t.mu.Unlock()
+		attempt.Close()
+		return NativeOperation{}, domain.WrapError(domain.ErrAccountNotReady, "native transport is closed")
+	}
+	displaced := t.loginOp
 	t.loginOp = op
 	t.mu.Unlock()
+	if displaced != nil && displaced != prev {
+		displaced.mu.Lock()
+		if displaced.attempt != nil {
+			displaced.attempt.Close()
+			displaced.attempt = nil
+		}
+		displaced.mu.Unlock()
+	}
 
 	res := op.toNativeOperation(t.cfg.AccountID)
 	t.emitJSONEvent("operation.updated", "", res)

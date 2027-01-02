@@ -96,6 +96,8 @@ func RunEntitySuite(t *testing.T, opts TCKOptions) {
 	if rep.Has(capability.EntityReadSelf) {
 		_, err := port.GetEntity(ctx, provider.GetEntityRequest{Subject: domain.SelfSubject(), IncludeQRCode: rep.Has(capability.EntityQRSelf)})
 		assertNotUnsupported(t, capability.EntityReadSelf, "GetEntity(self)", err)
+		_, err = port.ListEntities(ctx, provider.ListEntitiesRequest{Kind: domain.SubjectSelf, PageSize: 5})
+		assertNotUnsupported(t, capability.EntityReadSelf, "ListEntities(self)", err)
 	}
 	if rep.Has(capability.EntityReadUser) {
 		_, err := port.ListEntities(ctx, provider.ListEntitiesRequest{Kind: domain.SubjectUser, PageSize: 5})
@@ -104,18 +106,34 @@ func RunEntitySuite(t *testing.T, opts TCKOptions) {
 	if rep.Has(capability.EntityReadConversation) {
 		_, err := port.ListEntities(ctx, provider.ListEntitiesRequest{Kind: domain.SubjectConversation, PageSize: 5})
 		assertNotUnsupported(t, capability.EntityReadConversation, "ListEntities(conversation)", err)
+		if !opts.TargetSubject.IsZero() {
+			_, err = port.GetEntity(ctx, provider.GetEntityRequest{Subject: domain.ConversationSubject(opts.TargetSubject.ID)})
+			assertNotUnsupported(t, capability.EntityReadConversation, "GetEntity(conversation)", err)
+		}
+	}
+	if rep.Has(capability.EntityReadRoom) && !opts.RoomSubject.IsZero() {
+		_, err := port.GetEntity(ctx, provider.GetEntityRequest{Subject: opts.RoomSubject})
+		assertNotUnsupported(t, capability.EntityReadRoom, "GetEntity(room)", err)
+		_, err = port.ListEntities(ctx, provider.ListEntitiesRequest{Kind: domain.SubjectRoom, PageSize: 5})
+		assertNotUnsupported(t, capability.EntityReadRoom, "ListEntities(room)", err)
 	}
 	if rep.Has(capability.EntityReadShop) && !opts.ShopSubject.IsZero() {
 		_, err := port.GetEntity(ctx, provider.GetEntityRequest{Subject: opts.ShopSubject})
 		assertNotUnsupported(t, capability.EntityReadShop, "GetEntity(shop)", err)
+		_, err = port.ListEntities(ctx, provider.ListEntitiesRequest{Kind: domain.SubjectShop, Query: "shop", PageSize: 5})
+		assertNotUnsupported(t, capability.EntityReadShop, "ListEntities(shop)", err)
 	}
 	if rep.Has(capability.EntityReadSymbol) && !opts.SymbolSubject.IsZero() {
 		_, err := port.GetEntity(ctx, provider.GetEntityRequest{Subject: opts.SymbolSubject})
 		assertNotUnsupported(t, capability.EntityReadSymbol, "GetEntity(symbol)", err)
+		_, err = port.ListEntities(ctx, provider.ListEntitiesRequest{Kind: domain.SubjectSymbol, Query: opts.SymbolSubject.ID, PageSize: 5})
+		assertNotUnsupported(t, capability.EntityReadSymbol, "ListEntities(symbol)", err)
 	}
 	if rep.Has(capability.EntityReadWork) && !opts.WorkSubject.IsZero() {
 		_, err := port.GetEntity(ctx, provider.GetEntityRequest{Subject: opts.WorkSubject})
 		assertNotUnsupported(t, capability.EntityReadWork, "GetEntity(work)", err)
+		_, err = port.ListEntities(ctx, provider.ListEntitiesRequest{Kind: domain.SubjectWork, PageSize: 5})
+		assertNotUnsupported(t, capability.EntityReadWork, "ListEntities(work)", err)
 	}
 	if rep.Has(capability.EntitySync) {
 		_, err := port.SyncEntities(ctx, provider.SyncEntitiesRequest{})
@@ -144,6 +162,14 @@ func RunRoomSuite(t *testing.T, opts TCKOptions) {
 	if rep.Has(capability.RoomMembersRead) && !opts.RoomSubject.IsZero() {
 		_, err := port.ListRoomMembers(context.Background(), provider.ListRoomMembersRequest{Room: opts.RoomSubject, PageSize: 5})
 		assertNotUnsupported(t, capability.RoomMembersRead, "ListRoomMembers", err)
+	}
+	if rep.Has(capability.RoomModerate) && !opts.RoomSubject.IsZero() && !opts.UserSubject.IsZero() {
+		_, err := port.MutateRoomMembers(context.Background(), provider.MutateRoomMembersRequest{
+			Room:      opts.RoomSubject,
+			Action:    domain.MemberMutationSetAdmin,
+			MemberIDs: []string{opts.UserSubject.ID},
+		})
+		assertNotUnsupported(t, capability.RoomModerate, "MutateRoomMembers(set_admin)", err)
 	}
 }
 
@@ -200,8 +226,12 @@ func RunCollectionSuite(t *testing.T, opts TCKOptions) {
 	defer cleanup()
 	port, _ := provider.As[provider.CollectionPort](drv)
 	if rep.Has(capability.CollectionRead) {
-		_, err := port.ListCollections(context.Background(), provider.ListCollectionsRequest{PageSize: 5})
+		res, err := port.ListCollections(context.Background(), provider.ListCollectionsRequest{PageSize: 5})
 		assertNotUnsupported(t, capability.CollectionRead, "ListCollections", err)
+		if err == nil && len(res.Items) > 0 && !res.Items[0].Subject.IsZero() {
+			_, gErr := port.GetCollection(context.Background(), res.Items[0].Subject)
+			assertNotUnsupported(t, capability.CollectionRead, "GetCollection", gErr)
+		}
 	}
 }
 
@@ -221,12 +251,26 @@ func RunMediaSuite(t *testing.T, opts TCKOptions) {
 	port, _ := provider.As[provider.MediaPort](drv)
 	if rep.Has(capability.MediaUpload) {
 		payload := []byte("society-tck-media")
-		_, err := port.UploadMedia(context.Background(), provider.UploadMediaRequest{
+		uploaded, err := port.UploadMedia(context.Background(), provider.UploadMediaRequest{
 			Reader:  bytes.NewReader(payload),
 			Meta:    domain.BlobMeta{Filename: "tck.txt", MimeType: "text/plain", SizeBytes: int64(len(payload))},
 			Purpose: "message",
 		})
 		assertNotUnsupported(t, capability.MediaUpload, "UploadMedia", err)
+		if err == nil {
+			if vErr := uploaded.Validate(); vErr != nil {
+				t.Fatalf("UploadMedia returned invalid MediaRef %+v: %v", uploaded, vErr)
+			}
+			if rep.Has(capability.MediaDownload) {
+				resolved, rErr := port.ResolveMediaRef(context.Background(), uploaded)
+				assertNotUnsupported(t, capability.MediaDownload, "ResolveMediaRef", rErr)
+				if rErr == nil {
+					if vErr := resolved.Validate(); vErr != nil {
+						t.Fatalf("ResolveMediaRef returned invalid MediaRef %+v: %v", resolved, vErr)
+					}
+				}
+			}
+		}
 	}
 }
 

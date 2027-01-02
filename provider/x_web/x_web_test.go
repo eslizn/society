@@ -2,16 +2,21 @@ package xweb_test
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/eslizn/society/core/capability"
 	"github.com/eslizn/society/core/domain"
+	"github.com/eslizn/society/core/engine"
 	"github.com/eslizn/society/core/seam/provider"
+	"github.com/eslizn/society/core/security"
+	"github.com/eslizn/society/core/storage/memory"
 	xweb "github.com/eslizn/society/provider/x_web"
 	"github.com/eslizn/society/testing/societytest"
 )
@@ -38,6 +43,8 @@ func newMockXWebServer(t *testing.T) *httptest.Server {
 			_ = json.NewEncoder(w).Encode(map[string]any{"guest_token": "gt-123"})
 		case strings.Contains(p, "/UserByScreenName"), strings.Contains(p, "/UserByRestId"):
 			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"user": map[string]any{"result": map[string]any{"rest_id": "100", "legacy": map[string]any{"name": "Alice", "screen_name": "alice"}}}}})
+		case strings.Contains(p, "/Followers"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"user": map[string]any{"result": map[string]any{"timeline": map[string]any{"timeline": map[string]any{"instructions": []any{map[string]any{"entries": []any{map[string]any{"user_results": map[string]any{"result": map[string]any{"rest_id": "300", "legacy": map[string]any{"name": "Charlie", "screen_name": "charlie"}}}}}}}}}}}}})
 		case strings.Contains(p, "/Following"), strings.Contains(p, "/SearchTimeline"), strings.Contains(p, "/HomeTimeline"), strings.Contains(p, "/UserTweets"), strings.Contains(p, "/UserOriginalsTimeline"), strings.Contains(p, "/Bookmarks"), strings.Contains(p, "/TweetDetail"):
 			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"entries": []any{tweetJSON("tw-1", "hello world"), tweetJSON("tw-2", "reply")}}})
 		case strings.Contains(p, "/BookmarkFoldersSlice"):
@@ -46,8 +53,13 @@ func newMockXWebServer(t *testing.T) *httptest.Server {
 			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"create_tweet": tweetJSON("tw-new", "posted")}})
 		case strings.Contains(p, "/DeleteTweet"), strings.Contains(p, "/FavoriteTweet"), strings.Contains(p, "/CreateBookmark"), strings.Contains(p, "/DeleteBookmark"):
 			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"ok": true}})
-		case p == "/1.1/account/verify_credentials.json", p == "/1.1/account/update_profile.json":
-			_ = json.NewEncoder(w).Encode(map[string]any{"id_str": "100", "screen_name": "alice", "name": "Alice", "followers_count": 10})
+		case p == "/1.1/account/verify_credentials.json", p == "/1.1/account/update_profile.json", p == "/1.1/account/update_profile_image.json":
+			if strings.Contains(r.Header.Get("Cookie"), "auth_token=bad-tok") {
+				w.WriteHeader(http.StatusUnauthorized)
+				_ = json.NewEncoder(w).Encode(map[string]any{"errors": []map[string]any{{"code": 32, "message": "Could not authenticate you."}}})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"id_str": "100", "screen_name": "alice", "name": "Alice", "profile_image_url_https": "https://pbs.twimg.com/avatar.png", "followers_count": 10})
 		case p == "/1.1/dm/inbox_initial_state.json":
 			_ = json.NewEncoder(w).Encode(map[string]any{"inbox_initial_state": map[string]any{"conversations": map[string]any{"100-200": map[string]any{"conversation_id": "100-200", "type": "ONE_TO_ONE", "name": "Bob"}}}})
 		case p == "/1.1/dm/new2.json":
@@ -543,4 +555,430 @@ func TestXWebSelfProfileCascadeWhenLegacyV11EndpointsReturn404(t *testing.T) {
 			t.Fatalf("expected ErrAuthRequired for empty multi/list and Viewer, got %v", err)
 		}
 	})
+}
+
+func TestXWebWave2Fixes(t *testing.T) {
+	ctx := context.Background()
+	var avatarPostCount atomic.Int32
+	var seenAvatarB64 atomic.Value
+	var seenFollowersHit atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		p := r.URL.Path
+		switch {
+		case p == "/1.1/account/multi/list.json":
+			if strings.Contains(r.Header.Get("Cookie"), "auth_token=bad-tok") {
+				w.WriteHeader(http.StatusUnauthorized)
+				_ = json.NewEncoder(w).Encode(map[string]any{"errors": []map[string]any{{"code": 32, "message": "bad auth"}}})
+				return
+			}
+			// Strategy 1 returns HTTP 403 for valid cookies to confirm fallthrough to Strategies 2-5.
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(map[string]any{"errors": []map[string]any{{"message": "forbidden"}}})
+		case p == "/1.1/account/verify_credentials.json":
+			_ = json.NewEncoder(w).Encode(map[string]any{"id_str": "100", "screen_name": "alice", "name": "Alice", "followers_count": 10})
+		case p == "/1.1/account/update_profile_image.json":
+			avatarPostCount.Add(1)
+			_ = r.ParseForm()
+			seenAvatarB64.Store(r.Form.Get("image"))
+			_ = json.NewEncoder(w).Encode(map[string]any{"id_str": "100", "screen_name": "alice", "name": "Alice", "profile_image_url_https": "https://pbs.twimg.com/new.png"})
+		case p == "/1.1/dm/inbox_initial_state.json":
+			_ = json.NewEncoder(w).Encode(map[string]any{"inbox_initial_state": map[string]any{"conversations": map[string]any{"100-200": map[string]any{"conversation_id": "100-200", "type": "ONE_TO_ONE", "name": "Bob"}}}})
+		case strings.Contains(p, "/Followers"):
+			seenFollowersHit.Store(true)
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"user": map[string]any{"result": map[string]any{"timeline": map[string]any{"timeline": map[string]any{"instructions": []any{map[string]any{"entries": []any{map[string]any{"user_results": map[string]any{"result": map[string]any{"rest_id": "300", "legacy": map[string]any{"name": "Charlie", "screen_name": "charlie"}}}}}}}}}}}}})
+		case strings.Contains(p, "/TweetDetail"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"entries": []any{map[string]any{
+				"tweet_results": map[string]any{"result": map[string]any{
+					"rest_id": "tw-1",
+					"core":    map[string]any{"user_results": map[string]any{"result": map[string]any{"rest_id": "100", "legacy": map[string]any{"name": "Alice", "screen_name": "alice"}}}},
+					"legacy":  map[string]any{"full_text": "saved tweet", "created_at": "Wed Dec 01 12:00:00 +0000 2026"},
+				}},
+			}}}})
+		case p == "/i/media/upload.json":
+			_ = json.NewEncoder(w).Encode(map[string]any{"media_id_string": "9001"})
+		case p == "/img.png":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write([]byte("png"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	// 1. ExtraSchemas verification.
+	desc := xweb.NewFactory().Descriptor()
+	scopes := make(map[string]string, len(desc.ExtraSchemas))
+	for _, s := range desc.ExtraSchemas {
+		scopes[s.Key] = s.Scope
+	}
+	if scopes["x.search_product"] != "publication" || scopes["x.list_id"] != "publication" || scopes["x.alt_text"] != "media" {
+		t.Fatalf("unexpected ExtraSchemas scopes: %+v", scopes)
+	}
+
+	// 2. SubmitAuth rollback on invalid cookie + Strategy 1 HTTP 403 fallthrough.
+	var persistCount atomic.Int32
+	drv, err := xweb.NewFactory(xweb.WithHTTPClient(srv.Client())).NewDriver(ctx, provider.AccountConfig{
+		AccountID: "x-web-w2",
+		Config: map[string]any{
+			"auth_token":         "tok-good",
+			"ct0":                "ct0-good",
+			"twid":               "100",
+			"api_base_url":       srv.URL,
+			"guest_api_base_url": srv.URL,
+			"upload_base_url":    srv.URL,
+			"web_base_url":       srv.URL,
+		},
+	}, provider.HostServices{
+		PersistSessionConfig: func(_ context.Context, _ map[string]any, _ []string) error {
+			persistCount.Add(1)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewDriver: %v", err)
+	}
+	if err := drv.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = drv.Stop(ctx) }()
+
+	auth, _ := provider.As[provider.AuthPort](drv)
+	ch, err := auth.StartAuth(ctx, provider.StartAuthRequest{})
+	if err != nil {
+		t.Fatalf("StartAuth: %v", err)
+	}
+	if _, err := auth.SubmitAuth(ctx, domain.AuthSubmission{
+		SessionID: ch.SessionID,
+		Fields:    map[string]string{"auth_token": "bad-tok", "ct0": "bad-ct0"},
+	}); !errors.Is(err, domain.ErrAuthRequired) {
+		t.Fatalf("expected ErrAuthRequired on invalid cookie SubmitAuth, got %v", err)
+	}
+	if persistCount.Load() != 0 {
+		t.Fatalf("expected zero PersistSessionConfig calls on failed SubmitAuth, got %d", persistCount.Load())
+	}
+	if gotAuth, err := auth.GetAuth(ctx, ch.SessionID); err != nil || gotAuth.Kind.IsTerminal() {
+		t.Fatalf("expected active auth challenge unpreempted after failed SubmitAuth, got %+v err=%v", gotAuth, err)
+	}
+	ss, _ := auth.SessionState(ctx)
+	if ss.Patch["auth_token"] != "tok-good" || ss.Patch["ct0"] != "ct0-good" || ss.Patch["twid"] != "100" {
+		t.Fatalf("expected credentials rolled back to tok-good, got %+v", ss.Patch)
+	}
+	if h := drv.Health(ctx); h.SessionTier != domain.SessionTierAuthenticated {
+		t.Fatalf("expected SessionTierAuthenticated restored after rollback, got %+v", h)
+	}
+
+	// Strategy 1 returned 403 -> falls through to verify_credentials.json.
+	ep, _ := provider.As[provider.EntityPort](drv)
+	selfEnt, err := ep.GetEntity(ctx, provider.GetEntityRequest{Subject: domain.SelfSubject()})
+	if err != nil || selfEnt.Handle != "alice" {
+		t.Fatalf("expected Strategy 1 HTTP 403 fallthrough to succeed, got %+v %v", selfEnt, err)
+	}
+	selfList, err := ep.ListEntities(ctx, provider.ListEntitiesRequest{Kind: domain.SubjectSelf})
+	if err != nil || len(selfList.Entities) != 1 || selfList.Entities[0].Handle != "alice" {
+		t.Fatalf("ListEntities(SubjectSelf) failed: %+v %v", selfList, err)
+	}
+
+	// 3. GetEntity(SubjectConversation) found & not found.
+	conv, err := ep.GetEntity(ctx, provider.GetEntityRequest{Subject: domain.ConversationSubject("100-200")})
+	if err != nil || conv.Subject.ID != "100-200" || conv.Name != "Bob" {
+		t.Fatalf("GetEntity(Conversation) failed: %+v %v", conv, err)
+	}
+	if _, err := ep.GetEntity(ctx, provider.GetEntityRequest{Subject: domain.ConversationSubject("999-888")}); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for absent conversation, got %v", err)
+	}
+
+	// 4. GetCollection.
+	cp, _ := provider.As[provider.CollectionPort](drv)
+	col, err := cp.GetCollection(ctx, domain.CollectionSubject("tw-1"))
+	if err != nil || col.ItemID != "tw-1" || col.Text != "saved tweet" {
+		t.Fatalf("GetCollection failed: %+v %v", col, err)
+	}
+
+	// 5. ListRelations(Follower) calls Followers GraphQL and stamps RelationKindFollower.
+	rp, _ := provider.As[provider.RelationPort](drv)
+	rels, err := rp.ListRelations(ctx, provider.ListRelationsRequest{Kind: domain.RelationKindFollower})
+	if err != nil {
+		t.Fatalf("ListRelations(Follower) failed: %v", err)
+	}
+	if !seenFollowersHit.Load() {
+		t.Fatal("expected ListRelations(Follower) to hit /Followers GraphQL endpoint")
+	}
+	if len(rels.Edges) != 1 || rels.Edges[0].Kind != domain.RelationKindFollower || rels.Edges[0].Entity.Handle != "charlie" {
+		t.Fatalf("unexpected Follower edges: %+v", rels.Edges)
+	}
+
+	// 6. Engine.UpdateEntity with Avatar (AutoPreUpload: true) hits /1.1/account/update_profile_image.json.
+	eng, err := engine.New(engine.Options{
+		Store:                       memory.New(),
+		SecretBox:                   security.NewPlaintextBox(),
+		DisableBackgroundSchedulers: true,
+	})
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+	defer func() { _ = eng.Shutdown(ctx) }()
+	if _, err := eng.RegisterProvider(nil, xweb.NewFactory(xweb.WithHTTPClient(srv.Client()))); err != nil {
+		t.Fatalf("RegisterProvider: %v", err)
+	}
+	if _, err := eng.CreateAccount(ctx, engine.CreateAccountRequest{
+		AccountID:    "x-web-eng",
+		ProviderID:   xweb.ProviderType,
+		WriteEnabled: true,
+		Config: map[string]any{
+			"auth_token":         "tok-good",
+			"ct0":                "ct0-good",
+			"twid":               "100",
+			"api_base_url":       srv.URL,
+			"guest_api_base_url": srv.URL,
+			"upload_base_url":    srv.URL,
+			"web_base_url":       srv.URL,
+		},
+	}); err != nil {
+		t.Fatalf("CreateAccount: %v", err)
+	}
+	if _, err := eng.StartAccount(ctx, "x-web-eng"); err != nil {
+		t.Fatalf("StartAccount: %v", err)
+	}
+	avatarBytes := []byte("fake-avatar-png-bytes")
+	updated, err := eng.UpdateEntity(ctx, "x-web-eng", provider.UpdateEntityRequest{
+		Subject: domain.SelfSubject(),
+		Avatar:  &domain.MediaRef{InlineBytes: avatarBytes, MimeType: "image/png", Filename: "avatar.png"},
+	})
+	if err != nil {
+		t.Fatalf("Engine.UpdateEntity(Avatar) failed: %v", err)
+	}
+	if avatarPostCount.Load() != 1 {
+		t.Fatalf("expected /1.1/account/update_profile_image.json called once, got %d", avatarPostCount.Load())
+	}
+	if gotB64, _ := seenAvatarB64.Load().(string); gotB64 != base64.StdEncoding.EncodeToString(avatarBytes) {
+		t.Fatalf("unexpected uploaded avatar base64: %q", gotB64)
+	}
+	if updated.AvatarURL != "https://pbs.twimg.com/new.png" {
+		t.Fatalf("unexpected updated entity avatar URL: %+v", updated)
+	}
+
+	// 7. SSRF block on default NewFactory() (no WithHTTPClient).
+	drvDefault, err := xweb.NewFactory().NewDriver(ctx, provider.AccountConfig{
+		AccountID: "x-web-ssrf",
+		Config: map[string]any{
+			"auth_token":         "tok-good",
+			"ct0":                "ct0-good",
+			"twid":               "100",
+			"api_base_url":       srv.URL,
+			"guest_api_base_url": srv.URL,
+			"upload_base_url":    srv.URL,
+			"web_base_url":       srv.URL,
+		},
+	}, provider.HostServices{})
+	if err != nil {
+		t.Fatalf("NewDriver default: %v", err)
+	}
+	if err := drvDefault.Start(ctx); err != nil {
+		t.Fatalf("Start default: %v", err)
+	}
+	defer func() { _ = drvDefault.Stop(ctx) }()
+	mpDefault, _ := provider.As[provider.MediaPort](drvDefault)
+	if _, _, err := mpDefault.DownloadMedia(ctx, domain.MediaRef{RemoteURL: srv.URL + "/img.png"}); !errors.Is(err, domain.ErrPermissionDenied) {
+		t.Fatalf("expected ErrPermissionDenied (SSRF block) on DownloadMedia, got %v", err)
+	}
+	if _, err := mpDefault.UploadMedia(ctx, provider.UploadMediaRequest{Ref: domain.MediaRef{RemoteURL: srv.URL + "/img.png"}}); !errors.Is(err, domain.ErrPermissionDenied) {
+		t.Fatalf("expected ErrPermissionDenied (SSRF block) on UploadMedia, got %v", err)
+	}
+}
+
+func TestXWebUploadMediaStatusTimeout(t *testing.T) {
+	ctx := context.Background()
+	var polls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/i/media/upload.json" {
+			cmd := r.URL.Query().Get("command")
+			if r.Method == http.MethodPost {
+				_ = r.ParseForm()
+				if cmd == "" {
+					cmd = r.Form.Get("command")
+				}
+			}
+			if cmd == "STATUS" {
+				polls.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{"processing_info": map[string]any{"state": "pending", "check_after_secs": 0}})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"media_id_string": "9002", "processing_info": map[string]any{"state": "pending", "check_after_secs": 0}})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	drv, err := xweb.NewFactory(xweb.WithHTTPClient(srv.Client())).NewDriver(ctx, provider.AccountConfig{
+		AccountID: "x-web-status-timeout",
+		Config: map[string]any{
+			"auth_token":      "tok-good",
+			"ct0":             "ct0-good",
+			"twid":            "100",
+			"upload_base_url": srv.URL,
+		},
+	}, provider.HostServices{})
+	if err != nil {
+		t.Fatalf("NewDriver: %v", err)
+	}
+	if err := drv.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = drv.Stop(ctx) }()
+
+	mp, _ := provider.As[provider.MediaPort](drv)
+	if _, err := mp.UploadMedia(ctx, provider.UploadMediaRequest{
+		Ref: domain.MediaRef{InlineBytes: []byte("video"), MimeType: "video/mp4", Filename: "v.mp4"},
+	}); !errors.Is(err, domain.ErrUpstreamTemporary) {
+		t.Fatalf("expected ErrUpstreamTemporary after 30 pending polls, got %v", err)
+	}
+	if polls.Load() != 30 {
+		t.Fatalf("expected 30 STATUS polls, got %d", polls.Load())
+	}
+}
+
+func TestXWebReviewRemediation(t *testing.T) {
+	ctx := context.Background()
+	var (
+		altPosted     map[string]any
+		persisted     map[string]any
+		persistedClr  []string
+		returnRestID  = true
+		avatarAttempt int
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/1.1/account/verify_credentials.json":
+			idStr := "12345"
+			if !returnRestID {
+				idStr = ""
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"id_str": idStr, "screen_name": "me"})
+		case r.URL.Path == "/1.1/media/metadata/create.json":
+			_ = json.NewDecoder(r.Body).Decode(&altPosted)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		case strings.Contains(r.URL.Path, "CreateTweet"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"create_tweet": map[string]any{
+						"tweet_results": map[string]any{
+							"result": map[string]any{"rest_id": "tw-alt-1"},
+						},
+					},
+				},
+			})
+		case r.URL.Path == "/i/media/upload.json":
+			_ = json.NewEncoder(w).Encode(map[string]any{"media_id_string": "vid-nocache"})
+		case r.URL.Path == "/1.1/account/update_profile_image.json":
+			avatarAttempt++
+			_ = json.NewEncoder(w).Encode(map[string]any{"id_str": "12345", "screen_name": "me"})
+		default:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+
+	drv, err := xweb.NewFactory(xweb.WithHTTPClient(srv.Client())).NewDriver(ctx, provider.AccountConfig{
+		AccountID: "x-web-rem",
+		Config: map[string]any{
+			"api_base_url":    srv.URL,
+			"upload_base_url": srv.URL,
+		},
+	}, provider.HostServices{
+		PersistSessionConfig: func(_ context.Context, patch map[string]any, clearKeys []string) error {
+			persisted = patch
+			persistedClr = append([]string(nil), clearKeys...)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := drv.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// SubmitAuth hydrates twid= into Cookie from x.rest_id.
+	auth := drv.(provider.AuthPort)
+	if _, err := auth.SubmitAuth(ctx, domain.AuthSubmission{
+		Kind:   domain.AuthStepKindTicket,
+		Fields: map[string]string{"auth_token": "at1", "ct0": "ct1"},
+	}); err != nil {
+		t.Fatalf("SubmitAuth with rest_id failed: %v", err)
+	}
+	if persisted["twid"] != "12345" || !strings.Contains(persisted["cookie"].(string), "twid=") {
+		t.Fatalf("expected twid hydrated in cookie and patch, got %#v", persisted)
+	}
+
+	// SubmitAuth without twid/rest_id passes clearKeys: ["twid"].
+	returnRestID = false
+	if _, err := auth.SubmitAuth(ctx, domain.AuthSubmission{
+		Kind:   domain.AuthStepKindTicket,
+		Fields: map[string]string{"auth_token": "at2", "ct0": "ct2"},
+	}); err != nil {
+		t.Fatalf("SubmitAuth without rest_id failed: %v", err)
+	}
+	if len(persistedClr) != 1 || persistedClr[0] != "twid" {
+		t.Fatalf("expected clearKeys=[twid], got %v", persistedClr)
+	}
+
+	// x.media_alt_texts applied on pre-uploaded ProviderMediaID.
+	if _, err := drv.(provider.ContentPort).PublishContent(ctx, provider.PublishContentRequest{
+		Kind:   domain.ContentKindPost,
+		Body:   "with alt",
+		Media:  []domain.MediaRef{{ProviderMediaID: "pre-777"}},
+		Extras: domain.Extras{"x.media_alt_texts": []any{"pre-uploaded alt"}},
+	}); err != nil {
+		t.Fatalf("PublishContent(pre-uploaded alt) failed: %v", err)
+	}
+	if altPosted == nil || altPosted["media_id"] != "pre-777" {
+		t.Fatalf("expected metadata create posted for pre-777, got %#v", altPosted)
+	}
+
+	// video/mp4 skips mediaCache (so UpdateEntity avatar using that ProviderMediaID cannot pull cached bytes).
+	vidRef, err := drv.(provider.MediaPort).UploadMedia(ctx, provider.UploadMediaRequest{
+		Ref: domain.MediaRef{InlineBytes: []byte("video-bytes"), MimeType: "video/mp4", Filename: "clip.mp4"},
+	})
+	if err != nil {
+		t.Fatalf("UploadMedia(video) failed: %v", err)
+	}
+	if _, err := drv.(provider.EntityPort).UpdateEntity(ctx, provider.UpdateEntityRequest{
+		Subject: domain.SelfSubject(),
+		Avatar:  &vidRef,
+	}); !errors.Is(err, domain.ErrInvalidArgument) {
+		t.Fatalf("expected ErrInvalidArgument (video not cached), got %v", err)
+	}
+
+	// Image IS cached before Stop, and Stop clears mediaCache.
+	imgRef, err := drv.(provider.MediaPort).UploadMedia(ctx, provider.UploadMediaRequest{
+		Ref: domain.MediaRef{InlineBytes: []byte("img-bytes"), MimeType: "image/png", Filename: "a.png"},
+	})
+	if err != nil {
+		t.Fatalf("UploadMedia(img) failed: %v", err)
+	}
+	if _, err := drv.(provider.EntityPort).UpdateEntity(ctx, provider.UpdateEntityRequest{
+		Subject: domain.SelfSubject(),
+		Avatar:  &imgRef,
+	}); err != nil || avatarAttempt != 1 {
+		t.Fatalf("expected cached image avatar upload to succeed, err=%v attempts=%d", err, avatarAttempt)
+	}
+	if err := drv.Stop(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := drv.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = drv.Stop(ctx) }()
+	if _, err := drv.(provider.EntityPort).UpdateEntity(ctx, provider.UpdateEntityRequest{
+		Subject: domain.SelfSubject(),
+		Avatar:  &imgRef,
+	}); !errors.Is(err, domain.ErrInvalidArgument) {
+		t.Fatalf("expected mediaCache cleared on Stop, got %v", err)
+	}
 }

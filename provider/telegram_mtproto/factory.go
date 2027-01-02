@@ -69,6 +69,7 @@ func StaticCaps() capability.Set {
 		capability.RuntimeMTProto,
 		capability.AuthCode,
 		capability.AuthTicket,
+		capability.EntityReadSelf,
 		capability.EntityReadUser,
 		capability.EntityReadConversation,
 		capability.EntityReadRoom,

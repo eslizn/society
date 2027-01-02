@@ -109,9 +109,18 @@ func ReadBounded(r io.Reader, limit int64) ([]byte, error) {
 // FetchSafeURL downloads rawURL with bounded size and content metadata.
 // If client is nil, NewSafeHTTPClient is used (blocking private/loopback IPs).
 func FetchSafeURL(ctx context.Context, client *http.Client, rawURL string, maxBytes int64) ([]byte, domain.BlobMeta, error) {
+	data, meta, _, err := FetchSafeURLWithHeaders(ctx, client, rawURL, maxBytes, nil)
+	return data, meta, err
+}
+
+// FetchSafeURLWithHeaders downloads rawURL with bounded size, content metadata,
+// and final URL after redirects, forwarding non-credential headers (skipping
+// Cookie, Authorization, and Proxy-Authorization). If client is nil,
+// NewSafeHTTPClient is used (blocking private/loopback IPs).
+func FetchSafeURLWithHeaders(ctx context.Context, client *http.Client, rawURL string, maxBytes int64, headers http.Header) ([]byte, domain.BlobMeta, string, error) {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return nil, domain.BlobMeta{}, domain.WrapError(domain.ErrInvalidArgument, "remote_url must be an absolute http(s) URL")
+		return nil, domain.BlobMeta{}, "", domain.WrapError(domain.ErrInvalidArgument, "remote_url must be an absolute http(s) URL")
 	}
 	if client == nil {
 		client = NewSafeHTTPClient(30 * time.Second)
@@ -121,26 +130,39 @@ func FetchSafeURL(ctx context.Context, client *http.Client, rawURL string, maxBy
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
-		return nil, domain.BlobMeta{}, domain.WrapError(domain.ErrInvalidArgument, "invalid remote_url")
+		return nil, domain.BlobMeta{}, "", domain.WrapError(domain.ErrInvalidArgument, "invalid remote_url")
+	}
+	for k, vals := range headers {
+		ck := http.CanonicalHeaderKey(k)
+		if ck == "Cookie" || ck == "Authorization" || ck == "Proxy-Authorization" {
+			continue
+		}
+		for _, v := range vals {
+			req.Header.Add(ck, v)
+		}
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, domain.BlobMeta{}, MapTransportError(err)
+		return nil, domain.BlobMeta{}, "", MapTransportError(err)
 	}
 	defer func() { _ = resp.Body.Close() }()
+	finalURL := u.String()
+	if resp.Request != nil && resp.Request.URL != nil {
+		finalURL = resp.Request.URL.String()
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, DefaultMaxErrorBodyBytes))
-		return nil, domain.BlobMeta{}, MapHTTPError(resp.StatusCode, resp.Header.Get("Retry-After"), body, nil)
+		return nil, domain.BlobMeta{}, finalURL, MapHTTPError(resp.StatusCode, resp.Header.Get("Retry-After"), body, nil)
 	}
 	data, err := ReadBounded(resp.Body, maxBytes)
 	if err != nil {
-		return nil, domain.BlobMeta{}, err
+		return nil, domain.BlobMeta{}, finalURL, err
 	}
 	meta := domain.BlobMeta{
 		MimeType:  resp.Header.Get("Content-Type"),
 		SizeBytes: int64(len(data)),
 	}
-	return data, meta, nil
+	return data, meta, finalURL, nil
 }
 
 // ParseRetryAfter parses an integer seconds Retry-After header (clamped to >= 0).

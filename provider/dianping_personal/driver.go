@@ -88,8 +88,8 @@ func (d *Driver) ResolveCapabilities(_ context.Context) capability.Report {
 	if rep.ActiveCaps.Len() == 0 {
 		return rep
 	}
+	hasMemberID := d.transport.SelfMemberID() != ""
 	if d.SessionTier() == domain.SessionTierGuestReadOnly {
-		hasMemberID := d.transport.SelfMemberID() != ""
 		allowed := gatewayReadOnlyCaps(hasMemberID)
 		reason := i18n.Text{
 			Key:     "dianping.personal_web.cap.login_required",
@@ -104,6 +104,13 @@ func (d *Driver) ResolveCapabilities(_ context.Context) capability.Report {
 			Key:     "dianping.personal_web.cap.tier_gateway",
 			Literal: "Running in SessionTierGuestReadOnly via configured data_gateway_url",
 		})
+	} else if d.SessionTier() == domain.SessionTierAuthenticated && !hasMemberID {
+		reason := i18n.Text{
+			Key:     "dianping.personal_web.cap.member_id_required",
+			Literal: "member_id is required to read self profile and account metrics",
+		}
+		rep.Disable(capability.EntityReadSelf, reason)
+		rep.Disable(capability.InsightMetricsAccount, reason)
 	}
 	return rep
 }

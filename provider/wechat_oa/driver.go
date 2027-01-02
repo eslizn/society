@@ -31,6 +31,7 @@ type Driver struct {
 
 	mu             sync.RWMutex
 	httpClient     *http.Client
+	customHTTP     bool
 	appID          string
 	appSecret      string
 	webhookToken   string
@@ -59,9 +60,10 @@ var (
 	_ provider.WebhookInboundPort = (*Driver)(nil)
 )
 
-func newDriver(desc provider.ProviderDescriptor, cfg provider.AccountConfig, host provider.HostServices, client *http.Client) *Driver {
+func newDriver(desc provider.ProviderDescriptor, cfg provider.AccountConfig, host provider.HostServices, client *http.Client, customHTTP bool) *Driver {
 	if client == nil {
 		client = providerkit.NewHTTPClient(30 * time.Second)
+		customHTTP = false
 	}
 	if cfg.AccountID == "" {
 		cfg.AccountID = "wechat-oa"
@@ -76,6 +78,7 @@ func newDriver(desc provider.ProviderDescriptor, cfg provider.AccountConfig, hos
 	return &Driver{
 		DriverBase:     providerkit.NewDriverBase(cfg, host, desc, 128),
 		httpClient:     client,
+		customHTTP:     customHTTP,
 		appID:          configString(cfg.Config, "app_id"),
 		appSecret:      configString(cfg.Config, "app_secret"),
 		webhookToken:   configString(cfg.Config, "webhook_token"),
@@ -84,6 +87,13 @@ func newDriver(desc provider.ProviderDescriptor, cfg provider.AccountConfig, hos
 		subscribers:    make(map[string]domain.Entity),
 		drafts:         make(map[string]domain.ContentDraft),
 	}
+}
+
+func (d *Driver) safeMediaClient() *http.Client {
+	if d.customHTTP {
+		return d.httpClient
+	}
+	return nil
 }
 
 func (d *Driver) Start(ctx context.Context) error {
@@ -98,13 +108,11 @@ func (d *Driver) Start(ctx context.Context) error {
 		return nil
 	}
 	if d.appID == "" || d.appSecret == "" {
-		d.MarkStopped("missing credentials")
-		d.SetState(domain.AccountStatusAuthRequired, domain.SessionTierAuthRequired, "wechat.oa requires app_id and app_secret")
+		d.MarkStopped("wechat.oa requires app_id and app_secret")
 		return domain.WrapError(domain.ErrAuthRequired, "wechat.oa requires non-empty app_id and app_secret")
 	}
 	if _, err := d.getAccessToken(ctx, false); err != nil {
 		d.MarkStopped(err.Error())
-		d.SetState(domain.AccountStatusError, domain.SessionTierAuthRequired, err.Error())
 		return err
 	}
 	if !d.IsActiveGen(gen) {

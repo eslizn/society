@@ -70,8 +70,12 @@ var authMethods = []provider.AuthMethodSpec{
 
 var extraSchemas = []provider.ExtraSchema{
 	{Key: "douban.work_category", Scope: "entity", Type: "string", Default: "movie", Enum: []any{"movie", "tv", "book", "music", "game"}, Title: i18n.Text{Key: "douban.extra.work_category.title", Literal: "Work Category"}},
+	{Key: "douban.work_category", Scope: "collection", Type: "string", Default: "movie", Enum: []any{"movie", "tv", "book", "music", "game"}, Title: i18n.Text{Key: "douban.extra.collection.work_category.title", Literal: "Work Category"}},
+	{Key: "douban.work_id", Scope: "collection", Type: "string", Title: i18n.Text{Key: "douban.extra.work_id.title", Literal: "Work ID"}},
 	{Key: "douban.mark_status", Scope: "collection", Type: "string", Default: "collect", Enum: []any{"wish", "do", "collect"}, Title: i18n.Text{Key: "douban.extra.mark_status.title", Literal: "Mark Status"}},
 	{Key: "douban.rating", Scope: "collection", Type: "integer", Title: i18n.Text{Key: "douban.extra.rating.title", Literal: "Star Rating (1-5)"}},
+	{Key: "douban.rating", Scope: "publication", Type: "integer", Title: i18n.Text{Key: "douban.extra.publication.rating.title", Literal: "Star Rating (1-5)"}},
+	{Key: "douban.work_category", Scope: "publication", Type: "string", Default: "movie", Enum: []any{"movie", "tv", "book", "music", "game"}, Title: i18n.Text{Key: "douban.extra.publication.work_category.title", Literal: "Work Category"}},
 	{Key: "douban.doulist_id", Scope: "collection", Type: "string", Title: i18n.Text{Key: "douban.extra.doulist_id.title", Literal: "Doulist ID"}},
 	{Key: "douban.is_private", Scope: "collection", Type: "boolean", Default: false, Title: i18n.Text{Key: "douban.extra.is_private.title", Literal: "Private Mark"}},
 	{Key: "douban.also_broadcast", Scope: "publication", Type: "boolean", Default: false, Title: i18n.Text{Key: "douban.extra.also_broadcast.title", Literal: "Also Broadcast"}},
@@ -164,6 +168,7 @@ func WithHTTPClient(client *http.Client) FactoryOption {
 	return func(f *Factory) {
 		if client != nil {
 			f.httpClient = client
+			f.customHTTP = true
 		}
 	}
 }
@@ -171,6 +176,7 @@ func WithHTTPClient(client *http.Client) FactoryOption {
 // Factory implements provider.ProviderFactory for douban.personal_web.
 type Factory struct {
 	httpClient *http.Client
+	customHTTP bool
 }
 
 var _ provider.ProviderFactory = (*Factory)(nil)
@@ -219,5 +225,6 @@ func (f *Factory) NewDriver(ctx context.Context, cfg provider.AccountConfig, hos
 		client = providerkit.NewHTTPClient(30 * time.Second)
 	}
 	tr := NewHTTPTransport(parsed, client, host.Now)
+	tr.customHTTP = f.customHTTP
 	return newDriver(f.Descriptor(), cfg, parsed, host, tr), nil
 }

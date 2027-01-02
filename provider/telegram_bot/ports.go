@@ -116,9 +116,16 @@ func (d *Driver) GetEntity(ctx context.Context, req provider.GetEntityRequest) (
 	return ent, nil
 }
 
-func (d *Driver) ListEntities(_ context.Context, req provider.ListEntitiesRequest) (provider.ListEntitiesResult, error) {
+func (d *Driver) ListEntities(ctx context.Context, req provider.ListEntitiesRequest) (provider.ListEntitiesResult, error) {
 	if err := d.requireOnline(); err != nil {
 		return provider.ListEntitiesResult{}, err
+	}
+	if req.Kind == domain.SubjectSelf {
+		ent, err := d.GetEntity(ctx, provider.GetEntityRequest{Subject: domain.SelfSubject()})
+		if err != nil {
+			return provider.ListEntitiesResult{}, err
+		}
+		return provider.ListEntitiesResult{Entities: []domain.Entity{ent}}, nil
 	}
 	q := strings.ToLower(strings.TrimSpace(req.Query))
 	d.mu.RLock()
@@ -216,25 +223,113 @@ func (d *Driver) MutateRoomMembers(ctx context.Context, req provider.MutateRoomM
 	if err := d.requireOnline(); err != nil {
 		return provider.MutateRoomMembersResult{}, err
 	}
-	if req.Action != domain.MemberMutationRemove {
-		return provider.MutateRoomMembersResult{}, domain.WrapError(domain.ErrUnsupportedCapability, "telegram.bot only supports removing room members")
+	switch req.Action {
+	case domain.MemberMutationRemove, domain.MemberMutationSetAdmin, domain.MemberMutationUnsetAdmin:
+	default:
+		return provider.MutateRoomMembersResult{}, domain.WrapError(domain.ErrUnsupportedCapability, "telegram.bot does not support room member mutation: "+string(req.Action))
 	}
 	if req.Room.ID == "" || len(req.MemberIDs) == 0 {
 		return provider.MutateRoomMembersResult{}, domain.WrapError(domain.ErrInvalidArgument, "room id and member_ids must not be empty")
 	}
 	var res provider.MutateRoomMembersResult
+	var firstErr error
 	for _, mid := range req.MemberIDs {
+		if ctx != nil && ctx.Err() != nil {
+			return res, providerkit.MapTransportError(ctx.Err())
+		}
 		uid, err := strconv.ParseInt(mid, 10, 64)
 		if err != nil {
+			pErr := domain.WrapError(domain.ErrInvalidArgument, "invalid telegram user id: "+mid)
+			if firstErr == nil {
+				firstErr = pErr
+			}
 			res.FailedIDs = append(res.FailedIDs, mid)
 			continue
 		}
 		var ok bool
-		if err := d.callJSON(ctx, "banChatMember", map[string]any{"chat_id": req.Room.ID, "user_id": uid}, &ok); err != nil {
-			res.FailedIDs = append(res.FailedIDs, mid)
-			continue
+		switch req.Action {
+		case domain.MemberMutationRemove:
+			if err := d.callJSON(ctx, "banChatMember", map[string]any{"chat_id": req.Room.ID, "user_id": uid}, &ok); err != nil {
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					return res, err
+				}
+				if firstErr == nil {
+					firstErr = err
+				}
+				res.FailedIDs = append(res.FailedIDs, mid)
+				continue
+			}
+			if err := d.callJSON(ctx, "unbanChatMember", map[string]any{"chat_id": req.Room.ID, "user_id": uid, "only_if_banned": true}, &ok); err != nil {
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					return res, err
+				}
+				lowMsg := strings.ToLower(err.Error())
+				if errors.Is(err, domain.ErrInvalidArgument) && (strings.Contains(lowMsg, "supergroup") || strings.Contains(lowMsg, "channel")) {
+					// Basic groups have no persistent ban list; banChatMember already removed the user.
+				} else {
+					if firstErr == nil {
+						firstErr = err
+					}
+					res.FailedIDs = append(res.FailedIDs, mid)
+					continue
+				}
+			}
+		case domain.MemberMutationSetAdmin:
+			if err := d.callJSON(ctx, "promoteChatMember", map[string]any{
+				"chat_id":                req.Room.ID,
+				"user_id":                uid,
+				"can_manage_chat":        true,
+				"can_delete_messages":    true,
+				"can_manage_video_chats": true,
+				"can_restrict_members":   true,
+				"can_promote_members":    false,
+				"can_change_info":        true,
+				"can_invite_users":       true,
+				"can_pin_messages":       true,
+			}, &ok); err != nil {
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					return res, err
+				}
+				if firstErr == nil {
+					firstErr = err
+				}
+				res.FailedIDs = append(res.FailedIDs, mid)
+				continue
+			}
+		case domain.MemberMutationUnsetAdmin:
+			if err := d.callJSON(ctx, "promoteChatMember", map[string]any{
+				"chat_id":                req.Room.ID,
+				"user_id":                uid,
+				"is_anonymous":           false,
+				"can_manage_chat":        false,
+				"can_delete_messages":    false,
+				"can_manage_video_chats": false,
+				"can_restrict_members":   false,
+				"can_promote_members":    false,
+				"can_change_info":        false,
+				"can_invite_users":       false,
+				"can_post_stories":       false,
+				"can_edit_stories":       false,
+				"can_delete_stories":     false,
+				"can_post_messages":      false,
+				"can_edit_messages":      false,
+				"can_pin_messages":       false,
+				"can_manage_topics":      false,
+			}, &ok); err != nil {
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					return res, err
+				}
+				if firstErr == nil {
+					firstErr = err
+				}
+				res.FailedIDs = append(res.FailedIDs, mid)
+				continue
+			}
 		}
 		res.SucceededIDs = append(res.SucceededIDs, mid)
+	}
+	if len(res.SucceededIDs) == 0 && firstErr != nil {
+		return res, firstErr
 	}
 	return res, nil
 }
@@ -868,6 +963,21 @@ func (d *Driver) DownloadMedia(ctx context.Context, ref domain.MediaRef) (io.Rea
 		if meta.Filename == "" {
 			meta.Filename = path.Base(f.FilePath)
 		}
+	}
+	if fileID == "" && ref.RemoteURL != "" {
+		data, fmeta, err := providerkit.FetchSafeURL(ctx, d.safeMediaClient(), ref.RemoteURL, 20<<20)
+		if err != nil {
+			return nil, domain.BlobMeta{}, err
+		}
+		if meta.MimeType == "" {
+			meta.MimeType = fmeta.MimeType
+		}
+		if meta.Filename == "" {
+			meta.Filename = fmeta.Filename
+		}
+		meta.SizeBytes = int64(len(data))
+		meta.BlobSHA256 = fmeta.BlobSHA256
+		return io.NopCloser(bytes.NewReader(data)), meta, nil
 	}
 	if downloadURL == "" {
 		if len(ref.InlineBytes) > 0 {

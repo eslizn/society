@@ -111,6 +111,10 @@ func (e *Engine) SaveDraft(ctx context.Context, accountID string, req SaveDraftR
 	}
 
 	if req.Mode == domain.DraftModeRemote {
+		purpose := "draft"
+		if req.Kind == domain.ContentKindVideo || req.Kind == domain.ContentKindShortVideo || (len(req.Media) == 1 && isVideoMediaRef(req.Media[0])) {
+			purpose = "video"
+		}
 		remote, err := executeWrite(ctx, e, accountID, provider.SaveRemoteDraftRequest{
 			DraftID:     draftID,
 			Destination: req.Destination,
@@ -128,9 +132,10 @@ func (e *Engine) SaveDraft(ctx context.Context, accountID string, req SaveDraftR
 			portName:   "RemoteDraftPort",
 			cap:        capability.PublishRemoteDraft,
 			extraScope: "draft",
-			purpose:    "draft",
+			purpose:    purpose,
 			getExtras:  func(r *provider.SaveRemoteDraftRequest) *domain.Extras { return &r.Extras },
-			getMedia:   func(r *provider.SaveRemoteDraftRequest) []*domain.MediaRef { return mediaPtrs(r.Media, r.Cover) },
+			getMedia:   func(r *provider.SaveRemoteDraftRequest) []*domain.MediaRef { return mediaPtrs(r.Media, nil) },
+			getCover:   func(r *provider.SaveRemoteDraftRequest) *domain.MediaRef { return r.Cover },
 			call: func(c context.Context, p provider.RemoteDraftPort, r provider.SaveRemoteDraftRequest) (domain.ContentDraft, error) {
 				return p.SaveRemoteDraft(c, r)
 			},

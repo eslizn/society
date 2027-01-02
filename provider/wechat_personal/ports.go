@@ -61,6 +61,9 @@ func (d *Driver) mapWeChatOp(ctx context.Context, op NativeOperation) domain.Aut
 }
 
 func (d *Driver) StartAuth(ctx context.Context, req provider.StartAuthRequest) (domain.AuthChallenge, error) {
+	if err := d.RequireStarted(); err != nil {
+		return domain.AuthChallenge{}, err
+	}
 	method, err := provider.ResolveAuthMethod(d.Descriptor().AuthMethods, req.Method)
 	if err != nil {
 		return domain.AuthChallenge{}, err
@@ -96,6 +99,9 @@ func (d *Driver) StartAuth(ctx context.Context, req provider.StartAuthRequest) (
 }
 
 func (d *Driver) GetAuth(ctx context.Context, sessionID string) (domain.AuthChallenge, error) {
+	if err := d.RequireStarted(); err != nil {
+		return domain.AuthChallenge{}, err
+	}
 	return d.authMgr.Get(ctx, sessionID)
 }
 
@@ -104,10 +110,16 @@ func (d *Driver) SubmitAuth(_ context.Context, _ domain.AuthSubmission) (domain.
 }
 
 func (d *Driver) WatchAuth(ctx context.Context, sessionID string) (<-chan domain.AuthChallenge, error) {
+	if err := d.RequireStarted(); err != nil {
+		return nil, err
+	}
 	return d.authMgr.Watch(ctx, sessionID)
 }
 
 func (d *Driver) CancelAuth(_ context.Context, sessionID string) error {
+	if err := d.RequireStarted(); err != nil {
+		return err
+	}
 	if err := d.authMgr.Cancel(sessionID); err != nil {
 		return err
 	}
@@ -122,6 +134,9 @@ func (d *Driver) CancelAuth(_ context.Context, sessionID string) error {
 }
 
 func (d *Driver) Logout(ctx context.Context) error {
+	if err := d.RequireStarted(); err != nil {
+		return err
+	}
 	d.authMgr.Reset()
 	if err := d.transport.Logout(ctx, ""); err != nil {
 		return err
@@ -194,6 +209,12 @@ func (d *Driver) ListEntities(ctx context.Context, req provider.ListEntitiesRequ
 		return provider.ListEntitiesResult{}, err
 	}
 	switch req.Kind {
+	case domain.SubjectSelf:
+		ent, err := d.GetEntity(ctx, provider.GetEntityRequest{Subject: domain.SelfSubject(), Extras: req.Extras})
+		if err != nil {
+			return provider.ListEntitiesResult{}, err
+		}
+		return provider.ListEntitiesResult{Entities: []domain.Entity{ent}}, nil
 	case domain.SubjectUser:
 		var (
 			page NativePage[NativeContact]
@@ -241,7 +262,23 @@ func (d *Driver) UpdateEntity(ctx context.Context, req provider.UpdateEntityRequ
 	case domain.SubjectUser:
 		patch := ContactPatchRequest{
 			Remark:          req.Alias,
+			Description:     req.Bio,
+			Blocked:         req.Blocked,
+			Starred:         req.Starred,
 			ExpectedVersion: req.ExpectedVersion,
+		}
+		if req.ChatsOnly != nil || req.HideMyFeed != nil || req.HideTheirFeed != nil {
+			privacy := &NativeContactPrivacySettings{}
+			if req.ChatsOnly != nil {
+				privacy.ChatsOnly = *req.ChatsOnly
+			}
+			if req.HideMyFeed != nil {
+				privacy.HideMyPosts = *req.HideMyFeed
+			}
+			if req.HideTheirFeed != nil {
+				privacy.HideTheirPosts = *req.HideTheirFeed
+			}
+			patch.Privacy = privacy
 		}
 		var curLabels []int64
 		if cur, err := d.transport.GetContact(ctx, req.Subject.ID); err == nil {

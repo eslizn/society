@@ -6,8 +6,8 @@
 //   - AccountKind: personal
 //   - Runtime tier: runtime.private_web
 //
-// Implements 20 canonical capabilities across 8 optional ports (12-15 in gateway
-// read-only mode: ProfileRead, AnalyticsAccount, and CollectionRead require
+// Implements 23 canonical capabilities across 9 optional ports (10-13 in gateway
+// read-only mode: EntityReadSelf, InsightMetricsAccount, and CollectionRead require
 // member_id), reusing Publication author fields,
 // EventTopicInboundPublication, and an optional data_gateway_url fallback.
 //

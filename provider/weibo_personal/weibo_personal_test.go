@@ -467,8 +467,14 @@ func TestWeiboInboundDMGroupPollingAndOutboundRouting(t *testing.T) {
 	if gotGroup.Target.ID != "group:80008" || gotGroup.SenderName != "Bob" || gotGroup.Text != "new group" {
 		t.Fatalf("unexpected group event: %+v", gotGroup)
 	}
-	if gotGroup.Extras["room_name"] != "Tech Room" {
-		t.Fatalf("expected room_name Tech Room, got %+v", gotGroup.Extras)
+	if gotGroup.Extras["weibo.group_name"] != "Tech Room" {
+		t.Fatalf("expected weibo.group_name Tech Room, got %+v", gotGroup.Extras)
+	}
+	if _, hasOld := gotGroup.Extras["room_name"]; hasOld {
+		t.Fatalf("unexpected unnamespaced room_name in extras: %+v", gotGroup.Extras)
+	}
+	if err := gotGroup.Extras.Validate(); err != nil {
+		t.Fatalf("group message Extras.Validate() failed: %v", err)
 	}
 	if clearUnreadHit.Load() {
 		t.Fatal("inbound polling must not call clear_unread")
@@ -710,5 +716,308 @@ func TestWeiboPassportV2QRRedirectHopCookiesAndExpiry50114003(t *testing.T) {
 	}
 	if persistedPatch["xsrf_token"] != "xsrf-v2-ok" || persistedPatch["uid"] != "778899" {
 		t.Fatalf("expected hydrated uid and xsrf_token, got %#v", persistedPatch)
+	}
+}
+
+func TestWeiboWave2Fixes(t *testing.T) {
+	ctx := context.Background()
+	var (
+		gotVisible string
+		rejectAuth bool
+	)
+	largePayload := make([]byte, 9<<20) // 9 MiB (> 8 MiB doRaw cap)
+	largePayload[0] = 0x89
+	largePayload[len(largePayload)-1] = 0x42
+
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ajax/profile/info":
+			if rejectAuth || strings.Contains(r.Header.Get("Cookie"), "bad_sub") {
+				w.WriteHeader(http.StatusUnauthorized)
+				_ = json.NewEncoder(w).Encode(map[string]any{"ok": 0, "error_code": -100, "msg": "login required"})
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok": 1,
+				"data": map[string]any{
+					"user": map[string]any{
+						"idstr":           "10001",
+						"screen_name":     "WeiboSelf",
+						"followers_count": 120,
+						"friends_count":   45,
+						"statuses_count":  88,
+					},
+				},
+			})
+		case "/webim/2/direct_messages/contacts.json":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"contacts": []map[string]any{
+					{"user": map[string]any{"idstr": "20002", "screen_name": "Alice", "type": 1}, "unread_count": 3},
+					{"user": map[string]any{"idstr": "80008", "name": "Dev Group", "type": 2}, "unread_count": 1},
+				},
+			})
+		case "/ajax/statuses/show":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok": 1, "idstr": "5001", "text_raw": "saved body",
+			})
+		case "/ajax/friendships/friends":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"users": []map[string]any{{"idstr": "20002", "screen_name": "Alice", "following": true, "follow_me": true}},
+			})
+		case "/interface/upload.php":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"pic": map[string]any{"pid": "pid-999"}})
+		case "/large.bin":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write(largePayload)
+		case "/ajax/statuses/update":
+			_ = r.ParseForm()
+			gotVisible = r.Form.Get("visible")
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": 1, "data": map[string]any{"idstr": "6001", "text_raw": "hi"}})
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": 1})
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	fac := weibopersonal.NewFactory(weibopersonal.WithHTTPClient(srv.Client()))
+	drv, err := fac.NewDriver(ctx, provider.AccountConfig{
+		AccountID: "wb-w2",
+		Config: map[string]any{
+			"cookie":                     "SUB=good_sub; XSRF-TOKEN=xsrf_1",
+			"uid":                        "10001",
+			"api_base_url":               srvURL,
+			"sso_base_url":               srvURL,
+			"im_base_url":                srvURL,
+			"upload_base_url":            srvURL,
+			"dm_poll_interval_seconds":   0,
+			"keepalive_interval_seconds": 0,
+		},
+	}, provider.HostServices{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := drv.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = drv.Stop(ctx) }()
+
+	// 1. Single-state UploadMedia -> ResolveMediaRef clears ProviderMediaID.
+	upRef, err := drv.(provider.MediaPort).UploadMedia(ctx, provider.UploadMediaRequest{
+		Ref:  domain.MediaRef{InlineBytes: tinyPNGBytes, MimeType: "image/png", Filename: "a.png"},
+		Meta: domain.BlobMeta{MimeType: "image/png", Filename: "a.png"},
+	})
+	if err != nil {
+		t.Fatalf("UploadMedia failed: %v", err)
+	}
+	if err := upRef.Validate(); err != nil {
+		t.Fatalf("UploadMedia ref must be single-state valid: %+v err=%v", upRef, err)
+	}
+	if upRef.ProviderMediaID != "pid-999" || upRef.RemoteURL != "" {
+		t.Fatalf("expected ProviderMediaID only from UploadMedia, got %+v", upRef)
+	}
+	resolved, err := drv.(provider.MediaPort).ResolveMediaRef(ctx, upRef)
+	if err != nil || resolved.ProviderMediaID != "" || !strings.Contains(resolved.RemoteURL, "pid-999") {
+		t.Fatalf("ResolveMediaRef failed to promote single-state URL: %+v err=%v", resolved, err)
+	}
+	if err := resolved.Validate(); err != nil {
+		t.Fatalf("resolved MediaRef invalid: %v", err)
+	}
+
+	// 2. DownloadMedia > 8 MiB works via FetchSafeURL (20 MiB cap).
+	rc, meta, err := drv.(provider.MediaPort).DownloadMedia(ctx, domain.MediaRef{RemoteURL: srvURL + "/large.bin"})
+	if err != nil {
+		t.Fatalf("DownloadMedia 9 MiB failed: %v", err)
+	}
+	var gotBytes int64
+	buf := make([]byte, 64<<10)
+	for {
+		n, rerr := rc.Read(buf)
+		gotBytes += int64(n)
+		if rerr != nil {
+			break
+		}
+	}
+	_ = rc.Close()
+	if gotBytes != int64(len(largePayload)) || meta.SizeBytes != int64(len(largePayload)) {
+		t.Fatalf("expected %d bytes, got %d (meta=%+v)", len(largePayload), gotBytes, meta)
+	}
+
+	// 3. GetEntity(Conversation|Room) & ErrNotFound & ListEntities(SubjectSelf).
+	conv, err := drv.(provider.EntityPort).GetEntity(ctx, provider.GetEntityRequest{Subject: domain.ConversationSubject("20002")})
+	if err != nil || conv.Conversation == nil || conv.Conversation.UnreadCount != 3 {
+		t.Fatalf("GetEntity(Conversation) = %+v err=%v", conv, err)
+	}
+	room, err := drv.(provider.EntityPort).GetEntity(ctx, provider.GetEntityRequest{Subject: domain.RoomSubject("group:80008")})
+	if err != nil || room.Room == nil || room.Name != "Dev Group" {
+		t.Fatalf("GetEntity(Room) = %+v err=%v", room, err)
+	}
+	if _, err := drv.(provider.EntityPort).GetEntity(ctx, provider.GetEntityRequest{Subject: domain.ConversationSubject("missing")}); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for missing conversation, got %v", err)
+	}
+	selfList, err := drv.(provider.EntityPort).ListEntities(ctx, provider.ListEntitiesRequest{Kind: domain.SubjectSelf})
+	if err != nil || len(selfList.Entities) != 1 || selfList.Entities[0].Subject.Kind != domain.SubjectSelf {
+		t.Fatalf("ListEntities(SubjectSelf) = %+v err=%v", selfList, err)
+	}
+
+	// 4. GetCollection via GetPost.
+	col, err := drv.(provider.CollectionPort).GetCollection(ctx, domain.CollectionSubject("5001"))
+	if err != nil || col.ItemID != "5001" || col.Text != "saved body" {
+		t.Fatalf("GetCollection = %+v err=%v", col, err)
+	}
+
+	// 5. GetMetrics(SubjectUser).
+	um, err := drv.(provider.InsightPort).GetMetrics(ctx, provider.GetMetricsRequest{Subject: domain.UserSubject("20002")})
+	if err != nil || um.Counters["followers"] != 120 {
+		t.Fatalf("GetMetrics(SubjectUser) = %+v err=%v", um, err)
+	}
+
+	// 6. RelationPort fixes: FriendRequest empty, AccountID/Platform set, Accept rejected, non-User rejected.
+	fr, err := drv.(provider.RelationPort).ListRelations(ctx, provider.ListRelationsRequest{Kind: domain.RelationKindFriendRequest})
+	if err != nil || len(fr.Edges) != 0 {
+		t.Fatalf("expected empty FriendRequest edges, got %+v err=%v", fr, err)
+	}
+	fl, err := drv.(provider.RelationPort).ListRelations(ctx, provider.ListRelationsRequest{Kind: domain.RelationKindFollowing})
+	if err != nil || len(fl.Edges) != 1 || fl.Edges[0].AccountID != "wb-w2" || fl.Edges[0].Platform != "weibo" {
+		t.Fatalf("expected AccountID/Platform populated on RelationEdge, got %+v err=%v", fl, err)
+	}
+	if _, err := drv.(provider.RelationPort).ActRelation(ctx, provider.ActRelationRequest{Target: domain.UserSubject("20002"), Action: domain.RelationActionAccept}); !errors.Is(err, domain.ErrUnsupportedCapability) {
+		t.Fatalf("expected RelationActionAccept unsupported, got %v", err)
+	}
+	if _, err := drv.(provider.RelationPort).ActRelation(ctx, provider.ActRelationRequest{Target: domain.RoomSubject("group:80008"), Action: domain.RelationActionFollow}); !errors.Is(err, domain.ErrUnsupportedCapability) {
+		t.Fatalf("expected non-user target rejected in ActRelation, got %v", err)
+	}
+
+	// 7. PublishContent float64(1) weibo.visibility.
+	if _, err := drv.(provider.ContentPort).PublishContent(ctx, provider.PublishContentRequest{
+		Kind:   domain.ContentKindPost,
+		Body:   "private post",
+		Extras: domain.Extras{"weibo.visibility": float64(1)},
+	}); err != nil || gotVisible != "1" {
+		t.Fatalf("expected visible=1 from float64(1), got %q err=%v", gotVisible, err)
+	}
+
+	// 8. Invalid SubmitAuth rollback preserves session and doesn't preempt authMgr.
+	ch, err := drv.(provider.AuthPort).StartAuth(ctx, provider.StartAuthRequest{Method: domain.AuthMethodTicket})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rejectAuth = true
+	if _, err := drv.(provider.AuthPort).SubmitAuth(ctx, domain.AuthSubmission{
+		SessionID: ch.SessionID,
+		Kind:      domain.AuthStepKindTicket,
+		Secret:    "SUB=bad_sub",
+	}); !errors.Is(err, domain.ErrAuthRequired) {
+		t.Fatalf("expected ErrAuthRequired on invalid SubmitAuth, got %v", err)
+	}
+	if h := drv.Health(ctx); h.SessionTier != domain.SessionTierAuthenticated {
+		t.Fatalf("expected authenticated tier preserved after rollback, got %+v", h)
+	}
+	if gotCh, err := drv.(provider.AuthPort).GetAuth(ctx, ch.SessionID); err != nil || gotCh.Kind != domain.AuthStepKindTicket {
+		t.Fatalf("expected authMgr challenge preserved, got %+v err=%v", gotCh, err)
+	}
+}
+
+func TestWeiboReviewRemediation(t *testing.T) {
+	ctx := context.Background()
+	var gotReferer string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ajax/profile/info":
+			if strings.Contains(r.Header.Get("Cookie"), "SUB=err500") {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"ok":0,"msg":"server down"}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":1,"data":{"user":{"idstr":"10001","screen_name":"Self"}}}`))
+		case "/media.png":
+			gotReferer = r.Header.Get("Referer")
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write([]byte("wb-bytes"))
+		case "/interface/upload.php":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"pic":{"pid":"pid-fn"}}`))
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":1}`))
+		}
+	}))
+	defer srv.Close()
+
+	fac := weibopersonal.NewFactory(weibopersonal.WithHTTPClient(srv.Client()))
+	drv500, err := fac.NewDriver(ctx, provider.AccountConfig{
+		AccountID: "wb-500",
+		Config: map[string]any{
+			"cookie":                     "SUB=err500",
+			"api_base_url":               srv.URL,
+			"dm_poll_interval_seconds":   0,
+			"keepalive_interval_seconds": 0,
+		},
+	}, provider.HostServices{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := drv500.Start(ctx); !errors.Is(err, domain.ErrUpstreamTemporary) {
+		t.Fatalf("expected ErrUpstreamTemporary on Start 500, got %v", err)
+	}
+	if h := drv500.Health(ctx); h.Status != domain.AccountStatusStopped {
+		t.Fatalf("expected stopped status after Start 500, got %+v", h)
+	}
+
+	drv, err := fac.NewDriver(ctx, provider.AccountConfig{
+		AccountID: "wb-rem",
+		Config: map[string]any{
+			"cookie":                     "SUB=ok; XSRF-TOKEN=x1",
+			"uid":                        "10001",
+			"api_base_url":               srv.URL,
+			"upload_base_url":            srv.URL,
+			"dm_poll_interval_seconds":   0,
+			"keepalive_interval_seconds": 0,
+		},
+	}, provider.HostServices{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := drv.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = drv.Stop(ctx) }()
+
+	media := drv.(provider.MediaPort)
+	rc, _, err := media.DownloadMedia(ctx, domain.MediaRef{RemoteURL: srv.URL + "/media.png"})
+	if err != nil {
+		t.Fatalf("DownloadMedia failed: %v", err)
+	}
+	_ = rc.Close()
+	if gotReferer != srv.URL+"/" {
+		t.Fatalf("expected Referer %q on DownloadMedia, got %q", srv.URL+"/", gotReferer)
+	}
+
+	// Oversized InlineBytes rejected with ErrPayloadTooLarge.
+	oversized := make([]byte, (20<<20)+1)
+	if _, err := media.UploadMedia(ctx, provider.UploadMediaRequest{
+		Ref: domain.MediaRef{InlineBytes: oversized, Filename: "big.png", MimeType: "image/png"},
+	}); !errors.Is(err, domain.ErrPayloadTooLarge) {
+		t.Fatalf("expected ErrPayloadTooLarge for oversized InlineBytes, got %v", err)
+	}
+
+	// Fallback filename from req.Ref when req.Meta.Filename is empty.
+	up, err := media.UploadMedia(ctx, provider.UploadMediaRequest{
+		Ref: domain.MediaRef{InlineBytes: tinyPNGBytes, Filename: "from-ref.png", MimeType: "image/png"},
+	})
+	if err != nil {
+		t.Fatalf("UploadMedia failed: %v", err)
+	}
+	if up.Filename != "from-ref.png" {
+		t.Fatalf("expected Filename=from-ref.png, got %q", up.Filename)
 	}
 }

@@ -66,6 +66,9 @@ func (d *Driver) GetAuth(ctx context.Context, sessionID string) (domain.AuthChal
 }
 
 func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (domain.AuthChallenge, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := d.RequireStarted(); err != nil {
 		return domain.AuthChallenge{}, err
 	}
@@ -81,15 +84,42 @@ func (d *Driver) SubmitAuth(ctx context.Context, sub domain.AuthSubmission) (dom
 	if !hasAuthTicket(creds) {
 		return domain.AuthChallenge{}, domain.WrapError(domain.ErrInvalidArgument, "X authentication requires auth_token and ct0 (in cookie or fields)")
 	}
+	explicitNorm, _ := normalizeCredentials(creds)
+	prevCreds := d.tr.CredentialsSnapshot()
+	prevStatus := d.Status()
+	prevTier := d.SessionTier()
+	prevMsg := d.Health(ctx).Message
+
 	if err := d.tr.SetCredentials(ctx, creds); err != nil {
 		return domain.AuthChallenge{}, err
 	}
+	me, err := d.getOwnProfile(ctx)
+	if err != nil {
+		_ = d.tr.SetCredentials(ctx, prevCreds)
+		d.SetState(prevStatus, prevTier, prevMsg)
+		return domain.AuthChallenge{}, err
+	}
 	norm := d.tr.CredentialsSnapshot()
+	desiredTWID := explicitNorm.TWID
+	if desiredTWID == "" {
+		desiredTWID = extraString(me.Extras, "x.rest_id")
+	}
+	if desiredTWID == "" {
+		desiredTWID = norm.TWID
+	}
+	if desiredTWID != "" && (norm.TWID != desiredTWID || !strings.Contains(norm.Cookie, "twid=")) {
+		norm.TWID = desiredTWID
+		_ = d.tr.SetCredentials(ctx, norm)
+		norm = d.tr.CredentialsSnapshot()
+	}
 	patch := map[string]any{"cookie": norm.Cookie, "auth_token": norm.AuthToken, "ct0": norm.CT0}
+	var clearKeys []string
 	if norm.TWID != "" {
 		patch["twid"] = norm.TWID
+	} else {
+		clearKeys = []string{"twid"}
 	}
-	d.persistSession(ctx, patch, nil)
+	d.persistSession(ctx, patch, clearKeys)
 	d.refreshTier("authenticated")
 	done := domain.AuthChallenge{
 		SessionID: sub.SessionID,
@@ -123,6 +153,7 @@ func (d *Driver) Logout(ctx context.Context) error {
 		return err
 	}
 	d.authMgr.Reset()
+	d.clearMediaCache()
 	_ = d.tr.ClearCredentials(ctx)
 	d.persistSession(ctx, nil, []string{"cookie", "auth_token", "ct0", "twid"})
 	d.refreshTier("logged out")
@@ -293,7 +324,6 @@ func (d *Driver) recordSelfTWID(restID string) {
 
 func isFatalSelfProfileErr(err error) bool {
 	return errors.Is(err, domain.ErrAuthRequired) ||
-		errors.Is(err, domain.ErrPermissionDenied) ||
 		errors.Is(err, domain.ErrRateLimited) ||
 		errors.Is(err, context.Canceled) ||
 		errors.Is(err, context.DeadlineExceeded)
@@ -714,6 +744,43 @@ func (d *Driver) ensureSelfUserID(ctx context.Context) (string, error) {
 	return id, nil
 }
 
+func (d *Driver) listDMConversations(ctx context.Context) ([]domain.Entity, error) {
+	body, err := d.tr.doREST(ctx, d.tr.apiBaseURL, http.MethodGet, "/1.1/dm/inbox_initial_state.json", url.Values{"include_profile_interstitial_type": {"1"}}, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	var resp struct {
+		InboxInitialState struct {
+			Conversations map[string]struct {
+				ConversationID string `json:"conversation_id"`
+				Type           string `json:"type"`
+				Name           string `json:"name"`
+				SortTimestamp  string `json:"sort_timestamp"`
+			} `json:"conversations"`
+		} `json:"inbox_initial_state"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, domain.WrapError(domain.ErrUpstreamTemporary, "failed to decode dm inbox", domain.WithRetryable(true, 0))
+	}
+	out := make([]domain.Entity, 0, len(resp.InboxInitialState.Conversations))
+	for cid, conv := range resp.InboxInitialState.Conversations {
+		id := defaultStr(conv.ConversationID, cid)
+		var lastAct time.Time
+		if ms, err := strconv.ParseInt(conv.SortTimestamp, 10, 64); err == nil && ms > 0 {
+			lastAct = time.UnixMilli(ms).UTC()
+		}
+		out = append(out, domain.Entity{
+			Subject:      domain.ConversationSubject(id),
+			AccountID:    d.Config().AccountID,
+			Platform:     Platform,
+			Name:         defaultStr(conv.Name, id),
+			Conversation: &domain.ConversationFacet{LastActivityAt: lastAct},
+		})
+	}
+	slices.SortFunc(out, func(a, b domain.Entity) int { return strings.Compare(a.Subject.ID, b.Subject.ID) })
+	return out, nil
+}
+
 func (d *Driver) GetEntity(ctx context.Context, req provider.GetEntityRequest) (domain.Entity, error) {
 	switch req.Subject.Kind {
 	case domain.SubjectSelf:
@@ -721,6 +788,23 @@ func (d *Driver) GetEntity(ctx context.Context, req provider.GetEntityRequest) (
 			return domain.Entity{}, err
 		}
 		return d.getOwnProfile(ctx)
+	case domain.SubjectConversation:
+		if err := d.requireAuthed(); err != nil {
+			return domain.Entity{}, err
+		}
+		if strings.TrimSpace(req.Subject.ID) == "" {
+			return domain.Entity{}, domain.WrapError(domain.ErrInvalidArgument, "conversation id is required")
+		}
+		convs, err := d.listDMConversations(ctx)
+		if err != nil {
+			return domain.Entity{}, err
+		}
+		for _, c := range convs {
+			if c.Subject.ID == req.Subject.ID {
+				return c, nil
+			}
+		}
+		return domain.Entity{}, domain.WrapError(domain.ErrNotFound, fmt.Sprintf("conversation %q not found", req.Subject.ID))
 	case domain.SubjectUser:
 		if err := d.requireReadable(); err != nil {
 			return domain.Entity{}, err
@@ -736,43 +820,20 @@ func (d *Driver) GetEntity(ctx context.Context, req provider.GetEntityRequest) (
 
 func (d *Driver) ListEntities(ctx context.Context, req provider.ListEntitiesRequest) (provider.ListEntitiesResult, error) {
 	switch req.Kind {
+	case domain.SubjectSelf:
+		ent, err := d.GetEntity(ctx, provider.GetEntityRequest{Subject: domain.SelfSubject()})
+		if err != nil {
+			return provider.ListEntitiesResult{}, err
+		}
+		return provider.ListEntitiesResult{Entities: []domain.Entity{ent}}, nil
 	case domain.SubjectConversation:
 		if err := d.requireAuthed(); err != nil {
 			return provider.ListEntitiesResult{}, err
 		}
-		body, err := d.tr.doREST(ctx, d.tr.apiBaseURL, http.MethodGet, "/1.1/dm/inbox_initial_state.json", url.Values{"include_profile_interstitial_type": {"1"}}, nil, nil)
+		out, err := d.listDMConversations(ctx)
 		if err != nil {
 			return provider.ListEntitiesResult{}, err
 		}
-		var resp struct {
-			InboxInitialState struct {
-				Conversations map[string]struct {
-					ConversationID string `json:"conversation_id"`
-					Type           string `json:"type"`
-					Name           string `json:"name"`
-					SortTimestamp  string `json:"sort_timestamp"`
-				} `json:"conversations"`
-			} `json:"inbox_initial_state"`
-		}
-		if err := json.Unmarshal(body, &resp); err != nil {
-			return provider.ListEntitiesResult{}, domain.WrapError(domain.ErrUpstreamTemporary, "failed to decode dm inbox", domain.WithRetryable(true, 0))
-		}
-		var out []domain.Entity
-		for cid, conv := range resp.InboxInitialState.Conversations {
-			id := defaultStr(conv.ConversationID, cid)
-			var lastAct time.Time
-			if ms, err := strconv.ParseInt(conv.SortTimestamp, 10, 64); err == nil && ms > 0 {
-				lastAct = time.UnixMilli(ms).UTC()
-			}
-			out = append(out, domain.Entity{
-				Subject:      domain.ConversationSubject(id),
-				AccountID:    d.Config().AccountID,
-				Platform:     Platform,
-				Name:         defaultStr(conv.Name, id),
-				Conversation: &domain.ConversationFacet{LastActivityAt: lastAct},
-			})
-		}
-		slices.SortFunc(out, func(a, b domain.Entity) int { return strings.Compare(a.Subject.ID, b.Subject.ID) })
 		if req.PageSize > 0 && int(req.PageSize) < len(out) {
 			out = out[:req.PageSize]
 		}
@@ -825,6 +886,38 @@ func (d *Driver) ListEntities(ctx context.Context, req provider.ListEntitiesRequ
 	}
 }
 
+func (d *Driver) resolveMediaBytes(ctx context.Context, ref domain.MediaRef) ([]byte, error) {
+	if len(ref.InlineBytes) > 0 {
+		return ref.InlineBytes, nil
+	}
+	if ref.ProviderMediaID != "" {
+		if b, ok := d.cachedMediaBytes(ref.ProviderMediaID); ok {
+			return b, nil
+		}
+	}
+	if mid := extraString(ref.Extras, "x.media_id"); mid != "" {
+		if b, ok := d.cachedMediaBytes(mid); ok {
+			return b, nil
+		}
+	}
+	if ref.BlobSHA256 != "" && d.Host().OpenMedia != nil {
+		rc, _, err := d.Host().OpenMedia(ctx, ref)
+		if err != nil {
+			return nil, domain.NormalizeError(err)
+		}
+		defer func() { _ = rc.Close() }()
+		return providerkit.ReadBounded(rc, maxMediaBytes)
+	}
+	if ref.RemoteURL != "" {
+		data, _, err := providerkit.FetchSafeURL(ctx, d.safeMediaClient(), ref.RemoteURL, maxMediaBytes)
+		if err != nil {
+			return nil, err
+		}
+		return data, nil
+	}
+	return nil, domain.WrapError(domain.ErrInvalidArgument, "avatar media bytes unavailable")
+}
+
 func (d *Driver) UpdateEntity(ctx context.Context, req provider.UpdateEntityRequest) (domain.Entity, error) {
 	if err := d.requireAuthed(); err != nil {
 		return domain.Entity{}, err
@@ -833,9 +926,12 @@ func (d *Driver) UpdateEntity(ctx context.Context, req provider.UpdateEntityRequ
 		return domain.Entity{}, domain.WrapError(domain.ErrUnsupportedCapability, "x.web only supports updating self profile")
 	}
 	var avatarBody []byte
-	if req.Avatar != nil && len(req.Avatar.InlineBytes) > 0 {
-		var err error
-		avatarBody, err = d.tr.doREST(ctx, d.tr.apiBaseURL, http.MethodPost, "/1.1/account/update_profile_image.json", nil, url.Values{"image": {base64.StdEncoding.EncodeToString(req.Avatar.InlineBytes)}}, nil)
+	if req.Avatar != nil {
+		rawAvatar, err := d.resolveMediaBytes(ctx, *req.Avatar)
+		if err != nil {
+			return domain.Entity{}, err
+		}
+		avatarBody, err = d.tr.doREST(ctx, d.tr.apiBaseURL, http.MethodPost, "/1.1/account/update_profile_image.json", nil, url.Values{"image": {base64.StdEncoding.EncodeToString(rawAvatar)}}, nil)
 		if err != nil {
 			return domain.Entity{}, err
 		}
@@ -894,6 +990,17 @@ func (d *Driver) ListRelations(ctx context.Context, req provider.ListRelationsRe
 	if err := d.requireAuthed(); err != nil {
 		return provider.ListRelationsResult{}, err
 	}
+	kind := req.Kind
+	op := "Following"
+	switch kind {
+	case domain.RelationKindFollower:
+		op = "Followers"
+	case domain.RelationKindFollowing, "":
+		kind = domain.RelationKindFollowing
+		op = "Following"
+	default:
+		return provider.ListRelationsResult{}, domain.WrapError(domain.ErrUnsupportedCapability, "unsupported relation kind: "+string(req.Kind))
+	}
 	restID, err := d.ensureSelfUserID(ctx)
 	if err != nil {
 		return provider.ListRelationsResult{}, err
@@ -903,7 +1010,7 @@ func (d *Driver) ListRelations(ctx context.Context, req provider.ListRelationsRe
 		varsMap["cursor"] = tok
 	}
 	vars, _ := json.Marshal(varsMap)
-	body, err := d.tr.doGraphQLGET(ctx, "Following", string(vars), feedFeaturesJSON, "", true)
+	body, err := d.tr.doGraphQLGET(ctx, op, string(vars), feedFeaturesJSON, "", true)
 	if err != nil {
 		return provider.ListRelationsResult{}, err
 	}
@@ -916,7 +1023,7 @@ func (d *Driver) ListRelations(ctx context.Context, req provider.ListRelationsRe
 			EdgeID:    u.Subject.ID,
 			AccountID: d.Config().AccountID,
 			Platform:  Platform,
-			Kind:      domain.RelationKindFollowing,
+			Kind:      kind,
 			Target:    u.Subject,
 			State:     "active",
 			Entity:    &uc,
@@ -1340,19 +1447,31 @@ func (d *Driver) createSingleTweet(ctx context.Context, text string, mediaIDs []
 func (d *Driver) resolveTweetMediaIDs(ctx context.Context, media []domain.MediaRef, alts []string) ([]string, error) {
 	mediaIDs := make([]string, 0, len(media))
 	for i, m := range media {
+		alt := ""
+		if i < len(alts) {
+			alt = strings.TrimSpace(alts[i])
+		}
 		if m.ProviderMediaID != "" {
+			if alt != "" {
+				_, _ = d.tr.doREST(ctx, d.tr.uploadBaseURL, http.MethodPost, "/1.1/media/metadata/create.json", nil, nil, map[string]any{
+					"media_id": m.ProviderMediaID,
+					"alt_text": map[string]string{"text": alt},
+				})
+			}
 			mediaIDs = append(mediaIDs, m.ProviderMediaID)
 			continue
 		}
 		if mid := extraString(m.Extras, "x.media_id"); mid != "" {
+			if alt != "" {
+				_, _ = d.tr.doREST(ctx, d.tr.uploadBaseURL, http.MethodPost, "/1.1/media/metadata/create.json", nil, nil, map[string]any{
+					"media_id": mid,
+					"alt_text": map[string]string{"text": alt},
+				})
+			}
 			mediaIDs = append(mediaIDs, mid)
 			continue
 		}
 		if len(m.InlineBytes) > 0 {
-			alt := ""
-			if i < len(alts) {
-				alt = alts[i]
-			}
 			up, err := d.uploadMediaBytes(ctx, m.Filename, m.MimeType, m.InlineBytes, alt)
 			if err != nil {
 				return nil, err
@@ -1488,7 +1607,12 @@ func (d *Driver) PostComment(ctx context.Context, req provider.PostCommentReques
 		return domain.Comment{}, err
 	}
 	replyTarget := defaultStr(req.ParentCommentID, req.Target.ID)
-	pub, err := d.createSingleTweet(ctx, req.Text, nil, replyTarget, "", "")
+	alts := extraStringSlice(req.Extras, "x.media_alt_texts")
+	mediaIDs, err := d.resolveTweetMediaIDs(ctx, req.Media, alts)
+	if err != nil {
+		return domain.Comment{}, err
+	}
+	pub, err := d.createSingleTweet(ctx, req.Text, mediaIDs, replyTarget, "", "")
 	if err != nil {
 		return domain.Comment{}, err
 	}
@@ -1502,6 +1626,7 @@ func (d *Driver) PostComment(ctx context.Context, req provider.PostCommentReques
 		AuthorID:        pub.AuthorID,
 		AuthorName:      pub.AuthorName,
 		Text:            req.Text,
+		Media:           req.Media,
 		CreatedAt:       pub.PublishedAt,
 	}, nil
 }
@@ -1618,6 +1743,34 @@ func (d *Driver) ListCollections(ctx context.Context, req provider.ListCollectio
 		})
 	}
 	return provider.ListCollectionsResult{Items: items, NextPageToken: guardCursor(extractBottomCursor(body), req.PageToken, len(items))}, nil
+}
+
+func (d *Driver) GetCollection(ctx context.Context, subject domain.SubjectRef) (domain.CollectionItem, error) {
+	if err := d.requireAuthed(); err != nil {
+		return domain.CollectionItem{}, err
+	}
+	if strings.TrimSpace(subject.ID) == "" {
+		return domain.CollectionItem{}, domain.WrapError(domain.ErrInvalidArgument, "bookmark id is required")
+	}
+	p, err := d.GetContent(ctx, provider.GetContentRequest{Subject: domain.PublicationSubject(subject.ID, "")})
+	if err != nil {
+		return domain.CollectionItem{}, err
+	}
+	src := p.Subject
+	return domain.CollectionItem{
+		Subject:   domain.CollectionSubject(p.PublicationID),
+		ItemID:    p.PublicationID,
+		AccountID: d.Config().AccountID,
+		Platform:  Platform,
+		Kind:      "bookmark",
+		Title:     defaultStr(p.Title, "@"+p.AuthorHandle),
+		Text:      p.Body,
+		Source:    &src,
+		URL:       p.RemoteURL,
+		Media:     p.Media,
+		CreatedAt: p.PublishedAt,
+		UpdatedAt: p.UpdatedAt,
+	}, nil
 }
 
 func (d *Driver) SaveCollection(ctx context.Context, req provider.SaveCollectionRequest) (domain.CollectionItem, error) {
@@ -1798,6 +1951,17 @@ func (d *Driver) uploadMediaBytes(ctx context.Context, filename, mimeType string
 			}
 			return domain.MediaRef{}, domain.WrapError(domain.ErrInvalidArgument, msg)
 		}
+		wait := time.Duration(info.CheckAfterSecs) * time.Second
+		if wait <= 0 {
+			wait = 10 * time.Millisecond
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return domain.MediaRef{}, wrapTransportError(ctx.Err())
+		case <-timer.C:
+		}
 		stBody, err := d.tr.doREST(ctx, d.tr.uploadBaseURL, http.MethodGet, "/i/media/upload.json", url.Values{"command": {"STATUS"}, "media_id": {mediaID}}, nil, nil)
 		if err != nil {
 			return domain.MediaRef{}, err
@@ -1810,11 +1974,17 @@ func (d *Driver) uploadMediaBytes(ctx context.Context, filename, mimeType string
 		}
 		info = stResp.ProcessingInfo
 	}
+	if info != nil && info.State != "" && info.State != "succeeded" {
+		return domain.MediaRef{}, domain.WrapError(domain.ErrUpstreamTemporary, "x async media processing timed out", domain.WithRetryable(true, 0))
+	}
 	if strings.TrimSpace(altText) != "" {
 		_, _ = d.tr.doREST(ctx, d.tr.uploadBaseURL, http.MethodPost, "/1.1/media/metadata/create.json", nil, nil, map[string]any{
 			"media_id": mediaID,
 			"alt_text": map[string]string{"text": strings.TrimSpace(altText)},
 		})
+	}
+	if !strings.HasPrefix(strings.ToLower(mimeType), "video/") && len(data) <= 8<<20 {
+		d.cacheMediaBytes(mediaID, data)
 	}
 	return domain.MediaRef{
 		ProviderMediaID: mediaID,
@@ -1860,7 +2030,7 @@ func (d *Driver) UploadMedia(ctx context.Context, req provider.UploadMediaReques
 			}
 		case domain.MediaRefStateRemoteURL:
 			var meta domain.BlobMeta
-			data, meta, err = providerkit.FetchSafeURL(ctx, d.tr.client, req.Ref.RemoteURL, maxMediaBytes)
+			data, meta, err = providerkit.FetchSafeURL(ctx, d.safeMediaClient(), req.Ref.RemoteURL, maxMediaBytes)
 			if mimeType == "" {
 				mimeType = meta.MimeType
 			}
@@ -1889,7 +2059,7 @@ func (d *Driver) DownloadMedia(ctx context.Context, ref domain.MediaRef) (io.Rea
 	if ref.State() == domain.MediaRefStateBlob {
 		return d.Host().OpenMedia(ctx, ref)
 	}
-	data, meta, err := providerkit.FetchSafeURL(ctx, d.tr.client, ref.RemoteURL, maxMediaBytes)
+	data, meta, err := providerkit.FetchSafeURL(ctx, d.safeMediaClient(), ref.RemoteURL, maxMediaBytes)
 	if err != nil {
 		return nil, domain.BlobMeta{}, err
 	}
